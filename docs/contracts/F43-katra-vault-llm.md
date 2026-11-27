@@ -43,6 +43,20 @@ self-hosted behaviour (BYO key in the settings modal) unchanged.
 (`sys.path` insert). Importing `src.services` would execute the package
 `__init__` and drag SQLAlchemy/Pydantic into a process that does not use them.
 
+### B2. Container image
+
+The chat-ui image must ship that module, so its build context is the **repo
+root** (`docker-compose.yml`: `context: .`, `dockerfile: chat-ui/Dockerfile`)
+and the Dockerfile copies both files:
+
+```
+COPY chat-ui/server.py chat-ui/index.html ./
+COPY api/src/services/llm_vault.py ./
+```
+
+Building from `./chat-ui` alone would omit the module and `server.py` would
+fail to import. A root `.dockerignore` keeps the larger context small.
+
 ### C. Config honesty
 
 - `llm_config.get_api_key()` returns `""` in vault mode.

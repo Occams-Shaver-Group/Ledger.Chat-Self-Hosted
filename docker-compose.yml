@@ -250,8 +250,10 @@ services:
 
   chat-ui:
     build:
-      context: ./chat-ui
-      dockerfile: Dockerfile
+      # Repo root: the image ships api/src/services/llm_vault.py beside
+      # server.py (one shared LLM transport, no vendored copy).
+      context: .
+      dockerfile: chat-ui/Dockerfile
     container_name: accounting-chat-ui
     restart: unless-stopped
     ports:

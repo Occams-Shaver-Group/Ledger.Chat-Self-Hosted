@@ -1,0 +1,17 @@
+# Build context is the repo root (chat-ui ships api/src/services/llm_vault.py).
+# Keep the context small: no virtualenvs, caches, VCS data or runtime state.
+.git
+.gitignore
+**/.venv
+**/__pycache__
+**/*.pyc
+**/.pytest_cache
+**/node_modules
+api/tests
+chat-ui/tests
+formance-mcp
+documents
+data
+chat-ui/data
+graphify-out
+*.log
