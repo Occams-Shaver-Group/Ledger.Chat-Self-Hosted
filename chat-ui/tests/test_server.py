@@ -1069,6 +1069,33 @@ def test_llm_config_post_updates_runtime_config(client: TestClient, monkeypatch)
     assert saved[0][0].endswith("/api/v1/chat/llm-config")
 
 
+def test_llm_config_vault_mode_hides_key_and_refuses_one(
+    client: TestClient, monkeypatch
+) -> None:
+    """Vault mode: the key exists in Katra only; the UI may not set one."""
+    monkeypatch.setenv("LLM_VAULT_URL", "http://127.0.0.1:9012")
+    before = dict(server.LLM_CONFIG)
+    try:
+        server.LLM_CONFIG["api_key"] = "sk-test-1234567890"
+
+        resp = client.get("/api/llm-config")
+        data = resp.json()
+        assert data["key_source"] == "katra-vault"
+        assert data["has_key"] is True
+        assert data["api_key"] == ""
+        assert "1234567890" not in resp.text
+
+        resp = client.post(
+            "/api/llm-config", json={"api_key": "sk-entered-in-modal"}
+        )
+        body = resp.json()
+        assert body["config"]["ignored"] == ["api_key"]
+        assert server.LLM_CONFIG["api_key"] == ""
+    finally:
+        server.LLM_CONFIG.clear()
+        server.LLM_CONFIG.update(before)
+
+
 # ---------------------------------------------------------------------------
 # Client selection (Contract F36) — message uses the long-read LLM client
 # ---------------------------------------------------------------------------

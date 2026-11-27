@@ -2312,7 +2312,16 @@ window.openSettings = async function() {
       var llmData = await llmResp.json();
       document.getElementById('settings-llm-url').value = llmData.api_url || '';
       document.getElementById('settings-llm-model').value = llmData.model || '';
-      document.getElementById('settings-llm-key').value = llmData.has_key ? '••••••••' : '';
+      var keyInput = document.getElementById('settings-llm-key');
+      if (llmData.key_source === 'katra-vault') {
+        keyInput.value = '';
+        keyInput.placeholder = 'managed by Katra Vault';
+        keyInput.disabled = true;
+      } else {
+        keyInput.disabled = false;
+        keyInput.placeholder = 'sk-...';
+        keyInput.value = llmData.has_key ? '••••••••' : '';
+      }
     } catch(e) {}
     document.getElementById('saved-msg').style.display = 'none';
   } catch (e) {

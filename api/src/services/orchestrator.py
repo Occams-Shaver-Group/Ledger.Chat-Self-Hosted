@@ -44,6 +44,7 @@ from src.services.entity_service import (
 from src.services.formance_reports import generate_tb
 from src.services.ledger_parity import ParityReport, verify_parity
 from src.services import llm_config as llm_cfg
+from src.services import llm_vault
 from src.services.transaction_service import (
     TransactionNotFoundError,
     TransactionService,
@@ -433,11 +434,6 @@ async def call_llm(system_prompt: str, user_message: str) -> str:
     Raises :class:`LLMError` when the endpoint is unreachable or the
     response shape is unexpected — never a raw httpx exception.
     """
-    headers: dict[str, str] = {"Content-Type": "application/json"}
-    api_key = llm_cfg.get_api_key()
-    if api_key:
-        headers["Authorization"] = f"Bearer {api_key}"
-
     payload = {
         "model": llm_cfg.get_model(),
         "temperature": 0,
@@ -449,13 +445,17 @@ async def call_llm(system_prompt: str, user_message: str) -> str:
     }
 
     try:
-        async with httpx.AsyncClient(timeout=LLM_TIMEOUT) as client:
-            response = await client.post(llm_cfg.get_api_url(), json=payload, headers=headers)
-            response.raise_for_status()
-            data = response.json()
-            content = data["choices"][0]["message"]["content"]
-            return str(content).strip()
-    except httpx.HTTPError as exc:
+        response = await llm_vault.post_chat(
+            llm_cfg.get_api_url(),
+            payload,
+            timeout=LLM_TIMEOUT,
+            api_key=llm_cfg.get_api_key(),
+        )
+        response.raise_for_status()
+        data = response.json()
+        content = data["choices"][0]["message"]["content"]
+        return str(content).strip()
+    except (llm_vault.LLMTransportError, httpx.HTTPError) as exc:
         logger.error("Orchestrator LLM API call failed: %s", exc)
         raise LLMError(f"LLM API error: {exc}") from exc
     except (KeyError, IndexError, TypeError, ValueError) as exc:

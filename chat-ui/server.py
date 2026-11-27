@@ -13,6 +13,7 @@ import asyncio
 import json
 import logging
 import os
+import sys
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
@@ -20,6 +21,16 @@ import httpx
 from fastapi import FastAPI, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 import uvicorn
+
+# The LLM transport is shared with the API service so there is exactly ONE
+# implementation of the Katra-vault path (api/src/services/llm_vault.py).
+# It is loaded as a plain module — importing the `src.services` package would
+# drag SQLAlchemy/Pydantic into this process, which does not need them.
+_API_SERVICES_DIR = Path(__file__).resolve().parent.parent / "api" / "src" / "services"
+if str(_API_SERVICES_DIR) not in sys.path:
+    sys.path.insert(0, str(_API_SERVICES_DIR))
+
+import llm_vault  # noqa: E402
 
 API_BASE_URL = os.getenv("API_BASE_URL", "http://accounting-api:8000")
 
@@ -92,24 +103,35 @@ LLM_CONFIG = {
 
 @app.get("/api/llm-config")
 async def get_llm_config():
-    """Return current LLM configuration (key masked)."""
+    """Return current LLM configuration (key masked, never the key itself)."""
+    source = llm_vault.key_source()
+    key = LLM_CONFIG["api_key"] if source != "katra-vault" else ""
     return {
         "api_url": LLM_CONFIG["api_url"],
         "model": LLM_CONFIG["model"],
-        "api_key": LLM_CONFIG["api_key"][:8] + "***" if LLM_CONFIG["api_key"] else "",
-        "has_key": bool(LLM_CONFIG["api_key"]),
+        "api_key": key[:8] + "***" if key else "",
+        "has_key": bool(key) or source == "katra-vault",
+        "key_source": source,
     }
 
 
 @app.post("/api/llm-config")
 async def update_llm_config(data: dict):
-    """Update LLM configuration. Persists to env for the API bridge."""
+    """Update LLM configuration; a key is refused while the vault owns it."""
     global LLM_CONFIG
+    source = llm_vault.key_source()
+    ignored: list[str] = []
     for field in ("api_url", "model", "api_key"):
-        if field in data and data[field]:
-            LLM_CONFIG[field] = data[field]
-    # Push to accounting API so the LLM chat can use the new key
-    if LLM_CONFIG["api_key"]:
+        if field not in data or not data[field]:
+            continue
+        if field == "api_key" and source == "katra-vault":
+            ignored.append(field)
+            continue
+        LLM_CONFIG[field] = data[field]
+    if source == "katra-vault":
+        LLM_CONFIG["api_key"] = ""
+    # Push to accounting API so the LLM chat can use the new config
+    if LLM_CONFIG["api_key"] or LLM_CONFIG["api_url"] or LLM_CONFIG["model"]:
         try:
             async with httpx.AsyncClient(timeout=5.0) as client:
                 await client.post(
@@ -122,7 +144,11 @@ async def update_llm_config(data: dict):
                 )
         except Exception:
             pass
-    return {"status": "ok", "config": {k: v for k, v in LLM_CONFIG.items() if k != "api_key"}}
+    config = {k: v for k, v in LLM_CONFIG.items() if k != "api_key"}
+    config["key_source"] = source
+    if ignored:
+        config["ignored"] = ignored
+    return {"status": "ok", "config": config}
 
 
 @app.post("/api/settings")
@@ -777,12 +803,8 @@ async def _llm_explain_books(pl: dict, bs: dict) -> str:
     whenever env vars were set, which is always, on deploy).
     """
     llm_url = LLM_CONFIG["api_url"]
-    llm_key = LLM_CONFIG["api_key"]
+    llm_key = LLM_CONFIG["api_key"] if llm_vault.key_source() != "katra-vault" else ""
     llm_model = LLM_CONFIG["model"]
-
-    headers: dict[str, str] = {"Content-Type": "application/json"}
-    if llm_key:
-        headers["Authorization"] = f"Bearer {llm_key}"
 
     system_prompt = (
         "You explain the books of a UK small business in plain English for "
@@ -808,13 +830,14 @@ async def _llm_explain_books(pl: dict, bs: dict) -> str:
         ],
     }
     try:
-        async with httpx.AsyncClient(timeout=60.0) as client:
-            response = await client.post(llm_url, json=payload, headers=headers)
-            response.raise_for_status()
-            data = response.json()
-            content = data["choices"][0]["message"]["content"]
-            return str(content).strip()
-    except httpx.HTTPError as exc:
+        response = await llm_vault.post_chat(
+            llm_url, payload, timeout=60.0, api_key=llm_key
+        )
+        response.raise_for_status()
+        data = response.json()
+        content = data["choices"][0]["message"]["content"]
+        return str(content).strip()
+    except (llm_vault.LLMTransportError, httpx.HTTPError) as exc:
         raise _BooksLLMError(f"LLM API error: {exc}") from exc
     except (KeyError, IndexError, TypeError, ValueError) as exc:
         raise _BooksLLMError(

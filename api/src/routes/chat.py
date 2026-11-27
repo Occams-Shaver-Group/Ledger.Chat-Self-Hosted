@@ -271,12 +271,14 @@ class LLMConfigUpdate(BaseModel):
 
 def _masked_config() -> dict[str, Any]:
     cfg = llm_cfg.get_config()
-    key = cfg.get("api_key", "")
+    key = llm_cfg.get_api_key()  # "" in vault mode: the key is not ours to show
+    source = llm_cfg.key_source()
     return {
         "api_url": cfg["api_url"],
         "model": cfg["model"],
-        "has_key": bool(key),
+        "has_key": bool(key) or source == "katra-vault",
         "api_key": (key[:8] + "***") if key else "",
+        "key_source": source,
     }
 
 

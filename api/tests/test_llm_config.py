@@ -83,3 +83,32 @@ def test_post_route_ignores_empty_body() -> None:
     resp = client.post("/api/v1/chat/llm-config", json={})
     assert resp.status_code == 200
     assert llm_config.get_config() == before
+
+
+def test_route_reports_vault_key_source(monkeypatch) -> None:
+    """Vault mode: a key exists (in Katra) but never in this process."""
+    monkeypatch.setenv("LLM_VAULT_URL", "http://127.0.0.1:9012")
+    llm_config._config["api_key"] = "sk-should-not-appear"
+
+    client = TestClient(app)
+    resp = client.get("/api/v1/chat/llm-config")
+    body = resp.json()
+
+    assert resp.status_code == 200
+    assert body["key_source"] == "katra-vault"
+    assert body["has_key"] is True
+    assert body["api_key"] == ""
+    assert "sk-should-not-appear" not in json.dumps(body)
+
+
+def test_post_route_refuses_a_key_in_vault_mode(monkeypatch) -> None:
+    monkeypatch.setenv("LLM_VAULT_URL", "http://127.0.0.1:9012")
+
+    client = TestClient(app)
+    resp = client.post(
+        "/api/v1/chat/llm-config", json={"api_key": "sk-entered-in-modal"}
+    )
+
+    assert resp.status_code == 200
+    assert llm_config.get_api_key() == ""
+    assert llm_config._config.get("api_key", "") == ""

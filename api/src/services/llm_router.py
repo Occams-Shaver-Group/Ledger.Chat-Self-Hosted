@@ -16,6 +16,7 @@ from typing import Any
 import httpx
 
 from src.services import llm_config as llm_cfg
+from src.services import llm_vault
 from src.services.skill_registry import SkillRegistry
 from src.services.instrument import log_event, get_correlation_id
 from src.services.prompt_assembler import assemble_system_prompt
@@ -275,10 +276,6 @@ class LLMRouter:
     async def _call_llm(self, system_prompt: str, user_message: str) -> str:
         """Call the LLM API and return the raw response text."""
         model = llm_cfg.get_model()
-        headers: dict[str, str] = {"Content-Type": "application/json"}
-        api_key = llm_cfg.get_api_key()
-        if api_key:
-            headers["Authorization"] = f"Bearer {api_key}"
 
         payload = {
             "model": model,
@@ -304,15 +301,17 @@ class LLMRouter:
         )
 
         try:
-            async with httpx.AsyncClient(timeout=LLM_TIMEOUT) as client:
-                response = await client.post(
-                    llm_cfg.get_api_url(), json=payload, headers=headers
-                )
-                response.raise_for_status()
-                data = response.json()
-                content = data["choices"][0]["message"]["content"]
-                return content.strip()
-        except httpx.HTTPError as exc:
+            response = await llm_vault.post_chat(
+                llm_cfg.get_api_url(),
+                payload,
+                timeout=LLM_TIMEOUT,
+                api_key=llm_cfg.get_api_key(),
+            )
+            response.raise_for_status()
+            data = response.json()
+            content = data["choices"][0]["message"]["content"]
+            return content.strip()
+        except (llm_vault.LLMTransportError, httpx.HTTPError) as exc:
             logger.error("LLM API call failed: %s", exc)
             raise LLMRouterError(f"LLM API error: {exc}") from exc
         except (KeyError, IndexError) as exc:

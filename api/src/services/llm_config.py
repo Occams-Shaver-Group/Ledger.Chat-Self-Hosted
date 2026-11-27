@@ -15,6 +15,8 @@ import os
 import threading
 from pathlib import Path
 
+from src.services import llm_vault
+
 logger = logging.getLogger(__name__)
 
 CONFIG_PATH: str = os.getenv("LLM_CONFIG_PATH", "")
@@ -43,9 +45,17 @@ def _load_from_disk() -> None:
         logger.warning("LLM config file unreadable (%s): %s", CONFIG_PATH, exc)
         return
     for field in _FIELDS:
+        if field == "api_key" and llm_vault.vault_enabled():
+            # The vault owns the key; a stale file value must never win.
+            continue
         value = data.get(field)
         if isinstance(value, str) and value:
             _config[field] = value
+
+
+def key_source() -> str:
+    """Where the provider key comes from: ``katra-vault`` or ``config``."""
+    return llm_vault.key_source()
 
 
 def get_config() -> dict[str, str]:
@@ -62,16 +72,28 @@ def get_model() -> str:
 
 
 def get_api_key() -> str:
+    """The provider key held by this process — always empty in vault mode."""
+    if llm_vault.vault_enabled():
+        return ""
     return _config["api_key"]
 
 
 def update_config(fields: dict[str, str]) -> dict[str, str]:
-    """Apply non-empty fields; persist when LLM_CONFIG_PATH is set."""
+    """Apply non-empty fields; persist when LLM_CONFIG_PATH is set.
+
+    In vault mode an ``api_key`` field is ignored: the key never enters this
+    process, so accepting one would silently do nothing while looking saved.
+    """
+    vault = llm_vault.vault_enabled()
     with _lock:
         for field in _FIELDS:
+            if field == "api_key" and vault:
+                continue
             value = fields.get(field)
             if isinstance(value, str) and value.strip():
                 _config[field] = value.strip()
+        if vault:
+            _config["api_key"] = ""
         if CONFIG_PATH:
             try:
                 Path(CONFIG_PATH).write_text(json.dumps(_config))
