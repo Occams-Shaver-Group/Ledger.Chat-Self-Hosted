@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import uuid
 from datetime import datetime, timezone
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -72,7 +73,14 @@ def set_policy(
         dual_approval_enabled=dual,
         dual_approval_threshold_pence=threshold,
     )
-    db.get = AsyncMock(return_value=settings)
+    def _get(model, ident=None, *args, **kwargs):
+        # The service loads ApprovalSettings, and (since the solo fix) the
+        # requester's User row to check the role may approve at all.
+        if getattr(model, "__name__", "") == "User":
+            return SimpleNamespace(id=ident, role="bookkeeper", is_active=True)
+        return settings
+
+    db.get = AsyncMock(side_effect=_get)
     db.scalar = AsyncMock(return_value=approvers)
     return settings
 
@@ -736,28 +744,33 @@ def test_plan_levels_low_amount_auto_approves() -> None:
 
 
 @pytest.mark.asyncio
-async def test_create_request_single_user_creates_one_solo_level(
+async def test_create_request_single_user_decides_the_only_possible_decision(
     mock_db: AsyncMock,
     bookkeeper: User,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The live case: sole user requesting £1,500 must get a decidable request."""
+    """The live case: sole user requesting £1,500 must not be left pending.
+
+    The only possible approver is the requester, so the request is created
+    and immediately decided (``auto_approve``) with the self-authorisation
+    reason and the requester recorded as the approver. A pending request
+    would be a question nobody else can answer — the £1,020-invoice defect.
+    """
     REQ_ID = uuid.uuid4()
     set_policy(mock_db, dual=False, approvers=0)
     mock_db.execute = AsyncMock()
 
-    async def _refresh(obj: object, **kwargs: object) -> None:
-        if isinstance(obj, ApprovalRequest):
-            obj.id = REQ_ID
-            obj.created_at = NOW
-            obj.updated_at = NOW
-            obj.steps = [
-                ApprovalStep(
-                    id=uuid.uuid4(), approval_request_id=REQ_ID,
-                    level=1, status="pending",
-                )
-            ]
+    decided: dict[str, object] = {}
 
-    mock_db.refresh = _refresh
+    async def _auto_approve(db: object, approval_id: uuid.UUID, **kwargs: object):
+        decided["approval_id"] = approval_id
+        decided["reason"] = kwargs.get("reason")
+        decided["approver_id"] = kwargs.get("approver_id")
+        return SimpleNamespace(status="approved", total_levels=1, solo_approver=True)
+
+    monkeypatch.setattr(
+        ApprovalService, "auto_approve", staticmethod(_auto_approve)
+    )
 
     result = await ApprovalService.create_request(
         mock_db,
@@ -765,12 +778,11 @@ async def test_create_request_single_user_creates_one_solo_level(
         bookkeeper.id,
     )
 
-    assert result.status == "pending"
+    assert result.status == "approved"
     assert result.total_levels == 1
-    assert result.solo_approver is True
-    assert result.approval_mode == "single"
-    assert len(result.steps) == 1
-
+    # ... decided as the requester's own, and said so.
+    assert decided["approver_id"] == bookkeeper.id
+    assert "Self-authorised" in str(decided["reason"])
 
 @pytest.mark.asyncio
 async def test_approve_step_allows_the_requester_when_sole_user(

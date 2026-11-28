@@ -151,6 +151,16 @@ class InvoiceApprovalResponse(BaseModel):
     transaction_id: uuid.UUID
     reference: Optional[str] = None
     approval_id: Optional[uuid.UUID] = None
+    levels: int = Field(
+        default=1,
+        description="How many approvals the pending request needs. 1 means "
+        "one user's decision — never a second approver that does not exist.",
+    )
+    solo_approver: bool = Field(
+        default=False,
+        description="True when the requester is the only approver on the "
+        "account (their own decision is recorded, not a second signature)",
+    )
 
 
 class InvoiceListResponse(BaseModel):

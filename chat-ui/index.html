@@ -3848,7 +3848,7 @@ function setInvoiceCardState(inv) {
   setInvoiceCardStateText(
     inv.status === 'sent' ? 'sent · archived'
       : inv.transaction_status === 'posted' ? 'posted · ready to download or send'
-      : inv.transaction_status === 'draft' ? 'draft · awaiting a second approver'
+      : inv.transaction_status === 'draft' ? 'draft · awaiting approval'
       : 'draft · not posted'
   );
 }
@@ -3972,7 +3972,7 @@ function renderInvoicePreview(inv, p) {
     setPreviewStatus('Posted — nothing else to do. ' + ref +
       ' is in the ledger; download or send it from the card.', 'posted');
   } else if (inv.transaction_status === 'draft') {
-    setPreviewStatus('A second approver is needed — the journal is a draft. ' +
+    setPreviewStatus('Awaiting approval — the journal is a draft. ' +
       'Nothing posted yet; press Approve again once the request is granted.', 'clarify');
   } else {
     setPreviewStatus('Invoice draft — review the DR/CR, then approve or reject.', 'ready');
@@ -4045,9 +4045,13 @@ async function approveInvoicePreview() {
         if (btn) btn.disabled = false;
       }
       if (owns) {
-        setPreviewStatus('A second approver is needed — approval ' +
+        var lv = Number((data && data.levels) || 1);
+        setPreviewStatus(
+          (lv > 1
+            ? 'Awaiting approval — this needs ' + lv + ' approvals; approval '
+            : 'Awaiting approval — another user must approve ') +
           String((data && data.approval_id) || '').slice(0, 8) +
-          ' is pending. Nothing posted yet; press Approve again once it is granted.', 'clarify');
+          '. Nothing posted yet; press Approve again once it is granted.', 'clarify');
       }
     } else {
       if (owns) setPreviewStatus('Approval returned an unexpected status: ' + outcome, 'error');

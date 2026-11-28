@@ -436,7 +436,7 @@ def _invoice(
     )
 
 
-async def _make_world() -> SimpleNamespace:
+async def _make_world(*, solo: bool = False) -> SimpleNamespace:
     engine = create_async_engine("sqlite+aiosqlite://", poolclass=StaticPool)
 
     @event.listens_for(engine.sync_engine, "connect")
@@ -454,6 +454,7 @@ async def _make_world() -> SimpleNamespace:
 
     owner = _user("owner", "owner@harrogatejoinery.test")
     approver = _user("bookkeeper", "bookkeeper@harrogatejoinery.test")
+    people = [owner] if solo else [owner, approver]
     entity = _entity(owner.id)
     customer = Contact(
         id=uuid.uuid4(),
@@ -488,7 +489,7 @@ async def _make_world() -> SimpleNamespace:
     # £240: below it.
     small = _invoice(customer.id, subtotal=20000, vat_total=4000)
 
-    db.add_all([owner, approver, entity, customer, *accounts, big, small])
+    db.add_all([*people, entity, customer, *accounts, big, small])
     await db.commit()
     for invoice in (big, small):
         await db.refresh(invoice)
@@ -1334,3 +1335,152 @@ async def test_reject_error_order_sent_is_lifecycle_and_draft_is_already_posted(
     await world.db.refresh(world.big)
     assert world.big.status == "sent"
 
+
+
+# ---------------------------------------------------------------------------
+# Solo account: one user, one possible decision — and it must not be asked
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_a_solo_account_posts_without_inventing_a_second_approver() -> None:
+    """One user, one possible decision: record it, do not leave it pending.
+
+    The live symptom this covers: a single-user book was challenged for a
+    second approver on a £1,020 invoice and could never satisfy it, because
+    the solo request was created pending and nothing ever decided it. The
+    account cannot produce a second signature, so the honest answer is to
+    record the requester's own decision (`solo_approver`) and let the entry
+    post.
+    """
+    from src.models.approval import ApprovalRequest, ApprovalStep
+    from src.services.invoice_service import InvoiceService
+
+    world = await _make_world(solo=True)
+    try:
+        outcome = await InvoiceService.approve_invoice(
+            world.db, world.big.id, world.owner.id
+        )
+
+        assert outcome["status"] == "posted"
+        assert outcome["reference"] == "INV-2026-0001"
+
+        requests = (
+            await world.db.execute(select(ApprovalRequest))
+        ).scalars().all()
+        assert len(requests) == 1
+        request = requests[0]
+        # Decided, not left open — and honest about what it was.
+        assert request.status == "approved"
+        assert request.solo_approver is True
+        assert request.total_levels == 1
+
+        steps = (
+            await world.db.execute(
+                select(ApprovalStep).where(
+                    ApprovalStep.approval_request_id == request.id
+                )
+            )
+        ).scalars().all()
+        assert len(steps) == 1
+        assert steps[0].status == "approved"
+        assert steps[0].approver_id == world.owner.id
+        assert "Self-authorised" in (steps[0].comment or "")
+    finally:
+        await world.db.close()
+        await world.engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_a_below_threshold_invoice_asks_nothing_at_all() -> None:
+    """Under the line the gate returns before a request exists — on any account.
+
+    This is why the solo fix must live where the request IS created: below
+    £500 there is no request to decide, and above it a solo account used to
+    get one that nothing could ever approve.
+    """
+    from src.models.approval import ApprovalRequest
+    from src.services.invoice_service import InvoiceService
+
+    world = await _make_world(solo=True)
+    try:
+        outcome = await InvoiceService.approve_invoice(
+            world.db, world.small.id, world.owner.id
+        )
+        assert outcome["status"] == "posted"
+
+        requests = (
+            await world.db.execute(select(ApprovalRequest))
+        ).scalars().all()
+        assert requests == []
+    finally:
+        await world.db.close()
+        await world.engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_two_users_still_get_a_real_request_to_decide() -> None:
+    """The solo shortcut must not weaken a book that has another approver."""
+    from src.models.approval import ApprovalRequest
+    from src.services.invoice_service import InvoiceService
+
+    world = await _make_world()  # owner + bookkeeper
+    try:
+        outcome = await InvoiceService.approve_invoice(
+            world.db, world.big.id, world.owner.id
+        )
+
+        assert outcome["status"] == "pending_approval"
+        assert outcome["levels"] == 1
+        assert outcome["solo_approver"] is False
+
+        request = (
+            await world.db.execute(select(ApprovalRequest))
+        ).scalars().one()
+        assert request.status == "pending"
+        assert request.solo_approver is False
+    finally:
+        await world.db.close()
+        await world.engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_a_role_that_may_not_approve_cannot_self_approve_by_being_alone() -> None:
+    """One user is not one *approver*: a viewer must not gain the power.
+
+    The solo shortcut exists because the account cannot produce a second
+    signature — not to hand a role that may never approve the right to do so
+    by having nobody else in the book. The request stays pending, the same
+    wall approve_step puts up.
+    """
+    from src.models.approval import ApprovalRequest
+    from src.models.user import User
+    from src.services.invoice_service import InvoiceService
+
+    world = await _make_world(solo=True)
+    try:
+        viewer = await world.db.get(User, world.owner.id)
+        viewer.role = "viewer"
+        await world.db.commit()
+
+        outcome = await InvoiceService.approve_invoice(
+            world.db, world.big.id, world.owner.id
+        )
+
+        assert outcome["status"] == "pending_approval"
+        request = (
+            await world.db.execute(select(ApprovalRequest))
+        ).scalars().one()
+        assert request.status == "pending"
+        # Nothing reached the ledger.
+        from src.models.transaction import Transaction
+
+        posted = (
+            await world.db.execute(
+                select(Transaction).where(Transaction.status == "posted")
+            )
+        ).scalars().all()
+        assert posted == []
+    finally:
+        await world.db.close()
+        await world.engine.dispose()

@@ -412,6 +412,31 @@ class ApprovalService:
         if plan.auto_approve:
             return await ApprovalService.auto_approve(db, approval_request.id)
 
+        # A SOLO request has exactly one possible decision: the requester's
+        # own. Leaving it pending asks a question only they can answer, and
+        # the answer is already implied by the click that raised it — the
+        # account cannot produce a second signature. Decide it now and record
+        # it honestly (solo_approver + the requester as the approver), so the
+        # audit trail shows a self-authorised payment rather than a request
+        # that never completes.
+        #
+        # ... but only for someone who could decide a level at all. A role
+        # that may not approve (a viewer) must not acquire that power by being
+        # the only user on the account; the request stays pending, which is
+        # the same wall approve_step would put up.
+        if plan.solo_approver:
+            requester = await db.get(User, requested_by)
+            if requester is not None and requester.role in APPROVER_ROLES:
+                return await ApprovalService.auto_approve(
+                    db,
+                    approval_request.id,
+                    reason=(
+                        "Self-authorised — no other approver exists on this "
+                        "account; recorded, not a second signature"
+                    ),
+                    approver_id=requested_by,
+                )
+
         await db.refresh(approval_request, attribute_names=["steps"])
         return ApprovalService._request_to_response(approval_request)
 
@@ -667,8 +692,17 @@ class ApprovalService:
     async def auto_approve(
         db: AsyncSession,
         approval_id: uuid.UUID,
+        *,
+        reason: str = "Auto-approved — below £500 threshold",
+        approver_id: uuid.UUID | None = None,
     ) -> ApprovalResponse:
-        """Auto-approve an approval request (for amounts < £500).
+        """Approve an approval request without a separate decision.
+
+        Two callers, both honest about why: an amount below the auto-approve
+        line, and a SOLO request (no other approver exists, so the requester's
+        own click is the only possible decision). ``reason`` is recorded on
+        every step, and ``approver_id`` names the person whose decision it was
+        — the requester, for a solo request.
 
         Marks the request as 'approved' and all steps as 'approved'.
         """
@@ -689,7 +723,8 @@ class ApprovalService:
         for step in approval_request.steps or []:
             if step.status == "pending":
                 step.status = "approved"
-                step.comment = "Auto-approved — below £500 threshold"
+                step.comment = reason
+                step.approver_id = approver_id
                 step.decided_at = now
 
         await db.commit()

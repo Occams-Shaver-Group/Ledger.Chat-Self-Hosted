@@ -2071,7 +2071,7 @@ def test_f56_download_and_send_are_gated_on_posted() -> None:
     pending = block.split("outcome === 'pending_approval'", 1)[1]
     assert "setInvoiceCardIssued(false, false);" in pending
     assert "btn.disabled = false;" in pending   # retry stays available
-    assert "A second approver is needed" in pending
+    assert "Awaiting approval" in pending
     # Send is the existing endpoint, then Download only.
     send = html.split("async function sendInvoiceCard() {", 1)[1]
     assert "'/api/invoices/' + encodeURIComponent(invoiceId) + '/send'" in send

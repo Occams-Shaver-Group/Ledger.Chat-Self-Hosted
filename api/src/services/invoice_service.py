@@ -639,6 +639,11 @@ class InvoiceService:
                 "transaction_id": tx.id,
                 "reference": reference,
                 "approval_id": exc.approval_id,
+                # The caller words the message: a 1-level request is one
+                # person's decision, not "a second approver" that may not
+                # exist on the account.
+                "levels": exc.levels,
+                "solo_approver": exc.solo_approver,
             }
 
         # ── 5. Post, once ──────────────────────────────────────────
