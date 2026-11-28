@@ -700,6 +700,25 @@ async def patch_contact(contact_id: str, data: dict):
     return _admin_passthrough(resp)
 
 
+@app.post("/api/contacts/{contact_id}/merge")
+async def merge_contact(contact_id: str, data: dict):
+    """POST → /api/v1/contacts/{contact_id}/merge (Contract F51).
+
+    Forwards the CALLER's session token: merging two cards is owner/admin
+    only and the API must refuse a bookkeeper rather than see the owner
+    service account.  ``{contact_id}`` is the target; ``source_id`` is in
+    the body.  Nothing is deleted — the source is archived upstream.
+    """
+    url = f"{API_BASE_URL}/api/v1/contacts/{contact_id}/merge"
+    headers = await _admin_auth_headers()
+    try:
+        client = _get_upstream_client()
+        resp = await client.post(url, headers=headers, json=data)
+    except httpx.HTTPError as exc:
+        return _admin_unreachable(exc)
+    return _admin_passthrough(resp)
+
+
 # ---------------------------------------------------------------------------
 # Approval policy (the dual-approval switch and its threshold)
 #

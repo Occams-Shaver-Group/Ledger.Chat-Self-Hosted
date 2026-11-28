@@ -8,10 +8,11 @@ import uuid
 from inspect import isawaitable
 from typing import Any, Optional
 
-from sqlalchemy import func, or_, select
+from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.models.contact import Contact
+from src.services.instrument import log_event
 from src.validators.contact import (
     ContactCreate,
     ContactResponse,
@@ -52,6 +53,66 @@ class ContactNotFoundError(ContactServiceError):
             f"Contact '{identifier}' not found",
             status_code=404,
         )
+
+
+class ContactMergeError(ContactServiceError):
+    """A merge that would combine the wrong cards (Contract F51)."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, status_code=422)
+
+
+# ---------------------------------------------------------------------------
+# Merge (Contract F51)
+#
+# A twin card created before F50 (or by hand) is folded back into one card
+# with its history.  Nothing is deleted: the source is ARCHIVED, every row
+# that pointed at it is repointed at the target, and the three balance
+# counters are summed.  The whole thing is one transaction.
+# ---------------------------------------------------------------------------
+
+#: Which card types can be folded into each other.  A card filed as BOTH is
+#: a supplier's card and a customer's card at once (F50), so it may merge
+#: with either — but not with an ``other`` card, which is a different
+#: family entirely.
+_TYPE_FAMILY: dict[str, frozenset[str]] = {
+    "supplier": frozenset({"supplier", "both"}),
+    "customer": frozenset({"customer", "both"}),
+    "both": frozenset({"supplier", "customer", "both"}),
+    "other": frozenset({"other"}),
+}
+
+
+def same_type_family(left: str | None, right: str | None) -> bool:
+    """May a ``right`` card be merged into a ``left`` card? (Contract F51)"""
+    a = (left or "").strip().lower()
+    b = (right or "").strip().lower()
+    return b in _TYPE_FAMILY.get(a, frozenset({a}))
+
+
+def _contact_foreign_keys() -> tuple[tuple[str, Any], ...]:
+    """Every model that carries a contact reference, as (table, model).
+
+    Found by grepping ``api/src/models`` for ``contact_id`` /
+    ``ForeignKey("contacts.id")``: six tables hold one.  ``transactions``
+    has no DB-level FK (it is an optional logical link), which is exactly
+    why it must be repointed explicitly — no ON DELETE/UPDATE rule will do
+    it for us.  Imported lazily so this module does not pull the whole ORM
+    in at import time.
+    """
+    from src.models.bank_account import BankTransaction
+    from src.models.invoice import CreditNote, Invoice
+    from src.models.recurring import RecurringInvoice, RecurringTransaction
+    from src.models.transaction import Transaction
+
+    return (
+        ("transactions", Transaction),
+        ("invoices", Invoice),
+        ("credit_notes", CreditNote),
+        ("bank_transactions", BankTransaction),
+        ("recurring_transactions", RecurringTransaction),
+        ("recurring_invoices", RecurringInvoice),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -154,8 +215,16 @@ class ContactService:
         """
         conditions = []
 
-        # Name match (exact, case-insensitive)
-        conditions.append(func.lower(Contact.name) == name.lower())
+        # Name match (exact, case-insensitive).  A card that has been
+        # ARCHIVED — including one F51 merged into its survivor — does not
+        # reserve its name: the name is in use again, and refusing it would
+        # point at a card the contacts list no longer shows.
+        conditions.append(
+            and_(
+                func.lower(Contact.name) == name.lower(),
+                Contact.status == "active",
+            )
+        )
 
         # Email match (exact, case-insensitive) if provided
         if email:
@@ -185,7 +254,7 @@ class ContactService:
             raise DuplicateContactError("email", email)
         if vat_number and existing.vat_number == vat_number:
             raise DuplicateContactError("VAT number", vat_number)
-        if existing.name.lower() == name.lower():
+        if existing.name.lower() == name.lower() and existing.status == "active":
             raise DuplicateContactError("name", name)
 
     # ------------------------------------------------------------------
@@ -395,6 +464,150 @@ class ContactService:
         await db.refresh(contact)
         return ContactService._to_response(contact)
 
+    # ------------------------------------------------------------------
+    # Merge (Contract F51)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    async def merge(
+        db: AsyncSession,
+        target_id: uuid.UUID,
+        source_id: uuid.UUID,
+        user_id: Optional[uuid.UUID] = None,
+    ) -> dict[str, Any]:
+        """Fold ``source`` into ``target`` and archive the source (F51).
+
+        Every contact reference in the database moves from the source to
+        the target (the six tables found by grepping ``src/models`` for
+        ``contact_id``), the three balance counters are summed, and the
+        source is ARCHIVED — the existing mechanism.  There is no DELETE
+        anywhere: a merged card keeps its name, email and VAT number for
+        the audit trail; it simply stops being active.
+
+        Contacts are global (the model has no per-account column), so the
+        session's database is the account boundary.
+
+        Returns ``{target, source_archived, moved, carried}``; ``moved``
+        maps each scanned table to the number of rows repointed (including
+        zeroes, so the list of what was checked is visible) and ``carried``
+        names the UNIQUE identity fields (email, VAT number) that moved from
+        the retired card to the survivor.
+
+        Raises ContactNotFoundError (404) for an unknown id and
+        ContactMergeError (422) for a self-merge, an archived card, or a
+        cross-family merge.  Nothing is committed until every step has
+        succeeded.
+        """
+        target = (
+            await db.execute(select(Contact).where(Contact.id == target_id))
+        ).scalar_one_or_none()
+        if target is None:
+            raise ContactNotFoundError(str(target_id))
+
+        source = (
+            await db.execute(select(Contact).where(Contact.id == source_id))
+        ).scalar_one_or_none()
+        if source is None:
+            raise ContactNotFoundError(str(source_id))
+
+        if target.id == source.id:
+            raise ContactMergeError("a contact cannot be merged into itself")
+        if target.status == "archived":
+            raise ContactMergeError(
+                f"contact '{target.name}' is archived and cannot be a merge target"
+            )
+        if source.status == "archived":
+            raise ContactMergeError(
+                f"contact '{source.name}' is already archived"
+            )
+        if not same_type_family(target.type, source.type):
+            raise ContactMergeError(
+                f"cannot merge a {source.type} contact into a {target.type} "
+                "contact: they are different type families"
+            )
+
+        moved: dict[str, int] = {}
+        # Captured before commit so the log line never needs a lazy load
+        # from an expired instance.
+        target_id_str, target_name = str(target.id), target.name
+        source_id_str, source_name = str(source.id), source.name
+        try:
+            # ---- 1. Repoint every contact reference (no DELETE anywhere) ----
+            for table, model in _contact_foreign_keys():
+                result = await db.execute(
+                    update(model)
+                    .where(model.contact_id == source.id)
+                    .values(contact_id=target.id)
+                    .execution_options(synchronize_session=False)
+                )
+                moved[table] = int(result.rowcount or 0)
+
+            # ---- 2. Sum the three balance counters into the target ----
+            target.total_invoiced = (target.total_invoiced or 0) + (
+                source.total_invoiced or 0
+            )
+            target.total_paid = (target.total_paid or 0) + (source.total_paid or 0)
+            target.total_owing = (target.total_owing or 0) + (source.total_owing or 0)
+
+            # ---- 3. Move the identity the survivor is missing ----
+            # email and vat_number are UNIQUE across ALL cards, archived ones
+            # included: leaving them on the retired row would both hide them
+            # from the survivor and block any capture that still carries
+            # them.  The surviving card is the one that owns them now.
+            carried: dict[str, str] = {}
+            released = False
+            for field in ("email", "vat_number"):
+                value = getattr(source, field, None)
+                if not value:
+                    continue
+                if not getattr(target, field, None):
+                    carried[field] = value
+                # The retired card always releases the value: these two
+                # columns are UNIQUE across live and archived rows.
+                setattr(source, field, None)
+                released = True
+            if released:
+                # ... and it must release it BEFORE the survivor takes it.
+                # SQLAlchemy orders the two UPDATEs by primary key, so a
+                # single flush would put the value on the survivor first
+                # half the time and hit the unique index.
+                await db.flush()
+            for field, value in carried.items():
+                setattr(target, field, value)
+
+            # ---- 4. Archive the source (the existing mechanism) ----
+            source.status = "archived"
+
+            # ---- 5. ONE commit — nothing above is visible before this ----
+            await db.commit()
+        except Exception:
+            await db.rollback()
+            raise
+
+        await db.refresh(target)
+        log_event(
+            module="contacts",
+            function="merge",
+            event="contact_merged",
+            state_snapshot={
+                "target_id": target_id_str,
+                "target_name": target_name,
+                "source_id": source_id_str,
+                "source_name": source_name,
+                "moved": moved,
+                "carried": sorted(carried),
+                "by": str(user_id) if user_id else None,
+            },
+            contract="F51-merge",
+            contract_held=True,
+        )
+        return {
+            "target": ContactService._to_response(target),
+            "source_archived": True,
+            "moved": moved,
+            "carried": sorted(carried),
+        }
+
     @staticmethod
     async def find_or_create(
         db: AsyncSession,
@@ -407,11 +620,18 @@ class ContactService:
 
         Returns (contact, created) where created is True if a new contact
         was auto-created.
+
+        Only ACTIVE cards are found.  An archived card is retired — F51
+        merges a twin into its survivor and archives it — so a capture that
+        still carries the twin's name must not file silently against the
+        card the UI no longer shows: asking, or creating a card the human
+        can see, both beat a ghost.
         """
         # Try exact match on email first
         if email:
             stmt = select(Contact).where(
-                func.lower(Contact.email) == email.lower()
+                func.lower(Contact.email) == email.lower(),
+                Contact.status == "active",
             )
             result = await db.execute(stmt)
             contact = result.scalar_one_or_none()
@@ -420,7 +640,10 @@ class ContactService:
 
         # Try exact match on VAT number
         if vat_number:
-            stmt = select(Contact).where(Contact.vat_number == vat_number)
+            stmt = select(Contact).where(
+                Contact.vat_number == vat_number,
+                Contact.status == "active",
+            )
             result = await db.execute(stmt)
             contact = result.scalar_one_or_none()
             if contact:
@@ -428,7 +651,8 @@ class ContactService:
 
         # Try case-insensitive name match
         stmt = select(Contact).where(
-            func.lower(Contact.name) == name.lower()
+            func.lower(Contact.name) == name.lower(),
+            Contact.status == "active",
         )
         result = await db.execute(stmt)
         contact = result.scalar_one_or_none()

@@ -9,7 +9,10 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.config.database import get_db
+from src.middleware.auth import require_role
+from src.models.user import User
 from src.services.contact_service import (
+    ContactMergeError,
     ContactNotFoundError,
     ContactService,
     DuplicateContactError,
@@ -17,6 +20,8 @@ from src.services.contact_service import (
 from src.validators.contact import (
     ContactCreate,
     ContactListResponse,
+    ContactMergeRequest,
+    ContactMergeResponse,
     ContactResponse,
     ContactUpdate,
 )
@@ -159,6 +164,40 @@ async def archive_contact(
         return await ContactService.archive_contact(db, contact_id)
     except ContactNotFoundError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message)
+
+
+# ---------------------------------------------------------------------------
+# POST /{contact_id}/merge — Merge a duplicate contact (F51)
+# ---------------------------------------------------------------------------
+
+@router.post(
+    "/{contact_id}/merge",
+    response_model=ContactMergeResponse,
+    summary="Merge a duplicate contact into this one (owner/admin)",
+    status_code=status.HTTP_200_OK,
+    responses={
+        403: {"description": "Requires an owner or admin"},
+        404: {"description": "Contact not found"},
+        422: {"description": "Self-merge, cross-type merge or archived contact"},
+    },
+)
+async def merge_contacts(
+    contact_id: uuid.UUID,
+    data: ContactMergeRequest,
+    current_user: User = Depends(require_role("owner", "admin")),
+    db: AsyncSession = Depends(get_db),
+) -> ContactMergeResponse:
+    """Fold ``source_id`` into ``contact_id``: move its history, sum its
+    balances, and archive the source. Nothing is deleted."""
+    try:
+        result = await ContactService.merge(
+            db, contact_id, data.source_id, current_user.id
+        )
+    except ContactNotFoundError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message)
+    except ContactMergeError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message)
+    return ContactMergeResponse(**result)
 
 
 # ---------------------------------------------------------------------------

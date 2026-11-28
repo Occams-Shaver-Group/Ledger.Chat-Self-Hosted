@@ -198,3 +198,25 @@ class ContactListResponse(BaseModel):
 
     contacts: list[ContactResponse]
     total: int
+
+
+class ContactMergeRequest(BaseModel):
+    """Body for POST /api/v1/contacts/{contact_id}/merge (Contract F51)."""
+
+    source_id: uuid.UUID = Field(
+        ...,
+        description="The duplicate card to fold into {contact_id}",
+    )
+
+
+class ContactMergeResponse(BaseModel):
+    """What a merge did (Contract F51)."""
+
+    target: ContactResponse
+    source_archived: bool
+    moved: dict[str, int]
+    carried: list[str] = Field(
+        default_factory=list,
+        description="Identity fields the retired card held and the survivor "
+        "lacked (email, vat_number)",
+    )

@@ -1131,6 +1131,17 @@
           <input type="text" id="contact-edit-country" class="admin-input" maxlength="2" placeholder="GB" />
         </div>
       </div>
+      <!-- F51: fold a duplicate card into this one. Both cards must be
+           active and in the same type family (a "both" card counts as
+           either); the target is the select, this card is the source. -->
+      <div style="border-top:1px solid var(--border);padding-top:10px">
+        <label>Merge into…</label>
+        <div class="admin-row">
+          <select id="contact-edit-merge-select" class="admin-select" style="flex:1;min-width:0"></select>
+          <button class="modal-btn-secondary" id="contact-edit-merge-btn" onclick="mergeContact()" style="flex:none">Merge</button>
+        </div>
+        <div class="contact-meta">Moves this card's history to the chosen card, then archives this one. Nothing is deleted.</div>
+      </div>
       <div class="admin-error" id="contact-edit-error"></div>
       <div class="modal-btn-row" style="justify-content:flex-end">
         <button class="modal-btn-secondary" onclick="closeContactEdit()" style="flex:none">Cancel</button>
@@ -3063,6 +3074,39 @@ function contactFieldValue(id) {
 
 var editContactId = null;
 
+// Contract F51 — which card types can be folded into each other.  A card
+// filed as "both" is a supplier's card and a customer's too (F50), so it
+// may merge with either; "other" only with "other".
+function contactMergeFamily(type) {
+  if (type === 'both') return ['supplier', 'customer', 'both'];
+  return [type || ''];
+}
+
+function contactMergeCandidates(contact) {
+  var family = contactMergeFamily(contact.type);
+  return Object.keys(contactCache).map(function(id) { return contactCache[id]; })
+    .filter(function(c) {
+      return c && c.id !== contact.id && c.status !== 'archived' &&
+        contactMergeFamily(c.type).some(function(t) { return family.indexOf(t) >= 0; });
+    })
+    .sort(function(a, b) { return (a.name || '').localeCompare(b.name || ''); });
+}
+
+function populateContactMergeSelect(contact) {
+  var sel = document.getElementById('contact-edit-merge-select');
+  var btn = document.getElementById('contact-edit-merge-btn');
+  if (!sel) return;
+  var candidates = contactMergeCandidates(contact);
+  var label = candidates.length ? 'Select a contact…' : 'No same-type contacts';
+  sel.innerHTML = '<option value="">' + label + '</option>' +
+    candidates.map(function(c) {
+      return '<option value="' + esc(c.id) + '">' + esc(c.name) +
+        ' (' + esc(c.type || '') + ')</option>';
+    }).join('');
+  sel.disabled = !candidates.length;
+  if (btn) btn.disabled = !candidates.length;
+}
+
 function openContactEdit(contactId) {
   var c = contactCache[contactId] || {};
   editContactId = contactId;
@@ -3077,11 +3121,51 @@ function openContactEdit(contactId) {
   document.getElementById('contact-edit-postcode').value = c.postcode || '';
   document.getElementById('contact-edit-country').value = c.country || 'GB';
   document.getElementById('contact-edit-error').textContent = '';
+  populateContactMergeSelect(c);
   document.getElementById('contact-edit-overlay').classList.add('open');
 }
 
 function closeContactEdit() {
   document.getElementById('contact-edit-overlay').classList.remove('open');
+}
+
+// Contract F51 — fold THIS card (the source) into the selected card (the
+// target).  The API repoints every reference, sums the balances, archives
+// the source, and is owner/admin only; the list reloads so the archived
+// card disappears.
+async function mergeContact() {
+  var errEl = document.getElementById('contact-edit-error');
+  var sel = document.getElementById('contact-edit-merge-select');
+  var btn = document.getElementById('contact-edit-merge-btn');
+  var targetId = sel ? sel.value : '';
+  if (!targetId) { errEl.textContent = 'Choose the contact to merge into.'; return; }
+  var source = contactCache[editContactId] || {};
+  var target = contactCache[targetId] || {};
+  if (!window.confirm('Merge "' + (source.name || 'this contact') + '" into "' +
+      (target.name || 'the selected contact') + '"? Its history moves to the ' +
+      'target and this card is archived.')) {
+    return;
+  }
+  errEl.textContent = '';
+  if (btn) btn.disabled = true;
+  try {
+    var resp = await fetch('/api/contacts/' + encodeURIComponent(targetId) + '/merge', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ source_id: editContactId })
+    });
+    var data = await resp.json().catch(function() { return null; });
+    if (!resp.ok) {
+      errEl.textContent = 'Could not merge the contact: ' + adminErrorMessage(data, resp.status);
+      return;
+    }
+    closeContactEdit();
+    await loadContacts();
+  } catch (e) {
+    errEl.textContent = 'Could not merge the contact: ' + e.message;
+  } finally {
+    if (btn) btn.disabled = false;
+  }
 }
 
 async function submitContactEdit() {

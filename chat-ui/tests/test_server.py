@@ -809,6 +809,78 @@ def test_patch_contacts_upstream_unreachable_returns_502(
     assert body["type"] == "upstream_unreachable"
 
 
+# ---------------------------------------------------------------------------
+# Contract F51 — merge a duplicate contact
+# ---------------------------------------------------------------------------
+
+
+def test_contact_merge_forwards_target_path_source_body_and_session(
+    client: TestClient, admin_upstream
+) -> None:
+    """POST /api/contacts/{target}/merge → /api/v1/contacts/{target}/merge.
+
+    It carries the CALLER's token (owner/admin only upstream), never an
+    anonymous forward like the read/create contact proxies.
+    """
+    target_id = "3f2a1b4c-0000-4a2b-9c3d-000000000051"
+    source_id = "3f2a1b4c-0000-4a2b-9c3d-000000000052"
+    resp = client.post(
+        f"/api/contacts/{target_id}/merge", json={"source_id": source_id}
+    )
+
+    assert resp.status_code == 200
+    reqs = [
+        r
+        for r in admin_upstream
+        if r.url.path == f"/api/v1/contacts/{target_id}/merge"
+    ]
+    assert len(reqs) == 1
+    assert reqs[0].method == "POST"
+    assert json.loads(reqs[0].content) == {"source_id": source_id}
+    assert reqs[0].headers.get("authorization") == "Bearer test-token"
+
+
+def test_contact_merge_upstream_error_passthrough(
+    client: TestClient, monkeypatch
+) -> None:
+    """A cross-type/already-archived 422 passes through with its message."""
+    _reset_admin_login(monkeypatch)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            422,
+            json={
+                "detail": (
+                    "cannot merge a customer contact into a supplier contact: "
+                    "they are different type families"
+                )
+            },
+        )
+
+    _set_transport(monkeypatch, handler)
+    resp = client.post(
+        "/api/contacts/some-id/merge", json={"source_id": "another-id"}
+    )
+
+    assert resp.status_code == 422
+    assert "different type families" in resp.json()["detail"]
+
+
+def test_contact_merge_upstream_unreachable_returns_502(
+    client: TestClient, monkeypatch
+) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("no route to host", request=request)
+
+    _set_transport(monkeypatch, handler)
+    resp = client.post(
+        "/api/contacts/some-id/merge", json={"source_id": "another-id"}
+    )
+
+    assert resp.status_code == 502
+    assert resp.json()["type"] == "upstream_unreachable"
+
+
 def test_get_users_forwards_admin_header(client: TestClient, admin_upstream) -> None:
     resp = client.get("/api/users")
 
@@ -1395,6 +1467,25 @@ def test_f42_counterparty_columns_and_contact_edit_modal() -> None:
     assert 'id="contact-edit-postcode"' in html
     assert "'/api/contacts/' + encodeURIComponent(editContactId || '')" in html
     assert "method: 'PATCH'" in html
+
+
+def test_f51_merge_control_lives_in_the_edit_modal() -> None:
+    """The existing Edit modal gains a small Merge-into control (F51)."""
+    html = CHATUI_INDEX.read_text(encoding="utf-8")
+
+    assert "Merge into…" in html
+    assert 'id="contact-edit-merge-select"' in html
+    assert 'id="contact-edit-merge-btn"' in html
+    assert "function mergeContact()" in html
+    # The select lists same-family, active cards, and "both" counts as either.
+    assert "function contactMergeCandidates(contact)" in html
+    assert "'supplier', 'customer', 'both'" in html
+    assert "c.status !== 'archived'" in html
+    # It calls the F51 proxy (target in the path, this card as source_id).
+    assert "'/api/contacts/' + encodeURIComponent(targetId) + '/merge'" in html
+    assert "source_id: editContactId" in html
+    # And reloads the list so the archived card disappears.
+    assert "closeContactEdit();\n    await loadContacts();" in html
 
 
 # ── Session auth ───────────────────────────────────────────────────────────
