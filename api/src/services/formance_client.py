@@ -32,7 +32,10 @@ import httpx
 
 logger = logging.getLogger(__name__)
 
-FORNANCE_URL = os.getenv("FORNANCE_LEDGER_URL", "http://localhost:3068")
+DEFAULT_FORNANCE_URL = "http://localhost:3068"
+#: Kept for import-time readers; ``FormanceClient`` resolves the URL per
+#: instance (see ``__init__``) so a test or a config reload can change it.
+FORNANCE_URL = os.getenv("FORNANCE_LEDGER_URL", DEFAULT_FORNANCE_URL)
 
 # Real create-ledger answer codes: 200/201/204 = created (or already
 # created), 400 LEDGER_ALREADY_EXISTS / 409 = duplicate — all idempotent
@@ -134,7 +137,15 @@ class FormanceClient:
     """Async HTTP client for Formance Ledger v2."""
 
     def __init__(self, base_url: Optional[str] = None):
-        self.base_url = (base_url or FORNANCE_URL).rstrip("/")
+        # Resolve the environment HERE, not at import: the module-level
+        # constant froze whatever the first environment said, which made a
+        # "default URL" test read the ambient deployment and fail on the
+        # host that exports FORNANCE_LEDGER_URL.
+        self.base_url = (
+            base_url
+            or os.getenv("FORNANCE_LEDGER_URL")
+            or DEFAULT_FORNANCE_URL
+        ).rstrip("/")
 
     async def create_transaction(
         self,

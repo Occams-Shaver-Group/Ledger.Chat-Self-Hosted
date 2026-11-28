@@ -456,8 +456,14 @@ async def test_health_check_500_error(client):
 # ---------------------------------------------------------------------------
 
 
-def test_default_base_url():
-    """Client without explicit base_url should use FORNANCE_URL env var."""
+def test_default_base_url(monkeypatch: pytest.MonkeyPatch):
+    """Without an explicit URL or env override the default is localhost.
+
+    The test must clear FORNANCE_LEDGER_URL itself: a suite run against a
+    real ledger exports it, and then this "default" assertion was reading
+    the ambient value (it failed on thebrick for exactly that reason).
+    """
+    monkeypatch.delenv("FORNANCE_LEDGER_URL", raising=False)
     client = FormanceClient()
     assert client.base_url == "http://localhost:3068"
 

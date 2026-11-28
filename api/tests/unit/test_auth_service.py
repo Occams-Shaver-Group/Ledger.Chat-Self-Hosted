@@ -90,13 +90,45 @@ def test_verify_password_failure() -> None:
 # JWT token helpers
 # ---------------------------------------------------------------------------
 
-def test_create_and_decode_token() -> None:
+@pytest.fixture
+def jwt_keys(monkeypatch: pytest.MonkeyPatch) -> str:
+    """Install a throwaway RSA keypair so the JWT tests always run.
+
+    The service reads the keys at import time; without this the two JWT
+    tests skipped on every machine that does not export a real pair. A
+    generated keypair tests exactly the same code path.
+    """
+    try:
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric import rsa
+
+        key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    except Exception as exc:  # noqa: BLE001 — an unusable crypto stack skips
+        # The RS256 path needs working cryptography bindings; a venv whose
+        # native module cannot load (e.g. an OpenSSL it was built against no
+        # longer exists) cannot sign at all. Say WHY, so the skip is
+        # diagnosable instead of hiding a broken environment.
+        pytest.skip(f"RS256 unavailable: {exc}")
+
+    private_pem = key.private_bytes(
+        serialization.Encoding.PEM,
+        serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption(),
+    ).decode()
+    public_pem = key.public_key().public_bytes(
+        serialization.Encoding.PEM,
+        serialization.PublicFormat.SubjectPublicKeyInfo,
+    ).decode()
+
+    import src.services.auth_service as auth_service
+
+    monkeypatch.setattr(auth_service, "JWT_PRIVATE_KEY", private_pem)
+    monkeypatch.setattr(auth_service, "JWT_PUBLIC_KEY", public_pem)
+    return private_pem
+
+
+def test_create_and_decode_token(jwt_keys: str) -> None:
     """Should create a token that decodes back to the same claims."""
-    from src.services.auth_service import JWT_PRIVATE_KEY, JWT_PUBLIC_KEY
-
-    if not JWT_PRIVATE_KEY or not JWT_PUBLIC_KEY:
-        pytest.skip("JWT_PRIVATE_KEY / JWT_PUBLIC_KEY env vars not set")
-
     user_id = uuid.uuid4()
     token = create_access_token(user_id, "viewer")
     assert token is not None
@@ -113,13 +145,8 @@ def test_decode_invalid_token() -> None:
     assert result is None
 
 
-def test_decode_expired_token() -> None:
+def test_decode_expired_token(jwt_keys: str) -> None:
     """Should return None for a token with an expiration in the past."""
-    from src.services.auth_service import JWT_PRIVATE_KEY, JWT_PUBLIC_KEY
-
-    if not JWT_PRIVATE_KEY or not JWT_PUBLIC_KEY:
-        pytest.skip("JWT_PRIVATE_KEY / JWT_PUBLIC_KEY env vars not set")
-
     from datetime import datetime, timezone
 
     payload = {
@@ -130,7 +157,7 @@ def test_decode_expired_token() -> None:
     }
     from jose import jwt as jose_jwt
 
-    token = jose_jwt.encode(payload, JWT_PRIVATE_KEY, algorithm="RS256")
+    token = jose_jwt.encode(payload, jwt_keys, algorithm="RS256")
     result = decode_access_token(token)
     assert result is None
 
