@@ -228,6 +228,7 @@ therefore not evidence that the money paths above work.
 | 27 Ledger fail-open | Unknown/unreadable entity raises; only NULL scope maps to `main` | multi-entity tests |
 | 26 VAT adjustments (partial) | Boxes 3/5 (derived) are refused with 422; a duplicate unadjusted return per period is still possible |
 | 25 Formance `as_at` | BS/TB subtract the net postings dated after end-of-day `as_at` from the current balance read — a past-dated report is the historical position, with no clock dependence | `test_bs_as_at_is_a_historical_snapshot`, `test_tb_as_at_is_a_historical_snapshot`, `test_as_at_future_date_keeps_current_balances`, `test_as_at_keeps_unparseable_timestamps_in_the_snapshot` |
+| 29 Documents not stored | Uploads persist their bytes (`documents.content`, SHA-256 content address) and downloads return them; a pre-storage row answers 410 instead of a body of zeros. Storage is Postgres bytea with a 25 MiB cap — an object store is still the scale path | `test_upload_stores_content_and_content_address`, `test_download_found`, `test_download_legacy_row_without_content_is_410`, `test_upload_rejects_oversized_file` |
 | 17 Formance mirror (partial) | The mirror retries a transient failure 3x with backoff; a durable outbox is still missing |
 | 12/15/31 Compose (partial) | Loopback binds, migrations entrypoint, API/gateway healthchecks | YAML parse + compose review |
 
@@ -244,7 +245,6 @@ therefore not evidence that the money paths above work.
 | 22/23 VAT rounding | Invoice path still uses float `round()`; one integer helper |
 | 26 VAT adjustment overwrite | Unique return per period + dependent-box model |
 | 27 Ledger fail-open to `main` | Behaviour change in `get_ledger_for_entity` |
-| 29 Documents not stored | Needs real object storage |
 | 30 Scheduler/mailer | New infrastructure |
 | 31/32 Health + credentials | Compose/Docker changes |
 

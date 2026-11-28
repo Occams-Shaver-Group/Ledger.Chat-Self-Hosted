@@ -6,6 +6,7 @@ and confirm.
 
 from __future__ import annotations
 
+import hashlib
 import os
 import uuid
 from datetime import date, datetime, timezone
@@ -20,6 +21,7 @@ os.environ["DATABASE_URL"] = "postgresql+asyncpg://test:test@localhost:5432/test
 from src.index import app
 from src.services.document_service import (
     DocumentNotFoundError,
+    DocumentTooLargeError,
     ExtractionAlreadyConfirmedError,
     InvalidDocumentTypeError,
 )
@@ -113,6 +115,22 @@ class TestUploadDocument:
         assert "document" in data
         assert data["document"]["filename"] == "amazon_invoice.pdf"
         assert "triggered successfully" in data["message"]
+
+    def test_upload_oversized_file_is_413(self, client: TestClient) -> None:
+        """A file above the storage limit is refused with 413 (Finding 29)."""
+        with patch(
+            "src.routes.documents.DocumentService.upload_document",
+            new_callable=AsyncMock,
+        ) as mock_upload:
+            mock_upload.side_effect = DocumentTooLargeError(30_000_000, 26_214_400)
+
+            response = client.post(
+                "/api/v1/documents/upload",
+                files={"file": ("big.pdf", b"data", "application/pdf")},
+            )
+
+        assert response.status_code == 413
+        assert "limit" in response.json()["detail"]
 
     def test_upload_no_content_type(self, client: TestClient) -> None:
         """Should return 422 when Content-Type is empty."""
@@ -275,13 +293,20 @@ class TestDownloadDocument:
     """Tests for downloading original document file."""
 
     def test_download_found(self, client: TestClient) -> None:
-        """Should return file bytes and headers when document found."""
+        """Should return the STORED bytes and headers when found.
+
+        Regression for Finding 29: the endpoint used to answer with
+        ``bytes(file_size)`` of zeros and an ``X-MVP-Placeholder`` header.
+        """
         from unittest.mock import MagicMock
+        payload = b"%PDF-1.7 stored invoice bytes"
         doc = MagicMock()
-        doc.file_size = 1024
+        doc.file_size = len(payload)
         doc.filename = "receipt.jpg"
         doc.content_type = "image/jpeg"
         doc.status = "uploaded"
+        doc.content = payload
+        doc.content_sha256 = hashlib.sha256(payload).hexdigest()
 
         with patch(
             "src.routes.documents.DocumentService.get_document_raw",
@@ -294,10 +319,39 @@ class TestDownloadDocument:
             )
 
         assert response.status_code == 200
+        assert response.content == payload
         assert response.headers["Content-Disposition"] == (
             'attachment; filename="receipt.jpg"'
         )
-        assert response.headers["X-MVP-Placeholder"] == "true"
+        assert response.headers["Content-Type"].startswith("image/jpeg")
+        assert response.headers["X-Content-SHA256"] == doc.content_sha256
+        assert "X-MVP-Placeholder" not in response.headers
+
+    def test_download_legacy_row_without_content_is_410(
+        self, client: TestClient
+    ) -> None:
+        """A row stored before content existed is a 410, not a fake body."""
+        from unittest.mock import MagicMock
+        doc = MagicMock()
+        doc.file_size = 1024
+        doc.filename = "old.jpg"
+        doc.content_type = "image/jpeg"
+        doc.status = "uploaded"
+        doc.content = None
+        doc.content_sha256 = None
+
+        with patch(
+            "src.routes.documents.DocumentService.get_document_raw",
+            new_callable=AsyncMock,
+        ) as mock_get:
+            mock_get.return_value = doc
+
+            response = client.get(
+                f"/api/v1/documents/{DOCUMENT_ID}/download"
+            )
+
+        assert response.status_code == 410
+        assert "no stored content" in response.json()["detail"]
 
     def test_download_not_found(self, client: TestClient) -> None:
         """Should return 404 when document not found."""

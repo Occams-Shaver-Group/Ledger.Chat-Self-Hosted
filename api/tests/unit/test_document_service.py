@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import uuid
 from datetime import date, datetime
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -13,6 +14,7 @@ from src.services.document_service import (
     DocumentNotFoundError,
     DocumentService,
     DocumentServiceError,
+    DocumentTooLargeError,
     ExtractionAlreadyConfirmedError,
     InvalidDocumentTypeError,
 )
@@ -173,10 +175,14 @@ class TestUploadDocument:
         assert "Unsupported" in exc.value.message
 
     @pytest.mark.asyncio
-    async def test_upload_generates_minio_key(
+    async def test_upload_stores_content_and_content_address(
         self, mock_db: AsyncMock, sample_document: Document
     ) -> None:
-        """Should generate a valid MinIO key during upload."""
+        """The bytes are persisted and the object key is the SHA-256 address.
+
+        Regression for Finding 29: upload used to compute a throwaway key
+        and drop the file, so a download could not return it.
+        """
         mock_db.refresh.return_value = None
 
         with patch.object(
@@ -186,15 +192,34 @@ class TestUploadDocument:
                 DocumentService._document_to_response(sample_document)
             )
 
-            result = await DocumentService.upload_document(
+            await DocumentService.upload_document(
                 mock_db,
                 file_content=b"test-content",
                 filename="amazon_invoice.pdf",
                 content_type="application/pdf",
             )
 
-        assert result.document.minio_key.startswith("documents/")
-        assert "amazon_invoice.pdf" in result.document.minio_key
+        created = mock_db.add.call_args[0][0]
+        digest = hashlib.sha256(b"test-content").hexdigest()
+        assert created.content == b"test-content"
+        assert created.content_sha256 == digest
+        assert created.minio_key == f"documents/{digest}"
+        assert created.file_size == len(b"test-content")
+        assert created.filename == "amazon_invoice.pdf"
+
+    @pytest.mark.asyncio
+    async def test_upload_rejects_oversized_file(self, mock_db: AsyncMock) -> None:
+        """A file above the storage limit is refused, never truncated."""
+        with patch.object(DocumentService, "MAX_DOCUMENT_BYTES", 4):
+            with pytest.raises(DocumentTooLargeError) as exc:
+                await DocumentService.upload_document(
+                    mock_db,
+                    file_content=b"12345",
+                    filename="big.pdf",
+                    content_type="application/pdf",
+                )
+        assert exc.value.status_code == 413
+        mock_db.add.assert_not_called()
 
 
 # ---------------------------------------------------------------------------

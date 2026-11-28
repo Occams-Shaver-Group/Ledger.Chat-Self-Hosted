@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import hashlib
 import random
-import time
 import uuid
 from datetime import date, datetime, timedelta, timezone
 from typing import Optional
@@ -67,6 +66,27 @@ class ExtractionAlreadyConfirmedError(DocumentServiceError):
         )
 
 
+class DocumentTooLargeError(DocumentServiceError):
+    """Uploaded file exceeds the storage limit."""
+
+    def __init__(self, size: int, limit: int) -> None:
+        super().__init__(
+            f"Document is {size} bytes; the limit is {limit} bytes",
+            status_code=413,
+        )
+
+
+class DocumentContentUnavailableError(DocumentServiceError):
+    """The stored bytes are gone (uploaded before storage was wired)."""
+
+    def __init__(self, document_id: str) -> None:
+        super().__init__(
+            f"Document '{document_id}' has no stored content "
+            f"(uploaded before storage was enabled); upload it again",
+            status_code=410,
+        )
+
+
 # ---------------------------------------------------------------------------
 # DocumentService
 # ---------------------------------------------------------------------------
@@ -76,6 +96,7 @@ class DocumentService:
     """Stateless service for document ingestion and simulated OCR extraction."""
 
     SUPPORTED_TYPES = {"image/jpeg", "image/png", "application/pdf"}
+    MAX_DOCUMENT_BYTES = 25 * 1024 * 1024  # 25 MiB
 
     # ------------------------------------------------------------------
     # Response mapping
@@ -115,29 +136,31 @@ class DocumentService:
         filename: str,
         content_type: str,
     ) -> DocumentUploadResponse:
-        """Save a document, create its record, and trigger extraction.
+        """Save a document, store its bytes, and trigger extraction.
 
-        In MVP mode, we simulate MinIO storage by computing a fake key
-        and storing the file size. The actual file is not persisted to
-        an external object store in MVP.
+        The upload is persisted: the bytes go to ``Document.content`` and
+        the object key is content-addressed (``documents/<sha256>``), so a
+        download returns exactly what was uploaded (Finding 29). Files
+        larger than :data:`MAX_DOCUMENT_BYTES` are refused rather than
+        truncated.
         """
         if content_type not in DocumentService.SUPPORTED_TYPES:
             raise InvalidDocumentTypeError(content_type)
 
         file_size = len(file_content)
+        if file_size > DocumentService.MAX_DOCUMENT_BYTES:
+            raise DocumentTooLargeError(file_size, DocumentService.MAX_DOCUMENT_BYTES)
 
-        # Fake MinIO key — in production this would be the actual object path
-        timestamp = int(time.time())
-        safe_filename = "".join(
-            c if c.isalnum() or c in "._-" else "_" for c in filename
-        )
-        minio_key = f"documents/{timestamp}_{safe_filename}"
+        digest = hashlib.sha256(file_content).hexdigest()
+        minio_key = f"documents/{digest}"
 
         document = Document(
             filename=filename,
             content_type=content_type,
             file_size=file_size,
             minio_key=minio_key,
+            content=file_content,
+            content_sha256=digest,
             status="uploaded",
         )
         db.add(document)

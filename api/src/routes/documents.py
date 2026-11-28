@@ -19,11 +19,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.config.database import get_db
 from src.services.document_service import (
+    DocumentContentUnavailableError,
     DocumentNotFoundError,
     DocumentService,
     DocumentServiceError,
     ExtractionAlreadyConfirmedError,
-    InvalidDocumentTypeError,
 )
 from src.validators.document import (
     ConfirmExtractionRequest,
@@ -79,7 +79,7 @@ async def upload_document(
             filename=file.filename or "unnamed",
             content_type=file.content_type,
         )
-    except InvalidDocumentTypeError as exc:
+    except DocumentServiceError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message)
 
 
@@ -151,17 +151,18 @@ async def get_document(
     status_code=status.HTTP_200_OK,
     responses={
         404: {"description": "Document not found"},
+        410: {"description": "Stored content unavailable (legacy upload)"},
     },
 )
 async def download_document(
     document_id: uuid.UUID,
     db: AsyncSession = Depends(get_db),
 ) -> Response:
-    """Download the original uploaded document file.
+    """Download the original uploaded file, byte for byte.
 
-    In MVP mode, returns a placeholder since files are not actually stored
-    in an external object store. The response includes the original filename
-    and content type so consumers can adapt when MinIO is integrated.
+    The bytes come from stored content (Finding 29). A row uploaded before
+    storage was wired has no content; that is a 410 with an explicit
+    message, never a body of zeros posing as the file.
     """
     document = await DocumentService.get_document_raw(db, document_id)
     if document is None:
@@ -169,18 +170,22 @@ async def download_document(
             status_code=404,
             detail=f"Document '{document_id}' not found",
         )
+    if document.content is None:
+        missing = DocumentContentUnavailableError(str(document_id))
+        raise HTTPException(
+            status_code=missing.status_code,
+            detail=missing.message,
+        )
 
-    # In MVP mode, return an empty body with correct headers
-    # This signals to the client that the download endpoint is wired up
     return Response(
-        content=bytes(document.file_size),
+        content=document.content,
         media_type=document.content_type,
         headers={
             "Content-Disposition": (
                 f'attachment; filename="{document.filename}"'
             ),
             "X-Document-Status": document.status,
-            "X-MVP-Placeholder": "true",
+            "X-Content-SHA256": document.content_sha256 or "",
         },
     )
 

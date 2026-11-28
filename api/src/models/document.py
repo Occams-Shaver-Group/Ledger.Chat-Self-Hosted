@@ -6,7 +6,15 @@ import uuid
 from datetime import datetime, timezone
 from typing import Optional
 
-from sqlalchemy import DateTime, Float, Index, Integer, String, Text, text
+from sqlalchemy import (
+    DateTime,
+    Float,
+    Index,
+    Integer,
+    LargeBinary,
+    String,
+    text,
+)
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -18,7 +26,9 @@ VALID_DOCUMENT_STATUSES = ("uploaded", "extracting", "extracted", "reviewed", "f
 class Document(Base):
     """A receipt or invoice document uploaded for OCR extraction.
 
-    Files are stored in MinIO; this table tracks metadata and extraction results.
+    The uploaded bytes live in ``content`` (Postgres-backed storage) and
+    ``minio_key`` is the content-addressed object key a blob store would
+    use. Rows created before storage was wired have ``content IS NULL``.
     In MVP mode, extraction is simulated via filename patterns.
     """
 
@@ -47,7 +57,17 @@ class Document(Base):
     minio_key: Mapped[str] = mapped_column(
         String(512),
         nullable=False,
-        comment="Storage path / object key in MinIO",
+        comment="Content-addressed object key (documents/<sha256>)",
+    )
+    content: Mapped[Optional[bytes]] = mapped_column(
+        LargeBinary,
+        nullable=True,
+        comment="Original file bytes; NULL for rows uploaded before storage",
+    )
+    content_sha256: Mapped[Optional[str]] = mapped_column(
+        String(64),
+        nullable=True,
+        comment="SHA-256 of content (content address / integrity check)",
     )
     status: Mapped[str] = mapped_column(
         String(20),
