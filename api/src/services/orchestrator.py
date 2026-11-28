@@ -1065,7 +1065,7 @@ async def approve_entry(
     already happened and parity flags drift, it does not roll back.
     """
     transaction = await TransactionService.post_transaction(
-        db, transaction_id, ledger=ledger
+        db, transaction_id, ledger=ledger, entity_id=entity_id
     )
     resolved_ledger = ledger or await get_ledger_for_entity(
         db, transaction.entity_id

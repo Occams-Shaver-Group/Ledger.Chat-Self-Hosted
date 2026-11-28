@@ -172,3 +172,116 @@ async def test_message_method_not_found(client: AsyncClient) -> None:
     data = resp.json()
     assert "error" in data
     assert data["error"]["code"] == -32601
+
+
+# ── Tool-contract fixes (review finding 14) ────────────────────────────────
+
+
+def test_every_listed_tool_has_an_endpoint_mapping() -> None:
+    """tools/list must not promise tools that cannot be called."""
+    from src.server import get_registry
+
+    registry = get_registry()
+    missing = [
+        tool["name"]
+        for tool in registry.get_all_tools()
+        if registry.get_endpoint(tool["name"]) is None
+    ]
+    assert missing == []
+
+
+def test_param_map_applies_after_path_substitution() -> None:
+    """vat.* must not leave a literal {vat_period_id} in the URL."""
+    from src.server import _build_path
+
+    path, remaining = _build_path(
+        "/api/v1/vat/returns/{vat_period_id}/audit",
+        {"vat_period_id": "abc", "note": "x"},
+        {"vat_period_id": "return_id"},
+    )
+    assert path == "/api/v1/vat/returns/abc/audit"
+    assert "vat_period_id" not in remaining
+    assert remaining == {"note": "x"}
+
+
+@pytest.mark.asyncio
+async def test_query_params_are_collected_for_post_too(monkeypatch, tmp_path) -> None:
+    """bank.import_csv needs account_id in the query on a POST."""
+    from src import server
+
+    captured = {}
+
+    class _FakeClient:
+        def __init__(self, *a, **k):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        async def post(self, url, files=None, params=None, json=None, **k):
+            captured["params"] = params
+            import httpx
+
+            return httpx.Response(200, json={"ok": True})
+
+    monkeypatch.setenv("IMPORT_DIR", str(tmp_path))
+    import shutil
+    csv_path = tmp_path / "statement.csv"
+    csv_path.write_text("date,amount\n")
+
+    async def _run():
+        import httpx
+
+        original = httpx.AsyncClient
+        httpx.AsyncClient = _FakeClient
+        try:
+            return await server.proxy_to_api(
+                "bank.import_csv",
+                {
+                    "method": "POST_FILE",
+                    "path": "/api/v1/bank/import/csv",
+                    "query_params": ["account_id"],
+                },
+                {"account_id": "acc-1", "file_path": str(csv_path)},
+            )
+        finally:
+            httpx.AsyncClient = original
+
+    await _run()
+    assert captured["params"] == {"account_id": "acc-1"}
+
+
+@pytest.mark.asyncio
+async def test_upload_outside_import_dir_is_refused(monkeypatch, tmp_path) -> None:
+    from src import server
+
+    monkeypatch.setattr(server, "API_BASE_URL", "http://127.0.0.1:9")
+    monkeypatch.setenv("IMPORT_DIR", str(tmp_path / "imports"))
+    with pytest.raises(RuntimeError, match="must be inside"):
+        await server._proxy_file_upload(
+            "http://127.0.0.1:9/api/v1/bank/import/csv",
+            {},
+            {},
+            {"file_path": "/etc/hosts"},
+        )
+
+
+@pytest.mark.asyncio
+async def test_message_requires_token_when_configured(client, monkeypatch) -> None:
+    from src import server
+
+    monkeypatch.setattr(server, "MCP_AUTH_TOKEN", "secret-token")
+    payload = {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}
+
+    resp = await client.post("/message", json=payload)
+    assert resp.status_code == 401
+
+    resp = await client.post(
+        "/message",
+        json=payload,
+        headers={"Authorization": "Bearer secret-token"},
+    )
+    assert resp.status_code == 200

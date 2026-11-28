@@ -14,7 +14,9 @@ from datetime import datetime, timezone
 from typing import Any, AsyncGenerator, Dict, List, Optional, Union
 
 import httpx
-from fastapi import FastAPI, Request
+import secrets
+
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel
@@ -51,13 +53,26 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+_ui_origin = os.getenv("UI_ORIGIN", "http://localhost:3002")
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
+    allow_origins=[o.strip() for o in _ui_origin.split(",") if o.strip()],
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+MCP_AUTH_TOKEN = os.getenv("MCP_AUTH_TOKEN", "").strip()
+
+
+def _check_auth(authorization: Optional[str]) -> None:
+    """Require MCP_AUTH_TOKEN when configured (no token = local-trust mode)."""
+    if not MCP_AUTH_TOKEN:
+        return
+    expected = f"Bearer {MCP_AUTH_TOKEN}"
+    if not authorization or not secrets.compare_digest(authorization, expected):
+        raise HTTPException(status_code=401, detail="unauthorized")
+
 
 # ── Models ─────────────────────────────────────────────────────────────────
 
@@ -229,6 +244,30 @@ async def handle_resources_read(
 # ── API Proxy ──────────────────────────────────────────────────────────────
 
 
+def _build_path(
+    path_template: str,
+    arguments: Dict[str, Any],
+    param_map: Dict[str, str],
+) -> tuple[str, Dict[str, Any]]:
+    """Substitute path placeholders before applying param_map names.
+
+    Applying param_map first left a literal ``{vat_period_id}`` in the URL
+    (review finding 14). Returns the path and the arguments still unused.
+    """
+    remaining: Dict[str, Any] = dict(arguments)
+    path = path_template
+    for key in list(remaining):
+        placeholder = f"{{{key}}}"
+        if placeholder in path:
+            path = path.replace(placeholder, str(remaining.pop(key)))
+    for key in list(remaining):
+        api_key = param_map.get(key, key)
+        placeholder = f"{{{api_key}}}"
+        if placeholder in path:
+            path = path.replace(placeholder, str(remaining.pop(key)))
+    return path, remaining
+
+
 async def proxy_to_api(
     tool_name: str,
     endpoint_info: Dict[str, Any],
@@ -246,26 +285,21 @@ async def proxy_to_api(
     if special == "vat_preview":
         return await _handle_vat_preview(arguments)
 
-    # Apply parameter mapping
-    mapped_args: Dict[str, Any] = {}
-    for k, v in arguments.items():
-        mapped_key = param_map.get(k, k)
-        mapped_args[mapped_key] = v
+    # 1) Substitute path placeholders before renaming arguments, then map
+    #    the remaining names into the API's vocabulary (review finding 14).
+    path, remaining = _build_path(path_template, arguments, param_map)
+    mapped_args: Dict[str, Any] = {
+        param_map.get(k, k): v for k, v in remaining.items()
+    }
 
-    # Build the actual URL path (replace path parameters)
-    path = path_template
-    for key, value in list(mapped_args.items()):
-        placeholder = f"{{{key}}}"
-        if placeholder in path:
-            path = path.replace(placeholder, str(value))
-            mapped_args.pop(key, None)
-
-    # Split into query params and body
+    # 3) Split into query params and body. Query params apply to every
+    #    method: bank imports carry a required account_id in the query even
+    #    though they POST (review finding 14).
     query_dict: Dict[str, str] = {}
     body: Dict[str, Any] = {}
 
     for k, v in mapped_args.items():
-        if k in query_params and method in ("GET",):
+        if k in query_params:
             if v is not None:
                 query_dict[k] = str(v)
         else:
@@ -315,8 +349,17 @@ async def _proxy_file_upload(
     if not file_path:
         raise RuntimeError("file_path is required for file import tools")
 
+    # Confine reads to the import directory: the gateway must not become an
+    # arbitrary local-file reader (review finding 11).
+    import_root = os.path.realpath(os.getenv("IMPORT_DIR", "/app/imports"))
+    resolved = os.path.realpath(file_path)
+    if os.path.commonpath([import_root, resolved]) != import_root:
+        raise RuntimeError(
+            f"file_path must be inside {import_root}; refused"
+        )
+
     try:
-        with open(file_path, "rb") as f:
+        with open(resolved, "rb") as f:
             file_content = f.read()
     except FileNotFoundError:
         raise RuntimeError(f"File not found: {file_path}")
@@ -417,6 +460,7 @@ async def sse_endpoint(request: Request) -> StreamingResponse:
     transports.  The wire protocol is identical — standard
     ``text/event-stream`` with ``event:`` / ``data:`` fields.
     """
+    _check_auth(request.headers.get("authorization"))
 
     async def event_stream() -> AsyncGenerator[str, None]:
         import asyncio
@@ -470,6 +514,13 @@ def _sse_event(event: str, data: str) -> str:
 @app.post("/message")
 async def message_handler(request: Request) -> JSONResponse:
     """MCP JSON-RPC message handler."""
+    try:
+        _check_auth(request.headers.get("authorization"))
+    except HTTPException as exc:
+        return JSONResponse(
+            content=jsonrpc_error(None, -32001, str(exc.detail)),
+            status_code=exc.status_code,
+        )
     try:
         body = await request.json()
     except Exception:

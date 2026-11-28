@@ -3,11 +3,11 @@ name: agentic-accounting
 version: "0.2.0"
 description: |
   Agentic Accounting — a self-hosted, LLM-native double-entry accounting
-  backend for UK small businesses. Exposes 45 MCP tool definitions over SSE
-  for chart of accounts, general ledger, contacts, bank statement import,
-  reconciliation, invoicing, VAT, and reports. Verified against commit
-  a5eb2bf (2026-11-28): 40 tools have endpoint mappings, 5 do not, and some
-  contracts require fields the tool schema omits — see "Tool catalogue".
+  backend for UK small businesses. Exposes 44 MCP tools over SSE for chart
+  of accounts, general ledger, contacts, bank statement import,
+  reconciliation, invoicing, VAT, and reports. Every listed tool has an
+  endpoint mapping; some schemas omit fields the API requires — see
+  "Tool catalogue".
 server:
   url: http://localhost:3200/sse
   transport: sse
@@ -25,7 +25,7 @@ tools over the Model Context Protocol (SSE transport) and proxies them to the
 API. All money is **integer pence**.
 
 **Read this before relying on a tool.** The gateway forwards arguments to the
-API almost unvalidated: a tool's advertised schema is not the API contract.
+API unvalidated: a tool's advertised schema is not the API contract.
 Where this document says "also send", the call fails with 422 unless you do.
 Unknown arguments are passed through, so sending the API fields is enough —
 you do not need the schema to list them.
@@ -139,8 +139,8 @@ existing transaction id (not a second posting).
 
 | Tool | Status | Required arguments |
 |---|---|---|
-| `bank.import_csv` | ✗ | API also needs `account_id` **as a query param**; the gateway drops it → 422 |
-| `bank.import_ofx` | ✗ | same |
+| `bank.import_csv` | ⚠ | `file_path` (inside `IMPORT_DIR`), `account_id` |
+| `bank.import_ofx` | ⚠ | same |
 | `bank.list_accounts` | ✓ | — |
 | `bank.add_account` | ✓ | `name` |
 | `bank.transactions` | ✓ | `account_id` (query) |
@@ -182,10 +182,10 @@ Invoice statuses: `draft`, `sent`, `viewed`, `paid`, `overdue`, `cancelled`.
 
 | Tool | Status | Required arguments |
 |---|---|---|
-| `vat.preview_return` | ✗ | maps to `/api/v1/vat/preview`, which does not exist |
-| `vat.transaction_detail` | ✗ | path substitution leaves a literal `{vat_period_id}` in the URL |
-| `vat.adjustment` | ✗ | same substitution bug |
-| `vat.audit_trail` | ✗ | same substitution bug |
+| `vat.preview_return` | ⚠ | creates a period for the dates you pass, then calculates it |
+| `vat.transaction_detail` | ✓ | `vat_period_id` |
+| `vat.adjustment` | ✓ | `vat_period_id`, `box_number`, `amount`, `reason` |
+| `vat.audit_trail` | ✓ | `vat_period_id` |
 
 The underlying API works (`POST /api/v1/vat/periods`,
 `POST /api/v1/vat/periods/{id}/calculate`,
@@ -205,11 +205,13 @@ Report template names come from `report.list` (e.g. `profit_and_loss`,
 `balance_sheet`, `trial_balance`, `aged_ar`, `aged_ap`). Formats: `json`,
 `csv`, `html`, `pdf`.
 
-### Listed but not callable — 5 tools
+### Formerly uncallable, now mapped
 
-`coa.load_template`, `coa.detail`, `report.trial_balance`,
-`business.set_profile`, `memory.search` appear in `tools/list` but have no
-endpoint mapping and answer "Unknown tool".
+`coa.load_template` (POST template load), `coa.detail` (ledger-derived account
+detail), `report.trial_balance` (Formance trial balance) and
+`business.set_profile` (entity patch) now have endpoint mappings.
+`memory.search` was removed from the registry — Katra is a separate MCP
+server.
 
 ## Environment variables
 
@@ -248,6 +250,7 @@ curl -X POST http://localhost:3200/message -H 'Content-Type: application/json' \
 
 ## Security
 
-The gateway has **no authentication** and `CORS: *`; `bank.import_csv` and
-`bank.import_ofx` read a path on the **server** filesystem. Bind the gateway to
-loopback or a private network, and never expose it to the internet.
+Set `MCP_AUTH_TOKEN` to require `Authorization: Bearer <token>` on `/sse` and
+`/message`; with no token the gateway is local-trust only. CORS is restricted
+to `UI_ORIGIN` (default `http://localhost:3002`). `bank.import_csv/ofx` read
+only inside `IMPORT_DIR` (default `/app/imports`).

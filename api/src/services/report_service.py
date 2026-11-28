@@ -880,6 +880,20 @@ class ReportService:
 
         as_of_date = data.end_date
 
+        # Invoices carry no entity column yet, so a multi-entity deployment
+        # cannot scope this report. Refuse rather than silently aggregate
+        # several companies' debtors (review finding 6).
+        active_entities = list(
+            (
+                await db.execute(select(Entity.id).where(Entity.is_active.is_(True)))
+            ).scalars().all()
+        )
+        if len([e for e in active_entities if e is not None]) > 1:
+            raise ReportServiceError(
+                "aged_ar cannot be entity-scoped: invoices have no entity; "
+                "use the Formance aged-receivables report in multi-entity mode"
+            )
+
         # Stage 2: query unpaid invoices
         stmt = (
             select(Invoice)

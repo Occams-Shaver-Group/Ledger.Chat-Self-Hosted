@@ -442,14 +442,16 @@ async def test_approve_entry_explicit_entity_id_overrides_parity_scope(
 ) -> None:
     monkeypatch.setenv("FORNANCE_LEDGER_URL", "http://formance:3068")
     entity = make_entity(ENTITY_A, ledger_name="entity-acme123")
-    draft = make_draft(entity_id=entity.id)
+    # The draft must belong to the scope the caller resolved; a mismatched
+    # scope is now a 403 (review finding 5).
+    draft = make_draft(entity_id=ENTITY_B)
     db = AsyncMock()
     db.execute.side_effect = [
         make_result(scalar=draft),
         make_result(scalar=None),
-        make_result(scalar=entity),
+        make_result(scalar=make_entity(ENTITY_B, ledger_name="entity-b")),
         make_result(scalars=[]),
-        make_result(scalar=entity),
+        make_result(scalar=make_entity(ENTITY_B, ledger_name="entity-b")),
     ]
     parity = ParityReport(ok=True, summary="Ledger parity OK")
 
@@ -467,6 +469,20 @@ async def test_approve_entry_explicit_entity_id_overrides_parity_scope(
 
     # The route's resolved scope is passed through and wins for parity.
     assert mock_parity.await_args.kwargs["entity_id"] == ENTITY_B
+
+
+@pytest.mark.asyncio
+async def test_approve_entry_rejects_a_mismatched_entity_scope(monkeypatch) -> None:
+    """A caller scoped to entity B cannot post entity A's draft."""
+    from src.services.transaction_service import EntityScopeMismatchError
+
+    monkeypatch.setenv("FORNANCE_LEDGER_URL", "http://formance:3068")
+    draft = make_draft(entity_id=ENTITY_A)
+    db = AsyncMock()
+    db.execute.side_effect = [make_result(scalar=draft)]
+
+    with pytest.raises(EntityScopeMismatchError):
+        await approve_entry(db, draft.id, entity_id=ENTITY_B)
 
 
 @pytest.mark.asyncio

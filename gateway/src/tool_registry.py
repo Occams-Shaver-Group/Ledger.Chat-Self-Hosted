@@ -32,6 +32,15 @@ class ToolRegistry:
             "path": "/api/v1/coa/{account_id}/vat-rate",
             "body_as": {"vat_rate": "vat_rate"},
         },
+        "coa.load_template": {
+            "method": "POST",
+            "path": "/api/v1/coa/templates/{template_name}/load",
+        },
+        "coa.detail": {
+            "method": "GET",
+            "path": "/api/v1/accounts/{code}/transactions",
+            "query_params": ["entity_id", "date_from", "date_to", "limit"],
+        },
         # ── General Ledger ─────────────────────────────────────────────
         "gl.record_expense": {
             "method": "POST",
@@ -166,8 +175,10 @@ class ToolRegistry:
         },
         # ── VAT ────────────────────────────────────────────────────────
         "vat.preview_return": {
+            # Handled by the vat_preview special flow (period + calculate);
+            # the path is informational — /api/v1/vat/preview does not exist.
             "method": "POST",
-            "path": "/api/v1/vat/preview",
+            "path": "/api/v1/vat/periods",
             "special": "vat_preview",
         },
         "vat.transaction_detail": {
@@ -197,6 +208,15 @@ class ToolRegistry:
         "report.schedule": {
             "method": "POST",
             "path": "/api/v1/reports/schedules",
+        },
+        "report.trial_balance": {
+            "method": "GET",
+            "path": "/api/v1/reports/formance/trial-balance",
+            "query_params": ["as_at", "entity_id"],
+        },
+        "business.set_profile": {
+            "method": "PATCH",
+            "path": "/api/v1/entities/{entity_id}",
         },
     }
 

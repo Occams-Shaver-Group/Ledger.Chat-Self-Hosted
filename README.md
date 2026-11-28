@@ -21,7 +21,7 @@ The short version:
 | Double-entry engine, COA, contacts, transactions, invoices, bank import, reconciliation, VAT records, MTD payloads, reports, multi-entity scoping | Implemented; unit- and integration-tested |
 | Formance mirror + parity checker | Implemented; live suite passes against Formance v2.3.21 |
 | Chat UI (`chat-ui/`) | Implemented: entity switcher, COA/contacts/accounts admin, chat, plain-English books |
-| MCP gateway (`gateway/`) | 45 tools listed, 40 mapped; **several tool contracts do not match the API** and fail at call time |
+| MCP gateway (`gateway/`) | 44 tools, all mapped; several schemas omit fields the API requires, so the call works only when those are sent |
 | Authentication | **Enforced on 3 of 20 route modules only**; the API, chat UI and gateway are open to anyone who can reach them |
 | VAT to the ledger | **Not wired**: VAT returns compute from `VATLine` rows that no production code writes |
 | Reports | **Reversed transactions are excluded**, which restates history; the Postgres balance sheet omits current-year profit and does not balance |
@@ -163,15 +163,18 @@ access to anything the API does not expose.
 
 ## MCP surface (honest count)
 
-- `skills/registry.yaml` defines **45** tools.
-- `gateway/src/tool_registry.py` maps **40**; five are listed but have no
-  endpoint (`coa.load_template`, `coa.detail`, `report.trial_balance`,
-  `business.set_profile`, `memory.search`) and answer "Unknown tool".
-- Of the 40 mapped tools, a subset fails at call time because the advertised
-  arguments do not match the API request model (`gl.record_expense`,
-  `gl.record_income`, `gl.record_transfer`, `gl.journal_entry`, `recon.start`,
-  `invoice.create`, `report.run`, `report.schedule`, `bank.import_csv`,
-  `bank.import_ofx`, and the `vat.*` tools whose path substitution is broken).
+- `skills/registry.yaml` defines **44** tools and **all 44 have an endpoint
+  mapping** (v2 of the gateway, 2026-11-28). The former "Unknown tool" five
+  are resolved: `coa.load_template`, `coa.detail`, `report.trial_balance`
+  and `business.set_profile` now map; `memory.search` was removed (Katra is
+  a separate MCP server).
+- Six tools still need arguments the advertised schema does not list
+  (`gl.*` require `postings` + `idempotency_key`; `recon.start` its five
+  fields; `invoice.create` dates; `report.run` a template name + dates;
+  `report.schedule` all three fields). Extra arguments pass through, so the
+  call works when they are sent.
+- `bank.import_csv/ofx` read inside `IMPORT_DIR` (default `/app/imports`) and
+  refuse any other path.
 - [`SKILL.md`](SKILL.md) records the API-verified required parameters for
   every tool, and the review lists each failure with its cause.
 

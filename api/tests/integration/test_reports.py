@@ -513,8 +513,11 @@ class TestFullAR:
         inv_old.contact = MagicMock()
         inv_old.contact.name = "Customer B"
 
-        # Only include overdue (not current) per the default query
-        db.execute = AsyncMock(return_value=_mock_result([inv_recent, inv_old]))
+        # First execute: active-entity probe (none); second: the invoices
+        db.execute = AsyncMock(side_effect=[
+            _mock_result([]),
+            _mock_result([inv_recent, inv_old]),
+        ])
         db.commit = AsyncMock()
         db.refresh = AsyncMock(side_effect=_make_refresh())
 

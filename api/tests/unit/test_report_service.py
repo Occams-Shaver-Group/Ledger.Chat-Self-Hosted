@@ -1025,7 +1025,10 @@ class TestRunAR:
         inv_120.contact = MagicMock()
         inv_120.contact.name = "Customer D"
 
-        db.execute = AsyncMock(return_value=_mock_result([inv_15, inv_45, inv_75, inv_120]))
+        db.execute = AsyncMock(side_effect=[
+            _mock_result([]),
+            _mock_result([inv_15, inv_45, inv_75, inv_120]),
+        ])
         db.commit = AsyncMock()
         db.refresh = AsyncMock(side_effect=_make_refresh())
 

@@ -43,6 +43,16 @@ class TransactionServiceError(Exception):
         super().__init__(message)
 
 
+class EntityScopeMismatchError(TransactionServiceError):
+    """The transaction belongs to a different entity than the caller's scope."""
+
+    def __init__(self, transaction_id: uuid.UUID) -> None:
+        super().__init__(
+            f"transaction {transaction_id} is outside the requested entity scope",
+            status_code=403,
+        )
+
+
 class UnbalancedTransactionError(TransactionServiceError):
     """Debits do not equal credits."""
 
@@ -407,6 +417,8 @@ class TransactionService:
         db: AsyncSession,
         transaction_id: uuid.UUID,
         ledger: str | None = None,
+        *,
+        entity_id: Optional[uuid.UUID] = None,
     ) -> Transaction:
         """Post a Draft transaction — validates, assigns JE ref, sets status.
 
@@ -435,6 +447,11 @@ class TransactionService:
 
         if transaction.status != "draft":
             raise TransactionNotDraftError(transaction_id, transaction.status)
+
+        # Entity authorisation (review finding 5): a caller scoped to entity A
+        # must not post entity B's draft.
+        if entity_id is not None and transaction.entity_id != entity_id:
+            raise EntityScopeMismatchError(transaction_id)
 
         # ---- Validate postings ----
         total_debits = sum(p.debit_amount for p in transaction.postings)
@@ -698,6 +715,8 @@ class TransactionService:
         db: AsyncSession,
         transaction_id: uuid.UUID,
         ledger: str | None = None,
+        *,
+        entity_id: Optional[uuid.UUID] = None,
     ) -> Transaction:
         """Create a reversing (compensating) entry for a Posted transaction.
 
@@ -713,6 +732,7 @@ class TransactionService:
             select(Transaction)
             .where(Transaction.id == transaction_id)
             .options(selectinload(Transaction.postings))
+            .with_for_update()
         )
         result = await db.execute(stmt)
         original = result.scalar_one_or_none()
@@ -722,6 +742,9 @@ class TransactionService:
 
         if original.status != "posted":
             raise TransactionNotDraftError(transaction_id, original.status)
+
+        if entity_id is not None and original.entity_id != entity_id:
+            raise EntityScopeMismatchError(transaction_id)
 
         # ---- Build compensating postings ----
         reversed_postings: list[PostingCreate] = []

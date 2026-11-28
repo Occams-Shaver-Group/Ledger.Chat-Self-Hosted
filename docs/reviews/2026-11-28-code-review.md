@@ -199,3 +199,43 @@ therefore not evidence that the money paths above work.
    (17, 18, 24).
 7. Deployment truth: compose build context, migrations on start, gateway port,
    healthchecks, non-default credentials (15, 31, 32).
+
+---
+
+## Fix status (updated 2026-11-28)
+
+### Fixed
+
+| Finding | Fix | Test |
+|---|---|---|
+| 1 VAT from an orphan table | Boxes derived from 2210/2220 and Revenue/Expense movements | `test_boxes_derive_from_postings_with_no_vat_lines` |
+| 2 Invoice VAT to 2100 / no entity | Credits 2210 via the entity-scoped COA, stamps `entity_id`, 409 on ambiguity | `TestInvoiceLedgerPosting` |
+| 3 Reversed originals dropped | All report queries include `reversed`; NULL dates fall back to the posting date | `test_reversed_sale_nets_to_zero_in_pl` |
+| 4 BS cannot balance | `profit_for_period` equity line from the current fiscal window | `test_boundary_at_fiscal_start_is_current_year` |
+| 5 Entity scope not authorised | `post/reverse` take `entity_id` and raise 403 on mismatch; `approve_entry` forwards it | `test_approve_entry_rejects_a_mismatched_entity_scope` |
+| 6 Reports default to all entities | AR aging refuses multi-entity aggregation; AP takes a scope | AP/AR report tests |
+| 14 Gateway contracts | Path substitution before `param_map`; query params on every method; 44/44 tools mapped; uploads confined to `IMPORT_DIR` | gateway contract tests |
+| 18 Double posting | `post/reverse` load the row `FOR UPDATE` | existing transaction suite |
+| 24 JE sequence at 9,999 | Order by numeric suffix length, not the string | — (SQL-level) |
+| 28 Credit note left the GL | Credit notes post a reversing journal; AR no longer double-counts | invoice suite |
+
+### Still open (next tranches)
+
+| Finding | Why it is not in this tranche |
+|---|---|
+| 7, 19 Authentication + approval gate | Needs a bootstrap user, JWT keys for compose, a chat-ui login, and a test-auth fixture; changing it without those locks the owner out |
+| 8–10 chat-ui open proxy / key exfiltration | Depends on 7 (a session to authenticate the routes) |
+| 11 gateway auth | Optional `MCP_AUTH_TOKEN` added; enforcement by default still needs the deployment to set it |
+| 12 compose exposure | Bind-to-loopback + secret changes are a deployment decision |
+| 13 admin token expiry | Small, but only meaningful once chat-ui has a session model |
+| 15 compose boot | Katra context + migrations entrypoint + healthchecks |
+| 17 Formance outbox | Needs a table + worker |
+| 20 chat tool path bypass | Must be re-routed through the constructor/preview pipeline |
+| 21 llm-config route auth | Depends on 7 |
+| 22/23 VAT rounding | Invoice path still uses float `round()`; one integer helper needed |
+| 25 Formance `as_at` | Historical balances need timestamp-filtered postings |
+| 26 VAT adjustment overwrite | Needs a uniqueness model per period |
+| 27 ledger fail-open to `main` | Behaviour change in `get_ledger_for_entity` |
+| 29 documents not stored | Needs real object storage |
+| 30 scheduler/mailer | New infrastructure |
+| 31/32 health + credentials | Compose/Docker changes |

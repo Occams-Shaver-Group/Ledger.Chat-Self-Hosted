@@ -14,6 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from src.config.database import get_db
 from src.services.transaction_service import (
     AccountNotFoundError,
+    EntityScopeMismatchError,
     IdempotencyConflictError,
     TransactionNotFoundError,
     TransactionNotDraftError,
@@ -52,11 +53,16 @@ accounts_router = APIRouter(prefix="/api/v1/accounts", tags=["Accounts"])
 )
 async def create_transaction(
     data: TransactionCreate,
+    entity_id: Optional[uuid.UUID] = Query(
+        None, description="Entity scope for the draft (F20)"
+    ),
     db: AsyncSession = Depends(get_db),
 ) -> TransactionResponse:
     """Create a transaction in Draft status. Requires idempotency_key."""
     try:
-        transaction = await TransactionService.create_transaction(db, data)
+        transaction = await TransactionService.create_transaction(
+            db, data, entity_id=entity_id
+        )
         return TransactionService._transaction_to_response(transaction)
     except IdempotencyConflictError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message)
@@ -82,17 +88,24 @@ async def create_transaction(
 )
 async def post_transaction(
     transaction_id: uuid.UUID,
+    entity_id: Optional[uuid.UUID] = Query(
+        None, description="Entity scope; a mismatched scope is a 403"
+    ),
     db: AsyncSession = Depends(get_db),
 ) -> TransactionResponse:
     """Post a Draft transaction — validates double-entry and assigns JE reference."""
     try:
-        transaction = await TransactionService.post_transaction(db, transaction_id)
+        transaction = await TransactionService.post_transaction(
+            db, transaction_id, entity_id=entity_id
+        )
         return TransactionService._transaction_to_response(transaction)
     except TransactionNotFoundError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message)
     except TransactionNotDraftError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message)
     except UnbalancedTransactionError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message)
+    except EntityScopeMismatchError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message)
 
 
@@ -172,11 +185,16 @@ async def get_transaction(
 )
 async def reverse_transaction(
     transaction_id: uuid.UUID,
+    entity_id: Optional[uuid.UUID] = Query(
+        None, description="Entity scope; a mismatched scope is a 403"
+    ),
     db: AsyncSession = Depends(get_db),
 ) -> TransactionResponse:
     """Reverse a Posted transaction — creates a compensating entry and marks original as reversed."""
     try:
-        reversing = await TransactionService.reverse_transaction(db, transaction_id)
+        reversing = await TransactionService.reverse_transaction(
+            db, transaction_id, entity_id=entity_id
+        )
         return TransactionService._transaction_to_response(reversing)
     except TransactionNotFoundError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message)

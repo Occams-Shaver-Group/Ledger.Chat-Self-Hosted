@@ -13,19 +13,16 @@
 > This document describes the gateway as designed. The code differs in ways
 > that matter at call time:
 >
-> - `skills/registry.yaml` lists **45** tools; **40** have endpoint mappings.
->   The five without (`coa.load_template`, `coa.detail`,
->   `report.trial_balance`, `business.set_profile`, `memory.search`) answer
->   "Unknown tool". Every "40 tools" below should read "45 listed / 40 mapped".
+> - `skills/registry.yaml` lists **44** tools and **all 44 have endpoint
+>   mappings** (updated 2026-11-28). Older "40 tools" counts below are stale.
 > - The gateway does **not** validate parameters — arguments are forwarded
 >   as-is to the API. Eight tools fail with 422 as documented here; the
 >   verified contracts are in [`SKILL.md`](SKILL.md).
-> - `vat.preview_return` targets `/api/v1/vat/preview`, which does not exist;
->   the other three `vat.*` tools build a URL containing a literal
->   `{vat_period_id}`.
-> - The gateway has **no authentication** and `CORS: *`; `bank.import_csv/ofx`
->   read a server filesystem path. The "no API keys / local trust" section
->   describes the design intent, not a security boundary.
+> - The `vat.*` path-substitution bug is fixed; `vat.preview_return` runs the
+>   period + calculate sequence.
+> - Authentication is optional via `MCP_AUTH_TOKEN`; CORS is restricted to
+>   `UI_ORIGIN`; imports are confined to `IMPORT_DIR`. Without a token the
+>   gateway is local-trust only.
 > - “No external network calls” is false in practice: the default LLM is
 >   `api.deepseek.com` and MTD calls HMRC when configured.
 > - The chat UI host port is **3002** (`--profile ui`), not 3000.
