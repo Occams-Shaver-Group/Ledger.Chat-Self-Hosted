@@ -13,6 +13,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from src.config.database import close_db_connection
 from src.routes.approvals import router as approvals_router
+from src.routes.approvals import settings_router as approval_settings_router
 from src.middleware.auth import get_current_user
 from src.routes.auth import router as auth_router
 from src.routes.bank import router as bank_router
@@ -96,6 +97,7 @@ app.add_middleware(
 # handles its own login/register rules (first-user bootstrap needs no token).
 _AUTH = [Depends(get_current_user)]
 app.include_router(approvals_router, dependencies=_AUTH)
+app.include_router(approval_settings_router, dependencies=_AUTH)
 app.include_router(auth_router)
 app.include_router(bank_router, dependencies=_AUTH)
 app.include_router(bank_rules_router, dependencies=_AUTH)

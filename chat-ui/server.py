@@ -637,6 +637,62 @@ async def patch_contact(contact_id: str, data: dict):
     return _admin_passthrough(resp)
 
 
+# ---------------------------------------------------------------------------
+# Approval policy (the dual-approval switch and its threshold)
+#
+# The account's owner/admin decides it; the API enforces that. These routes
+# forward with the session's own token, so the API sees the real caller and
+# refuses a bookkeeper rather than upgrading them to the owner service account.
+# ---------------------------------------------------------------------------
+
+
+@app.post("/api/approvals/{approval_id}/approve")
+async def approve_approval_request(approval_id: str, data: dict | None = None):
+    """POST -> /api/v1/approvals/{id}/approve with the CALLER's token.
+
+    The draft's "Approve" button posts an entry; posting above the threshold
+    is refused until the *approval request* behind it is approved, and there
+    was no control for that. This is it, forwarded as the signed-in user so
+    the API's independence rules apply to the real person, not to the owner
+    service account.
+    """
+    url = f"{API_BASE_URL}/api/v1/approvals/{approval_id}/approve"
+    headers = await _admin_auth_headers()
+    body = data or {}
+    try:
+        client = _get_upstream_client()
+        resp = await client.post(url, headers=headers, json=body)
+    except httpx.HTTPError as exc:
+        return _admin_unreachable(exc)
+    return _admin_passthrough(resp)
+
+
+@app.get("/api/approval-settings")
+async def get_approval_settings():
+    """GET -> /api/v1/approval-settings/ (owner/admin only, upstream-enforced)."""
+    url = f"{API_BASE_URL}/api/v1/approval-settings/"
+    headers = await _admin_auth_headers()
+    try:
+        client = _get_upstream_client()
+        resp = await client.get(url, headers=headers)
+    except httpx.HTTPError as exc:
+        return _admin_unreachable(exc)
+    return _admin_passthrough(resp)
+
+
+@app.put("/api/approval-settings")
+async def put_approval_settings(data: dict):
+    """PUT -> /api/v1/approval-settings/ (body forwarded untouched)."""
+    url = f"{API_BASE_URL}/api/v1/approval-settings/"
+    headers = await _admin_auth_headers()
+    try:
+        client = _get_upstream_client()
+        resp = await client.put(url, headers=headers, json=data)
+    except httpx.HTTPError as exc:
+        return _admin_unreachable(exc)
+    return _admin_passthrough(resp)
+
+
 @app.get("/api/users")
 async def list_users():
     """GET → /api/v1/auth/users (admin header)."""

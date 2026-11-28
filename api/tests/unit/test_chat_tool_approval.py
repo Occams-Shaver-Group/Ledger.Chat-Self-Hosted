@@ -174,3 +174,27 @@ async def test_an_anonymous_money_tool_never_reaches_the_handler() -> None:
     handler.assert_not_awaited()
     assert result["success"] is False
     assert "authenticated user" in result["error"]
+
+
+def test_pending_approval_tells_a_sole_user_they_can_finish_it() -> None:
+    """The complaint that started this: "no way of completing the transaction"."""
+    tx = _tx(150_000)
+    exc = ApprovalRequiredError(uuid.uuid4(), levels=1, solo_approver=True)
+
+    payload = _pending_approval(tx, exc)
+
+    assert payload["solo_approver"] is True
+    assert payload["levels_required"] == 1
+    assert "only user" in payload["message"]
+    assert str(exc.approval_id) in payload["message"]
+
+
+def test_pending_approval_says_when_another_person_is_needed() -> None:
+    tx = _tx(150_000)
+    exc = ApprovalRequiredError(uuid.uuid4(), levels=2, solo_approver=False)
+
+    payload = _pending_approval(tx, exc)
+
+    assert payload["levels_required"] == 2
+    assert "2 approvals" in payload["message"]
+    assert "cannot be one of them" in payload["message"]

@@ -1,8 +1,12 @@
 """SQLAlchemy models for Approval Workflows — Phase 2.
 
 Supports multi-level approval for transactions, invoices, and VAT returns.
-Threshold-based level calculation: 0-£500 (1 level auto-approve),
-£500-£2,000 (2 levels), >£2,000 (3 levels).
+
+The number of levels is **not** decided by the amount alone: it is the
+tier the amount falls in (0-£500 / £500-£2,000 / >£2,000), gated by the
+approval settings and capped by the number of *independent* approvers that
+actually exist. A requirement nobody can satisfy is not a control, it is a
+dead end — see `approval_service.resolve_plan`.
 """
 
 from __future__ import annotations
@@ -12,6 +16,7 @@ from datetime import datetime
 from typing import Optional
 
 from sqlalchemy import (
+    Boolean,
     CheckConstraint,
     DateTime,
     ForeignKey,
@@ -28,6 +33,13 @@ from src.config.database import Base
 
 VALID_STATUSES = ("pending", "approved", "rejected", "cancelled")
 VALID_STEP_STATUSES = ("pending", "approved", "rejected")
+
+#: How the requirement on a request was arrived at.
+VALID_MODES = ("auto", "single", "dual", "triple")
+
+#: The settings row is a singleton; one id keeps it that way.
+SETTINGS_ID = 1
+
 
 
 class ApprovalRequest(Base):
@@ -103,6 +115,25 @@ class ApprovalRequest(Base):
         nullable=True,
         comment="Monetary threshold that triggered this approval, in pence",
     )
+    approval_mode: Mapped[str] = mapped_column(
+        String(16),
+        nullable=False,
+        default="single",
+        server_default=text("'single'"),
+        comment="auto|single|dual|triple — how the level requirement was set",
+    )
+    solo_approver: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        default=False,
+        server_default=text("false"),
+        comment=(
+            "True when the request was decided with fewer independent "
+            "approvers than the tier asked for, because none existed — "
+            "including the sole-user case, where the requester's own decision "
+            "is the only one available"
+        ),
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         nullable=False,
@@ -128,6 +159,10 @@ class ApprovalRequest(Base):
         CheckConstraint(
             f"status = ANY(ARRAY[{', '.join(repr(s) for s in VALID_STATUSES)}])",
             name="ck_approval_requests_status",
+        ),
+        CheckConstraint(
+            f"approval_mode = ANY(ARRAY[{', '.join(repr(m) for m in VALID_MODES)}])",
+            name="ck_approval_requests_mode",
         ),
         CheckConstraint(
             "current_level >= 1",
@@ -230,3 +265,71 @@ class ApprovalStep(Base):
             f"<ApprovalStep(id={self.id}, level={self.level}, "
             f"status={self.status!r}, approver_id={self.approver_id})>"
         )
+
+
+class ApprovalSettings(Base):
+    """The account's approval policy — a single row, changed by an owner/admin.
+
+    Two knobs, because those are the two the business actually decides:
+
+    * ``dual_approval_enabled`` — off means every request needs one decision
+      (single-user auth); on means an amount at or above the threshold needs
+      the tiered number of levels, still capped by how many independent
+      approvers exist.
+    * ``dual_approval_threshold_pence`` — the amount at which the tiering
+      starts applying once dual approval is on.
+
+    The row is created by migration 025 and read through
+    ``approval_service.load_settings``, which falls back to these defaults if
+    the row is missing rather than failing the request.
+    """
+
+    __tablename__ = "approval_settings"
+
+    id: Mapped[int] = mapped_column(
+        Integer,
+        primary_key=True,
+        default=SETTINGS_ID,
+        comment="Singleton: always 1",
+    )
+    dual_approval_enabled: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        default=False,
+        server_default=text("false"),
+        comment="Opt-in: when false every request needs one decision",
+    )
+    dual_approval_threshold_pence: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=50000,
+        server_default=text("50000"),
+        comment="Amount at which tiering applies once dual approval is on",
+    )
+    updated_by: Mapped[Optional[uuid.UUID]] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("users.id", ondelete="SET NULL"),
+        nullable=True,
+        comment="Who last changed the policy",
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=text("now()"),
+        onupdate=datetime.utcnow,
+    )
+
+    __table_args__ = (
+        CheckConstraint("id = 1", name="ck_approval_settings_singleton"),
+        CheckConstraint(
+            "dual_approval_threshold_pence > 0",
+            name="ck_approval_settings_threshold_positive",
+        ),
+    )
+
+    def __repr__(self) -> str:
+        return (
+            f"<ApprovalSettings(dual={self.dual_approval_enabled}, "
+            f"threshold={self.dual_approval_threshold_pence}p)>"
+        )
+

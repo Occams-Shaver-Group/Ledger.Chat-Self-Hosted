@@ -58,16 +58,40 @@ async def _post_with_approval(
 
 
 def _pending_approval(transaction: Any, exc: Any) -> dict[str, Any]:
-    """The result a tool returns when the draft is waiting for approval."""
+    """The result a tool returns when the draft is waiting for approval.
+
+    It says how to finish, not only what blocked it: an account with one user
+    can approve its own draft, and telling the user that is the difference
+    between a control and a wall.
+    """
+    solo = bool(getattr(exc, "solo_approver", False))
+    levels = max(1, int(getattr(exc, "levels", 1)))
+    if solo:
+        next_step = (
+            "You are the only user on this account, so your own approval "
+            "completes the request; approving the draft then posts it."
+        )
+    elif levels > 1:
+        next_step = (
+            f"This account requires {levels} approvals from different people; "
+            "the person who raised it cannot be one of them."
+        )
+    else:
+        next_step = (
+            "One approval from another user completes it; the person who "
+            "raised it cannot approve their own request."
+        )
     return {
         "status": "pending_approval",
         "transaction_id": str(transaction.id),
         "approval_id": str(exc.approval_id),
         "amount": transaction.total_amount,
+        "levels_required": levels,
+        "solo_approver": solo,
         "message": (
             "Created as a DRAFT. It is at or above the auto-approval "
-            "threshold, so it needs an approved request before it can post: "
-            f"approval_id {exc.approval_id}."
+            f"threshold, so it needs an approved request before it can post. "
+            f"{next_step} Request id: {exc.approval_id}."
         ),
     }
 

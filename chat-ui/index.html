@@ -381,6 +381,8 @@
   }
 
   /* ── Settings Modal (preserved from v2) ── */
+  .settings-divider { height:1px; background:var(--border); margin:16px 0 14px; }
+  .settings-hint { font-size:12px; color:var(--text-dim); line-height:1.45; margin-top:-2px; }
   .modal-overlay {
     display:none; position:fixed; inset:0;
     background:rgba(4,5,6,.72); backdrop-filter:blur(4px);
@@ -771,6 +773,16 @@
 
       <label>LLM API Key</label>
       <input type="password" id="settings-llm-key" placeholder="sk-..." />
+
+      <div class="settings-divider"></div>
+      <label style="display:flex;align-items:center;gap:8px;cursor:pointer">
+        <input type="checkbox" id="settings-dual-approval" style="width:auto;margin:0" />
+        <span>Require two people to approve large payments</span>
+      </label>
+      <label>Approval threshold (£)</label>
+      <input type="number" id="settings-approval-threshold" min="0.01" step="0.01"
+             placeholder="500.00" />
+      <div class="settings-hint" id="settings-approval-hint"></div>
 
       <div class="modal-btn-row" style="justify-content:flex-end">
         <button class="modal-btn-secondary" onclick="closeSettings()" style="flex:none">Cancel</button>
@@ -1861,6 +1873,39 @@ async function approvePreview() {
       body: JSON.stringify({ transaction_id: OrchState.transactionId })
     });
     var data = await resp.json();
+
+    // Above the threshold the draft is held by an approval request, and the
+    // post is refused until that request is approved. There was no control
+    // for it anywhere, so the payment could never complete: approve it here
+    // as the signed-in user (the API still refuses the requester when an
+    // independent approver exists) and retry the post once.
+    if (resp.status === 409 && data.detail && data.detail.approval_id) {
+      var approvalId = data.detail.approval_id;
+      setPreviewStatus('Waiting for approval — approving your own request…', 'working');
+      var apResp = await fetch('/api/approvals/' + encodeURIComponent(approvalId) + '/approve', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ comment: 'Approved from the chat UI' })
+      });
+      var apData = {};
+      try { apData = await apResp.json(); } catch (e) {}
+      if (apResp.ok) {
+        setPreviewStatus('Approved by you — posting…', 'working');
+        resp = await fetch(entityUrl('/api/orchestrator/approve'), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ transaction_id: OrchState.transactionId })
+        });
+        data = await resp.json();
+      } else {
+        var apDetail = apData.detail;
+        var apMsg = typeof apDetail === 'string' ? apDetail : (apDetail && apDetail.message) || ('HTTP ' + apResp.status);
+        setPreviewStatus('Needs another approver: ' + apMsg, 'error');
+        if (btn) btn.disabled = false;
+        return;
+      }
+    }
+
     if (resp.ok) {
       var parity = data.parity_ok ? 'parity OK ✓' : 'parity drift flagged';
       var ref = data.transaction && data.transaction.reference ? data.transaction.reference + ' · ' : '';
@@ -2380,6 +2425,34 @@ window.openSettings = async function() {
         keyInput.value = llmData.has_key ? '••••••••' : '';
       }
     } catch(e) {}
+    try {
+      var apResp = await fetch('/api/approval-settings');
+      var apData = await apResp.json();
+      var toggle = document.getElementById('settings-dual-approval');
+      var thr = document.getElementById('settings-approval-threshold');
+      var hint = document.getElementById('settings-approval-hint');
+      if (apResp.ok && apData.status_code === undefined) {
+        toggle.checked = !!apData.dual_approval_enabled;
+        thr.value = ((apData.dual_approval_threshold_pence || 0) / 100).toFixed(2);
+        window._approvalPolicy = {
+          dual: !!apData.dual_approval_enabled,
+          threshold: apData.dual_approval_threshold_pence || 0
+        };
+        var approvers = apData.available_approvers || 0;
+        if (approvers < 2) {
+          hint.textContent = approvers === 1
+            ? 'Only one user can approve: with two-person approval on, requests still need just one decision until a second approver exists.'
+            : 'No other approver exists, so requests are decided by the person who raises them (recorded as such).';
+        } else {
+          hint.textContent = approvers + ' people can approve; a request can ask for at most ' +
+            (apData.effective_max_levels || 1) + ' decision(s).';
+        }
+      } else {
+        hint.textContent = 'Approval policy needs an owner or admin account.';
+      }
+    } catch(e) {
+      document.getElementById('settings-approval-hint').textContent = 'Approval policy unavailable.';
+    }
     document.getElementById('saved-msg').style.display = 'none';
   } catch (e) {
     document.getElementById('settings-url').textContent = 'error';
@@ -2427,6 +2500,25 @@ window.saveSettings = async function() {
       });
       var ldata = await lresp.json();
       if (ldata.status !== 'ok') throw new Error(ldata.message || 'LLM config save failed');
+    }
+    var dual = document.getElementById('settings-dual-approval').checked;
+    var thrEl = document.getElementById('settings-approval-threshold');
+    var thrVal = parseFloat(thrEl.value);
+    var loaded = window._approvalPolicy;
+    if (loaded && (dual !== loaded.dual ||
+        (isFinite(thrVal) && thrVal > 0 && Math.round(thrVal * 100) !== loaded.threshold))) {
+      var apBody = { dual_approval_enabled: dual };
+      if (isFinite(thrVal) && thrVal > 0) {
+        apBody.dual_approval_threshold_pence = Math.round(thrVal * 100);
+      }
+      var apSave = await fetch('/api/approval-settings', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(apBody),
+      });
+      var apOut = {};
+      try { apOut = await apSave.json(); } catch (e) {}
+      if (!apSave.ok) throw new Error(apOut.detail || 'Approval policy save failed');
     }
     savedMsg.style.color = 'var(--green)';
     savedMsg.textContent = 'Saved ✓';

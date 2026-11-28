@@ -25,9 +25,17 @@ from src.validators.approval import (
     ApprovalCreate,
     ApprovalListResponse,
     ApprovalResponse,
+    ApprovalSettingsResponse,
+    ApprovalSettingsUpdate,
 )
 
 router = APIRouter(prefix="/api/v1/approvals", tags=["Approvals"])
+
+# A separate router, not a path under /approvals: `GET /{approval_id}` is
+# declared first and would take `/settings` as a (failing) UUID.
+settings_router = APIRouter(
+    prefix="/api/v1/approval-settings", tags=["Approvals"]
+)
 
 
 # ---------------------------------------------------------------------------
@@ -218,3 +226,74 @@ async def reject_approval(
         raise HTTPException(status_code=exc.status_code, detail=exc.message)
     except ApprovalServiceError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message)
+
+
+# ---------------------------------------------------------------------------
+# GET / PUT /api/v1/approval-settings — the account's approval policy
+# ---------------------------------------------------------------------------
+
+async def _settings_response(
+    db: AsyncSession,
+    current_user: User,
+) -> ApprovalSettingsResponse:
+    """The stored policy plus what it means for *this* user's requests."""
+    from src.services.approval_service import TWO_LEVEL_THRESHOLD, plan_levels
+
+    settings = await ApprovalService.load_settings(db)
+    # Everyone who could approve, and how many could approve a request that
+    # this user raises (the requester never counts towards their own).
+    total = await ApprovalService.count_available_approvers(db)
+    independent = await ApprovalService.count_available_approvers(
+        db, {current_user.id}
+    )
+    # Probe the top of the schedule: the first amount at which the tiering is
+    # at its highest, which is above both the fixed tier line and the
+    # account's own threshold.
+    probe = max(TWO_LEVEL_THRESHOLD, settings.dual_approval_threshold_pence) + 1
+    top = plan_levels(
+        probe,
+        dual_enabled=settings.dual_approval_enabled,
+        threshold_pence=settings.dual_approval_threshold_pence,
+        independent_approvers=independent,
+    )
+    return ApprovalSettingsResponse(
+        dual_approval_enabled=settings.dual_approval_enabled,
+        dual_approval_threshold_pence=settings.dual_approval_threshold_pence,
+        updated_at=getattr(settings, "updated_at", None),
+        updated_by=getattr(settings, "updated_by", None),
+        available_approvers=total,
+        effective_max_levels=top.levels,
+    )
+
+
+@settings_router.get(
+    "/",
+    response_model=ApprovalSettingsResponse,
+    summary="Read the approval policy (owner/admin)",
+)
+async def read_approval_settings(
+    current_user: User = Depends(require_role("owner", "admin")),
+    db: AsyncSession = Depends(get_db),
+) -> ApprovalSettingsResponse:
+    """Return the dual-approval switch, its threshold, and what they mean here."""
+    return await _settings_response(db, current_user)
+
+
+@settings_router.put(
+    "/",
+    response_model=ApprovalSettingsResponse,
+    summary="Change the approval policy (owner/admin)",
+)
+async def update_approval_settings(
+    data: ApprovalSettingsUpdate,
+    current_user: User = Depends(require_role("owner", "admin")),
+    db: AsyncSession = Depends(get_db),
+) -> ApprovalSettingsResponse:
+    """Turn dual approval on or off, and set the amount it starts at.
+
+    Turning it on does not by itself make the account require more than it
+    can satisfy: the level count is still capped by the number of approvers,
+    and the response reports the resulting ``effective_max_levels``.
+    """
+    await ApprovalService.save_settings(db, data, current_user.id)
+    return await _settings_response(db, current_user)

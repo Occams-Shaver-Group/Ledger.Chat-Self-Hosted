@@ -81,6 +81,8 @@ class ApprovalResponse(BaseModel):
     total_levels: int
     reason: Optional[str] = None
     threshold_amount: Optional[int] = None
+    approval_mode: str = "single"
+    solo_approver: bool = False
     steps: list[ApprovalStepResponse] = Field(default_factory=list)
     created_at: datetime
     updated_at: datetime
@@ -110,3 +112,45 @@ class ApprovalAction(BaseModel):
         default=None,
         description="Optional comment for approve/reject action",
     )
+
+
+# ---------------------------------------------------------------------------
+# ApprovalSettings — the account's policy
+# ---------------------------------------------------------------------------
+
+class ApprovalSettingsUpdate(BaseModel):
+    """Change the approval policy. Only an owner/admin may.
+
+    Both fields are optional so a caller can flip one knob without restating
+    the other.
+    """
+
+    dual_approval_enabled: Optional[bool] = Field(
+        default=None,
+        description=(
+            "Off = single-user auth: every request needs one decision. "
+            "On = an amount at or above the threshold needs the tiered "
+            "number of levels, capped by how many approvers exist."
+        ),
+    )
+    dual_approval_threshold_pence: Optional[int] = Field(
+        default=None,
+        ge=1,
+        le=100_000_000,
+        description="Amount in pence at which dual approval starts applying",
+    )
+
+
+class ApprovalSettingsResponse(BaseModel):
+    """The policy, plus what it means in practice for this account."""
+
+    dual_approval_enabled: bool
+    dual_approval_threshold_pence: int
+    updated_at: Optional[datetime] = None
+    updated_by: Optional[uuid.UUID] = None
+    #: Distinct users who could decide a level today (requester excluded).
+    available_approvers: int = 0
+    #: The most levels any request can require right now.
+    effective_max_levels: int = 1
+
+    model_config = {"from_attributes": True}

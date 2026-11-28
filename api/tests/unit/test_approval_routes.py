@@ -330,3 +330,106 @@ async def test_list_approvals(client: TestClient) -> None:
     assert resp.status_code == 200
     data = resp.json()
     assert data["total"] == 1
+
+
+# ---------------------------------------------------------------------------
+# /api/v1/approval-settings — the policy (owner/admin only)
+# ---------------------------------------------------------------------------
+
+def _owner(**overrides: object):
+    from src.models.user import User
+
+    fields = dict(
+        id=USER_ID, email="owner@x.com", hashed_password="h",
+        display_name="Owner", role="owner", is_active=True,
+    )
+    fields.update(overrides)
+    return User(**fields)
+
+
+def test_read_approval_settings_reports_what_the_account_can_do(
+    client: TestClient,
+) -> None:
+    """The response says not just the switch but what it means here."""
+    from src.middleware.auth import get_current_user
+    from src.models.approval import ApprovalSettings
+
+    app.dependency_overrides[get_current_user] = lambda: _owner()
+    settings = ApprovalSettings(
+        id=1, dual_approval_enabled=False, dual_approval_threshold_pence=50000
+    )
+    with patch(
+        "src.routes.approvals.ApprovalService.load_settings",
+        new_callable=AsyncMock,
+        return_value=settings,
+    ), patch(
+        "src.routes.approvals.ApprovalService.count_available_approvers",
+        new_callable=AsyncMock,
+        side_effect=[1, 0],  # one approver in the account, none besides the owner
+    ):
+        resp = client.get("/api/v1/approval-settings/")
+
+    app.dependency_overrides.clear()
+
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["dual_approval_enabled"] is False
+    assert data["dual_approval_threshold_pence"] == 50000
+    assert data["available_approvers"] == 1
+    # Dual off, so nothing can ask for more than one level.
+    assert data["effective_max_levels"] == 1
+
+
+def test_put_approval_settings_saves_and_reports_the_ceiling(
+    client: TestClient,
+) -> None:
+    from src.middleware.auth import get_current_user
+    from src.models.approval import ApprovalSettings
+
+    app.dependency_overrides[get_current_user] = lambda: _owner()
+    settings = ApprovalSettings(
+        id=1, dual_approval_enabled=True, dual_approval_threshold_pence=250000
+    )
+    with patch(
+        "src.routes.approvals.ApprovalService.save_settings",
+        new_callable=AsyncMock,
+        return_value=settings,
+    ) as mock_save, patch(
+        "src.routes.approvals.ApprovalService.load_settings",
+        new_callable=AsyncMock,
+        return_value=settings,
+    ), patch(
+        "src.routes.approvals.ApprovalService.count_available_approvers",
+        new_callable=AsyncMock,
+        side_effect=[3, 2],  # three approvers, two besides the owner
+    ):
+        resp = client.put(
+            "/api/v1/approval-settings/",
+            json={"dual_approval_enabled": True,
+                  "dual_approval_threshold_pence": 250000},
+        )
+
+    app.dependency_overrides.clear()
+
+    assert resp.status_code == 200
+    mock_save.assert_awaited_once()
+    data = resp.json()
+    assert data["dual_approval_enabled"] is True
+    assert data["dual_approval_threshold_pence"] == 250000
+    # Two independent approvers cap it at two levels, whatever the tier says.
+    assert data["effective_max_levels"] == 2
+
+
+def test_approval_settings_are_refused_to_a_bookkeeper(
+    client: TestClient,
+) -> None:
+    """Only an owner/admin may change what the account requires."""
+    from src.middleware.auth import get_current_user
+
+    app.dependency_overrides[get_current_user] = lambda: _owner(
+        role="bookkeeper", email="bk@x.com"
+    )
+    resp = client.get("/api/v1/approval-settings/")
+    app.dependency_overrides.clear()
+
+    assert resp.status_code == 403

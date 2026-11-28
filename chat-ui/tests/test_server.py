@@ -1469,3 +1469,46 @@ def test_settings_rejects_a_non_http_url(client: TestClient) -> None:
     resp = client.post("/api/settings", json={"api_base_url": "file:///etc/passwd"})
     assert resp.status_code == 400
     assert resp.json()["type"] == "invalid_api_url"
+
+
+# ---------------------------------------------------------------------------
+# Approval policy + approving a request (the dead end the owner hit)
+# ---------------------------------------------------------------------------
+
+
+def test_approval_settings_get_forwards_to_the_api(
+    client: TestClient, upstream
+) -> None:
+    resp = client.get("/api/approval-settings")
+
+    assert resp.status_code == 200
+    echo = resp.json()
+    assert echo["method"] == "GET"
+    assert echo["path"] == "/api/v1/approval-settings/"
+
+
+def test_approval_settings_put_forwards_the_body(
+    client: TestClient, upstream
+) -> None:
+    body = {"dual_approval_enabled": True, "dual_approval_threshold_pence": 250000}
+
+    resp = client.put("/api/approval-settings", json=body)
+
+    assert resp.status_code == 200
+    echo = resp.json()
+    assert echo["method"] == "PUT"
+    assert json.loads(echo["body"]) == body
+
+
+def test_approving_a_request_forwards_with_the_callers_path(
+    client: TestClient, upstream
+) -> None:
+    approval_id = "1733a82b-125d-4396-a934-bc384328f432"
+
+    resp = client.post(f"/api/approvals/{approval_id}/approve", json={"comment": "ok"})
+
+    assert resp.status_code == 200
+    echo = resp.json()
+    assert echo["method"] == "POST"
+    assert echo["path"] == f"/api/v1/approvals/{approval_id}/approve"
+    assert json.loads(echo["body"]) == {"comment": "ok"}

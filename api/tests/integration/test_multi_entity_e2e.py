@@ -93,9 +93,25 @@ _SQLITE_SCHEMA = [
         total_levels INTEGER NOT NULL DEFAULT 1,
         reason TEXT,
         threshold_amount INTEGER NOT NULL DEFAULT 0,
+        approval_mode VARCHAR(16) NOT NULL DEFAULT 'single',
+        solo_approver BOOLEAN NOT NULL DEFAULT 0,
         created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
         updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
     )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS approval_settings (
+        id INTEGER PRIMARY KEY NOT NULL,
+        dual_approval_enabled BOOLEAN NOT NULL DEFAULT 0,
+        dual_approval_threshold_pence INTEGER NOT NULL DEFAULT 50000,
+        updated_by CHAR(36),
+        updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+    )
+    """,
+    """
+    INSERT OR IGNORE INTO approval_settings
+        (id, dual_approval_enabled, dual_approval_threshold_pence)
+    VALUES (1, 0, 50000)
     """,
     """
     CREATE TABLE IF NOT EXISTS approval_steps (

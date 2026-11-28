@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from src.models.approval import ApprovalRequest, ApprovalStep
+from src.models.approval import ApprovalRequest, ApprovalSettings, ApprovalStep
 from src.models.user import User
 from src.services.approval_service import (
     AlreadyDecidedError,
@@ -19,6 +19,7 @@ from src.services.approval_service import (
     RequestNotPendingError,
     StepNotFoundError,
     calculate_levels,
+    plan_levels,
 )
 from src.validators.approval import ApprovalCreate
 from tests.conftest import NOW
@@ -50,6 +51,30 @@ def mock_db() -> AsyncMock:
 
     db.refresh = _refresh
     return db
+
+
+def set_policy(
+    db: AsyncMock,
+    *,
+    dual: bool = False,
+    threshold: int = 50000,
+    approvers: int = 0,
+) -> ApprovalSettings:
+    """Prime the mocked session's two policy lookups.
+
+    ``approvers`` is the number of users *besides the requester* who could
+    decide a level. The service reads it with ``db.scalar`` and the settings
+    with ``db.get``; anything left unset answers as a MagicMock, which would
+    make the policy meaningless in the test rather than wrong.
+    """
+    settings = ApprovalSettings(
+        id=1,
+        dual_approval_enabled=dual,
+        dual_approval_threshold_pence=threshold,
+    )
+    db.get = AsyncMock(return_value=settings)
+    db.scalar = AsyncMock(return_value=approvers)
+    return settings
 
 
 @pytest.fixture
@@ -102,6 +127,21 @@ def viewer() -> User:
         hashed_password="hash",
         display_name="Viewer",
         role="viewer",
+        is_active=True,
+        created_at=NOW,
+        updated_at=NOW,
+    )
+
+
+@pytest.fixture
+def owner() -> User:
+    """The sole user of the account in the live defect."""
+    return User(
+        id=uuid.uuid4(),
+        email="owner@example.com",
+        hashed_password="hash",
+        display_name="Owner",
+        role="owner",
         is_active=True,
         created_at=NOW,
         updated_at=NOW,
@@ -164,6 +204,7 @@ async def test_create_request_auto_approve_below_threshold(
     request.  We must prime that execute to return the request.
     """
     REQ_ID = uuid.uuid4()
+    set_policy(mock_db, dual=False)
 
     # Build the request that auto_approve will "reload"
     req = ApprovalRequest(
@@ -225,12 +266,13 @@ async def test_create_request_two_levels(
     mock_db: AsyncMock,
     bookkeeper: User,
 ) -> None:
-    """Amount between £500-£2,000 should create 2-level request.
+    """Dual approval on, two independent approvers: £500-£2,000 needs 2 levels.
 
     create_request does NOT call auto_approve for amounts >= 50000.
     It only does commit + refresh. The refresh must populate steps.
     """
     REQ_ID = uuid.uuid4()
+    set_policy(mock_db, dual=True, approvers=2)
 
     # Build the steps that should be "created" by the service
     s1 = ApprovalStep(
@@ -273,8 +315,9 @@ async def test_create_request_three_levels(
     mock_db: AsyncMock,
     bookkeeper: User,
 ) -> None:
-    """Amount > £2,000 should create 3-level request."""
+    """Dual approval on, three independent approvers: > £2,000 needs 3 levels."""
     REQ_ID = uuid.uuid4()
+    set_policy(mock_db, dual=True, approvers=3)
 
     s1 = ApprovalStep(
         id=uuid.uuid4(), approval_request_id=REQ_ID,
@@ -398,6 +441,8 @@ async def test_approve_step_success(
     ]
 
     _setup_mock_db_for_workflow(mock_db, req, accountant)
+    # Two independent approvers exist, so level 2 really is decidable.
+    set_policy(mock_db, dual=True, approvers=2)
 
     result = await ApprovalService.approve_step(
         mock_db, req.id, accountant.id, "LGTM"
@@ -627,3 +672,270 @@ async def test_get_request_not_found(mock_db: AsyncMock) -> None:
 
     result = await ApprovalService.get_request(mock_db, uuid.uuid4())
     assert result is None
+
+
+# ---------------------------------------------------------------------------
+# The policy: what the account can require, and what it must not
+#
+# The live defect these cover: £1,500 with one user produced a 2-level request
+# the only user was forbidden to approve, so the transaction could never post.
+# ---------------------------------------------------------------------------
+
+def test_plan_levels_single_user_is_solo() -> None:
+    """One user, dual off: one level, and that user supplies the decision."""
+    plan = plan_levels(150000, dual_enabled=False, independent_approvers=0)
+    assert plan.levels == 1
+    assert plan.auto_approve is False
+    assert plan.solo_approver is True
+    assert plan.mode == "single"
+
+
+def test_plan_levels_dual_on_two_approvers_is_two_levels() -> None:
+    plan = plan_levels(150000, dual_enabled=True, independent_approvers=2)
+    assert plan.levels == 2
+    assert plan.solo_approver is False
+    assert plan.mode == "dual"
+
+
+def test_plan_levels_caps_at_the_approvers_that_exist() -> None:
+    """Dual on, but only one other user: a second signature does not exist."""
+    plan = plan_levels(150000, dual_enabled=True, independent_approvers=1)
+    assert plan.levels == 1
+    assert plan.solo_approver is False  # the other user decides, not the requester
+    assert plan.mode == "single"
+
+
+def test_plan_levels_threshold_gates_dual_control() -> None:
+    """Above the threshold is what starts the tiering, not the amount alone."""
+    below = plan_levels(
+        150000, dual_enabled=True, threshold_pence=250000, independent_approvers=2
+    )
+    assert below.levels == 1
+    assert below.auto_approve is False
+
+    above = plan_levels(
+        260000, dual_enabled=True, threshold_pence=250000, independent_approvers=2
+    )
+    assert above.levels == 2
+
+
+def test_plan_levels_threshold_below_the_auto_line_still_bites() -> None:
+    """A £100 threshold means £150 needs approval, not an auto-approval."""
+    plan = plan_levels(
+        15000, dual_enabled=True, threshold_pence=10000, independent_approvers=2
+    )
+    assert plan.levels == 2
+    assert plan.auto_approve is False
+
+
+def test_plan_levels_low_amount_auto_approves() -> None:
+    plan = plan_levels(40000, dual_enabled=True, independent_approvers=3)
+    assert plan.auto_approve is True
+    assert plan.levels == 1
+    assert plan.mode == "auto"
+
+
+@pytest.mark.asyncio
+async def test_create_request_single_user_creates_one_solo_level(
+    mock_db: AsyncMock,
+    bookkeeper: User,
+) -> None:
+    """The live case: sole user requesting £1,500 must get a decidable request."""
+    REQ_ID = uuid.uuid4()
+    set_policy(mock_db, dual=False, approvers=0)
+    mock_db.execute = AsyncMock()
+
+    async def _refresh(obj: object, **kwargs: object) -> None:
+        if isinstance(obj, ApprovalRequest):
+            obj.id = REQ_ID
+            obj.created_at = NOW
+            obj.updated_at = NOW
+            obj.steps = [
+                ApprovalStep(
+                    id=uuid.uuid4(), approval_request_id=REQ_ID,
+                    level=1, status="pending",
+                )
+            ]
+
+    mock_db.refresh = _refresh
+
+    result = await ApprovalService.create_request(
+        mock_db,
+        ApprovalCreate(transaction_id=uuid.uuid4(), threshold_amount=150000),
+        bookkeeper.id,
+    )
+
+    assert result.status == "pending"
+    assert result.total_levels == 1
+    assert result.solo_approver is True
+    assert result.approval_mode == "single"
+    assert len(result.steps) == 1
+
+
+@pytest.mark.asyncio
+async def test_approve_step_allows_the_requester_when_sole_user(
+    mock_db: AsyncMock,
+    owner: User,
+) -> None:
+    """With nobody else able to decide, the requester's decision is the one."""
+    req = ApprovalRequest(
+        id=uuid.uuid4(),
+        status="pending",
+        current_level=1,
+        total_levels=1,
+        requested_by=owner.id,
+        threshold_amount=150000,
+        approval_mode="single",
+        created_at=NOW,
+        updated_at=NOW,
+    )
+    step = ApprovalStep(
+        id=uuid.uuid4(), approval_request_id=req.id,
+        level=1, status="pending",
+    )
+    req.steps = [step]
+
+    _setup_mock_db_for_workflow(mock_db, req, owner)
+    set_policy(mock_db, approvers=0)
+
+    result = await ApprovalService.approve_step(mock_db, req.id, owner.id, "self")
+
+    assert result.status == "approved"
+    assert result.solo_approver is True
+    assert step.approver_id == owner.id
+
+
+@pytest.mark.asyncio
+async def test_approve_step_refuses_the_requester_when_someone_else_exists(
+    mock_db: AsyncMock,
+    owner: User,
+) -> None:
+    """Independence still wins whenever an independent approver is available."""
+    req = ApprovalRequest(
+        id=uuid.uuid4(),
+        status="pending",
+        current_level=1,
+        total_levels=1,
+        requested_by=owner.id,
+        threshold_amount=150000,
+        created_at=NOW,
+        updated_at=NOW,
+    )
+    req.steps = [
+        ApprovalStep(
+            id=uuid.uuid4(), approval_request_id=req.id,
+            level=1, status="pending",
+        )
+    ]
+
+    _setup_mock_db_for_workflow(mock_db, req, owner)
+    set_policy(mock_db, approvers=1)
+
+    with pytest.raises(ApprovalServiceError) as exc:
+        await ApprovalService.approve_step(mock_db, req.id, owner.id)
+
+    assert exc.value.status_code == 403
+    assert "cannot approve their own request" in exc.value.message
+
+
+@pytest.mark.asyncio
+async def test_approve_step_caps_a_request_nobody_can_finish(
+    mock_db: AsyncMock,
+    accountant: User,
+) -> None:
+    """A legacy 2-level request with no second approver completes, not strands."""
+    req = ApprovalRequest(
+        id=uuid.uuid4(),
+        status="pending",
+        current_level=1,
+        total_levels=2,
+        requested_by=uuid.uuid4(),
+        threshold_amount=150000,
+        created_at=NOW,
+        updated_at=NOW,
+    )
+    step1 = ApprovalStep(
+        id=uuid.uuid4(), approval_request_id=req.id,
+        level=1, status="pending",
+    )
+    step2 = ApprovalStep(
+        id=uuid.uuid4(), approval_request_id=req.id,
+        level=2, status="pending",
+    )
+    req.steps = [step1, step2]
+
+    _setup_mock_db_for_workflow(mock_db, req, accountant)
+    mock_db.delete = AsyncMock()
+    set_policy(mock_db, approvers=0)
+
+    result = await ApprovalService.approve_step(mock_db, req.id, accountant.id)
+
+    assert result.status == "approved"
+    assert result.total_levels == 1
+    assert result.solo_approver is True
+    mock_db.delete.assert_awaited_once_with(step2)
+
+
+@pytest.mark.asyncio
+async def test_reject_step_allows_an_owner_at_level_one(
+    mock_db: AsyncMock,
+    owner: User,
+) -> None:
+    """Refusing must be at least as easy as approving.
+
+    `LEVEL_ROLES[1]` is (bookkeeper, accountant); an owner used to be refused
+    for not being *literally* one of those, which locked the most senior user
+    out of the only way to stop a request.
+    """
+    req = ApprovalRequest(
+        id=uuid.uuid4(),
+        status="pending",
+        current_level=1,
+        total_levels=1,
+        requested_by=uuid.uuid4(),
+        threshold_amount=150000,
+        created_at=NOW,
+        updated_at=NOW,
+    )
+    req.steps = [
+        ApprovalStep(
+            id=uuid.uuid4(), approval_request_id=req.id,
+            level=1, status="pending",
+        )
+    ]
+
+    _setup_mock_db_for_workflow(mock_db, req, owner)
+
+    result = await ApprovalService.reject_step(mock_db, req.id, owner.id, "no")
+
+    assert result.status == "rejected"
+
+
+@pytest.mark.asyncio
+async def test_reject_step_allows_the_requester_to_withdraw(
+    mock_db: AsyncMock,
+    bookkeeper: User,
+) -> None:
+    """You can always withdraw a request you raised yourself."""
+    req = ApprovalRequest(
+        id=uuid.uuid4(),
+        status="pending",
+        current_level=1,
+        total_levels=2,
+        requested_by=bookkeeper.id,
+        threshold_amount=150000,
+        created_at=NOW,
+        updated_at=NOW,
+    )
+    req.steps = [
+        ApprovalStep(
+            id=uuid.uuid4(), approval_request_id=req.id,
+            level=1, status="pending",
+        )
+    ]
+
+    _setup_mock_db_for_workflow(mock_db, req, bookkeeper)
+
+    result = await ApprovalService.reject_step(mock_db, req.id, bookkeeper.id)
+
+    assert result.status == "rejected"

@@ -1,7 +1,20 @@
 """Business logic for Approval Workflows — ApprovalService.
 
 Handles multi-level approval for transactions, invoices, and VAT returns.
-Threshold tiers:
+
+The requirement is a **policy**, not a constant. Three things decide it, in
+this order:
+
+1. the account's settings — dual approval off means one decision, on means
+   the tiered schedule applies from its threshold upwards;
+2. the amount — the tier schedule below;
+3. the number of *independent* approvers that exist — the requester cannot
+   approve their own request, so L levels need L users besides the requester.
+   A requirement above that count is not a control, it is a dead end, and the
+   level count is capped at what the account can actually satisfy.
+
+Tier schedule (used once dual approval is on and the amount is at or above
+the threshold):
   0-£500      = 1 level  (auto-approve)
   £500-£2,000 = 2 levels
   >£2,000     = 3 levels
@@ -16,6 +29,7 @@ from __future__ import annotations
 
 import logging
 import uuid
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Optional
 
@@ -23,11 +37,17 @@ from sqlalchemy import select, func
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from src.models.approval import ApprovalRequest, ApprovalStep
+from src.models.approval import (
+    SETTINGS_ID,
+    ApprovalRequest,
+    ApprovalSettings,
+    ApprovalStep,
+)
 from src.models.user import User
 from src.validators.approval import (
     ApprovalCreate,
     ApprovalResponse,
+    ApprovalSettingsUpdate,
     ApprovalStepResponse,
     ApprovalListResponse,
 )
@@ -116,6 +136,10 @@ LEVEL_ROLES: dict[int, tuple[str, ...]] = {
     3: ("admin", "owner"),
 }
 
+#: Roles that can decide at least the lowest level — what "an approver" means
+#: when counting how many independent decisions an account can actually make.
+APPROVER_ROLES: tuple[str, ...] = ("owner", "admin", "accountant", "bookkeeper")
+
 
 def calculate_levels(amount_pence: int) -> int:
     """Return the number of approval levels required for a given amount.
@@ -132,12 +156,165 @@ def calculate_levels(amount_pence: int) -> int:
         return 3
 
 
+def _mode_for_levels(levels: int) -> str:
+    if levels <= 1:
+        return "single"
+    if levels == 2:
+        return "dual"
+    return "triple"
+
+
+@dataclass(frozen=True)
+class ApprovalPlan:
+    """What a request requires, and why.
+
+    ``levels`` is the number of distinct approving users needed.
+    ``auto_approve`` means no human decision is required at all.
+    ``solo_approver`` means the only possible decision is the requester's own,
+    because no other active user exists — recorded on the request so the
+    audit trail shows a self-authorised payment rather than implying a second
+    signature that never existed.
+    """
+
+    levels: int
+    auto_approve: bool
+    solo_approver: bool
+    mode: str
+
+
+def plan_levels(
+    amount_pence: int,
+    *,
+    dual_enabled: bool = False,
+    threshold_pence: int = AUTO_APPROVE_THRESHOLD,
+    independent_approvers: int = 0,
+) -> ApprovalPlan:
+    """Decide what the account can and should require for this amount.
+
+    Pure: no database, no session. The caller supplies the policy and the
+    number of independent approvers, which is what makes the rule testable
+    without inventing users.
+    """
+    amount = max(0, int(amount_pence))
+    others = max(0, int(independent_approvers))
+    threshold = max(1, int(threshold_pence))
+
+    if not dual_enabled:
+        tier = 1
+        auto_line = AUTO_APPROVE_THRESHOLD
+    elif amount < threshold:
+        tier = 1
+        auto_line = min(AUTO_APPROVE_THRESHOLD, threshold)
+    else:
+        # The admin's threshold decides where dual control *starts*; the
+        # fixed schedule decides how many levels once it has started.
+        tier = max(2, calculate_levels(amount))
+        auto_line = min(AUTO_APPROVE_THRESHOLD, threshold)
+
+    levels = min(tier, max(others, 1))
+    auto_approve = amount < auto_line and levels == 1
+    solo_approver = (not auto_approve) and levels == 1 and others == 0
+
+    return ApprovalPlan(
+        levels=levels,
+        auto_approve=auto_approve,
+        solo_approver=solo_approver,
+        mode="auto" if auto_approve else _mode_for_levels(levels),
+    )
+
+
 # ---------------------------------------------------------------------------
 # ApprovalService
 # ---------------------------------------------------------------------------
 
 class ApprovalService:
     """Stateless service for approval request CRUD and lifecycle."""
+
+    # ------------------------------------------------------------------
+    # Policy — settings, available approvers, the resolved plan
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    async def load_settings(db: AsyncSession) -> ApprovalSettings:
+        """The account's policy, or the defaults if the row is missing.
+
+        The defaults are the safe direction: single-user auth (dual approval
+        off). A missing row must not silently *raise* what the account
+        requires, because that is how a request becomes undecidable.
+        """
+        settings = await db.get(ApprovalSettings, SETTINGS_ID)
+        if settings is None:
+            return ApprovalSettings(
+                id=SETTINGS_ID,
+                dual_approval_enabled=False,
+                dual_approval_threshold_pence=AUTO_APPROVE_THRESHOLD,
+            )
+        return settings
+
+    @staticmethod
+    async def save_settings(
+        db: AsyncSession,
+        data: ApprovalSettingsUpdate,
+        user_id: Optional[uuid.UUID] = None,
+    ) -> ApprovalSettings:
+        """Create or update the singleton policy row."""
+        settings = await db.get(ApprovalSettings, SETTINGS_ID)
+        if settings is None:
+            settings = ApprovalSettings(
+                id=SETTINGS_ID,
+                dual_approval_enabled=False,
+                dual_approval_threshold_pence=AUTO_APPROVE_THRESHOLD,
+            )
+            db.add(settings)
+
+        if data.dual_approval_enabled is not None:
+            settings.dual_approval_enabled = data.dual_approval_enabled
+        if data.dual_approval_threshold_pence is not None:
+            settings.dual_approval_threshold_pence = data.dual_approval_threshold_pence
+        settings.updated_by = user_id
+        settings.updated_at = datetime.now(timezone.utc)
+
+        await db.commit()
+        await db.refresh(settings)
+        return settings
+
+    @staticmethod
+    async def count_available_approvers(
+        db: AsyncSession,
+        excluded: Optional[set[uuid.UUID]] = None,
+    ) -> int:
+        """How many distinct users could decide an open level.
+
+        Excludes the requester (they cannot approve their own request) and
+        anyone who has already approved a level of the request — one user
+        cannot satisfy two levels (review finding 19).
+        """
+        stmt = (
+            select(func.count())
+            .select_from(User)
+            .where(User.is_active.is_(True), User.role.in_(APPROVER_ROLES))
+        )
+        if excluded:
+            stmt = stmt.where(User.id.notin_(list(excluded)))
+        value = await db.scalar(stmt)
+        return int(value or 0)
+
+    @staticmethod
+    async def resolve_plan(
+        db: AsyncSession,
+        amount_pence: int,
+        requested_by: Optional[uuid.UUID] = None,
+    ) -> ApprovalPlan:
+        """Read the policy, count the approvers, return the plan."""
+        settings = await ApprovalService.load_settings(db)
+        excluded = {requested_by} if requested_by else set()
+        others = await ApprovalService.count_available_approvers(db, excluded)
+        return plan_levels(
+            amount_pence,
+            dual_enabled=settings.dual_approval_enabled,
+            threshold_pence=settings.dual_approval_threshold_pence,
+            independent_approvers=others,
+        )
 
     # ------------------------------------------------------------------
     # Response mapping helpers
@@ -170,6 +347,8 @@ class ApprovalService:
             total_levels=request.total_levels,
             reason=request.reason,
             threshold_amount=request.threshold_amount,
+            approval_mode=request.approval_mode or "single",
+            solo_approver=bool(request.solo_approver),
             steps=[
                 ApprovalService._step_to_response(s)
                 for s in (request.steps or [])
@@ -188,12 +367,16 @@ class ApprovalService:
         data: ApprovalCreate,
         requested_by: uuid.UUID,
     ) -> ApprovalResponse:
-        """Create a new approval request with auto-calculated levels.
+        """Create a new approval request with the levels the account can meet.
 
-        If threshold_amount < £500 (50000 pence), the request is auto-approved.
-        Otherwise, approval steps are created for each level.
+        The level count comes from :meth:`resolve_plan`: the policy, the
+        amount tier, and the number of independent approvers, whichever is
+        smallest. Steps are always created — a request without them cannot be
+        approved at all.
         """
-        total_levels = calculate_levels(data.threshold_amount)
+        plan = await ApprovalService.resolve_plan(
+            db, data.threshold_amount, requested_by
+        )
 
         approval_request = ApprovalRequest(
             transaction_id=data.transaction_id,
@@ -202,7 +385,9 @@ class ApprovalService:
             status="pending",
             requested_by=requested_by,
             current_level=1,
-            total_levels=total_levels,
+            total_levels=plan.levels,
+            approval_mode=plan.mode,
+            solo_approver=plan.solo_approver,
             reason=data.reason,
             threshold_amount=data.threshold_amount,
         )
@@ -210,7 +395,7 @@ class ApprovalService:
         await db.flush()  # Get approval_request.id
 
         # Create steps for each level
-        for level in range(1, total_levels + 1):
+        for level in range(1, plan.levels + 1):
             step = ApprovalStep(
                 approval_request_id=approval_request.id,
                 approver_id=None,
@@ -224,7 +409,7 @@ class ApprovalService:
         await db.commit()
 
         # Auto-approve if within auto-approve threshold
-        if data.threshold_amount < AUTO_APPROVE_THRESHOLD:
+        if plan.auto_approve:
             return await ApprovalService.auto_approve(db, approval_request.id)
 
         await db.refresh(approval_request, attribute_names=["steps"])
@@ -301,12 +486,10 @@ class ApprovalService:
         if user is None:
             raise ApprovalServiceError(f"User '{user_id}' not found", status_code=404)
 
-        # Distinct approvers: the requester cannot approve, and one user
-        # cannot satisfy two levels (review finding 19).
-        if user_id == approval_request.requested_by:
-            raise ApprovalServiceError(
-                "the requester cannot approve their own request", status_code=403
-            )
+        # Distinct approvers: one user cannot satisfy two levels (review
+        # finding 19). The requester is normally excluded too — but when
+        # nobody else could decide, excluding them leaves the request
+        # undecidable, which is the dead end this rule must not create.
         if any(
             step.status == "approved" and step.approver_id == user_id
             for step in (approval_request.steps or [])
@@ -314,6 +497,17 @@ class ApprovalService:
             raise ApprovalServiceError(
                 "this user has already approved an earlier level", status_code=403
             )
+        if user_id == approval_request.requested_by:
+            others = await ApprovalService.count_available_approvers(
+                db, {approval_request.requested_by}
+            )
+            if others > 0:
+                raise ApprovalServiceError(
+                    "the requester cannot approve their own request", status_code=403
+                )
+            # Sole user: their own decision is the only one available, and the
+            # request records that rather than implying a second signature.
+            approval_request.solo_approver = True
 
         # Role hierarchy: the level needs AT LEAST its lowest role, so an
         # owner or admin is never locked out of a lower level.
@@ -354,11 +548,33 @@ class ApprovalService:
         current_step.comment = comment
         current_step.decided_at = datetime.now(timezone.utc)
 
-        # Advance to next level or mark as fully approved
+        # Advance to next level, or finish — and never leave a requirement
+        # that nobody can satisfy. If the remaining levels outnumber the
+        # distinct approvers left, the request is completed here and the
+        # shortfall is recorded, rather than stranding the transaction.
         if approval_request.current_level >= approval_request.total_levels:
             approval_request.status = "approved"
         else:
-            approval_request.current_level += 1
+            already_approved = {
+                step.approver_id
+                for step in (approval_request.steps or [])
+                if step.status == "approved"
+            }
+            excluded = {user_id} | already_approved
+            if approval_request.requested_by:
+                excluded.add(approval_request.requested_by)
+            remaining_levels = approval_request.total_levels - approval_request.current_level
+            available = await ApprovalService.count_available_approvers(db, excluded)
+
+            if available < remaining_levels:
+                approval_request.total_levels = approval_request.current_level
+                approval_request.solo_approver = True
+                for step in list(approval_request.steps or []):
+                    if step.level > approval_request.current_level:
+                        await db.delete(step)
+                approval_request.status = "approved"
+            else:
+                approval_request.current_level += 1
 
         await db.commit()
         await db.refresh(approval_request, attribute_names=["steps"])
@@ -397,14 +613,21 @@ class ApprovalService:
         if user is None:
             raise ApprovalServiceError(f"User '{user_id}' not found", status_code=404)
 
-        # Check role for current level
+        # Rejecting must never be harder than approving: it is the escape
+        # hatch. Same rule as approve_step — the level needs AT LEAST its
+        # lowest role, so an owner or admin can always refuse — and the
+        # requester can always withdraw their own request.
+        from src.middleware.auth import ROLE_HIERARCHY, has_permission
+
         allowed_roles = LEVEL_ROLES.get(approval_request.current_level)
-        if allowed_roles and user.role not in allowed_roles:
-            raise InsufficientRoleError(
-                approval_request.current_level,
-                user.role,
-                allowed_roles,
-            )
+        if allowed_roles and user_id != approval_request.requested_by:
+            minimum = min(allowed_roles, key=lambda r: ROLE_HIERARCHY.get(r, -1))
+            if not has_permission(user.role, minimum):
+                raise InsufficientRoleError(
+                    approval_request.current_level,
+                    user.role,
+                    allowed_roles,
+                )
 
         # Find the current level step
         current_step = None

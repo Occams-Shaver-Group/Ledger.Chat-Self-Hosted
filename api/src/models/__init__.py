@@ -1,7 +1,7 @@
 """Models package."""
 
 from src.models.account import Account
-from src.models.approval import ApprovalRequest, ApprovalStep
+from src.models.approval import ApprovalRequest, ApprovalSettings, ApprovalStep
 from src.models.bank_account import BankAccount, BankTransaction
 from src.models.bank_rule import BankRule
 from src.models.chat_memory import ChatMemoryTurn
@@ -18,6 +18,7 @@ from src.models.vat import VatAdjustment, VatPeriod, VatReturn
 __all__ = [
     "Account",
     "ApprovalRequest",
+    "ApprovalSettings",
     "ApprovalStep",
     "BankAccount",
     "BankRule",

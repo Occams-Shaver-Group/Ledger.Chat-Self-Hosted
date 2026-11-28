@@ -235,6 +235,10 @@ async def test_three_level_approval_workflow(
     mock_req_result = MagicMock()
     mock_req_result.scalar_one_or_none.return_value = req
 
+    # The account has enough independent approvers for the three levels to be
+    # decidable — otherwise approve_step caps the request at what exists.
+    mock_db.scalar = AsyncMock(return_value=3)
+
     # ---- L1: bookkeeper ----
     mock_user = MagicMock()
     mock_user.scalar_one_or_none.return_value = bookkeeper

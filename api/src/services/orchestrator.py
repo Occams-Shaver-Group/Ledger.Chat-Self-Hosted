@@ -1045,10 +1045,23 @@ async def _classify_and_preview(
 
 
 class ApprovalRequiredError(Exception):
-    """Posting needs an approved approval request first."""
+    """Posting needs an approved approval request first.
 
-    def __init__(self, approval_id: uuid.UUID) -> None:
+    Carries what the caller needs to say next, not just an id: how many
+    decisions the request needs, and whether the requester is the only person
+    who can give one. Without that the assistant can only report a wall.
+    """
+
+    def __init__(
+        self,
+        approval_id: uuid.UUID,
+        *,
+        levels: int = 1,
+        solo_approver: bool = False,
+    ) -> None:
         self.approval_id = approval_id
+        self.levels = max(1, int(levels))
+        self.solo_approver = bool(solo_approver)
         self.status_code = 409
         super().__init__(
             f"posting requires approval request {approval_id} to be approved"
@@ -1066,10 +1079,8 @@ async def _enforce_approval(
     the first attempt so the caller has an id to approve.
     """
     from src.models.approval import ApprovalRequest
-    from src.services.approval_service import (
-        AUTO_APPROVE_THRESHOLD,
-        calculate_levels,
-    )
+    from src.services.approval_service import AUTO_APPROVE_THRESHOLD, ApprovalService
+    from src.validators.approval import ApprovalCreate
 
     if user_id is None:
         return  # service-level callers/tests keep the legacy path
@@ -1086,19 +1097,30 @@ async def _enforce_approval(
     if request is not None and request.status == "approved":
         return
     if request is None:
-        request = ApprovalRequest(
-            id=uuid.uuid4(),
-            transaction_id=transaction.id,
-            status="pending",
-            requested_by=user_id,
-            current_level=1,
-            total_levels=calculate_levels(amount),
-            reason="Created at posting (threshold gate)",
-            threshold_amount=amount,
+        # One policy, one place. Building the row by hand here is what left
+        # the first live request with no approval_steps at all: no approver
+        # could ever decide it, whatever the thresholds said.
+        created = await ApprovalService.create_request(
+            db,
+            ApprovalCreate(
+                transaction_id=transaction.id,
+                threshold_amount=amount,
+                reason="Created at posting (threshold gate)",
+            ),
+            user_id,
         )
-        db.add(request)
-        await db.commit()
-    raise ApprovalRequiredError(request.id)
+        if created.status == "approved":
+            return
+        raise ApprovalRequiredError(
+            created.id,
+            levels=created.total_levels,
+            solo_approver=created.solo_approver,
+        )
+    raise ApprovalRequiredError(
+        request.id,
+        levels=request.total_levels,
+        solo_approver=bool(request.solo_approver),
+    )
 
 
 async def ensure_approved(
