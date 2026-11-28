@@ -154,8 +154,8 @@ class SchedulerService:
             elif not mailer_configured():
                 status = STATUS_NO_MAILER
                 error = (
-                    "SMTP_HOST is not configured — the report was generated "
-                    "but not sent"
+                    "no mailer configured (SMTP_HOST or AGENTMAIL_INBOX) — "
+                    "the report was generated but not sent"
                 )
             else:
                 await send_email(
@@ -259,8 +259,9 @@ class SchedulerService:
         return (
             f"{display_name}\n"
             f"Period: {start_date.isoformat()} to {end_date.isoformat()}\n\n"
-            "The report is attached. It was produced from the posted ledger "
-            "as at the end of the period; nothing has been edited.\n"
+            "The report follows in this message. It was produced from the "
+            "posted ledger as at the end of the period; nothing has been "
+            "edited.\n"
         )
 
     @staticmethod

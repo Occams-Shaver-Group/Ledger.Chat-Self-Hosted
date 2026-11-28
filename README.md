@@ -27,7 +27,7 @@ The short version:
 | VAT to the ledger | Wired: return boxes derive from the 2210/2220 and Revenue/Expense movements, so a filing reflects the ledger |
 | Reports | Reversed originals are included, so a reversal nets to zero; the Postgres balance sheet carries current-period profit and balances |
 | Document storage | Stored in Postgres with a SHA-256 content address (25 MiB cap); downloads return the bytes |
-| Schedules, email | A runner ticks every 60 s, runs due report schedules and recurring templates, and mails reports when SMTP is configured — recording `sent` / `generated` / `no_mailer` / `failed` |
+| Schedules, email | A runner ticks every 60 s, runs due report schedules and recurring templates, and mails reports through SMTP **or AgentMail via the capability broker** (the inbox key stays in the vault) — recording `sent` / `generated` / `no_mailer` / `failed` |
 | `docker compose up` | **Does not work as-is** — see [Running with Docker](#running-with-docker) |
 
 Do not put real books in this without reading the review first.

@@ -82,12 +82,14 @@ def test_period_for_daily_and_weekly_end_yesterday() -> None:
 @pytest.mark.asyncio
 async def test_mailer_refuses_loudly_when_smtp_is_unset(monkeypatch) -> None:
     monkeypatch.delenv("SMTP_HOST", raising=False)
+    monkeypatch.delenv("AGENTMAIL_INBOX", raising=False)
     with pytest.raises(MailerNotConfiguredError):
         await send_email("owner@example.com", "Report", "body")
 
 
 @pytest.mark.asyncio
 async def test_mailer_sends_with_attachment_over_starttls(monkeypatch) -> None:
+    monkeypatch.delenv("AGENTMAIL_INBOX", raising=False)
     monkeypatch.setenv("SMTP_HOST", "smtp.example.com")
     monkeypatch.setenv("SMTP_PORT", "587")
     monkeypatch.setenv("SMTP_USERNAME", "bot")
@@ -177,6 +179,7 @@ async def test_a_due_report_is_claimed_before_it_is_sent() -> None:
 
 @pytest.mark.asyncio
 async def test_records_sent_only_when_the_mailer_accepted_it(monkeypatch) -> None:
+    monkeypatch.delenv("AGENTMAIL_INBOX", raising=False)
     monkeypatch.setenv("SMTP_HOST", "smtp.example.com")
     schedule = _schedule()
     db = _db(_template(), schedule)
@@ -214,6 +217,7 @@ async def test_records_no_mailer_when_smtp_is_unset(monkeypatch) -> None:
 
 @pytest.mark.asyncio
 async def test_without_a_recipient_it_generates_and_says_so(monkeypatch) -> None:
+    monkeypatch.delenv("AGENTMAIL_INBOX", raising=False)
     monkeypatch.setenv("SMTP_HOST", "smtp.example.com")
     schedule = _schedule(recipient_email=None)
     db = _db(_template(), schedule)
@@ -228,6 +232,7 @@ async def test_without_a_recipient_it_generates_and_says_so(monkeypatch) -> None
 
 @pytest.mark.asyncio
 async def test_a_failure_is_recorded_not_raised(monkeypatch) -> None:
+    monkeypatch.delenv("AGENTMAIL_INBOX", raising=False)
     monkeypatch.setenv("SMTP_HOST", "smtp.example.com")
     schedule = _schedule()
     db = _db(_template(), schedule)
@@ -248,6 +253,7 @@ async def test_a_failure_is_recorded_not_raised(monkeypatch) -> None:
 
 @pytest.mark.asyncio
 async def test_a_missing_template_fails_loudly_in_the_row(monkeypatch) -> None:
+    monkeypatch.delenv("AGENTMAIL_INBOX", raising=False)
     monkeypatch.setenv("SMTP_HOST", "smtp.example.com")
     schedule = _schedule()
     db = _db(None, schedule)
@@ -288,6 +294,7 @@ async def test_run_due_only_runs_what_the_claim_query_returned() -> None:
 
 @pytest.mark.asyncio
 async def test_smtp_refusal_is_a_failure_not_a_silent_success(monkeypatch) -> None:
+    monkeypatch.delenv("AGENTMAIL_INBOX", raising=False)
     monkeypatch.setenv("SMTP_HOST", "smtp.example.com")
     schedule = _schedule()
     db = _db(_template(), schedule)

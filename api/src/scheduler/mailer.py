@@ -35,8 +35,16 @@ class MailerNotConfiguredError(RuntimeError):
 
 
 def mailer_configured() -> bool:
-    """True when a message could actually be delivered."""
-    return bool(os.getenv("SMTP_HOST", "").strip())
+    """True when a message could actually be delivered.
+
+    Two paths, one question: SMTP with a password in this process, or
+    AgentMail through the capability broker (where the key never leaves the
+    vault). Whichever is configured, a run reports `sent` only if one of them
+    accepted the message.
+    """
+    from src.scheduler.agentmail import configured as agentmail_configured
+
+    return bool(os.getenv("SMTP_HOST", "").strip()) or agentmail_configured()
 
 
 def _smtp_settings() -> dict:
@@ -114,14 +122,32 @@ async def send_email(
 ) -> None:
     """Deliver one message, or raise.
 
+    Prefers the capability broker (AgentMail) when it is configured, because
+    that path keeps the key out of this process; falls back to SMTP.
+
     Raises:
-        MailerNotConfiguredError when SMTP_HOST is unset.
-        smtplib.SMTPException / OSError when the server refuses.
+        MailerNotConfiguredError when neither path is configured.
+        AgentMailError / smtplib.SMTPException / OSError when delivery fails.
     """
+    from src.scheduler.agentmail import configured as agentmail_configured
+    from src.scheduler.agentmail import send_via_agentmail
+
+    if agentmail_configured():
+        await send_via_agentmail(
+            to,
+            subject,
+            body,
+            attachment_name=attachment_name,
+            attachment_bytes=attachment_bytes,
+            html=body if content_type == "text/html" else None,
+        )
+        return
+
     settings = _smtp_settings()
     if not settings["host"]:
         raise MailerNotConfiguredError(
-            "SMTP_HOST is not set — the report was generated but not sent"
+            "no mailer configured — set SMTP_HOST, or AGENTMAIL_INBOX with "
+            "AGENTMAIL_VAULT_* so the broker injects the key"
         )
     if not to:
         raise ValueError("send_email needs a recipient")
