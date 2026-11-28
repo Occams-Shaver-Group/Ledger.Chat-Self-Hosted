@@ -485,9 +485,13 @@
   .contacts-panel {
     flex:none; border-top:1px solid var(--border2);
     display:flex; flex-direction:column; max-height:46%; min-height:0;
+    overflow:hidden;
   }
+  /* The list must never be squeezed to nothing: with min-height:0 and a
+     tall add-form beside it, twelve contacts rendered into a 16px box and
+     the panel looked empty. The form scrolls inside its own half instead. */
   .contacts-list {
-    flex:1; min-height:0; overflow-y:auto; padding:8px 12px;
+    flex:1 1 auto; min-height:150px; overflow-y:auto; padding:8px 12px;
     display:flex; flex-direction:column; gap:5px;
   }
   .contacts-empty { font-size:11.5px; color:var(--text-dim4); padding:6px 2px; line-height:1.5; }
@@ -506,7 +510,8 @@
   }
   .contact-edit-btn:hover { border-color:var(--accent); color:var(--accent); }
   .contacts-add {
-    flex:none; padding:8px 12px 12px; border-top:1px solid var(--border2);
+    flex:0 1 auto; max-height:52%; overflow-y:auto;
+    padding:8px 12px 12px; border-top:1px solid var(--border2);
     display:flex; flex-direction:column; gap:6px;
   }
   .admin-input, .admin-select {
@@ -1558,6 +1563,7 @@ async function setCounterparty(transactionId, code) {
       window.alert('Could not set the counterparty: ' + msg);
       return;
     }
+    loadContacts();
     if (code) openAccount(code);
   } catch (e) {
     window.alert('Could not set the counterparty: ' + e.message);
@@ -1982,6 +1988,10 @@ async function approvePreview() {
         return;
       }
       OrchState.counterpartyRequired = false;
+      // Recording the counterparty may have created a supplier/customer card
+      // (F46). The panel was rendered before that existed, so refetch it —
+      // otherwise the contact is in the database and invisible in the list.
+      loadContacts();
     } catch (e) {
       setPreviewStatus('Counterparty not recorded: ' + e.message, 'error');
       return;
@@ -2036,6 +2046,7 @@ async function approvePreview() {
       renderPreview(null);
       loadPendingDrafts();
       loadBooks();
+      loadContacts();
     } else {
       var detail = data.detail;
       var msg = typeof detail === 'string' ? detail : (detail && detail.message) || ('HTTP ' + resp.status);

@@ -1595,3 +1595,16 @@ def test_setting_a_counterparty_forwards_the_patch(
     assert echo["method"] == "PATCH"
     assert echo["path"] == f"/api/v1/transactions/{tx}/counterparty"
     assert json.loads(echo["body"]) == {"contact": "cash"}
+
+
+def test_the_contacts_list_has_a_floor_height() -> None:
+    html = CHATUI_INDEX.read_text(encoding="utf-8")
+
+    """Twelve contacts once rendered into a 16px box — the panel looked empty.
+
+    The add-form does not shrink (a dozen inputs), and the list had
+    `min-height:0`, so `flex:1` gave it whatever was left: 16 pixels. A card
+    created while approving was therefore invisible even though it existed.
+    """
+    assert "min-height:150px" in html       # the list keeps a usable floor
+    assert "max-height:52%" in html         # the form scrolls inside its half
