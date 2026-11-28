@@ -16,7 +16,7 @@ from typing import Any, AsyncGenerator, Dict, List, Optional, Union
 import httpx
 import secrets
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel
@@ -478,10 +478,44 @@ async def root() -> Dict[str, Any]:
     }
 
 
+async def _probe_backend(timeout: float = 2.0) -> tuple[bool, Optional[int], Optional[str]]:
+    """Is the accounting API actually answering?
+
+    Short timeout on purpose: a hung backend must not hang the gateway's
+    own health check.
+    """
+    try:
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            resp = await client.get(f"{API_BASE_URL}/health")
+    except Exception as exc:  # noqa: BLE001 — reported, not raised
+        return False, None, str(exc)[:200]
+    return resp.status_code == 200, resp.status_code, None
+
+
 @app.get("/health")
-async def health() -> Dict[str, str]:
-    """Health check endpoint."""
-    return {"status": "ok"}
+async def health(response: Response) -> Dict[str, Any]:
+    """Liveness AND backend reachability (review finding 31).
+
+    A gateway that answers ``ok`` while its backend is unreachable lies to
+    every supervisor that trusts it — the compose healthcheck, a systemd
+    watchdog, and the operator reading it. The response is 503 with
+    ``status: degraded`` when the API cannot be reached, and names the
+    backend it probed either way.
+    """
+    ok, backend_status, error = await _probe_backend()
+    if not ok:
+        response.status_code = 503
+        return {
+            "status": "degraded",
+            "backend": API_BASE_URL,
+            "backend_status": backend_status,
+            "error": error,
+        }
+    return {
+        "status": "ok",
+        "backend": API_BASE_URL,
+        "backend_status": backend_status,
+    }
 
 
 @app.get("/sse")

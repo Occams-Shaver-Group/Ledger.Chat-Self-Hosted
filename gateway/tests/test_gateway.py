@@ -27,11 +27,59 @@ async def client() -> AsyncClient:
 
 @pytest.mark.asyncio
 async def test_health_check(client: AsyncClient) -> None:
-    """GET /health returns 200 and {"status": "ok"}."""
-    resp = await client.get("/health")
+    """GET /health is 200 only when the backend answers (finding 31)."""
+    from unittest.mock import AsyncMock, patch
+
+    with patch(
+        "src.server._probe_backend",
+        new_callable=AsyncMock,
+        return_value=(True, 200, None),
+    ):
+        resp = await client.get("/health")
+
     assert resp.status_code == 200
     data = resp.json()
     assert data["status"] == "ok"
+    assert data["backend_status"] == 200
+    assert data["backend"]
+
+
+@pytest.mark.asyncio
+async def test_health_is_503_when_the_backend_is_unreachable(
+    client: AsyncClient,
+) -> None:
+    """A gateway must not report ok while its backend is down."""
+    from unittest.mock import AsyncMock, patch
+
+    with patch(
+        "src.server._probe_backend",
+        new_callable=AsyncMock,
+        return_value=(False, None, "connection refused"),
+    ):
+        resp = await client.get("/health")
+
+    assert resp.status_code == 503
+    data = resp.json()
+    assert data["status"] == "degraded"
+    assert data["error"] == "connection refused"
+    assert data["backend_status"] is None
+
+
+@pytest.mark.asyncio
+async def test_health_is_503_when_the_backend_returns_an_error(
+    client: AsyncClient,
+) -> None:
+    from unittest.mock import AsyncMock, patch
+
+    with patch(
+        "src.server._probe_backend",
+        new_callable=AsyncMock,
+        return_value=(False, 500, None),
+    ):
+        resp = await client.get("/health")
+
+    assert resp.status_code == 503
+    assert resp.json()["backend_status"] == 500
 
 
 @pytest.mark.asyncio
