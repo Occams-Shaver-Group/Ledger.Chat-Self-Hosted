@@ -825,6 +825,7 @@ class TransactionService:
         if not os.getenv("FORNANCE_LEDGER_URL"):
             return None
 
+        payload: Optional[dict[str, Any]] = None
         try:
             # Resolve account codes via a bulk query (no lazy loading).
             account_ids = {p.account_id for p in transaction.postings}
@@ -883,4 +884,49 @@ class TransactionService:
                 transaction.reference or transaction.id,
                 exc,
             )
+            if payload is not None:
+                await TransactionService._enqueue_failed_mirror(
+                    db,
+                    transaction=transaction,
+                    ledger=ledger,
+                    payload=payload,
+                    error=exc,
+                )
             return None
+
+    @staticmethod
+    async def _enqueue_failed_mirror(
+        db: AsyncSession,
+        *,
+        transaction: Transaction,
+        ledger: str,
+        payload: dict[str, Any],
+        error: BaseException,
+    ) -> None:
+        """Record a failed mirror in the durable outbox (Finding 17).
+
+        Never raises: the posting has already been committed to Postgres,
+        and a broken outbox must not turn a booked transaction into an
+        error response. A failure here is logged at ERROR because the
+        mirror is then genuinely lost.
+        """
+        try:
+            from src.services.ledger_outbox import LedgerOutboxService
+
+            await LedgerOutboxService.enqueue(
+                db,
+                transaction=transaction,
+                ledger=ledger,
+                payload=payload,
+                error=error,
+            )
+            logger.warning(
+                "Queued the Formance mirror of %s for replay",
+                transaction.reference or transaction.id,
+            )
+        except Exception as outbox_exc:  # noqa: BLE001 — mirrors are best effort
+            logger.error(
+                "Could not queue the Formance mirror of %s: %s",
+                transaction.reference or transaction.id,
+                outbox_exc,
+            )

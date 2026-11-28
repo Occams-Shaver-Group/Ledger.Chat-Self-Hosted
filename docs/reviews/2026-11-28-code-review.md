@@ -230,7 +230,7 @@ therefore not evidence that the money paths above work.
 | 25 Formance `as_at` | BS/TB subtract the net postings dated after end-of-day `as_at` from the current balance read — a past-dated report is the historical position, with no clock dependence | `test_bs_as_at_is_a_historical_snapshot`, `test_tb_as_at_is_a_historical_snapshot`, `test_as_at_future_date_keeps_current_balances`, `test_as_at_keeps_unparseable_timestamps_in_the_snapshot` |
 | 29 Documents not stored | Uploads persist their bytes (`documents.content`, SHA-256 content address) and downloads return them; a pre-storage row answers 410 instead of a body of zeros. Storage is Postgres bytea with a 25 MiB cap — an object store is still the scale path. The live round-trip also exposed a second defect on the same path: `model_dump()` kept `date` objects, so the JSONB write raised and every live upload 500'd; extraction and confirmation now dump in JSON mode | `test_upload_stores_content_and_content_address`, `test_download_found`, `test_download_legacy_row_without_content_is_410`, `test_upload_rejects_oversized_file` |
 | Schema drift `vat_returns` | Four ORM columns (`submission_id`, `correlation_id`, `submission_status`, `hmrc_receipt`) had no migration, so every VAT-return read failed on Postgres; migration 020 adds them, and a live drift test now compares all ORM metadata against the migrated database | `test_every_orm_column_exists_in_the_database`, `test_one_vat_return_per_period_is_enforced_by_the_database` |
-| 17 Formance mirror (partial) | The mirror retries a transient failure 3x with backoff; a durable outbox is still missing |
+| 17 Formance mirror | A failed mirror is recorded in `ledger_outbox` with the exact create payload, replayed with exponential backoff on startup and via `POST /api/v1/ledger-outbox/replay`; a terminal 4xx (duplicate reference, malformed) fails immediately instead of retrying ten times | `test_ledger_outbox.py` (14), `test_ledger_outbox_routes.py` |
 | 12/15/31 Compose (partial) | Loopback binds, migrations entrypoint, API/gateway healthchecks | YAML parse + compose review |
 
 ### Still open (next tranches)
@@ -240,7 +240,6 @@ therefore not evidence that the money paths above work.
 | 11 Gateway auth by default | Optional `MCP_AUTH_TOKEN` exists; the deployment must set it |
 | 12/32 Default credentials | Bindings are loopback now; compose defaults (`accounting`, `minioadmin`) must be overridden |
 | 15 Compose boot | Migrations run in the API entrypoint; the Katra build context and the `./init` mount still need the owner's source checkout/wiring |
-| 17 Formance outbox | Needs a table + retry worker |
 | 19 Approval gate | `require_approval` still not mounted on posting |
 | 20 Chat tool path (partial) | Chat reports exclude drafts and `gl.record_*` now carry idempotency keys; the handlers still post directly instead of routing through preview/approve |
 | 22/23 VAT rounding | Invoice path still uses float `round()`; one integer helper |

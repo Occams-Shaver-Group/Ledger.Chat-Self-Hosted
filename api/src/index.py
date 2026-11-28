@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from contextlib import asynccontextmanager
 from typing import AsyncGenerator
 
@@ -21,6 +22,7 @@ from src.routes.documents import router as documents_router
 from src.routes.entities import router as entities_router
 from src.routes.formance_reports import router as formance_reports_router
 from src.routes.invoices import router as invoices_router
+from src.routes.ledger_outbox import router as ledger_outbox_router
 from src.routes.open_banking import router as open_banking_router
 from src.routes.mtd import router as mtd_router
 from src.routes.orchestrator import router as orchestrator_router
@@ -29,11 +31,20 @@ from src.routes.recurring import router as recurring_router
 from src.routes.reports import router as reports_router
 from src.routes.transactions import router as transactions_router
 from src.routes.vat import router as vat_router
+from src.services.ledger_outbox import LedgerOutboxService
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
-    """Startup / shutdown lifecycle."""
+    """Startup / shutdown lifecycle.
+
+    When a ledger is configured, startup also drains the Formance mirror
+    outbox (Finding 17): anything a crash or an outage left pending gets
+    one more delivery attempt. It never blocks boot — the replay catches
+    its own errors and the rows stay pending for the next run.
+    """
+    if os.getenv("FORNANCE_LEDGER_URL"):
+        await LedgerOutboxService.replay_pending_safely()
     yield
     await close_db_connection()
 
@@ -69,6 +80,7 @@ app.include_router(documents_router, dependencies=_AUTH)
 app.include_router(entities_router, dependencies=_AUTH)
 app.include_router(formance_reports_router, dependencies=_AUTH)
 app.include_router(invoices_router, dependencies=_AUTH)
+app.include_router(ledger_outbox_router, dependencies=_AUTH)
 app.include_router(mtd_router, dependencies=_AUTH)
 app.include_router(open_banking_router, dependencies=_AUTH)
 app.include_router(orchestrator_router, dependencies=_AUTH)
