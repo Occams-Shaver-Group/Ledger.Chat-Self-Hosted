@@ -35,8 +35,12 @@ funds have no Postgres-side equivalent and return an empty diff.
 
 Known conventions (documented, deterministic):
 
-- Formance ``get_balances`` has no as-of-date: BS/TB use current balances;
-  the caller must ensure the ledger holds data as at ``as_at``.
+- Formance ``get_balances`` has no as-of-date. BS/TB therefore build the
+  ``as_at`` snapshot as the current balance MINUS the net postings dated
+  after end-of-day ``as_at`` (Finding 25): a past-dated report shows the
+  historical position instead of today's numbers under an old label, and
+  the rule needs no clock (a cutoff at or after the newest posting
+  subtracts nothing, so today's and future dates are unchanged).
 - The F8 corporation-tax recipe: the charge is the GROSS credit flow on
   2040 (= closing − opening + tax paid). The provision entry MUST pair
   Dr 3020 (equity) / Cr 2040; debiting an expense account for the
@@ -372,6 +376,8 @@ async def _period_flows(
     scope_ids: set[str],
     period_start: Optional[date],
     period_end: Optional[date],
+    *,
+    transactions: Optional[list[dict[str, Any]]] = None,
 ) -> tuple[dict[str, int], dict[str, int]]:
     """Per-code (debit, credit) flows in pence for the scoped period.
 
@@ -379,11 +385,18 @@ async def _period_flows(
     Period: Python-side filter on the mirror ``timestamp`` (a missing or
     unparseable timestamp is treated as in-scope). For each posting the
     ``destination`` account is debited and the ``source`` account credited.
+    ``transactions`` lets a caller that already fetched the ledger hand the
+    rows in instead of paying for a second full scan.
     """
     debit: dict[str, int] = defaultdict(int)
     credit: dict[str, int] = defaultdict(int)
     start, end = _period_window(period_start, period_end)
-    for tx in await _list_all_transactions(ledger):
+    rows = (
+        transactions
+        if transactions is not None
+        else await _list_all_transactions(ledger)
+    )
+    for tx in rows:
         if not isinstance(tx, dict):
             continue
         meta = tx.get("metadata")
@@ -425,11 +438,71 @@ def _check_flow_codes(
         )
 
 
-async def _ledger_balances(
-    ledger: str, class_map: dict[str, str]
+def _post_cutoff_flows(
+    transactions: list[dict[str, Any]], cutoff: datetime
 ) -> dict[str, int]:
-    """Per-code Formance balances in pence (debits − credits), classified."""
-    balances = _parse_balances(await formance_client.get_balances(ledger))
+    """Net balance effect (debits − credits) of postings dated after ``cutoff``.
+
+    The mirror ``timestamp`` carries the transaction's effective date, and
+    ``get_balances`` is the running sum of every posting, so subtracting
+    these postings from the current balance yields the balance as at
+    ``cutoff``. A missing or unparseable timestamp is treated as NOT after
+    the cutoff (the same convention ``_period_flows`` uses for the period
+    window): the posting stays in the as-at snapshot rather than being
+    silently dropped.
+    """
+    delta: dict[str, int] = defaultdict(int)
+    for tx in transactions:
+        if not isinstance(tx, dict):
+            continue
+        ts = _parse_timestamp(tx.get("timestamp"))
+        if ts is None or ts <= cutoff:
+            continue
+        for posting in tx.get("postings") or []:
+            if not isinstance(posting, dict):
+                continue
+            try:
+                amount = _decimal_to_pence(posting.get("amount"))
+            except (InvalidOperation, TypeError, ValueError) as exc:
+                raise ReportEngineError(
+                    f"unparseable posting amount {posting.get('amount')!r}: {exc}"
+                ) from exc
+            source = str(posting.get("source") or "")
+            destination = str(posting.get("destination") or "")
+            if source:
+                delta[source] -= amount
+            if destination:
+                delta[destination] += amount
+    return dict(delta)
+
+
+async def _ledger_balances(
+    ledger: str,
+    class_map: dict[str, str],
+    as_at: Optional[date] = None,
+    *,
+    transactions: Optional[list[dict[str, Any]]] = None,
+) -> dict[str, int]:
+    """Per-code Formance balances in pence (debits − credits), classified.
+
+    With ``as_at`` set the result is the balance AS AT that date (Finding
+    25), not today's: the current balance read minus every posting dated
+    after end-of-day ``as_at``. ``as_at=None`` keeps the raw current
+    balance read. ``transactions`` lets a caller that already fetched the
+    ledger hand the rows in instead of paying for a second full scan.
+    """
+    balances = dict(_parse_balances(await formance_client.get_balances(ledger)))
+    if as_at is not None:
+        cutoff = datetime.combine(
+            as_at, time(23, 59, 59, 999999), tzinfo=timezone.utc
+        )
+        rows = (
+            transactions
+            if transactions is not None
+            else await _list_all_transactions(ledger)
+        )
+        for code, delta in _post_cutoff_flows(rows, cutoff).items():
+            balances[code] = balances.get(code, 0) - delta
     unknown = sorted(set(balances) - set(class_map))
     if unknown:
         raise ReportEngineError(
@@ -444,6 +517,8 @@ async def _pl_net_flows(
     entity_id: Optional[uuid.UUID],
     period_start: Optional[date],
     period_end: Optional[date],
+    *,
+    transactions: Optional[list[dict[str, Any]]] = None,
 ) -> tuple[
     dict[str, int], dict[str, int], dict[str, str], dict[str, str]
 ]:
@@ -457,7 +532,13 @@ async def _pl_net_flows(
     """
     class_map, name_map = await _load_coa(db, entity_id=entity_id)
     scope_ids = await _load_scope_ids(db)
-    debit, credit = await _period_flows(ledger, scope_ids, period_start, period_end)
+    debit, credit = await _period_flows(
+        ledger,
+        scope_ids,
+        period_start,
+        period_end,
+        transactions=transactions,
+    )
     _check_flow_codes(debit, credit, class_map)
     return debit, credit, class_map, name_map
 
@@ -715,6 +796,11 @@ async def generate_bs(
     carried negative within assets; VAT always as one signed net liability
     line (F26).
 
+    ``as_at`` is honoured (Finding 25): the balance side is the snapshot
+    at end-of-day ``as_at`` — the current balance read minus every posting
+    dated after it — so a past-dated request shows the historical position
+    rather than today's numbers under an old label.
+
     Contract F24: the equity section gains a flow-derived
     ``profit_for_period`` line — the P&L net over
     ``[period_start or date.min, as_at]`` using the SAME flow machinery as
@@ -733,10 +819,14 @@ async def generate_bs(
     keeps the legacy inception semantics (no prior line).
     """
     as_at = as_at or date.today()
+    # One full ledger scan serves the P&L flow windows AND the as-at
+    # balance snapshot (Finding 25 — a past-dated BS must not show today's
+    # balances under an old label).
+    transactions = await _list_all_transactions(ledger)
     # F24: the current-profit line reuses the P&L flow machinery — the
     # entity-scoped COA/class maps come from the same shared read.
     debit, credit, class_map, name_map = await _pl_net_flows(
-        db, ledger, entity_id, period_start, as_at
+        db, ledger, entity_id, period_start, as_at, transactions=transactions
     )
     current_profit_pence = _pl_from_flows(debit, credit, class_map, name_map)[
         "profit"
@@ -747,9 +837,20 @@ async def generate_bs(
     if period_start is not None:
         prior_end = period_start - timedelta(days=1)
         prior_profit_pence = _pl_from_flows(
-            *(await _pl_net_flows(db, ledger, entity_id, None, prior_end))
+            *(
+                await _pl_net_flows(
+                    db,
+                    ledger,
+                    entity_id,
+                    None,
+                    prior_end,
+                    transactions=transactions,
+                )
+            )
         )["profit"]
-    balances = await _ledger_balances(ledger, class_map)
+    balances = await _ledger_balances(
+        ledger, class_map, as_at, transactions=transactions
+    )
 
     def raw_section(codes: list[str]) -> list[dict[str, Any]]:
         return [
@@ -887,10 +988,13 @@ async def generate_tb(
 
     balance = debits − credits; balance > 0 → debit column, balance < 0 →
     credit column (positive). Identity: Σ debits == Σ credits, exact.
+    ``as_at`` is honoured (Finding 25): the balances are the snapshot at
+    end-of-day ``as_at``, reconstructed from the current balance read
+    minus every posting dated after it.
     """
     as_at = as_at or date.today()
     class_map, name_map = await _load_coa(db, entity_id=entity_id)
-    balances = await _ledger_balances(ledger, class_map)
+    balances = await _ledger_balances(ledger, class_map, as_at)
 
     accounts: list[dict[str, Any]] = []
     total_debits = 0

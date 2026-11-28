@@ -227,6 +227,7 @@ therefore not evidence that the money paths above work.
 | 22/23 VAT rounding | One integer helper (`vat_math`) for invoices, constructors and gross splits; no floats | invoice/constructor suites |
 | 27 Ledger fail-open | Unknown/unreadable entity raises; only NULL scope maps to `main` | multi-entity tests |
 | 26 VAT adjustments (partial) | Boxes 3/5 (derived) are refused with 422; a duplicate unadjusted return per period is still possible |
+| 25 Formance `as_at` | BS/TB subtract the net postings dated after end-of-day `as_at` from the current balance read — a past-dated report is the historical position, with no clock dependence | `test_bs_as_at_is_a_historical_snapshot`, `test_tb_as_at_is_a_historical_snapshot`, `test_as_at_future_date_keeps_current_balances`, `test_as_at_keeps_unparseable_timestamps_in_the_snapshot` |
 | 17 Formance mirror (partial) | The mirror retries a transient failure 3x with backoff; a durable outbox is still missing |
 | 12/15/31 Compose (partial) | Loopback binds, migrations entrypoint, API/gateway healthchecks | YAML parse + compose review |
 
@@ -241,7 +242,6 @@ therefore not evidence that the money paths above work.
 | 19 Approval gate | `require_approval` still not mounted on posting |
 | 20 Chat tool path (partial) | Chat reports exclude drafts and `gl.record_*` now carry idempotency keys; the handlers still post directly instead of routing through preview/approve |
 | 22/23 VAT rounding | Invoice path still uses float `round()`; one integer helper |
-| 25 Formance `as_at` | Historical balances need timestamp-filtered postings |
 | 26 VAT adjustment overwrite | Unique return per period + dependent-box model |
 | 27 Ledger fail-open to `main` | Behaviour change in `get_ledger_for_entity` |
 | 29 Documents not stored | Needs real object storage |

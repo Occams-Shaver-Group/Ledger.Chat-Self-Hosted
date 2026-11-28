@@ -2386,3 +2386,129 @@ async def test_aging_sign_mismatch_raises(monkeypatch) -> None:
         await engine.dispose()
 
     assert "sign mismatch" in str(excinfo.value)
+
+
+# ---------------------------------------------------------------------------
+# Finding 25 — as_at must be a HISTORICAL snapshot, not today's balances
+# ---------------------------------------------------------------------------
+
+# Current balances as Formance returns them: capital £100.00 (Jan) plus a
+# £50.00 sale (Jun). A 31-Mar report must show only the capital.
+AS_AT_BALANCES = {
+    "1000": "100.00",
+    "1100": "50.00",
+    "3000": "-100.00",
+    "4000": "-50.00",
+}
+AS_AT_ENTRIES = [
+    ("capital", "posted", "2026-01-05T09:00:00+00:00", [
+        {"source": "3000", "destination": "1000", "amount": "100.00", "asset": GBP},
+    ], {}),
+    ("sale", "posted", "2026-06-01T09:00:00+00:00", [
+        {"source": "4000", "destination": "1100", "amount": "50.00", "asset": GBP},
+    ], {}),
+]
+
+
+async def _as_at_world(monkeypatch, entries=None, balances=None) -> World:
+    return await make_world(
+        monkeypatch,
+        entries=AS_AT_ENTRIES if entries is None else entries,
+        balances=AS_AT_BALANCES if balances is None else balances,
+    )
+
+
+async def test_bs_as_at_is_a_historical_snapshot(monkeypatch) -> None:
+    """A past-dated BS reflects the ledger BEFORE the later postings.
+
+    Regression for Finding 25: the balance side used to read current
+    balances, so 31-Mar showed the June sale under a March label.
+    """
+    world = await _as_at_world(monkeypatch)
+    try:
+        early = await generate_bs(world.db, "main", as_at=date(2026, 3, 31))
+        assert early["identity_ok"] is True
+        assert early["totals"]["assets"] == 10000
+        assert early["totals"]["liabilities_and_equity"] == 10000
+        current_assets = {
+            line["code"]: line["amount"]
+            for line in early["sections"]["current_assets"]
+        }
+        assert current_assets["1100"] == 0  # the June sale is not in March
+        profit_line = {
+            line["code"]: line["amount"] for line in early["sections"]["equity"]
+        }
+        assert profit_line["profit_for_period"] == 0
+
+        late = await generate_bs(world.db, "main", as_at=date(2026, 12, 31))
+        assert late["totals"]["assets"] == 15000
+        assert late["totals"]["liabilities_and_equity"] == 15000
+        late_assets = {
+            line["code"]: line["amount"] for line in late["sections"]["current_assets"]
+        }
+        assert late_assets["1100"] == 5000
+        late_profit = {
+            line["code"]: line["amount"] for line in late["sections"]["equity"]
+        }
+        assert late_profit["profit_for_period"] == 5000
+    finally:
+        await world.close()
+
+
+async def test_tb_as_at_is_a_historical_snapshot(monkeypatch) -> None:
+    """TB honours as_at: the June sale is absent from the March trial balance."""
+    world = await _as_at_world(monkeypatch)
+    try:
+        early = await generate_tb(world.db, "main", as_at=date(2026, 3, 31))
+        balances = {row["code"]: row["balance"] for row in early["accounts"]}
+        assert balances == {"1000": 10000, "1100": 0, "3000": -10000, "4000": 0}
+        assert early["total_debits"] == early["total_credits"] == 10000
+
+        late = await generate_tb(world.db, "main", as_at=date(2026, 12, 31))
+        late_balances = {row["code"]: row["balance"] for row in late["accounts"]}
+        assert late_balances == {
+            "1000": 10000,
+            "1100": 5000,
+            "3000": -10000,
+            "4000": -5000,
+        }
+        assert late["total_debits"] == late["total_credits"] == 15000
+    finally:
+        await world.close()
+
+
+async def test_as_at_future_date_keeps_current_balances(monkeypatch) -> None:
+    """A cutoff past the newest posting subtracts nothing — no clock involved.
+
+    This is what keeps a default (today) report and a far-future report
+    identical, and it holds whatever the wall clock says.
+    """
+    world = await _as_at_world(monkeypatch)
+    try:
+        far = await generate_bs(world.db, "main", as_at=date(2099, 12, 31))
+        assert far["totals"]["assets"] == 15000
+        assert far["totals"]["liabilities_and_equity"] == 15000
+    finally:
+        await world.close()
+
+
+async def test_as_at_keeps_unparseable_timestamps_in_the_snapshot(monkeypatch) -> None:
+    """A posting with no usable timestamp is never silently dropped.
+
+    ``_period_flows`` treats a missing/unparseable timestamp as in-scope,
+    and the as-at snapshot follows the same convention: such a posting
+    cannot be proven to be after the cutoff, so it stays in the balance.
+    """
+    world = await _as_at_world(
+        monkeypatch,
+        entries=[("no_ts", "posted", None, [
+            {"source": "3000", "destination": "1000", "amount": "100.00", "asset": GBP},
+        ], {})],
+        balances={"1000": "100.00", "3000": "-100.00"},
+    )
+    try:
+        report = await generate_bs(world.db, "main", as_at=date(2026, 3, 31))
+        assert report["totals"]["assets"] == 10000
+        assert report["totals"]["equity"] == 10000
+    finally:
+        await world.close()
