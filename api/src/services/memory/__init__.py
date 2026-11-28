@@ -3,6 +3,7 @@
 `MEMORY_BACKEND` picks one implementation for the whole process:
 
     postgres   the application database (default — no extra service)
+    agmt       an AGMT store, one per account (the paid/managed tier)
     katra      the Katra MCP client (existing deployments)
     none       no durable memory; Redis session only
 
@@ -15,6 +16,7 @@ from __future__ import annotations
 import os
 from typing import Optional
 
+from src.services.memory.agmt import AgmtMemory
 from src.services.memory.base import MemoryBackend, NullMemory
 from src.services.memory.katra import KatraMemory
 from src.services.memory.postgres import PostgresMemory
@@ -23,6 +25,7 @@ DEFAULT_BACKEND = "postgres"
 
 _IMPLEMENTATIONS = {
     "postgres": PostgresMemory,
+    "agmt": AgmtMemory,
     "katra": KatraMemory,
     "none": NullMemory,
 }
@@ -39,12 +42,6 @@ def get_memory_backend(name: Optional[str] = None) -> MemoryBackend:
     requested = (name or os.getenv("MEMORY_BACKEND", DEFAULT_BACKEND)).strip().lower()
     key = requested or DEFAULT_BACKEND
 
-    if key == "agmt":
-        raise UnknownMemoryBackend(
-            "MEMORY_BACKEND=agmt is not implemented in this build: the "
-            "per-account AGMT store work is a separate tranche. Use "
-            "'postgres' (free-tier default), 'katra', or 'none'."
-        )
     if key not in _IMPLEMENTATIONS:
         raise UnknownMemoryBackend(
             f"Unknown MEMORY_BACKEND {requested!r}; choose from "

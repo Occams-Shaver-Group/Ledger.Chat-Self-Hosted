@@ -57,10 +57,8 @@ def test_unknown_backend_is_refused_by_name() -> None:
         get_memory_backend("redis")
 
 
-def test_agmt_says_it_is_not_implemented_yet() -> None:
-    """A backend that silently did nothing would be worse than one that says no."""
-    with pytest.raises(UnknownMemoryBackend, match="not implemented"):
-        get_memory_backend("agmt")
+def test_agmt_is_selectable() -> None:
+    assert get_memory_backend("agmt").backend == "agmt"
 
 
 # ---------------------------------------------------------------------------
@@ -228,3 +226,84 @@ async def test_chat_service_survives_a_failing_backend() -> None:
     state = await svc.get_conversation_state("s-1")
 
     assert state["history"] == []
+
+
+# ---------------------------------------------------------------------------
+# agmt backend: one store per account, REST transport
+# ---------------------------------------------------------------------------
+
+def _agmt_client(monkeypatch, handler):
+    import httpx
+
+    from src.services.memory import agmt
+
+    monkeypatch.setenv("AGMT_URL", "http://agmt.example:9113")
+    monkeypatch.setenv("AGMT_SHARED_ID", "ledger")
+    monkeypatch.setattr(agmt, "_transport", httpx.MockTransport(handler))
+    return agmt.AgmtMemory()
+
+
+@pytest.mark.asyncio
+async def test_agmt_write_posts_a_scoped_turn(monkeypatch) -> None:
+    seen = {}
+
+    def handler(request):
+        import json as _json
+
+        seen["path"] = request.url.path
+        seen["body"] = _json.loads(request.content)
+        from httpx import Response
+
+        return Response(200, json={"ok": True, "id": "abc"})
+
+    backend = _agmt_client(monkeypatch, handler)
+    user_id = uuid.uuid4()
+    event_id = await backend.store_conversation_event(
+        "s-1", "user", "What is my trial balance?", user_id=user_id
+    )
+
+    assert seen["path"] == "/api/write"
+    assert seen["body"]["collection"] == "ledger-chat:s-1"
+    assert seen["body"]["user_id"] == str(user_id)
+    assert seen["body"]["text"] == "[user] What is my trial balance?"
+    assert seen["body"]["category"] == "user"
+    assert event_id == "abc"
+
+
+@pytest.mark.asyncio
+async def test_agmt_read_reverses_order_and_restores_the_role(monkeypatch) -> None:
+    def handler(request):
+        from httpx import Response
+
+        assert request.url.params["collection"] == "ledger-chat:s-1"
+        assert request.url.params["identity"].endswith("|ledger+ledger")
+        return Response(
+            200,
+            json={
+                "items": [
+                    {"id": "2", "text": "[assistant] second", "ts": 1795650200},
+                    {"id": "1", "text": "[user] first", "ts": 1795650100},
+                ]
+            },
+        )
+
+    backend = _agmt_client(monkeypatch, handler)
+    events = await backend.get_recent_events(
+        "s-1", limit=10, user_id=uuid.uuid4()
+    )
+
+    assert [e["role"] for e in events] == ["user", "assistant"]
+    assert [e["content"] for e in events] == ["first", "second"]
+    assert events[0]["created_at"].startswith("2026-")
+
+
+@pytest.mark.asyncio
+async def test_agmt_without_a_url_is_disabled_and_silent(monkeypatch) -> None:
+    from src.services.memory.agmt import AgmtMemory
+
+    monkeypatch.delenv("AGMT_URL", raising=False)
+    backend = AgmtMemory()
+
+    assert backend.enabled is False
+    assert await backend.store_conversation_event("s", "user", "hi") == ""
+    assert await backend.get_recent_events("s") == []

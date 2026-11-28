@@ -167,14 +167,15 @@ session. The seam is two operations (`store_conversation_event`,
 | Value | Store | When |
 |---|---|---|
 | `postgres` (default) | `chat_memory_turns`, scoped by `user_id`, GIN index on `to_tsvector` | Free tier: no extra service, backed up with the ledger |
+| `agmt` | an AGMT store per account (`AGMT_URL`), turns private to `user_id` unless `AGMT_SHARED_ID` is set | Paid/managed tier |
 | `katra` | the Katra MCP client | An existing Katra deployment |
 | `none` | Redis only (1 h TTL) | Stateless installs |
 
-`agmt` is not available in this build: the per-account AGMT store work is a
-separate tranche, and a backend that silently stored nothing would be worse
-than one that says so. Measured on the reference host for that decision: an
-AGMT process has a 350 MB floor and costs ~8 KB of RAM per stored turn, which
-is why raw transcripts belong in Postgres and AGMT is for distilled memory.
+AGMT isolation was measured against a real store: with a private scope the
+owner reads their turns and another user id reads none; with `AGMT_SHARED_ID`
+set both read them, which is a team decision, not a default. An AGMT process
+has a 350 MB floor and costs ~8 KB of RAM per stored turn, which is why raw
+transcripts stay in Postgres and AGMT is for distilled memory.
 
 ---
 

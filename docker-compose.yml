@@ -129,6 +129,9 @@ services:
       KATRA_ENABLED: ${KATRA_ENABLED:-false}
       # Durable chat memory: postgres (default, no extra service), katra, none.
       MEMORY_BACKEND: ${MEMORY_BACKEND:-postgres}
+      AGMT_URL: ${AGMT_URL:-}
+      AGMT_TOKEN: ${AGMT_TOKEN:-}
+      AGMT_SHARED_ID: ${AGMT_SHARED_ID:-}
       KATRA_API_KEY: ${KATRA_API_KEY:?KATRA_API_KEY is required (see .env.example)}
       LOG_LEVEL: ${LOG_LEVEL:-info}
       LLM_API_URL: ${LLM_API_URL:-https://api.deepseek.com/v1/chat/completions}
