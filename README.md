@@ -129,11 +129,17 @@ Twelve services in total in `docker-compose.yml`.
 `docker compose up -d` does **not** work from a clean checkout today. The real
 preconditions are:
 
-1. **Katra source checkout.** `docker-compose.yml` builds the Katra services
-   from `../Projects/katra`. Clone Katra there, or remove the five
-   `accounting-katra-*` services if you do not want memory.
-2. **Migrations.** The API container now runs `alembic upgrade head` in its
-   entrypoint before serving (17 revisions; head `017`). Without Docker,
+1. **Memory is opt-in.** The default stack has no Katra: the five
+   `accounting-katra-*` services sit behind the `katra` profile and
+   `KATRA_ENABLED` defaults to false, so `docker compose up -d` builds
+   nothing from outside this repository. To run the bundled appliance:
+   ```bash
+   docker compose --profile katra up -d      # builds ${KATRA_BUILD_CONTEXT:-../Projects/katra}
+   ```
+   and set `KATRA_ENABLED=true` plus `KATRA_MCP_URL` in `.env`. Pointing at
+   an external Katra (or another memory service) needs only `KATRA_MCP_URL`.
+2. **Migrations.** The API container runs `alembic upgrade head` in its
+   entrypoint before serving (head `023`). Without Docker,
    `alembic upgrade head` from `api/` is still the manual step.
 3. **LLM provider.** The default is DeepSeek with an empty key, so chat and
    `/api/books` return 401 until you set one:
@@ -149,8 +155,8 @@ preconditions are:
    token; log in to the UI with those credentials.
 5. **UI profile.** The chat UI is behind a profile:
    `docker compose --profile ui up -d`, then <http://localhost:3002>.
-6. **Gateway port.** `gateway/Dockerfile` now listens on 3200, matching the
-   compose mapping and every documented URL (it previously listened on 3112).
+6. **Gateway token.** `MCP_AUTH_TOKEN` is required; the gateway refuses to
+   start without it. Generate one with `openssl rand -hex 32`.
 
 ---
 

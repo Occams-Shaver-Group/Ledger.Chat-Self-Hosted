@@ -124,7 +124,8 @@ services:
       MINIO_ACCESS_KEY: ${MINIO_USER:?MINIO_USER is required (see .env.example)}
       MINIO_SECRET_KEY: ${MINIO_PASSWORD:?MINIO_PASSWORD is required (see .env.example)}
       FORNANCE_LEDGER_URL: http://formance-ledger:3068
-      KATRA_MCP_URL: http://accounting-katra-server:3113/mcp
+      KATRA_MCP_URL: ${KATRA_MCP_URL:-http://accounting-katra-server:3113/mcp}
+      KATRA_ENABLED: ${KATRA_ENABLED:-false}
       KATRA_API_KEY: ${KATRA_API_KEY:?KATRA_API_KEY is required (see .env.example)}
       LOG_LEVEL: ${LOG_LEVEL:-info}
       LLM_API_URL: ${LLM_API_URL:-https://api.deepseek.com/v1/chat/completions}
@@ -138,7 +139,7 @@ services:
       LLM_TIMEOUT: ${LLM_TIMEOUT:-60}
     volumes:
       - ./api:/app
-      - ./coa_templates:/app/coa_templates
+      - ./api/src/coa_templates:/app/coa_templates:ro
     depends_on:
       postgres:
         condition: service_healthy
@@ -189,6 +190,7 @@ services:
 
   # ── Dedicated Katra for Agentic Accounting ──
   accounting-katra-mongo:
+    profiles: ["katra"]
     image: mongo:7.0
     container_name: accounting-katra-mongo
     restart: unless-stopped
@@ -208,6 +210,7 @@ services:
       start_period: 10s
 
   accounting-katra-redis:
+    profiles: ["katra"]
     image: redis:7-alpine
     container_name: accounting-katra-redis
     restart: unless-stopped
@@ -224,6 +227,7 @@ services:
       start_period: 5s
 
   accounting-katra-minio:
+    profiles: ["katra"]
     image: minio/minio:latest
     container_name: accounting-katra-minio
     restart: unless-stopped
@@ -236,9 +240,14 @@ services:
     networks:
       - accounting-net
 
+  # Optional bundled Katra. It needs a Katra source checkout next to this
+  # repo, so it is opt-in: `docker compose --profile katra up -d`, with
+  # KATRA_ENABLED=true and KATRA_MCP_URL set in .env. The default stack does
+  # not build it (review finding 15).
   accounting-katra-server:
+    profiles: ["katra"]
     build:
-      context: ../Projects/katra
+      context: ${KATRA_BUILD_CONTEXT:-../Projects/katra}
       dockerfile: Dockerfile
     image: accounting-katra:latest
     container_name: accounting-katra-server
