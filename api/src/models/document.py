@@ -9,6 +9,7 @@ from typing import Optional
 from sqlalchemy import (
     DateTime,
     Float,
+    ForeignKey,
     Index,
     Integer,
     LargeBinary,
@@ -69,6 +70,12 @@ class Document(Base):
         nullable=True,
         comment="SHA-256 of content (content address / integrity check)",
     )
+    transaction_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("transactions.id", ondelete="SET NULL"),
+        nullable=True,
+        comment="Draft/posting this document justifies (F47); NULL = unattached",
+    )
     status: Mapped[str] = mapped_column(
         String(20),
         nullable=False,
@@ -101,6 +108,7 @@ class Document(Base):
     __table_args__ = (
         Index("ix_documents_status", "status"),
         Index("ix_documents_created_at", "created_at"),
+        Index("ix_documents_transaction_id", "transaction_id"),
     )
 
     def __repr__(self) -> str:

@@ -20,6 +20,7 @@ and previews a draft through the same pipeline as /message.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import uuid
 from dataclasses import asdict
@@ -35,6 +36,7 @@ from src.services.document_extract import (
     DocumentExtractError,
     extract_document_text,
 )
+from src.services.document_service import DocumentService
 from src.services.entity_service import (
     AmbiguousEntityError,
     EntityNotFoundError,
@@ -59,6 +61,8 @@ from src.services.transaction_service import (
     TransactionService,
     UnbalancedTransactionError,
 )
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/v1/orchestrator", tags=["Orchestrator"])
 
@@ -251,6 +255,26 @@ def _document_type_supported(filename: str, content_type: str) -> bool:
     return ctype in ALLOWED_DOCUMENT_CONTENT_TYPES
 
 
+def _storage_content_type(filename: str, content_type: str) -> str:
+    """The MIME type DocumentService records for an accepted upload (F47).
+
+    The upload guards accept ``image/jpg`` and extension-led generic types;
+    DocumentService's whitelist knows ``image/jpeg``, so normalise here
+    rather than widening the documents contract.
+    """
+    ctype = (content_type or "").split(";")[0].strip().lower()
+    extension = os.path.splitext(filename or "")[1].lower()
+    if ctype in GENERIC_DOCUMENT_CONTENT_TYPES:
+        if extension in (".jpg", ".jpeg"):
+            return "image/jpeg"
+        if extension == ".png":
+            return "image/png"
+        return "application/pdf"
+    if ctype == "image/jpg":
+        return "image/jpeg"
+    return ctype
+
+
 def _parse_history_form(history: str) -> tuple[list[dict[str, Any]] | None, JSONResponse | None]:
     """Parse the optional ``history`` form field (a JSON array of turns)."""
     try:
@@ -292,12 +316,16 @@ async def document(
     ),
     db: AsyncSession = Depends(get_db),
 ) -> JSONResponse:
-    """Multipart upload → extract text → classify → construct → preview.
+    """Multipart upload → extract text → store the copy → preview.
 
     Guards: unsupported type → 415, over :data:`MAX_DOCUMENT_BYTES` → 413,
     unreadable/OCR-missing → 422 {type, message}.  On success the response
-    mirrors /message plus ``source_text`` and ``filename`` so the UI can
-    show what was read.  Nothing is persisted and nothing posts here.
+    mirrors /message plus ``source_text``, ``filename`` and ``document_id``
+    so the UI can show what was read and find the stored copy.  The upload
+    is stored through :class:`DocumentService` (content-addressed, F47) and
+    linked to the draft when the preview creates one; a storage failure
+    only logs a warning — the entry matters more than the copy.  Nothing
+    posts here.
     """
     filename = file.filename or ""
     if not _document_type_supported(filename, file.content_type or ""):
@@ -346,6 +374,31 @@ async def document(
             content={"type": exc.type, "message": exc.message},
         )
 
+    # F47 — keep the bill that justifies the entry.  Bytes are already in
+    # memory; the store is content-addressed, so repeat uploads reuse it.
+    # A failure here never blocks the preview.
+    stored_document = None
+    try:
+        stored_document = await DocumentService.store_document(
+            db,
+            data,
+            filename,
+            _storage_content_type(filename, file.content_type or ""),
+        )
+    except Exception as exc:  # noqa: BLE001 — storage must not block the entry
+        logger.warning(
+            "orchestrator/document: could not store %s (%s); "
+            "the preview continues without a stored copy",
+            filename or "upload",
+            exc,
+        )
+        # A failed statement can leave the session unusable; the preview
+        # still runs on it, so clear that state first.
+        try:
+            await db.rollback()
+        except Exception:  # noqa: BLE001 — never let cleanup block the entry
+            pass
+
     result = await orchestrate_document(
         db,
         text,
@@ -353,6 +406,26 @@ async def document(
         entity_id=scope_id,
         history=parsed_history,
     )
+
+    document_id = (
+        str(stored_document.id)
+        if stored_document is not None and stored_document.id is not None
+        else None
+    )
+
+    if result.status == "preview" and stored_document is not None:
+        try:
+            await DocumentService.link_document(
+                db, stored_document, result.transaction_id
+            )
+        except Exception as exc:  # noqa: BLE001 — the draft is already made
+            logger.warning(
+                "orchestrator/document: could not link document %s to "
+                "transaction %s (%s)",
+                document_id,
+                result.transaction_id,
+                exc,
+            )
 
     if result.status == "preview":
         return JSONResponse(
@@ -362,6 +435,8 @@ async def document(
                 "preview": _preview_content(result),
                 "source_text": result.source_text,
                 "filename": filename,
+                # F47 — the stored copy (NULL when storage failed).
+                "document_id": document_id,
             },
         )
 
@@ -375,6 +450,7 @@ async def document(
                 "contact": result.contact,
                 "source_text": result.source_text,
                 "filename": filename,
+                "document_id": document_id,
             },
         )
 

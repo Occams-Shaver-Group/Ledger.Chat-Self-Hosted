@@ -175,6 +175,70 @@ class DocumentService:
             message="Document uploaded and extraction triggered successfully",
         )
 
+    @staticmethod
+    async def store_document(
+        db: AsyncSession,
+        file_content: bytes,
+        filename: str,
+        content_type: str,
+        transaction_id: Optional[uuid.UUID] = None,
+    ) -> Document:
+        """Store an upload content-addressed without running OCR (F47).
+
+        This is the attachment path's entry point: the caller has already
+        extracted the text, so only the bytes need keeping. Identical bytes
+        are stored once — the digest is the address, so a second upload
+        reuses the existing row/object instead of double-storing the blob.
+
+        ``transaction_id`` links the row to the draft it justifies when it
+        is known; otherwise the row is unattached (NULL).
+        """
+        if content_type not in DocumentService.SUPPORTED_TYPES:
+            raise InvalidDocumentTypeError(content_type)
+
+        file_size = len(file_content)
+        if file_size > DocumentService.MAX_DOCUMENT_BYTES:
+            raise DocumentTooLargeError(file_size, DocumentService.MAX_DOCUMENT_BYTES)
+
+        digest = hashlib.sha256(file_content).hexdigest()
+        stmt = (
+            select(Document)
+            .where(Document.content_sha256 == digest)
+            .limit(1)
+        )
+        result = await db.execute(stmt)
+        document = result.scalar_one_or_none()
+
+        if document is None:
+            document = Document(
+                filename=filename,
+                content_type=content_type,
+                file_size=file_size,
+                minio_key=f"documents/{digest}",
+                content=file_content,
+                content_sha256=digest,
+                status="uploaded",
+                transaction_id=transaction_id,
+            )
+            db.add(document)
+            await db.commit()
+            await db.refresh(document)
+        elif transaction_id is not None:
+            document.transaction_id = transaction_id
+            await db.commit()
+
+        return document
+
+    @staticmethod
+    async def link_document(
+        db: AsyncSession,
+        document: Document,
+        transaction_id: uuid.UUID,
+    ) -> None:
+        """Point an already-stored document at the entry it justifies (F47)."""
+        document.transaction_id = transaction_id
+        await db.commit()
+
     # ------------------------------------------------------------------
     # Extraction
     # ------------------------------------------------------------------
