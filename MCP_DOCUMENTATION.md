@@ -20,9 +20,11 @@
 >   verified contracts are in [`SKILL.md`](SKILL.md).
 > - The `vat.*` path-substitution bug is fixed; `vat.preview_return` runs the
 >   period + calculate sequence.
-> - Authentication is optional via `MCP_AUTH_TOKEN`; CORS is restricted to
->   `UI_ORIGIN`; imports are confined to `IMPORT_DIR`. Without a token the
->   gateway is local-trust only.
+> - Authentication is **required**: `MCP_AUTH_TOKEN` must be set or the
+>   gateway refuses to start, and `/sse` and `/message` answer 401 without
+>   `Authorization: Bearer <token>`. `MCP_ALLOW_UNAUTHENTICATED=1` is the
+>   explicit, warned opt-out for a single-user deployment. CORS is restricted
+>   to `UI_ORIGIN`; imports are confined to `IMPORT_DIR`.
 > - “No external network calls” is false in practice: the default LLM is
 >   `api.deepseek.com` and MTD calls HMRC when configured.
 > - The chat UI host port is **3002** (`--profile ui`), not 3000.
@@ -96,8 +98,8 @@ Both speak the same MCP protocol — any MCP-compatible agent can connect to eit
 |----------|--------|---------|
 | `/` | GET | Service information (name, version, tools count, endpoints) |
 | `/health` | GET | Health check — returns `{"status":"ok"}` |
-| `/sse` | GET | SSE connection endpoint (persistent, long-lived) |
-| `/message` | POST | JSON-RPC 2.0 message handler — all RPC calls go here |
+| `/sse` | GET | SSE connection endpoint (persistent, long-lived); requires the bearer token |
+| `/message` | POST | JSON-RPC 2.0 message handler — all RPC calls go here; requires the bearer token |
 | `/docs` | GET | Interactive OpenAPI/Swagger documentation |
 
 ### Health Check
@@ -111,14 +113,19 @@ curl http://localhost:3200/health
 {"status": "ok"}
 ```
 
-The health endpoint returns HTTP 200 when the gateway is running. It does not depend on the accounting API being available—it simply confirms the gateway process is alive.
+The health endpoint answers **503 `degraded`** when the accounting API cannot
+be reached, and names the backend it probed either way; `auth` reports
+`token`, `local-trust` or `unconfigured`. A gateway that answered `ok` while
+its backend was down would lie to the compose healthcheck and to the
+operator (review finding 31).
 
 ### SSE Connection
 
 The SSE endpoint establishes a persistent connection. The gateway streams events to the client.
 
 ```bash
-curl -N http://localhost:3200/sse
+curl -N http://localhost:3200/sse \
+  -H "Authorization: Bearer $MCP_AUTH_TOKEN"
 ```
 
 **Typical stream output:**
@@ -1843,6 +1850,7 @@ server:
   transport: sse
   headers:
     Content-Type: application/json
+    Authorization: "Bearer ${MCP_AUTH_TOKEN}"
 ---
 ```
 
@@ -1864,6 +1872,8 @@ servers:
   - name: agentic-accounting
     url: http://localhost:3200/sse
     transport: sse
+    headers:
+      Authorization: "Bearer ${MCP_AUTH_TOKEN}"
 ```
 
 ### JSON Configuration Example
@@ -1873,7 +1883,10 @@ servers:
   "mcpServers": {
     "agentic-accounting": {
       "url": "http://localhost:3200/sse",
-      "transport": "sse"
+      "transport": "sse",
+      "headers": {
+        "Authorization": "Bearer ${MCP_AUTH_TOKEN}"
+      }
     }
   }
 }
@@ -2160,7 +2173,10 @@ Add the MCP server entry:
   "mcpServers": {
     "agentic-accounting": {
       "url": "http://localhost:3200/sse",
-      "transport": "sse"
+      "transport": "sse",
+      "headers": {
+        "Authorization": "Bearer ${MCP_AUTH_TOKEN}"
+      }
     }
   }
 }
@@ -2175,7 +2191,10 @@ Create or edit `.mcp.json` in your project root:
   "mcpServers": {
     "agentic-accounting": {
       "url": "http://localhost:3200/sse",
-      "transport": "sse"
+      "transport": "sse",
+      "headers": {
+        "Authorization": "Bearer ${MCP_AUTH_TOKEN}"
+      }
     }
   }
 }

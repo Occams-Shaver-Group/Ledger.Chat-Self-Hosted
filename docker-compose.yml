@@ -167,8 +167,11 @@ services:
       SKILL_REGISTRY_PATH: /app/skills/registry.yaml
       MCP_TRANSPORT: sse
       MCP_PORT: 3200
+      # Bearer token every MCP client must present (review finding 11).
+      # Required: the gateway refuses to start without it.
+      MCP_AUTH_TOKEN: ${MCP_AUTH_TOKEN:?MCP_AUTH_TOKEN is required (openssl rand -hex 32; see .env.example)}
       # Service credential for the protected accounting API (the first
-      # registered owner). Empty = local-trust, gateway calls will 401.
+      # registered owner). Empty = unauthenticated upstream calls.
       API_AUTH_EMAIL: ${OWNER_EMAIL:-}
       API_AUTH_PASSWORD: ${OWNER_PASSWORD:-}
     volumes:

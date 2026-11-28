@@ -173,7 +173,7 @@ an HttpOnly session cookie.
 ```bash
 docker compose ps                  # only 7 of 12 services define healthchecks
 curl http://localhost:8000/health  # → {"status":"ok"}
-curl http://localhost:3200/health  # → {"status":"ok"} when the gateway port is aligned
+curl http://localhost:3200/health  # → {"status":"ok","auth":"token"} (503 degraded if the API is down)
 ```
 
 ### 2c. Optional: Cognitive Memory (Katra)
@@ -698,10 +698,19 @@ Then add to Claude's MCP server configuration:
   "mcpServers": {
     "agentic-accounting": {
       "url": "http://localhost:3200/sse",
-      "transport": "sse"
+      "transport": "sse",
+      "headers": {
+        "Authorization": "Bearer ${MCP_AUTH_TOKEN}"
+      }
     }
   }
 }
+```
+
+The gateway requires the token: it refuses to start without `MCP_AUTH_TOKEN`
+and answers 401 without the header (review finding 11). Only a single-user
+deployment on loopback should set `MCP_ALLOW_UNAUTHENTICATED=1`, which
+accepts every client and prints a warning at startup.
 ```
 
 #### OpenClaw
@@ -728,6 +737,7 @@ Kolega Code reads the SKILL.md frontmatter and connects automatically.
 # List all available tools (your agent will see these)
 curl -X POST http://localhost:3200/message \
   -H "Content-Type: application/json" \
+  -H "Authorization: Bearer $MCP_AUTH_TOKEN" \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}'
 ```
 
@@ -751,7 +761,8 @@ No manual data export, no copy-paste, no cloud sync — Katra stores everything 
 
 ### 4b. MCP Tool Reference
 
-All tools use **SSE transport** on `http://localhost:3200/sse`. Amounts are in **pence** (integers). IDs are **UUIDs**.
+All tools use **SSE transport** on `http://localhost:3200/sse`, authenticated
+with `Authorization: Bearer $MCP_AUTH_TOKEN`. Amounts are in **pence** (integers). IDs are **UUIDs**.
 
 > **These tables are the June 2026 design, not the current contract.** The
 > agent-verified required parameters, per-tool status and the API payload
@@ -1298,6 +1309,7 @@ curl http://localhost:3200/health
 # Check MCP tools list
 curl -X POST http://localhost:3200/message \
   -H "Content-Type: application/json" \
+  -H "Authorization: Bearer $MCP_AUTH_TOKEN" \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}'
 
 # If empty tools list, check skills registry is mounted
@@ -1308,7 +1320,8 @@ docker compose exec mcp-gateway ls -la /app/skills/
 
 ```bash
 # Verify SSE endpoint is reachable
-curl -N http://localhost:3200/sse
+curl -N http://localhost:3200/sse \
+  -H "Authorization: Bearer $MCP_AUTH_TOKEN"
 
 # Check agent config points to correct URL
 # The URL must be http://localhost:3200/sse (not just http://localhost:3200)
@@ -1513,6 +1526,7 @@ curl http://localhost:3200/health
 # List all MCP tools
 curl -X POST http://localhost:3200/message \
   -H "Content-Type: application/json" \
+  -H "Authorization: Bearer $MCP_AUTH_TOKEN" \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}'
 
 # API documentation (Swagger)

@@ -16,12 +16,27 @@ os.environ.setdefault(
 
 from src.server import app
 
+TEST_TOKEN = "test-token"
+
 
 @pytest_asyncio.fixture
-async def client() -> AsyncClient:
-    """Async client for the FastAPI test app."""
+async def client(monkeypatch) -> AsyncClient:
+    """Async client for the FastAPI test app.
+
+    The gateway is authenticated by default (finding 11), so the fixture
+    configures a token and sends it — every test below therefore exercises
+    the authenticated path unless it says otherwise.
+    """
+    from src import server
+
+    monkeypatch.setattr(server, "MCP_AUTH_TOKEN", TEST_TOKEN)
+    monkeypatch.setattr(server, "MCP_ALLOW_UNAUTHENTICATED", False)
     transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as ac:
+    async with AsyncClient(
+        transport=transport,
+        base_url="http://test",
+        headers={"Authorization": f"Bearer {TEST_TOKEN}"},
+    ) as ac:
         yield ac
 
 
@@ -333,3 +348,82 @@ async def test_message_requires_token_when_configured(client, monkeypatch) -> No
         headers={"Authorization": "Bearer secret-token"},
     )
     assert resp.status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_gateway_refuses_when_no_token_is_configured(
+    client: AsyncClient, monkeypatch
+) -> None:
+    """Finding 11: a missing token is a misconfiguration, not an open door."""
+    from src import server
+
+    monkeypatch.setattr(server, "MCP_AUTH_TOKEN", "")
+    monkeypatch.setattr(server, "MCP_ALLOW_UNAUTHENTICATED", False)
+    payload = {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}
+
+    resp = await client.post("/message", json=payload)
+    assert resp.status_code == 503
+    assert "MCP_AUTH_TOKEN" in resp.json()["error"]["message"]
+
+    # SSE is the other way in, and it is closed too.
+    resp = await client.get("/sse")
+    assert resp.status_code == 503
+
+
+@pytest.mark.asyncio
+async def test_local_trust_requires_the_explicit_opt_in(
+    client: AsyncClient, monkeypatch
+) -> None:
+    """Without a token, local trust only happens when asked for by name."""
+    from src import server
+
+    monkeypatch.setattr(server, "MCP_AUTH_TOKEN", "")
+    monkeypatch.setattr(server, "MCP_ALLOW_UNAUTHENTICATED", True)
+    payload = {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}
+
+    resp = await client.post("/message", json=payload)
+    assert resp.status_code == 200
+    assert resp.json()["result"]["tools"]
+
+
+@pytest.mark.asyncio
+async def test_startup_refuses_without_token(monkeypatch) -> None:
+    """The process does not come up unauthenticated by accident."""
+    from src import server
+
+    monkeypatch.setattr(server, "MCP_AUTH_TOKEN", "")
+    monkeypatch.setattr(server, "MCP_ALLOW_UNAUTHENTICATED", False)
+
+    with pytest.raises(RuntimeError, match="MCP_AUTH_TOKEN"):
+        async with server.lifespan(server.app):
+            pass
+
+
+@pytest.mark.asyncio
+async def test_startup_warns_but_allows_explicit_local_trust(
+    monkeypatch, capsys
+) -> None:
+    from src import server
+
+    monkeypatch.setattr(server, "MCP_AUTH_TOKEN", "")
+    monkeypatch.setattr(server, "MCP_ALLOW_UNAUTHENTICATED", True)
+
+    async with server.lifespan(server.app):
+        pass
+
+    assert "WITHOUT authentication" in capsys.readouterr().out
+
+
+@pytest.mark.asyncio
+async def test_health_reports_the_auth_mode(client: AsyncClient) -> None:
+    """An operator reading /health can see whether auth is on."""
+    from unittest.mock import AsyncMock, patch
+
+    with patch(
+        "src.server._probe_backend",
+        new_callable=AsyncMock,
+        return_value=(True, 200, None),
+    ):
+        resp = await client.get("/health")
+
+    assert resp.json()["auth"] == "token"

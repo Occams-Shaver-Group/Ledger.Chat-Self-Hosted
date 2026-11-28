@@ -234,16 +234,13 @@ therefore not evidence that the money paths above work.
 | 31 Gateway health | `/health` probes the API (2 s timeout) and answers 503 `degraded` with the backend status/error when it is unreachable, instead of reporting ok regardless | `test_health_is_503_when_the_backend_is_unreachable`, `test_health_is_503_when_the_backend_returns_an_error` |
 | 17 Formance mirror | A failed mirror is recorded in `ledger_outbox` with the exact create payload, replayed with exponential backoff on startup and via `POST /api/v1/ledger-outbox/replay`; a terminal 4xx (duplicate reference, malformed) fails immediately instead of retrying ten times | `test_ledger_outbox.py` (14), `test_ledger_outbox_routes.py` |
 | 12/15/31 Compose (partial) | Loopback binds, migrations entrypoint, API/gateway healthchecks | YAML parse + compose review |
+| 11 Gateway auth / CORS / server file read | Auth is **on by default**: the process refuses to start without `MCP_AUTH_TOKEN` (or an explicit, warned `MCP_ALLOW_UNAUTHENTICATED=1` opt-in); `/sse` and `/message` answer 503 when unconfigured and 401 without the bearer token; CORS is `UI_ORIGIN` with `GET/POST/OPTIONS`; imports were already confined to `IMPORT_DIR`; `/health` now reports the auth mode. Compose requires `MCP_AUTH_TOKEN` (`${VAR:?}`); docs carry the header in every client example | `test_gateway_refuses_when_no_token_is_configured`, `test_local_trust_requires_the_explicit_opt_in`, `test_startup_refuses_without_token`, `test_startup_warns_but_allows_explicit_local_trust`, `test_health_reports_the_auth_mode`, `test_upload_outside_import_dir_is_refused` |
 
 ### Still open (next tranches)
 
 | Finding | Status |
 |---|---|
-| 11 Gateway auth by default | Optional `MCP_AUTH_TOKEN` exists; the deployment must set it |
 | 15 Compose boot | Migrations run in the API entrypoint; the Katra build context and the `./init` mount still need the owner's source checkout/wiring |
-| 19 Approval gate | `require_approval` still not mounted on posting |
 | 20 Chat tool path (partial) | Chat reports exclude drafts and `gl.record_*` now carry idempotency keys; the handlers still post directly instead of routing through preview/approve |
-| 22/23 VAT rounding | Invoice path still uses float `round()`; one integer helper |
-| 27 Ledger fail-open to `main` | Behaviour change in `get_ledger_for_entity` |
 | 30 Scheduler/mailer | New infrastructure |
 

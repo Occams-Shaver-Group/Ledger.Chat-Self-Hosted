@@ -37,6 +37,20 @@ PROTOCOL_VERSION: str = "0.1.0"
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     """Startup / shutdown lifecycle."""
+    if not MCP_AUTH_TOKEN and not MCP_ALLOW_UNAUTHENTICATED:
+        raise RuntimeError(
+            "MCP_AUTH_TOKEN is not set, so the gateway would serve every "
+            "accounting tool to anyone who can reach the port. Set "
+            "MCP_AUTH_TOKEN to a random secret (openssl rand -hex 32), or "
+            "set MCP_ALLOW_UNAUTHENTICATED=1 to accept local trust on a "
+            "single-user deployment."
+        )
+    if MCP_ALLOW_UNAUTHENTICATED and not MCP_AUTH_TOKEN:
+        print(
+            "WARNING: MCP gateway is running WITHOUT authentication "
+            "(MCP_ALLOW_UNAUTHENTICATED=1). Anyone who can reach this port "
+            "can post entries and read the ledger."
+        )
     registry = get_registry()
     print(f"✓ MCP Gateway started — {registry.tool_count} tools loaded")
     print(f"  API backend: {API_BASE_URL}")
@@ -58,17 +72,44 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=[o.strip() for o in _ui_origin.split(",") if o.strip()],
     allow_credentials=False,
-    allow_methods=["*"],
+    allow_methods=["GET", "POST", "OPTIONS"],
     allow_headers=["*"],
 )
 
 MCP_AUTH_TOKEN = os.getenv("MCP_AUTH_TOKEN", "").strip()
+# Local trust is a deliberate opt-in, never a fallback: an unconfigured
+# gateway refuses to start rather than serving the ledger unauthenticated.
+MCP_ALLOW_UNAUTHENTICATED = os.getenv(
+    "MCP_ALLOW_UNAUTHENTICATED", ""
+).strip().lower() in {"1", "true", "yes", "on"}
+
+
+def auth_mode() -> str:
+    """What the gateway will do with client credentials (reported by /health)."""
+    if MCP_AUTH_TOKEN:
+        return "token"
+    if MCP_ALLOW_UNAUTHENTICATED:
+        return "local-trust"
+    return "unconfigured"
 
 
 def _check_auth(authorization: Optional[str]) -> None:
-    """Require MCP_AUTH_TOKEN when configured (no token = local-trust mode)."""
+    """Authenticate the MCP client (review finding 11).
+
+    Fail closed: no token and no explicit ``MCP_ALLOW_UNAUTHENTICATED=1``
+    means the request is refused, so a forgotten secret cannot silently turn
+    the gateway into an open proxy for postings and ledger reads.
+    """
     if not MCP_AUTH_TOKEN:
-        return
+        if MCP_ALLOW_UNAUTHENTICATED:
+            return
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                "MCP gateway is not configured: set MCP_AUTH_TOKEN "
+                "(or MCP_ALLOW_UNAUTHENTICATED=1 for local trust)"
+            ),
+        )
     expected = f"Bearer {MCP_AUTH_TOKEN}"
     if not authorization or not secrets.compare_digest(authorization, expected):
         raise HTTPException(status_code=401, detail="unauthorized")
@@ -510,11 +551,13 @@ async def health(response: Response) -> Dict[str, Any]:
             "backend": API_BASE_URL,
             "backend_status": backend_status,
             "error": error,
+            "auth": auth_mode(),
         }
     return {
         "status": "ok",
         "backend": API_BASE_URL,
         "backend_status": backend_status,
+        "auth": auth_mode(),
     }
 
 

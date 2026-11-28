@@ -204,9 +204,12 @@ tool contracts, scope-mismatched approvals).
   /api/login` after the API authenticates the credentials; the cookie is
   HttpOnly and every forward carries the token. The page at `/` is public
   and contains no data.
-- **MCP gateway:** set `MCP_AUTH_TOKEN` to require `Authorization: Bearer` on
-  `/sse` and `/message`. CORS is restricted to `UI_ORIGIN`
-  (default `http://localhost:3002`); imports are confined to `IMPORT_DIR`.
+- **MCP gateway:** `MCP_AUTH_TOKEN` is **required** — the gateway refuses to
+  start without it, and `/sse` and `/message` answer 401 without
+  `Authorization: Bearer`. `MCP_ALLOW_UNAUTHENTICATED=1` is the explicit,
+  warned opt-out for a single-user loopback deployment. CORS is restricted to
+  `UI_ORIGIN` (default `http://localhost:3002`); imports are confined to
+  `IMPORT_DIR`.
 - **Settings endpoints** are behind the session and `api_base_url` must be
   an `http(s)` URL. They still let an authenticated owner point the UI at
   another host — treat that as an admin action.
