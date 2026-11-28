@@ -91,6 +91,51 @@ class Entity(Base):
         nullable=True,
         comment="VAT scheme: standard|cash|flat_rate",
     )
+    # ---- Seller identity printed on documents (F52) -------------------
+    # One home for the seller: the entity. Name and VAT number already live
+    # here; the postal identity a legal document must print did not.
+    address_line1: Mapped[Optional[str]] = mapped_column(
+        String(255),
+        nullable=True,
+        comment="Seller address line 1 (printed on invoices)",
+    )
+    address_line2: Mapped[Optional[str]] = mapped_column(
+        String(255),
+        nullable=True,
+        comment="Seller address line 2",
+    )
+    city: Mapped[Optional[str]] = mapped_column(
+        String(100),
+        nullable=True,
+        comment="Seller city / post town",
+    )
+    postcode: Mapped[Optional[str]] = mapped_column(
+        String(20),
+        nullable=True,
+        comment="Seller postcode",
+    )
+    country: Mapped[str] = mapped_column(
+        String(100),
+        nullable=False,
+        default="United Kingdom",
+        server_default=text("'United Kingdom'"),
+        comment="Seller country",
+    )
+    company_number: Mapped[Optional[str]] = mapped_column(
+        String(20),
+        nullable=True,
+        comment="Companies House registration number",
+    )
+    email: Mapped[Optional[str]] = mapped_column(
+        String(255),
+        nullable=True,
+        comment="Seller contact email printed on invoices",
+    )
+    phone: Mapped[Optional[str]] = mapped_column(
+        String(50),
+        nullable=True,
+        comment="Seller contact phone printed on invoices",
+    )
     currency: Mapped[str] = mapped_column(
         String(3),
         nullable=False,

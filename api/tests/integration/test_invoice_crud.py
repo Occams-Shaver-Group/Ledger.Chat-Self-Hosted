@@ -254,7 +254,21 @@ class TestFullInvoiceLifecycle:
 
         # The GL posting side-effect needs live accounts/transactions, which
         # the mocked DB cannot provide — mock it at the service boundary.
-        with patch.object(InvoiceService, "_post_invoice_to_gl", new=AsyncMock()):
+        # F53: sending also renders and archives the PDF (needs a real entity
+        # and a browser engine); the archive transaction is asserted in the
+        # F53 tests against a real session.
+        with (
+            patch.object(InvoiceService, "_post_invoice_to_gl", new=AsyncMock()),
+            patch.object(
+                InvoiceService,
+                "generate_pdf",
+                new=AsyncMock(return_value=b"%PDF-1.4 test"),
+            ),
+            patch(
+                "src.services.document_service.DocumentService.store_document",
+                new=AsyncMock(),
+            ),
+        ):
             sent = await InvoiceService.send_invoice(db_send, inv_id)
         assert sent.status == "sent"
         assert sent.sent_at is not None
@@ -501,7 +515,19 @@ class TestStatusTransitions:
 
         # The GL posting side-effect needs live accounts/transactions, which
         # the mocked DB cannot provide — mock it at the service boundary.
-        with patch.object(InvoiceService, "_post_invoice_to_gl", new=AsyncMock()):
+        # F53: the PDF render + archive are mocked for the same reason.
+        with (
+            patch.object(InvoiceService, "_post_invoice_to_gl", new=AsyncMock()),
+            patch.object(
+                InvoiceService,
+                "generate_pdf",
+                new=AsyncMock(return_value=b"%PDF-1.4 test"),
+            ),
+            patch(
+                "src.services.document_service.DocumentService.store_document",
+                new=AsyncMock(),
+            ),
+        ):
             result = await InvoiceService.send_invoice(db, invoice.id)
         assert result.status == "sent"
 

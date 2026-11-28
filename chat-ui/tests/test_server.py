@@ -13,6 +13,8 @@ from __future__ import annotations
 
 import json
 import logging
+import shutil
+import subprocess
 import sys
 from pathlib import Path
 from unittest.mock import AsyncMock
@@ -1488,6 +1490,291 @@ def test_f51_merge_control_lives_in_the_edit_modal() -> None:
     assert "closeContactEdit();\n    await loadContacts();" in html
 
 
+# ---------------------------------------------------------------------------
+# Contract F54 — the Invoices panel: four proxy routes (list / create draft /
+# send / PDF) forwarding the CALLER's token, plus the frontend contract.
+# ---------------------------------------------------------------------------
+
+INVOICE_ID = "6d1f2a3b-4444-4c5d-8e9f-000000000054"
+
+INVOICE_CREATE_BODY = {
+    "contact_id": "3f2a1b4c-0000-4a2b-9c3d-000000000001",
+    "issue_date": "2026-11-28",
+    "due_date": "2026-12-28",
+    "lines": [
+        {
+            "description": "Website design",
+            "quantity": 2,
+            "unit_price": 8550,
+            "vat_rate": "20%",
+        }
+    ],
+    "notes": None,
+}
+
+INVOICE_PDF_BYTES = b"%PDF-1.4\n% invoice fixture\n%%EOF\n"
+
+
+def test_f54_invoice_list_proxy_forwards_query_and_caller_token(
+    client: TestClient, admin_upstream
+) -> None:
+    """GET /api/invoices → /api/v1/invoices/ — the trailing slash is pinned
+    (the slash-less URL 307-redirects to a host the browser cannot reach)."""
+    resp = client.get("/api/invoices", params={"status": "draft", "limit": "10"})
+
+    assert resp.status_code == 200
+    reqs = [r for r in admin_upstream if r.url.path == "/api/v1/invoices/"]
+    assert len(reqs) == 1
+    req = reqs[0]
+    assert req.method == "GET"
+    assert req.url.params.get("status") == "draft"
+    assert req.url.params.get("limit") == "10"
+    assert req.headers.get("authorization") == "Bearer test-token"
+
+
+def test_f54_invoice_create_proxy_forwards_pence_body(
+    client: TestClient, admin_upstream
+) -> None:
+    """POST /api/invoices → /api/v1/invoices/ with the body untouched;
+    unit_price stays the integer pence the modal computed (8550, not 85.5)."""
+    resp = client.post("/api/invoices", json=INVOICE_CREATE_BODY)
+
+    assert resp.status_code == 200
+    reqs = [r for r in admin_upstream if r.url.path == "/api/v1/invoices/"]
+    assert len(reqs) == 1
+    req = reqs[0]
+    assert req.method == "POST"
+    sent = json.loads(req.content)
+    assert sent == INVOICE_CREATE_BODY
+    assert isinstance(sent["lines"][0]["unit_price"], int)
+    assert sent["lines"][0]["unit_price"] == 8550
+    assert req.headers.get("authorization") == "Bearer test-token"
+
+
+def test_f54_invoice_create_proxy_passes_validation_422(
+    client: TestClient, monkeypatch
+) -> None:
+    """A pydantic 422 passes through so the modal can render the fields."""
+    _reset_admin_login(monkeypatch)
+    detail = [
+        {
+            "type": "greater_than",
+            "loc": ["body", "lines", 0, "quantity"],
+            "msg": "Input should be greater than 0",
+        }
+    ]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(422, json={"detail": detail})
+
+    _set_transport(monkeypatch, handler)
+    resp = client.post("/api/invoices", json=INVOICE_CREATE_BODY)
+
+    assert resp.status_code == 422
+    assert resp.json() == {"detail": detail}
+
+
+def test_f54_invoice_send_proxy_passes_seller_identity_422(
+    client: TestClient, monkeypatch
+) -> None:
+    """The most likely first refusal: seller identity incomplete.  Its
+    detail dict (type + missing_fields) must survive the proxy so the panel
+    can name the fields instead of showing a stack trace."""
+    captured: list[httpx.Request] = []
+    detail = {
+        "type": "seller_identity_incomplete",
+        "message": "Seller identity incomplete for 'Acme Ltd'.",
+        "missing_fields": ["address_line1", "city", "postcode"],
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(request)
+        return httpx.Response(422, json={"detail": detail})
+
+    _set_transport(monkeypatch, handler)
+    resp = client.post(f"/api/invoices/{INVOICE_ID}/send")
+
+    assert resp.status_code == 422
+    assert resp.json() == {"detail": detail}
+    reqs = [
+        r for r in captured
+        if r.url.path == f"/api/v1/invoices/{INVOICE_ID}/send"
+    ]
+    assert len(reqs) == 1
+    assert reqs[0].method == "POST"
+    assert reqs[0].headers.get("authorization") == "Bearer test-token"
+
+
+def test_f54_invoice_send_proxy_passes_success_through(
+    client: TestClient, admin_upstream
+) -> None:
+    invoice_id = INVOICE_ID
+    resp = client.post(f"/api/invoices/{invoice_id}/send")
+
+    assert resp.status_code == 200
+    reqs = [
+        r for r in admin_upstream
+        if r.url.path == f"/api/v1/invoices/{invoice_id}/send"
+    ]
+    assert len(reqs) == 1
+    assert reqs[0].method == "POST"
+    assert reqs[0].headers.get("authorization") == "Bearer test-token"
+
+
+@pytest.mark.parametrize("source", ["archived", "rendered"])
+def test_f54_invoice_pdf_proxy_streams_bytes_and_source_header(
+    client: TestClient, monkeypatch, source: str
+) -> None:
+    """The PDF route is bytes, not JSON: content type, attachment filename
+    and X-Invoice-PDF-Source (archived|rendered) all pass through."""
+    captured: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(request)
+        return httpx.Response(
+            200,
+            content=INVOICE_PDF_BYTES,
+            headers={
+                "Content-Type": "application/pdf",
+                "Content-Disposition": 'attachment; filename="invoice-INV-2026-0001.pdf"',
+                "X-Invoice-PDF-Source": source,
+            },
+        )
+
+    _set_transport(monkeypatch, handler)
+    resp = client.get(f"/api/invoices/{INVOICE_ID}/pdf")
+
+    assert resp.status_code == 200
+    assert resp.content == INVOICE_PDF_BYTES
+    assert resp.headers["content-type"] == "application/pdf"
+    assert resp.headers["x-invoice-pdf-source"] == source
+    assert 'invoice-INV-2026-0001.pdf' in resp.headers["content-disposition"]
+    reqs = [
+        r for r in captured
+        if r.url.path == f"/api/v1/invoices/{INVOICE_ID}/pdf"
+    ]
+    assert len(reqs) == 1
+    assert reqs[0].method == "GET"
+    assert reqs[0].headers.get("authorization") == "Bearer test-token"
+
+
+def test_f54_invoice_pdf_proxy_passes_error_json_through(
+    client: TestClient, monkeypatch
+) -> None:
+    """A 404 on the PDF route is JSON, not a broken download."""
+    _reset_admin_login(monkeypatch)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(404, json={"detail": "Invoice not found"})
+
+    _set_transport(monkeypatch, handler)
+    resp = client.get(f"/api/invoices/{INVOICE_ID}/pdf")
+
+    assert resp.status_code == 404
+    assert resp.json() == {"detail": "Invoice not found"}
+
+
+def test_f54_invoice_proxy_upstream_unreachable_returns_502(
+    client: TestClient, monkeypatch
+) -> None:
+    _reset_admin_login(monkeypatch)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("connection refused", request=request)
+
+    _set_transport(monkeypatch, handler)
+    resp = client.get("/api/invoices")
+
+    assert resp.status_code == 502
+    body = resp.json()
+    assert body["status"] == "error"
+    assert body["type"] == "upstream_unreachable"
+
+
+def test_f54_invoices_panel_and_new_invoice_contract() -> None:
+    """Static frontend contract: the Invoices section beside Contacts, the
+    new-invoice modal, integer-pence conversion and the API's four VAT rates."""
+    html = CHATUI_INDEX.read_text(encoding="utf-8")
+
+    # Panel + list + modal DOM ids.
+    assert 'id="invoices-panel"' in html
+    assert 'id="invoices-list"' in html
+    assert 'id="invoice-new-overlay"' in html
+    assert 'id="invoice-contact"' in html
+    assert 'id="invoice-issue-date"' in html
+    assert 'id="invoice-due-date"' in html
+    assert 'id="invoice-lines"' in html
+    assert 'id="invoice-totals"' in html
+    assert 'id="invoice-create-submit"' in html
+    # The four proxy calls (list, create, send, PDF).
+    assert "fetch('/api/invoices?limit=50')" in html
+    assert "fetch('/api/invoices', {" in html
+    assert "'/api/invoices/' + encodeURIComponent(invoiceId) + '/send'" in html
+    assert "'/api/invoices/' + encodeURIComponent(invoiceId) + '/pdf'" in html
+
+    # Pounds → pence is integer string math with a rounding guard: a float
+    # multiply turns 85.50 into 8549.999… and truncates to 8549.
+    assert "function poundsToPence(value)" in html
+    assert "parseInt(m[1] || '0', 10) * 100" in html
+    assert "frac.charAt(2) >= '5'" in html
+    assert "unit_price: poundsToPence(" in html
+
+    # Due date defaults from the customer's payment_terms ("Net 30"), falling
+    # back to 30 days.
+    assert "function paymentTermsDays(terms)" in html
+    assert "/^net\\s*(\\d+)/i.exec(t)" in html
+    assert "return 30;" in html
+    assert "function refreshInvoiceDueDate()" in html
+
+    # Exactly the API's four VAT rates in the line select.
+    assert '<option value="20%">20%</option><option value="5%">5%</option>' in html
+    assert '<option value="0%">0%</option><option value="exempt">exempt</option>' in html
+    # The running total uses the API's integer, floored-VAT arithmetic.
+    assert "Math.floor(net * (INVOICE_VAT_PERCENT[line.vat_rate] || 0) / 100)" in html
+
+    # A seller-identity 422 names the missing fields readably.
+    assert "seller_identity_incomplete" in html
+    assert "missing_fields" in html
+    assert "SELLER_FIELD_LABELS" in html
+
+    # Empty state tells the user what to do.
+    assert "No invoices yet. Click “+ New”" in html
+
+
+def test_f54_pounds_to_pence_rounds_on_strings() -> None:
+    """Execute the page's OWN pounds→pence function under node.
+
+    £85.50 must become 8550: in JavaScript 85.5 * 100 is 8549.999999999999
+    and truncates to 8549, so a float multiply would be a penny short on
+    every line. Skipped only where node is unavailable (the static contract
+    above still pins the string-math implementation there).
+    """
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node not installed")
+
+    html = CHATUI_INDEX.read_text(encoding="utf-8")
+    start = html.index("var invoiceCache = [];")
+    end = html.index("var SELLER_FIELD_LABELS")
+    body = (
+        "const f = new Function(" + json.dumps(html[start:end])
+        + " + '\\nreturn poundsToPence;')();\n"
+        + "const cases = [['85.50', 8550], ['85.5', 8550], ['85.', 8500],"
+        + " ['£1,234.56', 123456], ['85.499', 8550], ['0.005', 1],"
+        + " ['', null], ['.', null], ['abc', null], ['-1', null]];\n"
+        + "for (const [value, want] of cases) {\n"
+        + "  const got = f(value);\n"
+        + "  if (got !== want) throw new Error(JSON.stringify(value)"
+        + " + ' => ' + got + ' want ' + want);\n"
+        + "}\nconsole.log('ok');\n"
+    )
+    result = subprocess.run(
+        [node, "-e", body], capture_output=True, text=True, timeout=30
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "ok"
+
+
 # ── Session auth ───────────────────────────────────────────────────────────
 
 
@@ -1719,3 +2006,44 @@ def test_settings_offers_a_sign_out() -> None:
     # and it says who is signed in, so the button has a subject
     assert 'id="settings-user"' in html
     assert "/api/session" in html
+
+
+def test_f52_company_modal_carries_the_seller_identity() -> None:
+    """The invoice PDF prints the SELLER from the entity (F52).
+
+    Without these fields in the Company modal there is no way, from a clean
+    book, to satisfy the seller check — the first Send would 422 and the
+    user would have no way to fix it in the product.
+    """
+    html = CHATUI_INDEX.read_text(encoding="utf-8")
+
+    for field in (
+        "co-address1",
+        "co-address2",
+        "co-city",
+        "co-postcode",
+        "co-country",
+        "co-company-number",
+        "co-email",
+        "co-phone",
+    ):
+        assert 'id="' + field + '"' in html
+
+    # ...and the save body actually carries them (a form field the PATCH
+    # never sends is decoration).
+    for field in (
+        "address_line1",
+        "address_line2",
+        "city",
+        "postcode",
+        "country",
+        "company_number",
+        "email",
+        "phone",
+    ):
+        assert field + ":" in html
+
+    # The view tells the user these appear on invoices, and says so plainly
+    # when they are unset.
+    assert "Address (printed on invoices)" in html
+    assert "— not set —" in html

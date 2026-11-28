@@ -76,6 +76,12 @@ class Document(Base):
         nullable=True,
         comment="Draft/posting this document justifies (F47); NULL = unattached",
     )
+    invoice_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("invoices.id", ondelete="SET NULL"),
+        nullable=True,
+        comment="Invoice whose sent copy this document is (F53); NULL = not an invoice copy",
+    )
     status: Mapped[str] = mapped_column(
         String(20),
         nullable=False,
@@ -109,6 +115,7 @@ class Document(Base):
         Index("ix_documents_status", "status"),
         Index("ix_documents_created_at", "created_at"),
         Index("ix_documents_transaction_id", "transaction_id"),
+        Index("ix_documents_invoice_id", "invoice_id"),
     )
 
     def __repr__(self) -> str:

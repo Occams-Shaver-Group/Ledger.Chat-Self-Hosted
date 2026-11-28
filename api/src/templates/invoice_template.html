@@ -198,12 +198,18 @@
     <!-- Header -->
     <div class="header">
         <div class="company-info">
-            <h1>{{ company_name | default('Agentic Accounting Ltd') }}</h1>
-            <p>{{ company_address_line1 | default('71-75 Shelton Street') }}</p>
-            <p>{{ company_address_city | default('London, WC2H 9JQ') }}</p>
-            <p>{{ company_country | default('United Kingdom') }}</p>
-            {% if company_vat %}<p>VAT: {{ company_vat }}</p>{% endif %}
-            {% if company_email %}<p>{{ company_email }}</p>{% endif %}
+            {# F52 — the real seller, resolved from the entity. No default
+               literals: a fallback here prints someone else's company on a
+               legal document. A missing identity is refused before render. #}
+            <h1>{{ seller.name }}</h1>
+            <p>{{ seller.address_line1 }}</p>
+            {% if seller.address_line2 %}<p>{{ seller.address_line2 }}</p>{% endif %}
+            <p>{{ seller.city }}{% if seller.postcode %}, {{ seller.postcode }}{% endif %}</p>
+            <p>{{ seller.country }}</p>
+            {% if seller.company_number %}<p>Company No: {{ seller.company_number }}</p>{% endif %}
+            {% if seller.vat_registered and seller.vat_number %}<p>VAT: {{ seller.vat_number }}</p>{% endif %}
+            {% if seller.email %}<p>{{ seller.email }}</p>{% endif %}
+            {% if seller.phone %}<p>{{ seller.phone }}</p>{% endif %}
         </div>
         <div class="invoice-meta">
             <h2>INVOICE</h2>
@@ -308,11 +314,12 @@
 
     <!-- Footer -->
     <div class="footer">
-        {{ company_name | default('Agentic Accounting Ltd') }} &mdash;
-        {{ company_address_line1 | default('71-75 Shelton Street') }},
-        {{ company_address_city | default('London, WC2H 9JQ') }} &mdash;
-        {{ company_country | default('United Kingdom') }}
-        {% if company_vat %} &mdash; VAT: {{ company_vat }}{% endif %}
+        {{ seller.name }} &mdash;
+        {{ seller.address_line1 }}, {{ seller.city }}
+        {% if seller.postcode %}, {{ seller.postcode }}{% endif %} &mdash;
+        {{ seller.country }}
+        {% if seller.company_number %} &mdash; Company No: {{ seller.company_number }}{% endif %}
+        {% if seller.vat_registered and seller.vat_number %} &mdash; VAT: {{ seller.vat_number }}{% endif %}
     </div>
 
 </body>

@@ -108,6 +108,8 @@ class InvoiceResponse(BaseModel):
     paid_at: Optional[datetime] = None
     created_at: datetime
     updated_at: datetime
+    # F53 — the archived copy of the invoice as sent (None until sent).
+    pdf_document_id: Optional[uuid.UUID] = None
     lines: list[InvoiceLineResponse] = Field(default_factory=list)
 
     model_config = {"from_attributes": True}

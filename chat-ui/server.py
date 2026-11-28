@@ -371,6 +371,11 @@ def _get_upstream_client() -> httpx.AsyncClient:
     if _upstream_client is None:
         _upstream_client = httpx.AsyncClient(
             timeout=10.0,
+            # Internal service calls must never ride the host's HTTP_PROXY:
+            # accounting-api:8000 is private, and NO_PROXY is not guaranteed
+            # in the deploy environment. trust_env=False is the same intent,
+            # applied once for every forward built on this seam.
+            trust_env=False,
             transport=_ColdBootRetryTransport(),
             event_hooks={"request": [_inject_session]},
         )
@@ -717,6 +722,91 @@ async def merge_contact(contact_id: str, data: dict):
     except httpx.HTTPError as exc:
         return _admin_unreachable(exc)
     return _admin_passthrough(resp)
+
+
+# ---------------------------------------------------------------------------
+# Invoices (Contract F54) — the minimal screen: list, create a draft, send,
+# download the PDF.  All four forward with the CALLER's session token via
+# _admin_auth_headers(): sending assigns the invoice number and posts to the
+# ledger, so the API must see the real person, never the owner service
+# account.  JSON routes mirror status + body untouched; the PDF route passes
+# the upstream bytes, Content-Type and Content-Disposition through and keeps
+# X-Invoice-PDF-Source (archived|rendered).  The collection path keeps its
+# trailing slash: /api/v1/invoices 307-redirects to /invoices/, and a
+# redirect to the private API host is unreachable from the browser.
+# ---------------------------------------------------------------------------
+
+
+@app.get("/api/invoices")
+async def list_invoices(request: Request):
+    """GET → /api/v1/invoices/ (status/contact/date + pagination pass through)."""
+    url = f"{API_BASE_URL}/api/v1/invoices/"
+    headers = await _admin_auth_headers()
+    try:
+        client = _get_upstream_client()
+        resp = await client.get(
+            url, headers=headers, params=dict(request.query_params)
+        )
+    except httpx.HTTPError as exc:
+        return _admin_unreachable(exc)
+    return _admin_passthrough(resp)
+
+
+@app.post("/api/invoices")
+async def create_invoice(data: dict):
+    """POST → /api/v1/invoices/ (draft; line unit_price is INTEGER PENCE)."""
+    url = f"{API_BASE_URL}/api/v1/invoices/"
+    headers = await _admin_auth_headers()
+    try:
+        client = _get_upstream_client()
+        resp = await client.post(url, headers=headers, json=data)
+    except httpx.HTTPError as exc:
+        return _admin_unreachable(exc)
+    return _admin_passthrough(resp)
+
+
+@app.post("/api/invoices/{invoice_id}/send")
+async def send_invoice(invoice_id: str):
+    """POST → /api/v1/invoices/{id}/send (Draft → Sent, reference + GL post)."""
+    url = f"{API_BASE_URL}/api/v1/invoices/{invoice_id}/send"
+    headers = await _admin_auth_headers()
+    try:
+        client = _get_upstream_client()
+        resp = await client.post(url, headers=headers)
+    except httpx.HTTPError as exc:
+        return _admin_unreachable(exc)
+    return _admin_passthrough(resp)
+
+
+@app.get("/api/invoices/{invoice_id}/pdf")
+async def invoice_pdf(invoice_id: str):
+    """GET → /api/v1/invoices/{id}/pdf (bytes + content headers pass through).
+
+    A draft renders on demand (``rendered``); a sent invoice serves the
+    archived copy (``archived``).  Non-200 replies are JSON (404 missing,
+    422 seller identity incomplete) and pass through as such.
+    """
+    url = f"{API_BASE_URL}/api/v1/invoices/{invoice_id}/pdf"
+    headers = await _admin_auth_headers()
+    try:
+        client = _get_upstream_client()
+        resp = await client.get(url, headers=headers)
+    except httpx.HTTPError as exc:
+        return _admin_unreachable(exc)
+    if resp.status_code != 200:
+        return _admin_passthrough(resp)
+    content_headers = {}
+    source = resp.headers.get("x-invoice-pdf-source")
+    if source:
+        content_headers["X-Invoice-PDF-Source"] = source
+    disposition = resp.headers.get("content-disposition")
+    if disposition:
+        content_headers["Content-Disposition"] = disposition
+    return Response(
+        content=resp.content,
+        media_type=resp.headers.get("content-type", "application/pdf"),
+        headers=content_headers,
+    )
 
 
 # ---------------------------------------------------------------------------

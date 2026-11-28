@@ -182,6 +182,9 @@ class DocumentService:
         filename: str,
         content_type: str,
         transaction_id: Optional[uuid.UUID] = None,
+        *,
+        invoice_id: Optional[uuid.UUID] = None,
+        commit: bool = True,
     ) -> Document:
         """Store an upload content-addressed without running OCR (F47).
 
@@ -191,7 +194,15 @@ class DocumentService:
         reuses the existing row/object instead of double-storing the blob.
 
         ``transaction_id`` links the row to the draft it justifies when it
-        is known; otherwise the row is unattached (NULL).
+        is known; ``invoice_id`` links it to the invoice whose sent copy it
+        is (F53). Both are NULL when not known.
+
+        ``commit=False`` lets a caller own the transaction (F53's
+        ``send_invoice`` commits the reference, the status and the archived
+        document together). The row is flushed, so its server-assigned id is
+        available before that commit; a failure later rolls it back with the
+        rest. Callers that do not pass it keep today's commit-inside
+        behaviour.
         """
         if content_type not in DocumentService.SUPPORTED_TYPES:
             raise InvalidDocumentTypeError(content_type)
@@ -219,13 +230,31 @@ class DocumentService:
                 content_sha256=digest,
                 status="uploaded",
                 transaction_id=transaction_id,
+                invoice_id=invoice_id,
             )
             db.add(document)
-            await db.commit()
-            await db.refresh(document)
-        elif transaction_id is not None:
-            document.transaction_id = transaction_id
-            await db.commit()
+            if commit:
+                await db.commit()
+                await db.refresh(document)
+            else:
+                await db.flush()
+        else:
+            # The bytes are already stored (content-addressed), so this is the
+            # same blob under a second reference. A row is linked ONCE: if it
+            # already belongs to a transaction or an invoice, asking for the
+            # same bytes must not re-point it, or the second owner would be
+            # served the first owner's document (and the first owner would
+            # lose it).
+            changed = False
+            unowned = document.transaction_id is None and document.invoice_id is None
+            if unowned and transaction_id is not None:
+                document.transaction_id = transaction_id
+                changed = True
+            if unowned and invoice_id is not None:
+                document.invoice_id = invoice_id
+                changed = True
+            if commit and changed:
+                await db.commit()
 
         return document
 

@@ -15,12 +15,14 @@ from sqlalchemy import (
     Integer,
     String,
     Text,
+    select,
     text,
 )
 from sqlalchemy.dialects.postgresql import UUID
-from sqlalchemy.orm import Mapped, mapped_column, relationship
+from sqlalchemy.orm import Mapped, column_property, mapped_column, relationship
 
 from src.config.database import Base
+from src.models.document import Document
 
 VALID_INVOICE_STATUSES = ("draft", "sent", "viewed", "paid", "overdue", "cancelled")
 VALID_VAT_RATES = ("20%", "5%", "0%", "exempt")
@@ -166,6 +168,21 @@ class Invoice(Base):
             f"<Invoice(id={self.id}, reference={self.reference!r}, "
             f"status={self.status!r}, total={self.total})>"
         )
+
+
+# F53 — the archived copy of the invoice as it was sent. There is no
+# ``invoices.pdf_document_id`` column: the link lives on the document
+# (``documents.invoice_id``) and this read-only property exposes it, so every
+# InvoiceResponse says which archived copy belongs to the invoice (None until
+# it has been sent). One indexed correlated lookup, no N+1.
+Invoice.pdf_document_id = column_property(
+    select(Document.id)
+    .where(Document.invoice_id == Invoice.id)
+    .order_by(Document.created_at)
+    .limit(1)
+    .correlate_except(Document)
+    .scalar_subquery()
+)
 
 
 class InvoiceLine(Base):

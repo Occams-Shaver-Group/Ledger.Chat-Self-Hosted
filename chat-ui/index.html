@@ -527,6 +527,44 @@
     padding:8px 12px 12px; border-top:1px solid var(--border2);
     display:flex; flex-direction:column; gap:6px;
   }
+  /* ── Invoices (F54): the list beside Contacts, plus its new-invoice modal ── */
+  .invoices-panel {
+    flex:none; border-top:1px solid var(--border2);
+    display:flex; flex-direction:column; max-height:46%; min-height:0;
+    overflow:hidden;
+  }
+  .invoices-list {
+    flex:1 1 auto; min-height:110px; overflow-y:auto; padding:8px 12px;
+    display:flex; flex-direction:column; gap:5px;
+  }
+  .invoice-item {
+    background:var(--surface2); border:1px solid var(--border4);
+    border-radius:8px; padding:7px 9px;
+  }
+  .invoice-row-head { display:flex; align-items:flex-start; gap:6px; }
+  .invoice-ref { font-size:12px; font-weight:600; font-family:var(--mono); }
+  .invoice-customer { display:block; font-size:11px; color:var(--text-dim2); }
+  .invoice-total { flex:none; font-size:12px; font-weight:600; color:var(--text2); }
+  .invoice-actions { display:flex; gap:6px; margin-top:6px; }
+  .invoice-status { font-size:11px; color:var(--accent); padding:0 12px 8px; line-height:1.4; }
+  .invoice-line {
+    background:var(--surface2); border:1px solid var(--border4);
+    border-radius:8px; padding:8px; display:flex; flex-direction:column; gap:6px;
+  }
+  .invoice-line-grid { display:flex; gap:6px; align-items:center; }
+  .invoice-line-grid .admin-input, .invoice-line-grid .admin-select {
+    padding:6px 8px; font-size:12px;
+  }
+  .invoice-line-hint {
+    display:flex; justify-content:space-between; gap:8px;
+    font-size:10.5px; color:var(--text-dim3);
+  }
+  .invoice-totals {
+    display:flex; justify-content:space-between; gap:8px; font-size:12px;
+    border-top:1px solid var(--border2); border-bottom:1px solid var(--border2);
+    padding:8px 0; color:var(--text2);
+  }
+  .invoice-totals strong { color:var(--text); }
   .admin-input, .admin-select {
     width:100%; background:var(--bg); border:1px solid var(--border4);
     border-radius:var(--radius); padding:8px 10px; color:var(--text);
@@ -661,6 +699,23 @@
           <button class="modal-btn-primary" id="contact-add" style="padding:8px">Add contact</button>
           <div class="admin-error" id="contact-error"></div>
         </div>
+      </div>
+
+      <!-- ── INVOICES (F54): drafts, sending, and the archived PDF ── -->
+      <div class="invoices-panel" id="invoices-panel">
+        <div class="pane-header" style="padding:10px 14px">
+          <div class="pane-avatar" style="width:26px;height:26px;font-size:13px">🧾</div>
+          <div>
+            <div class="pane-header-title">Invoices</div>
+            <div class="pane-header-sub">Drafts · sent copies are archived</div>
+          </div>
+          <button class="contact-edit-btn" id="invoice-new-btn" style="margin-left:auto" onclick="openInvoiceNew()">+ New</button>
+        </div>
+        <div class="invoices-list sb" id="invoices-list">
+          <div class="contacts-empty">Loading…</div>
+        </div>
+        <div class="admin-error" id="invoices-error"></div>
+        <div class="invoice-status" id="invoices-status"></div>
       </div>
     </div>
 
@@ -962,6 +1017,45 @@
           <label>VAT number</label>
           <input class="admin-input" id="co-vat-number" type="text" />
         </div>
+        <div class="admin-section-title">Business address — printed on every invoice</div>
+        <div>
+          <label>Address line 1</label>
+          <input class="admin-input" id="co-address1" type="text" />
+        </div>
+        <div>
+          <label>Address line 2</label>
+          <input class="admin-input" id="co-address2" type="text" />
+        </div>
+        <div class="admin-row">
+          <div>
+            <label>City</label>
+            <input class="admin-input" id="co-city" type="text" />
+          </div>
+          <div>
+            <label>Postcode</label>
+            <input class="admin-input" id="co-postcode" type="text" />
+          </div>
+        </div>
+        <div class="admin-row">
+          <div>
+            <label>Country</label>
+            <input class="admin-input" id="co-country" type="text" />
+          </div>
+          <div>
+            <label>Company number</label>
+            <input class="admin-input" id="co-company-number" type="text" />
+          </div>
+        </div>
+        <div class="admin-row">
+          <div>
+            <label>Email</label>
+            <input class="admin-input" id="co-email" type="text" />
+          </div>
+          <div>
+            <label>Phone</label>
+            <input class="admin-input" id="co-phone" type="text" />
+          </div>
+        </div>
         <div class="admin-error" id="company-admin-error"></div>
         <div class="modal-btn-row">
           <button class="modal-btn-secondary" onclick="cancelCompanyEdit()">Cancel</button>
@@ -1146,6 +1240,47 @@
       <div class="modal-btn-row" style="justify-content:flex-end">
         <button class="modal-btn-secondary" onclick="closeContactEdit()" style="flex:none">Cancel</button>
         <button class="modal-btn-primary" id="contact-edit-submit" onclick="submitContactEdit()" style="flex:none">Save changes</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- ═══════════ NEW INVOICE MODAL (F54) ═══════════ -->
+<div class="modal-overlay" id="invoice-new-overlay" onclick="closeInvoiceNew()">
+  <div class="modal-panel" style="width:92%;max-width:640px" onclick="event.stopPropagation()">
+    <div class="modal-header">
+      <h2 style="font-size:18px;color:var(--accent);margin:0">New invoice</h2>
+      <button class="modal-close" onclick="closeInvoiceNew()">✕</button>
+    </div>
+    <div class="modal-body admin-form">
+      <div>
+        <label>Customer</label>
+        <select class="admin-select" id="invoice-contact" onchange="onInvoiceContactChange()"></select>
+      </div>
+      <div class="admin-row">
+        <div>
+          <label>Issue date</label>
+          <input class="admin-input" id="invoice-issue-date" type="date" onchange="refreshInvoiceDueDate()" />
+        </div>
+        <div>
+          <label>Due date <span id="invoice-terms-hint" style="text-transform:none;letter-spacing:0;color:var(--text-dim4)"></span></label>
+          <input class="admin-input" id="invoice-due-date" type="date" />
+        </div>
+      </div>
+      <div>
+        <label>Lines <span style="text-transform:none;letter-spacing:0;color:var(--text-dim4)">description · quantity · unit price in pounds · VAT</span></label>
+        <div class="invoice-lines" id="invoice-lines"></div>
+        <button class="modal-btn-secondary" type="button" onclick="addInvoiceLine()" style="padding:6px 10px;font-size:11.5px;margin-top:6px">+ Add line</button>
+      </div>
+      <div class="invoice-totals" id="invoice-totals"></div>
+      <div>
+        <label>Notes (optional)</label>
+        <input class="admin-input" id="invoice-notes" type="text" maxlength="2000" placeholder="Payment instructions, PO number…" />
+      </div>
+      <div class="admin-error" id="invoice-new-error"></div>
+      <div class="modal-btn-row" style="justify-content:flex-end">
+        <button class="modal-btn-secondary" onclick="closeInvoiceNew()" style="flex:none">Cancel</button>
+        <button class="modal-btn-primary" id="invoice-create-submit" onclick="submitInvoice()" style="flex:none">Create draft</button>
       </div>
     </div>
   </div>
@@ -2875,8 +3010,17 @@ function currentEntity() {
 }
 
 function companyDetailRows(e) {
+  // F52: these are the fields the invoice PDF prints as the SELLER block.
+  // If they are empty the API refuses to print an invoice at all, so they
+  // are shown here next to the name they belong to.
+  var address = [e.address_line1, e.address_line2, e.city, e.postcode,
+    e.country].filter(Boolean).join(', ');
   var rows = [
     ['Name', e.name],
+    ['Address (printed on invoices)', address || '— not set —'],
+    ['Company number', e.company_number || '—'],
+    ['Email', e.email || '—'],
+    ['Phone', e.phone || '—'],
     ['Legal type', e.legal_type],
     ['Framework', e.framework],
     ['Fiscal year start', e.fiscal_year_start],
@@ -2922,6 +3066,14 @@ function fillCompanyEditFrom(e) {
   document.getElementById('co-vat').checked = !!e.vat_registered;
   document.getElementById('co-vat-number').value = e.vat_number || '';
   document.getElementById('co-vat-scheme').value = e.vat_scheme || '';
+  document.getElementById('co-address1').value = e.address_line1 || '';
+  document.getElementById('co-address2').value = e.address_line2 || '';
+  document.getElementById('co-city').value = e.city || '';
+  document.getElementById('co-postcode').value = e.postcode || '';
+  document.getElementById('co-country').value = e.country || '';
+  document.getElementById('co-company-number').value = e.company_number || '';
+  document.getElementById('co-email').value = e.email || '';
+  document.getElementById('co-phone').value = e.phone || '';
 }
 
 window.startCompanyEdit = function() {
@@ -2960,7 +3112,17 @@ window.saveCompanyEdit = async function() {
     fiscal_year_start: document.getElementById('co-fys').value.trim() || '04-06',
     vat_registered: document.getElementById('co-vat').checked,
     vat_number: document.getElementById('co-vat-number').value.trim() || null,
-    vat_scheme: document.getElementById('co-vat-scheme').value || null
+    vat_scheme: document.getElementById('co-vat-scheme').value || null,
+    // F52: without these the API refuses to print an invoice — better to
+    // see the complaint here than when a customer is waiting.
+    address_line1: document.getElementById('co-address1').value.trim() || null,
+    address_line2: document.getElementById('co-address2').value.trim() || null,
+    city: document.getElementById('co-city').value.trim() || null,
+    postcode: document.getElementById('co-postcode').value.trim() || null,
+    country: document.getElementById('co-country').value.trim() || 'United Kingdom',
+    company_number: document.getElementById('co-company-number').value.trim() || null,
+    email: document.getElementById('co-email').value.trim() || null,
+    phone: document.getElementById('co-phone').value.trim() || null
   };
   try {
     var resp = await fetch('/api/entities/' + encodeURIComponent(e.id), {
@@ -3256,6 +3418,358 @@ async function addContact() {
 document.getElementById('contact-add').addEventListener('click', addContact);
 
 // ═══════════════════════════════════════════
+//  INVOICES (F54) — list, create a draft, send, download the PDF.
+//  The API speaks INTEGER PENCE; this screen speaks pounds.  Every amount
+//  crosses the boundary through poundsToPence() / fmtMoney() and nowhere
+//  else — a silent 100× error here is the whole feature.
+//  VAT is computed exactly as the API does: floor(net × percent / 100) on
+//  integer pence, then total = subtotal + vat_total.
+// ═══════════════════════════════════════════
+var invoiceCache = [];
+var INVOICE_VAT_PERCENT = { '20%': 20, '5%': 5, '0%': 0, 'exempt': 0 };
+
+// "85.50" → 8550. String math, never a float multiply: 85.5 * 100 is
+// 8549.999999999999 in JavaScript, which truncates to 8549 — a penny short
+// on every line. Anything finer than a penny rounds half-up from the third
+// decimal (85.499 → 8550).
+function poundsToPence(value) {
+  var s = String(value == null ? '' : value).trim().replace(/[\u00a3,\s]/g, '');
+  if (!s) return null;
+  var m = /^(\d*)(?:\.(\d*))?$/.exec(s);
+  if (!m || (!m[1] && !m[2])) return null;
+  var pence = parseInt(m[1] || '0', 10) * 100;
+  var frac = m[2] || '';
+  pence += parseInt((frac + '00').slice(0, 2), 10);
+  if (frac.length > 2 && frac.charAt(2) >= '5') pence += 1;
+  return pence;
+}
+
+// The customer's payment_terms decide the default due-date offset: "Net 30"
+// → 30, "30 days" → 30, "Due on Receipt" → 0, anything else → 30.
+function paymentTermsDays(terms) {
+  var t = String(terms == null ? '' : terms).trim();
+  var m = /^net\s*(\d+)/i.exec(t);
+  if (!m) m = /^(\d+)\s*days?$/i.exec(t);
+  if (!m) m = /^(\d+)$/.exec(t);
+  if (m) return parseInt(m[1], 10);
+  if (t.toLowerCase().replace(/\s+/g, '') === 'dueonreceipt') return 0;
+  return 30;
+}
+
+function isoDateLocal(d) {
+  var m = d.getMonth() + 1;
+  var day = d.getDate();
+  return d.getFullYear() + '-' + (m < 10 ? '0' : '') + m + '-' + (day < 10 ? '0' : '') + day;
+}
+
+function addDaysIso(iso, days) {
+  var p = String(iso || '').split('-');
+  if (p.length !== 3) return iso;
+  var d = new Date(parseInt(p[0], 10), parseInt(p[1], 10) - 1, parseInt(p[2], 10));
+  d.setDate(d.getDate() + days);
+  return isoDateLocal(d);
+}
+
+var SELLER_FIELD_LABELS = {
+  name: 'company name', address_line1: 'address line 1', address_line2: 'address line 2',
+  city: 'city', postcode: 'postcode', country: 'country',
+  vat_number: 'VAT number', company_number: 'company number',
+  email: 'email', phone: 'phone'
+};
+
+// Read a refused call the way the API wrote it: seller-identity 422s carry
+// a dict with type/message/missing_fields, pydantic 422s carry a list.
+function invoiceApiError(data, status) {
+  var detail = data && data.detail;
+  if (detail && typeof detail === 'object' && !Array.isArray(detail)) {
+    if (detail.type === 'seller_identity_incomplete') {
+      var missing = (detail.missing_fields || []).map(function(f) {
+        return SELLER_FIELD_LABELS[f] || f;
+      });
+      return (detail.message || 'The seller is not fully configured.') +
+        (missing.length ? ' Missing: ' + missing.join(', ') + '.' : '');
+    }
+    if (detail.message) return detail.message;
+  }
+  if (Array.isArray(detail)) {
+    return detail.map(function(item) {
+      var loc = (item.loc || []).filter(function(p) { return p !== 'body'; }).join('.');
+      return (loc ? loc + ': ' : '') + (item.msg || 'invalid');
+    }).join('; ');
+  }
+  return adminErrorMessage(data, status);
+}
+
+function invoiceContactName(contactId) {
+  var c = contactCache[contactId] || {};
+  return c.name || c.company || 'Unknown customer';
+}
+
+async function loadInvoices(contactsReady) {
+  var list = document.getElementById('invoices-list');
+  if (!list) return;
+  var err = document.getElementById('invoices-error');
+  if (err) err.textContent = '';
+  try {
+    var resp = await fetch('/api/invoices?limit=50');
+    var data = await resp.json().catch(function() { return null; });
+    if (!resp.ok) throw new Error(invoiceApiError(data, resp.status));
+    // Customer names come from the global contact cards; on first paint the
+    // contacts fetch is still in flight, so wait for it before rendering.
+    if (contactsReady) await contactsReady;
+    invoiceCache = (data && data.invoices) || [];
+    if (!invoiceCache.length) {
+      list.innerHTML = '<div class="contacts-empty">No invoices yet. Click “+ New” to draft one for a customer; Send then assigns INV-YYYY-NNNN, posts it to the ledger and archives the PDF.</div>';
+      return;
+    }
+    list.innerHTML = invoiceCache.map(function(inv) {
+      var status = inv.status || 'draft';
+      var actions = '';
+      if (status === 'draft') {
+        actions += '<button class="contact-edit-btn" onclick="sendInvoiceRow(\'' + esc(inv.id) + '\')">Send</button>';
+      }
+      actions += '<button class="contact-edit-btn" onclick="downloadInvoicePdf(\'' + esc(inv.id) + '\')">Download PDF</button>';
+      return '<div class="invoice-item">' +
+        '<div class="invoice-row-head">' +
+        '<div style="flex:1;min-width:0">' +
+        '<span class="invoice-ref">' + esc(inv.reference || 'draft') + '</span>' +
+        '<span class="invoice-customer">' + esc(invoiceContactName(inv.contact_id)) + '</span>' +
+        '</div>' +
+        '<span class="invoice-total">' + esc(fmtMoney(inv.total)) + '</span>' +
+        '</div>' +
+        '<span class="contact-meta">issued ' + esc(inv.issue_date) + ' · due ' + esc(inv.due_date) + ' · ' + esc(status) + '</span>' +
+        '<div class="invoice-actions">' + actions + '</div>' +
+        '</div>';
+    }).join('');
+  } catch (e) {
+    list.innerHTML = '<div class="contacts-empty">Invoices unavailable: ' + esc(e.message) + '</div>';
+  }
+}
+
+async function openInvoiceNew() {
+  var err = document.getElementById('invoice-new-error');
+  if (err) err.textContent = '';
+  var status = document.getElementById('invoices-status');
+  if (status) status.textContent = '';
+  if (!Object.keys(contactCache).length) await loadContacts();
+  var customers = Object.keys(contactCache).map(function(id) { return contactCache[id]; })
+    .filter(function(c) {
+      return c && c.id && c.status !== 'archived' && (c.type === 'customer' || c.type === 'both');
+    })
+    .sort(function(a, b) { return (a.name || '').localeCompare(b.name || ''); });
+  var sel = document.getElementById('invoice-contact');
+  if (!sel) return;
+  if (!customers.length) {
+    sel.innerHTML = '<option value="">No customers yet — add one in Contacts first</option>';
+  } else {
+    sel.innerHTML = customers.map(function(c) {
+      var label = c.name || c.company || c.id;
+      if (c.company && c.company !== c.name) label += ' — ' + c.company;
+      return '<option value="' + esc(c.id) + '">' + esc(label) + '</option>';
+    }).join('');
+  }
+  document.getElementById('invoice-issue-date').value = isoDateLocal(new Date());
+  document.getElementById('invoice-notes').value = '';
+  document.getElementById('invoice-lines').innerHTML = '';
+  addInvoiceLine();
+  refreshInvoiceDueDate();
+  recalcInvoiceTotals();
+  document.getElementById('invoice-new-overlay').classList.add('open');
+}
+
+function closeInvoiceNew() {
+  document.getElementById('invoice-new-overlay').classList.remove('open');
+}
+
+function onInvoiceContactChange() {
+  refreshInvoiceDueDate();
+}
+
+// Default the due date from the selected customer's payment terms, applied
+// to the issue date (today on open). The user can still edit it afterwards.
+function refreshInvoiceDueDate() {
+  var issueEl = document.getElementById('invoice-issue-date');
+  var dueEl = document.getElementById('invoice-due-date');
+  var sel = document.getElementById('invoice-contact');
+  if (!issueEl || !dueEl) return;
+  var issue = issueEl.value || isoDateLocal(new Date());
+  var contact = sel ? (contactCache[sel.value] || {}) : {};
+  var days = paymentTermsDays(contact.payment_terms);
+  dueEl.value = addDaysIso(issue, days);
+  var hint = document.getElementById('invoice-terms-hint');
+  if (hint) hint.textContent = contact.payment_terms ? '(' + contact.payment_terms + ')' : '(default 30 days)';
+}
+
+function addInvoiceLine() {
+  var wrap = document.getElementById('invoice-lines');
+  if (!wrap) return;
+  var row = document.createElement('div');
+  row.className = 'invoice-line';
+  row.innerHTML =
+    '<input class="admin-input inv-line-desc" type="text" maxlength="500" placeholder="Description — e.g. Website design, 10 hours" />' +
+    '<div class="invoice-line-grid">' +
+    '<input class="admin-input inv-line-qty" type="number" min="1" step="1" value="1" title="Quantity" style="flex:none;width:56px" />' +
+    '<input class="admin-input inv-line-price" type="text" inputmode="decimal" placeholder="Unit price £" title="Unit price in pounds, e.g. 85.50" style="flex:1;min-width:0" />' +
+    '<select class="admin-select inv-line-vat" title="VAT rate" style="flex:none;width:84px">' +
+    '<option value="20%">20%</option><option value="5%">5%</option>' +
+    '<option value="0%">0%</option><option value="exempt">exempt</option>' +
+    '</select>' +
+    '<button class="contact-edit-btn" type="button" onclick="removeInvoiceLine(this)" title="Remove line">✕</button>' +
+    '</div>' +
+    '<div class="invoice-line-hint"><span>Net <span class="inv-line-net">£0.00</span></span>' +
+    '<span>VAT <span class="inv-line-vat-amt">£0.00</span></span></div>';
+  wrap.appendChild(row);
+  var price = row.querySelector('.inv-line-price');
+  if (price) price.focus();
+  if (price) price.addEventListener('input', recalcInvoiceTotals);
+  row.querySelector('.inv-line-qty').addEventListener('input', recalcInvoiceTotals);
+  row.querySelector('.inv-line-vat').addEventListener('change', recalcInvoiceTotals);
+}
+
+function removeInvoiceLine(btn) {
+  var wrap = document.getElementById('invoice-lines');
+  var row = btn && btn.closest ? btn.closest('.invoice-line') : null;
+  if (row && row.parentNode) row.parentNode.removeChild(row);
+  if (wrap && !wrap.children.length) addInvoiceLine();
+  recalcInvoiceTotals();
+}
+
+function readInvoiceLines() {
+  var wrap = document.getElementById('invoice-lines');
+  if (!wrap) return [];
+  return Array.prototype.slice.call(wrap.querySelectorAll('.invoice-line')).map(function(row) {
+    var qty = parseInt(row.querySelector('.inv-line-qty').value, 10);
+    return {
+      description: row.querySelector('.inv-line-desc').value.trim(),
+      quantity: isNaN(qty) || qty < 1 ? 1 : qty,
+      unit_price: poundsToPence(row.querySelector('.inv-line-price').value),
+      vat_rate: row.querySelector('.inv-line-vat').value
+    };
+  });
+}
+
+// Running totals, computed the API's way (integer pence, VAT floored per
+// line) so what the modal shows is what POST /invoices will store.
+function recalcInvoiceTotals() {
+  var lines = readInvoiceLines();
+  var wrap = document.getElementById('invoice-lines');
+  var rows = wrap ? wrap.querySelectorAll('.invoice-line') : [];
+  var subtotal = 0;
+  var vatTotal = 0;
+  lines.forEach(function(line, i) {
+    var net = (line.unit_price || 0) * line.quantity;
+    var vat = Math.floor(net * (INVOICE_VAT_PERCENT[line.vat_rate] || 0) / 100);
+    subtotal += net;
+    vatTotal += vat;
+    if (rows[i]) {
+      rows[i].querySelector('.inv-line-net').textContent = fmtMoney(net);
+      rows[i].querySelector('.inv-line-vat-amt').textContent = fmtMoney(vat);
+    }
+  });
+  var box = document.getElementById('invoice-totals');
+  if (box) {
+    box.innerHTML = '<span>Subtotal <strong>' + esc(fmtMoney(subtotal)) + '</strong></span>' +
+      '<span>VAT <strong>' + esc(fmtMoney(vatTotal)) + '</strong></span>' +
+      '<span>Total <strong>' + esc(fmtMoney(subtotal + vatTotal)) + '</strong></span>';
+  }
+}
+
+async function submitInvoice() {
+  var errEl = document.getElementById('invoice-new-error');
+  var btn = document.getElementById('invoice-create-submit');
+  var sel = document.getElementById('invoice-contact');
+  var contactId = sel ? sel.value : '';
+  if (!contactId) {
+    errEl.textContent = 'Choose a customer first — customers are added in the Contacts panel.';
+    return;
+  }
+  var issue = document.getElementById('invoice-issue-date').value;
+  var due = document.getElementById('invoice-due-date').value;
+  if (!issue || !due) { errEl.textContent = 'Issue and due dates are required.'; return; }
+  if (due < issue) { errEl.textContent = 'The due date cannot be before the issue date.'; return; }
+  var raw = readInvoiceLines();
+  if (!raw.length) { errEl.textContent = 'Add at least one line.'; return; }
+  var lines = [];
+  for (var i = 0; i < raw.length; i++) {
+    if (!raw[i].description) {
+      errEl.textContent = 'Line ' + (i + 1) + ' needs a description.';
+      return;
+    }
+    if (raw[i].unit_price === null) {
+      errEl.textContent = 'Line ' + (i + 1) + ': enter the unit price in pounds, e.g. 85.50.';
+      return;
+    }
+    lines.push({
+      description: raw[i].description,
+      quantity: raw[i].quantity,
+      unit_price: raw[i].unit_price,
+      vat_rate: raw[i].vat_rate
+    });
+  }
+  var notes = document.getElementById('invoice-notes').value.trim();
+  errEl.textContent = '';
+  if (btn) btn.disabled = true;
+  try {
+    var resp = await fetch('/api/invoices', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        contact_id: contactId,
+        issue_date: issue,
+        due_date: due,
+        lines: lines,
+        notes: notes || null
+      })
+    });
+    var data = await resp.json().catch(function() { return null; });
+    if (!resp.ok) {
+      errEl.textContent = 'Could not create the invoice: ' + invoiceApiError(data, resp.status);
+      return;
+    }
+    closeInvoiceNew();
+    await loadInvoices();
+    var statusEl = document.getElementById('invoices-status');
+    if (statusEl) statusEl.textContent = 'Draft created. Send it to assign a reference and post it to the ledger.';
+  } catch (e) {
+    errEl.textContent = 'Could not create the invoice: ' + e.message;
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function sendInvoiceRow(invoiceId) {
+  var inv = invoiceCache.find(function(x) { return String(x.id) === String(invoiceId); }) || {};
+  if (!window.confirm('Send ' + (inv.reference || 'this draft') +
+      '? Sending assigns the invoice number, posts it to the ledger and archives the PDF. It cannot be edited afterwards.')) {
+    return;
+  }
+  var errEl = document.getElementById('invoices-error');
+  var statusEl = document.getElementById('invoices-status');
+  if (errEl) errEl.textContent = '';
+  if (statusEl) statusEl.textContent = '';
+  try {
+    var resp = await fetch('/api/invoices/' + encodeURIComponent(invoiceId) + '/send', { method: 'POST' });
+    var data = await resp.json().catch(function() { return null; });
+    if (!resp.ok) {
+      // The most likely refusal is a seller identity not yet configured (422
+      // seller_identity_incomplete) — name every missing field readably.
+      if (errEl) errEl.textContent = 'Could not send the invoice: ' + invoiceApiError(data, resp.status);
+      return;
+    }
+    await loadInvoices();
+    if (statusEl) statusEl.textContent = ((data && data.reference) || 'Invoice') + ' sent and posted to the ledger.';
+  } catch (e) {
+    if (errEl) errEl.textContent = 'Could not send the invoice: ' + e.message;
+  }
+}
+
+// Same origin as the page, so the session cookie applies to the proxy call;
+// the proxy forwards it upstream and streams the PDF bytes back.
+function downloadInvoicePdf(invoiceId) {
+  window.open('/api/invoices/' + encodeURIComponent(invoiceId) + '/pdf', '_blank', 'noopener');
+}
+
+// ═══════════════════════════════════════════
 //  INIT — entities first (they set the scope), then every pane fans out
 //  under that scope, then the backend status poll.  Contacts are GLOBAL
 //  (not entity-scoped): fetched once per page load, then again after
@@ -3263,7 +3777,7 @@ document.getElementById('contact-add').addEventListener('click', addContact);
 // ═══════════════════════════════════════════
 (async function init() {
   await loadEntitiesFromAPI();
-  loadContacts();
+  loadInvoices(loadContacts());
   loadPendingDrafts();
   loadFormanceReport();
   loadBooks();

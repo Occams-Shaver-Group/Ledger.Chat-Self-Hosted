@@ -16,6 +16,8 @@ from src.services.invoice_service import (
     InvoiceLifecycleError,
     InvoiceNotFoundError,
     InvoiceService,
+    InvoiceServiceError,
+    SellerIdentityError,
 )
 from src.validators.invoice import (
     CreditNoteResponse,
@@ -25,6 +27,25 @@ from src.validators.invoice import (
 )
 
 router = APIRouter(prefix="/api/v1/invoices", tags=["Invoices"])
+
+
+def _invoice_error(exc: InvoiceServiceError) -> HTTPException:
+    """Translate a service error into an HTTPException.
+
+    Seller-identity refusals (F52) carry their reason as a code plus the
+    missing field names, so a client can show what to fill in instead of a
+    bare 422.
+    """
+    if isinstance(exc, SellerIdentityError):
+        return HTTPException(
+            status_code=exc.status_code,
+            detail={
+                "type": exc.error_type,
+                "message": exc.message,
+                "missing_fields": exc.missing_fields,
+            },
+        )
+    return HTTPException(status_code=exc.status_code, detail=exc.message)
 
 
 # ---------------------------------------------------------------------------
@@ -77,7 +98,8 @@ async def send_invoice(
 ) -> InvoiceResponse:
     """Send a draft invoice: Draft → Sent.
 
-    Generates INV-YYYY-NNNN reference and enforces immutability.
+    Generates INV-YYYY-NNNN reference, archives the PDF that is sent, and
+    enforces immutability. Refused when the seller cannot be named (422).
     """
     try:
         return await InvoiceService.send_invoice(db, invoice_id)
@@ -85,6 +107,8 @@ async def send_invoice(
         raise HTTPException(status_code=exc.status_code, detail=exc.message)
     except InvoiceLifecycleError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message)
+    except InvoiceServiceError as exc:
+        raise _invoice_error(exc) from exc
 
 
 # ---------------------------------------------------------------------------
@@ -304,7 +328,7 @@ async def create_credit_note(
 
 
 # ---------------------------------------------------------------------------
-# GET /{invoice_id}/pdf — Generate PDF
+# GET /{invoice_id}/pdf — Download the invoice PDF
 # ---------------------------------------------------------------------------
 
 
@@ -315,20 +339,29 @@ async def create_credit_note(
     responses={
         200: {
             "content": {"application/pdf": {}},
-            "description": "Invoice PDF",
+            "description": "Invoice PDF (the archived sent copy when one exists)",
         },
         404: {"description": "Invoice not found"},
+        409: {"description": "Sent invoice has no archived copy"},
+        422: {"description": "Seller identity incomplete"},
     },
 )
 async def generate_pdf(
     invoice_id: uuid.UUID,
     db: AsyncSession = Depends(get_db),
 ) -> StreamingResponse:
-    """Generate and download the invoice as a PDF."""
+    """Download the invoice PDF.
+
+    F53: the archived copy of the document that was actually sent is served
+    when it exists (``X-Invoice-PDF-Source: archived``); only a draft that has
+    never been sent is rendered on demand (``rendered``).
+    """
     try:
-        pdf_bytes = await InvoiceService.generate_pdf(db, invoice_id)
+        pdf_bytes, source = await InvoiceService.get_invoice_pdf(db, invoice_id)
     except InvoiceNotFoundError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message)
+    except InvoiceServiceError as exc:
+        raise _invoice_error(exc) from exc
 
     # Get invoice for filename
     invoice = await InvoiceService.get_invoice(db, invoice_id)
@@ -339,5 +372,6 @@ async def generate_pdf(
         media_type="application/pdf",
         headers={
             "Content-Disposition": f'attachment; filename="invoice-{ref}.pdf"',
+            "X-Invoice-PDF-Source": source,
         },
     )

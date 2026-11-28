@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import uuid
 from datetime import date, datetime, timezone
-from typing import Optional
+from types import SimpleNamespace
+from typing import TYPE_CHECKING, Optional
 
 from sqlalchemy import func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -20,6 +21,9 @@ from src.validators.invoice import (
     InvoiceResponse,
 )
 
+if TYPE_CHECKING:  # imported lazily at runtime to keep model loading light
+    from src.models.entity import Entity
+
 
 # ---------------------------------------------------------------------------
 # Custom exceptions
@@ -29,9 +33,15 @@ from src.validators.invoice import (
 class InvoiceServiceError(Exception):
     """Base exception for invoice service errors."""
 
-    def __init__(self, message: str, status_code: int = 400) -> None:
+    def __init__(
+        self,
+        message: str,
+        status_code: int = 400,
+        error_type: Optional[str] = None,
+    ) -> None:
         self.message = message
         self.status_code = status_code
+        self.error_type = error_type
         super().__init__(message)
 
 
@@ -67,6 +77,43 @@ class ContactNotFoundError(InvoiceServiceError):
 
     def __init__(self, contact_id: uuid.UUID) -> None:
         super().__init__(f"Contact '{contact_id}' not found", status_code=404)
+
+
+class SellerIdentityError(InvoiceServiceError):
+    """The seller cannot be named on the invoice (F52).
+
+    Never a fallback literal: an invoice that names a company other than the
+    one keeping the books is worse than no invoice. The missing field names
+    travel with the error so the caller can say exactly what to fill in.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        missing_fields: Optional[list[str]] = None,
+    ) -> None:
+        super().__init__(
+            message,
+            status_code=422,
+            error_type="seller_identity_incomplete",
+        )
+        self.missing_fields = list(missing_fields or [])
+
+
+#: Fields a seller block must carry before any invoice can be printed (F52).
+SELLER_REQUIRED_FIELDS = ("name", "address_line1", "city", "postcode")
+
+
+def render_pdf_bytes(html: str) -> bytes:
+    """Render HTML to PDF bytes (WeasyPrint).
+
+    Kept as a module-level seam so ``render_invoice_html`` can be tested
+    without a browser engine — WeasyPrint needs system libraries that are
+    not present on every machine.
+    """
+    from weasyprint import HTML
+
+    return HTML(string=html).write_pdf()
 
 
 # ---------------------------------------------------------------------------
@@ -228,7 +275,62 @@ class InvoiceService:
             "invoice posting needs an entity scope; "
             f"{len(ids)} active entities exist and invoices are not entity-scoped yet",
             status_code=409,
+            error_type="ambiguous_invoice_entity",
         )
+
+    @staticmethod
+    async def _resolve_invoice_seller(db: AsyncSession) -> "Entity":
+        """The entity whose identity is printed on an invoice (F52).
+
+        Deliberately the SAME resolution as the GL posting
+        (:meth:`_resolve_invoice_entity`): the invoice and its journal can
+        never name different companies. No fallback literal — with no active
+        entity, several active entities, or an incomplete identity the call
+        refuses with 422 ``seller_identity_incomplete`` naming the reason.
+        """
+        from src.models.entity import Entity
+
+        try:
+            entity_id = await InvoiceService._resolve_invoice_entity(db)
+        except InvoiceServiceError as exc:
+            raise SellerIdentityError(
+                f"seller identity cannot be determined: {exc.message}"
+            ) from None
+
+        if entity_id is None:
+            raise SellerIdentityError(
+                "seller identity cannot be determined: there is no active "
+                "entity, so the invoice has no company to name. Create the "
+                "entity (or reactivate it) first."
+            )
+
+        entity = await db.get(Entity, entity_id)
+        if entity is None:
+            raise SellerIdentityError(
+                f"seller identity cannot be determined: entity {entity_id} "
+                "is no longer available"
+            )
+
+        missing = [
+            field
+            for field in SELLER_REQUIRED_FIELDS
+            if not (getattr(entity, field) or "").strip()
+        ]
+        if entity.vat_registered and not (entity.vat_number or "").strip():
+            # A UK VAT invoice must show the seller's VAT number.
+            missing.append("vat_number")
+
+        if missing:
+            raise SellerIdentityError(
+                "seller identity is incomplete: the business is missing "
+                + ", ".join(missing)
+                + ". Add them in Company details before sending or "
+                "printing an invoice — an invoice names the seller, and "
+                "printing the wrong company would make it a false document.",
+                missing_fields=missing,
+            )
+
+        return entity
 
     @staticmethod
     async def _post_invoice_to_gl(
@@ -363,16 +465,28 @@ class InvoiceService:
         db: AsyncSession,
         invoice_id: uuid.UUID,
     ) -> InvoiceResponse:
-        """Send an invoice: Draft → Sent, set reference, enforce immutability.
+        """Send an invoice: Draft → Sent, set reference, archive the PDF.
+
+        F53: the PDF that is sent is stored once and linked to the invoice in
+        the SAME transaction as the reference and the ``sent`` status, so
+        "sent" implies "the copy exists" and a render failure sends nothing.
+        The document store's own commit is disabled for this call — this
+        method owns the single commit.
 
         Raises:
             InvoiceNotFoundError if invoice does not exist.
             InvoiceLifecycleError if not in Draft status.
+            SellerIdentityError if the seller cannot be named (F52).
         """
+        from src.services.document_service import DocumentService
+
         invoice = await db.get(
             Invoice,
             invoice_id,
-            options=[selectinload(Invoice.lines)],
+            options=[
+                selectinload(Invoice.lines),
+                selectinload(Invoice.contact),
+            ],
         )
         if invoice is None:
             raise InvoiceNotFoundError(str(invoice_id))
@@ -390,6 +504,23 @@ class InvoiceService:
             invoice.reference = await InvoiceService._generate_inv_reference(
                 db, invoice.issue_date
             )
+
+        # ── Render and keep the copy that was sent (F53) ─────────────
+        # Everything below commits once: status + reference + document.
+        try:
+            pdf_bytes = await InvoiceService.generate_pdf(db, invoice)
+            await DocumentService.store_document(
+                db,
+                pdf_bytes,
+                f"invoice-{invoice.reference}.pdf",
+                "application/pdf",
+                invoice_id=invoice.id,
+                commit=False,
+            )
+        except Exception:
+            # An invoice is not "sent" unless its document exists.
+            await db.rollback()
+            raise
 
         await db.commit()
         await db.refresh(invoice)
@@ -681,32 +812,24 @@ class InvoiceService:
         return _credit_note_to_response(credit_note)
 
     # ------------------------------------------------------------------
-    # Generate PDF
+    # Render the invoice document
     # ------------------------------------------------------------------
 
     @staticmethod
-    async def generate_pdf(db: AsyncSession, invoice_id: uuid.UUID) -> bytes:
-        """Generate a PDF for an invoice using Jinja2 + WeasyPrint.
+    async def render_invoice_html(db: AsyncSession, invoice: Invoice) -> str:
+        """Render the invoice template to HTML, naming the real seller (F52).
 
-        Returns the PDF as bytes. Assumes the template exists at
-        src/templates/invoice_template.html relative to the api package.
-
-        Raises:
-            InvoiceNotFoundError if invoice does not exist.
+        Split from :meth:`generate_pdf` so the printed document is testable
+        without WeasyPrint. The seller block is resolved from the entity —
+        the same entity the GL posting uses. There is no fallback: a missing
+        seller identity raises :class:`SellerIdentityError` (422).
         """
         from pathlib import Path
 
         from jinja2 import Environment, FileSystemLoader
 
-        invoice = await db.get(
-            Invoice,
-            invoice_id,
-            options=[selectinload(Invoice.lines), selectinload(Invoice.contact)],
-        )
-        if invoice is None:
-            raise InvoiceNotFoundError(str(invoice_id))
+        seller = await InvoiceService._resolve_invoice_seller(db)
 
-        # Find the templates directory
         templates_dir = Path(__file__).resolve().parent.parent / "templates"
         env = Environment(loader=FileSystemLoader(str(templates_dir)))
         template = env.get_template("invoice_template.html")
@@ -715,20 +838,82 @@ class InvoiceService:
         def pence_to_pounds(pence: int) -> str:
             return f"{pence / 100:.2f}"
 
-        # Build context
-        context = {
-            "invoice": invoice,
-            "pence_to_pounds": pence_to_pounds,
-            "now": datetime.now(timezone.utc),
-        }
+        # A plain view of the seller: the template prints these attributes
+        # directly, with no ``| default(...)`` literals anywhere.
+        seller_view = SimpleNamespace(
+            name=seller.name,
+            address_line1=seller.address_line1,
+            address_line2=seller.address_line2,
+            city=seller.city,
+            postcode=seller.postcode,
+            country=seller.country or "United Kingdom",
+            company_number=seller.company_number,
+            vat_registered=seller.vat_registered,
+            vat_number=seller.vat_number,
+            email=seller.email,
+            phone=seller.phone,
+        )
 
-        html = template.render(**context)
+        return template.render(
+            invoice=invoice,
+            seller=seller_view,
+            pence_to_pounds=pence_to_pounds,
+            now=datetime.now(timezone.utc),
+        )
 
-        # Generate PDF
-        from weasyprint import HTML
+    @staticmethod
+    async def generate_pdf(db: AsyncSession, invoice: Invoice) -> bytes:
+        """Render the invoice as PDF bytes (template → WeasyPrint).
 
-        pdf_bytes = HTML(string=html).write_pdf()
-        return pdf_bytes
+        Raises :class:`SellerIdentityError` (422) when the seller identity
+        cannot be printed — never a hardcoded company block.
+        """
+        html = await InvoiceService.render_invoice_html(db, invoice)
+        return render_pdf_bytes(html)
+
+    @staticmethod
+    async def get_invoice_pdf(
+        db: AsyncSession,
+        invoice_id: uuid.UUID,
+    ) -> tuple[bytes, str]:
+        """Return ``(bytes, source)`` for the invoice's PDF (F53).
+
+        ``source`` is ``"archived"`` when the stored copy of the document that
+        was actually sent exists — that copy always wins, so an edited address
+        cannot change a sent invoice. Only a draft that has never been sent is
+        rendered on demand (``"rendered"``). A sent invoice with no archived
+        copy is refused rather than silently re-rendered into a document that
+        is not the one that went out.
+        """
+        from src.models.document import Document
+
+        invoice = await db.get(Invoice, invoice_id)
+        if invoice is None:
+            raise InvoiceNotFoundError(str(invoice_id))
+
+        result = await db.execute(
+            select(Document)
+            .where(
+                Document.invoice_id == invoice_id,
+                Document.content.isnot(None),
+            )
+            .order_by(Document.created_at)
+            .limit(1)
+        )
+        archived = result.scalar_one_or_none()
+        if archived is not None and archived.content:
+            return archived.content, "archived"
+
+        if invoice.status == "draft":
+            return await InvoiceService.generate_pdf(db, invoice), "rendered"
+
+        raise InvoiceServiceError(
+            f"invoice {invoice_id} has no archived PDF: it was sent before "
+            "the sent copy was kept, so the document that went out cannot be "
+            "reproduced. Its archived copy cannot be created retroactively.",
+            status_code=409,
+            error_type="invoice_pdf_not_archived",
+        )
 
     # ------------------------------------------------------------------
     # Contact balance helper

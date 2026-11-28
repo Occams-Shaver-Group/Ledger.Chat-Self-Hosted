@@ -24,6 +24,15 @@ class EntityCreate(BaseModel):
     vat_scheme: Optional[str] = Field(default=None, max_length=10)
     currency: str = Field(default="GBP", min_length=3, max_length=3)
     ledger_name: Optional[str] = Field(default=None, max_length=64)
+    # F52 — the seller identity printed on invoices.
+    address_line1: Optional[str] = Field(default=None, max_length=255)
+    address_line2: Optional[str] = Field(default=None, max_length=255)
+    city: Optional[str] = Field(default=None, max_length=100)
+    postcode: Optional[str] = Field(default=None, max_length=20)
+    country: Optional[str] = Field(default="United Kingdom", max_length=100)
+    company_number: Optional[str] = Field(default=None, max_length=20)
+    email: Optional[str] = Field(default=None, max_length=255)
+    phone: Optional[str] = Field(default=None, max_length=50)
 
 
 class EntityUpdate(BaseModel):
@@ -38,6 +47,15 @@ class EntityUpdate(BaseModel):
     vat_scheme: Optional[str] = Field(default=None, max_length=10)
     currency: Optional[str] = Field(default=None, min_length=3, max_length=3)
     is_active: Optional[bool] = None
+    # F52 — the seller identity printed on invoices.
+    address_line1: Optional[str] = Field(default=None, max_length=255)
+    address_line2: Optional[str] = Field(default=None, max_length=255)
+    city: Optional[str] = Field(default=None, max_length=100)
+    postcode: Optional[str] = Field(default=None, max_length=20)
+    country: Optional[str] = Field(default=None, max_length=100)
+    company_number: Optional[str] = Field(default=None, max_length=20)
+    email: Optional[str] = Field(default=None, max_length=255)
+    phone: Optional[str] = Field(default=None, max_length=50)
 
 
 class EntityResponse(BaseModel):
@@ -57,6 +75,15 @@ class EntityResponse(BaseModel):
     is_active: bool
     created_at: datetime
     updated_at: datetime
+    # F52 — the seller identity printed on invoices.
+    address_line1: Optional[str] = None
+    address_line2: Optional[str] = None
+    city: Optional[str] = None
+    postcode: Optional[str] = None
+    country: Optional[str] = None
+    company_number: Optional[str] = None
+    email: Optional[str] = None
+    phone: Optional[str] = None
 
     model_config = {"from_attributes": True}
 

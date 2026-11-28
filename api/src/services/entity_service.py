@@ -125,6 +125,17 @@ class EntityService:
                 vat_registered=data.vat_registered,
                 vat_number=data.vat_number,
                 vat_scheme=data.vat_scheme,
+                # F52 — the seller identity printed on invoices. A field on
+                # the validator that is never assigned here is dropped
+                # silently (pydantic v2 ignores unknown kwargs too).
+                address_line1=data.address_line1,
+                address_line2=data.address_line2,
+                city=data.city,
+                postcode=data.postcode,
+                country=data.country or "United Kingdom",
+                company_number=data.company_number,
+                email=data.email,
+                phone=data.phone,
                 currency=data.currency,
                 ledger_name=ledger_name,
                 created_by=created_by,
@@ -186,6 +197,11 @@ class EntityService:
             if await EntityService._name_taken(db, new_name, exclude_id=entity_id):
                 raise DuplicateEntityNameError(new_name)
             update_data["name"] = new_name
+
+        # ``country`` is NOT NULL with a default; an explicit null would be a
+        # 500 at the database. Keep the documented default instead.
+        if "country" in update_data and not update_data["country"]:
+            update_data["country"] = "United Kingdom"
 
         for field, value in update_data.items():
             setattr(entity, field, value)
