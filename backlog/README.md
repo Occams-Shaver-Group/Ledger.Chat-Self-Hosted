@@ -6,6 +6,7 @@ written proposal, not a promise, and nothing here is implemented yet.
 | File | What it proposes | Found |
 |---|---|---|
 | [001-bespoke-journal-in-chat.md](001-bespoke-journal-in-chat.md) | Let a user describe an arbitrary double entry in the chat box — "reclassify £240 from Motor to Office expenses" — instead of only the eleven fixed transaction shapes | 2026-11-28, while answering "can the chat make a bespoke journal entry?" |
+| [002-invoice-generation-hosted.md](002-invoice-generation-hosted.md) | The hosted half of invoicing: email delivery, a customer-facing link, chat→invoice, entity scoping, payment links. A and B (correct PDF, archived copy, minimal screen) are being built now — see `docs/loop/invoice-generation-ab-plan.md` | 2026-11-28, assessing invoice generation |
 
 ## Convention
 
