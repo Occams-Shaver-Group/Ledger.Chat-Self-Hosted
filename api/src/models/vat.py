@@ -15,6 +15,7 @@ from sqlalchemy import (
     Integer,
     Numeric,
     String,
+    UniqueConstraint,
     text,
 )
 from sqlalchemy.dialects.postgresql import UUID
@@ -251,7 +252,9 @@ class VatReturn(Base):
         CheckConstraint("box7 >= 0", name="ck_vat_returns_box7_non_negative"),
         CheckConstraint("box8 >= 0", name="ck_vat_returns_box8_non_negative"),
         CheckConstraint("box9 >= 0", name="ck_vat_returns_box9_non_negative"),
-        Index("ix_vat_returns_period_id", "period_id"),
+        # One return per period (review finding 26): a recalculation amends
+        # the existing row instead of appending a duplicate.
+        UniqueConstraint("period_id", name="uq_vat_returns_period_id"),
     )
 
     def __repr__(self) -> str:

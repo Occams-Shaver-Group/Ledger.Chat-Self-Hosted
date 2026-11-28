@@ -21,6 +21,7 @@ from src.services.vat_service import (
     VatFlatRateMissingError,
     VatPeriodClosedError,
     VatPeriodNotFoundError,
+    VatReturnExistsError,
     VatReturnNotFoundError,
 )
 from src.validators.vat import (
@@ -330,6 +331,20 @@ async def test_calculate_return_period_closed(client: TestClient) -> None:
         response = client.post(f"/api/v1/vat/periods/{PERIOD_ID}/calculate")
 
     assert response.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_calculate_return_duplicate_is_409(client: TestClient) -> None:
+    """A duplicate return (lost insert race) is a 409, not a 500."""
+    with patch(
+        "src.routes.vat.VatService.calculate_return",
+        new_callable=AsyncMock,
+    ) as mock_calc:
+        mock_calc.side_effect = VatReturnExistsError(PERIOD_ID)
+        response = client.post(f"/api/v1/vat/periods/{PERIOD_ID}/calculate")
+
+    assert response.status_code == 409
+    assert "already exists" in response.json()["detail"]
 
 
 # ---------------------------------------------------------------------------

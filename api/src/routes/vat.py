@@ -12,6 +12,7 @@ from src.config.database import get_db
 from src.services.vat_service import (
     VatFlatRateMissingError,
     VatPeriodClosedError,
+    VatReturnExistsError,
     VatPeriodNotFoundError,
     VatReturnNotFoundError,
     VatService,
@@ -104,6 +105,7 @@ async def list_periods(
     status_code=status.HTTP_201_CREATED,
     responses={
         404: {"description": "Period not found"},
+        409: {"description": "A return already exists and lost a race to amend"},
         422: {"description": "Period is already closed"},
     },
 )
@@ -133,6 +135,8 @@ async def calculate_return(
     except VatPeriodClosedError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message)
     except VatFlatRateMissingError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message)
+    except VatReturnExistsError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message)
 
 

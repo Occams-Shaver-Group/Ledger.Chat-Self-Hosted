@@ -8,6 +8,7 @@ from decimal import ROUND_HALF_UP, Decimal
 from typing import Optional
 
 from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -78,6 +79,23 @@ class VatBoxOutOfRangeError(VatServiceError):
         super().__init__(
             f"Box number must be between 1 and 9, got {box_number}",
             status_code=422,
+        )
+
+
+class VatReturnExistsError(VatServiceError):
+    """One return per period: a concurrent insert lost the race.
+
+    The database holds a unique constraint on ``vat_returns.period_id``;
+    ``calculate_return`` amends the existing return in place, so this is
+    raised only when two calculations raced and the loser would otherwise
+    have appended a duplicate.
+    """
+
+    def __init__(self, period_id: uuid.UUID) -> None:
+        super().__init__(
+            f"A VAT return already exists for period '{period_id}'; "
+            f"recalculate to amend it",
+            status_code=409,
         )
 
 
@@ -281,21 +299,37 @@ class VatService:
         boxes["box3"] = boxes["box1"] + boxes["box2"]
         boxes["box5"] = boxes["box3"] - boxes["box4"]
 
-        # Create VatReturn record
-        vat_return = VatReturn(
-            period_id=period_id,
-            box1=boxes["box1"],
-            box2=boxes["box2"],
-            box3=boxes["box3"],
-            box4=boxes["box4"],
-            box5=boxes["box5"],
-            box6=boxes["box6"],
-            box7=boxes["box7"],
-            box8=boxes["box8"],
-            box9=boxes["box9"],
-        )
-        db.add(vat_return)
-        await db.commit()
+        # One return per period (Finding 26). A repeat calculation AMENDS
+        # the existing return in place: appending a second row would
+        # double-count the period and split its adjustments across two
+        # returns. ``period.returns`` is selectin-loaded by _get_period,
+        # so this read costs no extra round trip. (A mocked period has no
+        # instrumented collection — treated as "no returns yet".)
+        loaded = getattr(period, "returns", None)
+        returns = loaded if isinstance(loaded, list) else []
+        if returns:
+            vat_return = max(
+                returns,
+                key=lambda r: r.created_at
+                or datetime.min.replace(tzinfo=timezone.utc),
+            )
+            for box, value in boxes.items():
+                setattr(vat_return, box, value)
+        else:
+            vat_return = VatReturn(period_id=period_id, **boxes)
+            db.add(vat_return)
+            if isinstance(loaded, list):
+                # Keep the in-session collection coherent so a repeat
+                # calculation in the SAME session amends instead of
+                # racing its own unique constraint.
+                loaded.append(vat_return)
+        try:
+            await db.commit()
+        except IntegrityError as exc:
+            # A concurrent calculation inserted first; the unique
+            # constraint on period_id is the backstop.
+            await db.rollback()
+            raise VatReturnExistsError(period_id) from exc
         await db.refresh(vat_return)
 
         # Build audit

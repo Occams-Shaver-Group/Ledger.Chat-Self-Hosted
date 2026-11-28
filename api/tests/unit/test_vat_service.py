@@ -6,6 +6,8 @@ import uuid
 from datetime import date, datetime, timezone
 from unittest.mock import AsyncMock, MagicMock
 
+from sqlalchemy.exc import IntegrityError
+
 import pytest
 
 from src.models.account import Account
@@ -15,6 +17,7 @@ from src.services.vat_service import (
     VatFlatRateMissingError,
     VatPeriodClosedError,
     VatPeriodNotFoundError,
+    VatReturnExistsError,
     VatReturnNotFoundError,
     VatService,
     VatServiceError,
@@ -566,6 +569,81 @@ class TestCalculateReturn:
 # ======================================================================
 # get_return
 # ======================================================================
+
+
+    @pytest.mark.asyncio
+    async def test_calculate_amends_the_existing_return_in_place(self) -> None:
+        """Finding 26: a recalculation amends, never appends, the return.
+
+        Appending a second row split a period across two returns and its
+        adjustments; the invariant is one return per period.
+        """
+        period = _make_period(
+            start_date=date(2026, 4, 1),
+            end_date=date(2026, 6, 30),
+            scheme="standard",
+        )
+        existing = _make_return(period_id=period.id, box1=1, box3=1, box4=1, box5=0)
+        period.returns.append(existing)
+
+        txn = _make_transaction_with_vat_lines(
+            txn_id=uuid.uuid4(),
+            effective_date=date(2026, 5, 15),
+        )
+
+        db = AsyncMock()
+        db.add = MagicMock()
+        db.commit = AsyncMock()
+        db.refresh = _make_refresh()
+
+        async def mock_get(model, pk, **kwargs):
+            if getattr(model, "__tablename__", None) == "vat_periods":
+                return period
+            return None
+
+        db.get = mock_get
+        db.execute = AsyncMock(return_value=_mock_result([txn]))
+
+        result = await VatService.calculate_return(db, period.id)
+
+        assert db.add.call_count == 0  # no second row
+        assert result.vat_return.id == existing.id  # the SAME return
+        assert existing.box1 == 2000
+        assert existing.box5 == 1000
+        assert result.vat_return.box5 == 1000
+
+    @pytest.mark.asyncio
+    async def test_calculate_duplicate_race_maps_to_409(self) -> None:
+        """The unique constraint backstop surfaces as a 409, not a 500."""
+        period = _make_period()
+
+        txn = _make_transaction_with_vat_lines(
+            txn_id=uuid.uuid4(),
+            effective_date=date(2026, 5, 15),
+        )
+
+        db = AsyncMock()
+        db.add = MagicMock()
+        db.commit = AsyncMock(
+            side_effect=IntegrityError(
+                "INSERT INTO vat_returns ...", {}, Exception("unique violation")
+            )
+        )
+        db.refresh = _make_refresh()
+
+        async def mock_get(model, pk, **kwargs):
+            if getattr(model, "__tablename__", None) == "vat_periods":
+                return period
+            return None
+
+        db.get = mock_get
+        db.execute = AsyncMock(return_value=_mock_result([txn]))
+
+        with pytest.raises(VatReturnExistsError) as exc:
+            await VatService.calculate_return(db, period.id)
+
+        assert exc.value.status_code == 409
+        db.rollback.assert_awaited()
 
 
 class TestGetReturn:

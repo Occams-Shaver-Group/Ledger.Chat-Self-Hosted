@@ -226,9 +226,10 @@ therefore not evidence that the money paths above work.
 | 19 Approval gate | Posts >= £500 need an approved request (auto-created pending); requester cannot self-approve and one user cannot clear two levels | `test_approval_gate.py` |
 | 22/23 VAT rounding | One integer helper (`vat_math`) for invoices, constructors and gross splits; no floats | invoice/constructor suites |
 | 27 Ledger fail-open | Unknown/unreadable entity raises; only NULL scope maps to `main` | multi-entity tests |
-| 26 VAT adjustments (partial) | Boxes 3/5 (derived) are refused with 422; a duplicate unadjusted return per period is still possible |
+| 26 VAT adjustments | Boxes 3/5 (derived) are refused with 422; a period holds exactly one return — a recalculation amends it in place, enforced by a unique index (019) | `test_calculate_amends_the_existing_return_in_place`, `test_calculate_duplicate_race_maps_to_409`, `test_live_schema_drift.py` |
 | 25 Formance `as_at` | BS/TB subtract the net postings dated after end-of-day `as_at` from the current balance read — a past-dated report is the historical position, with no clock dependence | `test_bs_as_at_is_a_historical_snapshot`, `test_tb_as_at_is_a_historical_snapshot`, `test_as_at_future_date_keeps_current_balances`, `test_as_at_keeps_unparseable_timestamps_in_the_snapshot` |
 | 29 Documents not stored | Uploads persist their bytes (`documents.content`, SHA-256 content address) and downloads return them; a pre-storage row answers 410 instead of a body of zeros. Storage is Postgres bytea with a 25 MiB cap — an object store is still the scale path. The live round-trip also exposed a second defect on the same path: `model_dump()` kept `date` objects, so the JSONB write raised and every live upload 500'd; extraction and confirmation now dump in JSON mode | `test_upload_stores_content_and_content_address`, `test_download_found`, `test_download_legacy_row_without_content_is_410`, `test_upload_rejects_oversized_file` |
+| Schema drift `vat_returns` | Four ORM columns (`submission_id`, `correlation_id`, `submission_status`, `hmrc_receipt`) had no migration, so every VAT-return read failed on Postgres; migration 020 adds them, and a live drift test now compares all ORM metadata against the migrated database | `test_every_orm_column_exists_in_the_database`, `test_one_vat_return_per_period_is_enforced_by_the_database` |
 | 17 Formance mirror (partial) | The mirror retries a transient failure 3x with backoff; a durable outbox is still missing |
 | 12/15/31 Compose (partial) | Loopback binds, migrations entrypoint, API/gateway healthchecks | YAML parse + compose review |
 
@@ -243,7 +244,6 @@ therefore not evidence that the money paths above work.
 | 19 Approval gate | `require_approval` still not mounted on posting |
 | 20 Chat tool path (partial) | Chat reports exclude drafts and `gl.record_*` now carry idempotency keys; the handlers still post directly instead of routing through preview/approve |
 | 22/23 VAT rounding | Invoice path still uses float `round()`; one integer helper |
-| 26 VAT adjustment overwrite | Unique return per period + dependent-box model |
 | 27 Ledger fail-open to `main` | Behaviour change in `get_ledger_for_entity` |
 | 30 Scheduler/mailer | New infrastructure |
 | 31/32 Health + credentials | Compose/Docker changes |
