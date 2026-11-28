@@ -1,0 +1,168 @@
+# The live deployment on thebrick
+
+What actually runs, where its credentials live, and how to change it without
+breaking it. Written 2026-11-28 after moving every credential out of the
+checkout; the file describes the running system, not an aspiration.
+
+## What runs
+
+| Unit | Process | Port | Started by |
+|---|---|---|---|
+| `aa-api.service` | `api/.venv/bin/python -m uvicorn src.index:app` | 8000 | `/home/johnpellew/aa-run/start-api.sh` |
+| `aa-ui.service` | `chat-ui/.venv/bin/python -m uvicorn server:app` | 3000 | `/home/johnpellew/aa-run/start-ui.sh` |
+| `aa-agmt@<account>.service` | AGMT `python -m server --store …` | 9120 + | `/home/johnpellew/agmt-trial/venv/bin/python` |
+| `accounting-postgres` / `-redis` / `-formance` / `-formance-pg` | containers | 5432 / 6379 / 3068 (loopback) | `docker compose`, project dir `/home/johnpellew/aa-run` |
+| `agmt-service.service` | the agent's own AGMT store (47k rows, affect lane) | tailnet :9110 | unrelated to ledger.chat |
+
+The code lives in `/home/johnpellew/aa-run`, which is a **git checkout** (not a
+copy) — but its git metadata is not the source of truth. On 2026-11-28 its HEAD
+was `1a2956f` (F42) while `main` was `7bec67f`, with 100 files differing and
+migrations `018`–`024` untracked: deploys are `rsync`, so **the working tree,
+not HEAD, is what runs**. Never `git clean -xdf` there — it would delete those
+migrations and both launchers. The launchers are untracked and *not*
+gitignored; this document is their record.
+
+## Where the credentials are
+
+Nothing secret is in the checkout. Three root-only files and one directory hold
+everything:
+
+| Path | Mode | Holds |
+|---|---|---|
+| `/etc/ledger-chat/api.env` | `0600 root:root` | `DATABASE_URL`, the vault block (`LLM_VAULT_URL/KEY_FILE/SECRET_ID/SERVICE`), the AgentMail vault block |
+| `/etc/ledger-chat/ui.env` | `0600 root:root` | `OWNER_EMAIL/PASSWORD`, the vault block |
+| `/etc/ledger-chat/compose.env` | `0600 root:root` | the compose variables (DB/MinIO/Katra credentials). **The JWT pair is deliberately not here.** |
+| `/etc/ledger-chat/jwt/{private,public}.pem` | `0400 root:root` | the JWT signing keys, delivered by `LoadCredential=` |
+| `/etc/ledger-chat/backup-<date>/` | `0600 root:root` | the pre-change launchers and `.env`, for rollback |
+
+The units read them, not the shell:
+
+```ini
+# aa-api.service
+EnvironmentFile=/etc/ledger-chat/api.env
+LoadCredential=jwt_private:/etc/ledger-chat/jwt/private.pem
+LoadCredential=jwt_public:/etc/ledger-chat/jwt/public.pem
+```
+
+`LoadCredential` is why the PEMs are root-only: systemd copies each into a
+per-unit tmpfs and the service reads `$CREDENTIALS_DIRECTORY/<name>`. The
+launcher turns them back into the two env vars the app already understood:
+
+```bash
+export JWT_PRIVATE_KEY="$(cat "$CREDENTIALS_DIRECTORY/jwt_private")"
+```
+
+Both launchers **refuse to start** when the environment is missing rather than
+degrading silently — one guard for `DATABASE_URL`/`OWNER_PASSWORD`, one for
+`CREDENTIALS_DIRECTORY`, one for the LLM credential. That last guard exists
+because the first attempt at this move dropped `LLM_VAULT_URL` (it is a URL, not
+a secret, so a "credentials only" filter skipped it) and the only symptom was a
+DeepSeek **401** at request time — an error that reads like a bad key.
+
+## Invoking compose
+
+Compose no longer finds a `.env` in its project directory. Pass the file:
+
+```bash
+ssh thebrick
+sudo docker compose --env-file /etc/ledger-chat/compose.env -f /home/johnpellew/aa-run/docker-compose.yml ps
+```
+
+Omitting it fails loudly — every required variable uses `${VAR:?…}`.
+
+## The chat-memory store (AGMT, one per account)
+
+`MEMORY_BACKEND=agmt` with `AGMT_URL=http://127.0.0.1:9120`, set in
+`start-api.sh`. Account `ab0d01e1-eef2-4543-a465-401c507c7574` (john@kolega.ai)
+owns:
+
+```
+/home/johnpellew/aa-agmt/accounts/<account-uuid>/
+├── agmt.env        # AGMT_PORT=9120  (systemd reads it; no secrets, loopback bind)
+└── store/          # records.json, texts.bin, idx.bin, norms.bin, val.bin, meta.json
+```
+
+`aa-agmt@.service` is a template: the instance name is the account id, the
+store path comes from `%i`, the port from the account's `agmt.env`. To add an
+account, give it a directory, an `agmt.env` with a free port, and
+`systemctl enable --now aa-agmt@<uuid>`.
+
+**Isolation, measured on the live store** (2026-11-28):
+
+- a real `/api/v1/chat/message` turn wrote 2 rows (`[user]`, `[assistant]`) into
+  `collection=ledger-chat:<session>` under the account's identity;
+- `GET /api/list?identity=<other-uuid>` on that collection returned **0 rows**;
+- a row written straight to the store as a second identity stayed invisible to
+  the account (2 vs 1 rows, each seeing only its own);
+- the store survived a service restart (rows still 3), and a chat turn still
+  answered **200 with a reply while the store was stopped** — a dead memory
+  backend degrades memory, not chat.
+
+`AGMT_SHARED_ID` must stay **empty**. Setting it makes every turn readable by
+anyone declaring the same shared scope, which is right for a team of
+bookkeepers sharing one business and wrong for customers.
+
+**The limit, stated plainly.** `AGMT_URL` is one URL per API process, so
+"per-account" today means "this deployment serves one account". A second
+account's turns would land in *this* store, identity-scoped but in the wrong
+directory — one file holding two customers. That forces the next step when
+account #2 arrives: per-account URL routing in `AgmtMemory.base_url()`, or one
+API process per account. Measured cost of the second option: **416 MB RSS**
+per store process (3 rows), 56 KB on disk.
+
+## Deploying
+
+```bash
+rsync -azR --exclude=.venv --exclude=.env --exclude='*.pem' \
+  <files> thebrick:/home/johnpellew/aa-run/
+ssh thebrick 'sudo -n systemctl restart aa-api'   # add aa-ui when chat-ui/ changed
+```
+
+**`--exclude=.venv` is not optional.** `chat-ui/.venv` on this Mac is a macOS
+venv whose `bin/python` is a symlink to a `/Users/...` path. One rsync of the
+`chat-ui/` tree replaced the server's Linux venv with it, and `aa-ui` then
+failed every start with `status=127` while the previously running process kept
+answering — the failure only appeared at the next restart. Rebuild on the
+server when it happens:
+
+```bash
+cd /home/johnpellew/aa-run/chat-ui && python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
+```
+
+## Verifying a deployment
+
+```bash
+ssh thebrick '
+  systemctl is-active aa-api aa-ui
+  curl -s -o /dev/null -w "api %{http_code}\n" http://127.0.0.1:8000/health
+  curl -s http://127.0.0.1:3000/api/health
+  curl -s http://127.0.0.1:9120/health'
+```
+
+Then one real turn — the config endpoints prove configuration, not transport:
+
+```bash
+# login, then POST /api/v1/chat/message {session_id, message}
+# expect: an answer, /api/v1/chat/llm-config -> key_source "katra-vault",
+#         and the turn visible in the account's AGMT collection.
+```
+
+Rendering check (the report emails and the UI): drive Chrome with Playwright and
+**look at the PNG** — `google-chrome --screenshot` returned no file on this box,
+while `playwright` with `executable_path="/usr/bin/google-chrome"` did, and gave
+the console errors alongside.
+
+## Traps
+
+- **Vault mode is a single env var.** Without `LLM_VAULT_URL` the app calls
+  DeepSeek directly with no key and surfaces a 401. It is not a secret; it
+  belongs with the vault block anyway.
+- **The `OWNER_PASSWORD` default is still in the source**
+  (`chat-ui/server.py`, `TestAccounting123!`, asserted by
+  `chat-ui/tests/test_server.py`). The deployment supplies the value from
+  `ui.env`; the fallback should be removed in a later change.
+- **`aa-run` is a checkout**: `git status` there is not the source of truth for
+  what runs — the launchers and the databases are outside git.
+- **AGMT binds loopback for customers** and the tailnet for the agent's own
+  store. If a customer store ever binds off-host, `AGMT_TOKEN` must be set in
+  both its `agmt.env` and `/etc/ledger-chat/api.env`.
