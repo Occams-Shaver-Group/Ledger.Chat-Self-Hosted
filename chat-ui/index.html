@@ -820,6 +820,7 @@
             <button class="modal-btn-primary" id="invoice-create-submit" onclick="submitInvoice()">Create draft</button>
             <button class="modal-btn-secondary" onclick="closeInvoiceCard()">Close</button>
           </div>
+          <div class="admin-error" id="invoice-seller-warning" style="display:none"></div>
           <!-- F56 — revealed only once the entry has POSTED. -->
           <div class="invoice-card-actions" id="invoice-issued-actions" style="display:none">
             <button class="modal-btn-secondary" id="invoice-download" onclick="downloadInvoiceCardPdf()">Download PDF</button>
@@ -3757,6 +3758,8 @@ async function openInvoiceNew() {
   addInvoiceLine();
   refreshInvoiceDueDate();
   recalcInvoiceTotals();
+  // Say it up front, not at Download time.
+  renderInvoiceSellerWarning();
   setInvoiceFormEnabled(true);
   document.getElementById('invoice-create-submit').style.display = '';
   document.getElementById('invoice-card-title').textContent = 'New invoice';
@@ -3845,12 +3848,37 @@ function setInvoiceFormEnabled(enabled) {
 }
 
 function setInvoiceCardState(inv) {
+  renderInvoiceSellerWarning();
   setInvoiceCardStateText(
     inv.status === 'sent' ? 'sent · archived'
       : inv.transaction_status === 'posted' ? 'posted · ready to download or send'
       : inv.transaction_status === 'draft' ? 'draft · awaiting approval'
       : 'draft · not posted'
   );
+}
+
+// F52's rule, mirrored for a warning the user can act on BEFORE approving:
+// the invoice cannot be printed without the seller's own postal identity.
+// The API stays the authority — this only saves the surprise.
+var SELLER_REQUIRED = ['address_line1', 'city', 'postcode'];
+function sellerIdentityProblem(entity) {
+  if (!entity) return null;
+  var missing = SELLER_REQUIRED.filter(function(f) { return !(entity[f] || '').trim(); });
+  if (entity.vat_registered && !(entity.vat_number || '').trim()) missing.push('vat_number');
+  return missing.length ? missing : null;
+}
+
+function renderInvoiceSellerWarning() {
+  var el = document.getElementById('invoice-seller-warning');
+  if (!el) return;
+  var missing = sellerIdentityProblem(currentEntity());
+  if (!missing) { el.style.display = 'none'; el.textContent = ''; return; }
+  var labels = missing.map(function(f) { return SELLER_FIELD_LABELS[f] || f; });
+  el.style.display = 'block';
+  el.textContent = 'This invoice cannot be printed yet: the business is ' +
+    'missing ' + labels.join(', ') + '. Add it in \u{1F3E2} Company \u2192 Edit \u2192 ' +
+    'Business address — the entry can still be approved and posted, and the ' +
+    'PDF prints once the address is saved.';
 }
 
 function setInvoiceCardStateText(text) {
@@ -4333,9 +4361,38 @@ async function submitInvoice() {
 }
 
 // Same origin as the page, so the session cookie applies to the proxy call;
-// the proxy forwards it upstream and streams the PDF bytes back.
-function downloadInvoicePdf(invoiceId) {
-  window.open('/api/invoices/' + encodeURIComponent(invoiceId) + '/pdf', '_blank', 'noopener');
+// the proxy forwards it upstream and streams the PDF bytes back. Fetched, not
+// opened in a tab: a refusal (a missing seller address, no archived copy) is
+// then a sentence in the panel instead of a wall of JSON in a new tab.
+async function downloadInvoicePdf(invoiceId) {
+  var cached = invoiceCache.find(function(x) { return String(x.id) === String(invoiceId); });
+  try {
+    var resp = await fetch('/api/invoices/' + encodeURIComponent(invoiceId) + '/pdf');
+    if (!resp.ok) {
+      var data = await resp.json().catch(function() { return null; });
+      var msg = invoiceApiError(data, resp.status);
+      var err = document.getElementById('invoices-error');
+      if (err) err.textContent = msg;
+      setPreviewStatus('Cannot print this invoice yet — ' + msg, 'error');
+      renderInvoiceSellerWarning();
+      return;
+    }
+    var blob = await resp.blob();
+    var name = (cached && cached.reference ? cached.reference : 'invoice') + '.pdf';
+    var url = URL.createObjectURL(blob);
+    var a = document.createElement('a');
+    a.href = url;
+    a.download = name;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(function() { URL.revokeObjectURL(url); }, 1000);
+    var err2 = document.getElementById('invoices-error');
+    if (err2) err2.textContent = '';
+  } catch (e) {
+    var err3 = document.getElementById('invoices-error');
+    if (err3) err3.textContent = 'Could not download: ' + e.message;
+  }
 }
 
 document.getElementById('invoice-approve').addEventListener('click', approveInvoicePreview);

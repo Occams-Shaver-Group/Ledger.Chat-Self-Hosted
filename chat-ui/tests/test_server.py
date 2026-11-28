@@ -2453,3 +2453,29 @@ def test_f52_company_modal_carries_the_seller_identity() -> None:
     # when they are unset.
     assert "Address (printed on invoices)" in html
     assert "— not set —" in html
+
+
+def test_f52_the_missing_seller_address_is_said_before_approving() -> None:
+    """An unprintable invoice must warn while the user can still act on it.
+
+    The live sequence this covers: approve → posted → Download → raw JSON in a
+    new tab naming address_line1, city, postcode. The same sentence belongs on
+    the card before the approval, and the download must report it in place.
+    """
+    html = CHATUI_INDEX.read_text(encoding="utf-8")
+
+    # The warning element, and the rule mirrored from the API.
+    assert 'id="invoice-seller-warning"' in html
+    assert "function sellerIdentityProblem(" in html
+    assert "var SELLER_REQUIRED = ['address_line1', 'city', 'postcode']" in html
+    assert "entity.vat_registered && !(entity.vat_number || '').trim()" in html
+    # Rendered when the card opens (new) and on every repaint.
+    assert html.count("renderInvoiceSellerWarning();") >= 3
+    assert "cannot be printed yet" in html
+    assert "Company \\u2192 Edit" in html or "Company → Edit" in html
+
+    # The download fetches, so a refusal is a sentence — not a new tab of JSON.
+    assert "window.open('/api/invoices/" not in html
+    assert "async function downloadInvoicePdf(" in html
+    assert "await resp.blob()" in html
+    assert "setPreviewStatus('Cannot print this invoice yet — '" in html
