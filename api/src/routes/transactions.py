@@ -18,6 +18,7 @@ from src.models.user import User
 from src.services.orchestrator import (
     ApprovalRequiredError,
     CounterpartyRequiredError,
+    DuplicateDocumentError,
     ensure_approved,
 )
 from src.services.transaction_service import (
@@ -122,6 +123,15 @@ async def post_transaction(
                 "type": "counterparty_required",
                 "transaction_id": str(exc.transaction_id),
                 "suggestion": exc.suggestion,
+                "message": str(exc),
+            },
+        )
+    except DuplicateDocumentError as exc:
+        raise HTTPException(
+            status_code=exc.status_code,
+            detail={
+                "type": "duplicate_document",
+                "transaction_id": str(exc.existing_id),
                 "message": str(exc),
             },
         )

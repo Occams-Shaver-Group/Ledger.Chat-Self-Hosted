@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import difflib
+import re
 import uuid
+from inspect import isawaitable
 from typing import Any, Optional
 
 from sqlalchemy import func, or_, select
@@ -49,6 +52,61 @@ class ContactNotFoundError(ContactServiceError):
             f"Contact '{identifier}' not found",
             status_code=404,
         )
+
+
+# ---------------------------------------------------------------------------
+# Near-duplicate names (Contract F50)
+#
+# OCR reads "RYMAN STATIONERY" off a letterhead for the supplier filed as
+# "Ryman".  Today that becomes a second card, and the second card is never
+# used again.  The capture path asks instead: "did you mean Ryman?" — a
+# question, not a merge.  Nothing here renames or combines anything (that is
+# F51's job, explicitly and with a human's say-so).
+# ---------------------------------------------------------------------------
+
+#: How close two names must be before capture asks instead of creating (F50).
+SIMILAR_CONTACT_THRESHOLD = 0.8
+
+#: Company forms that never distinguish one supplier from another.
+LEGAL_SUFFIX_TOKENS = frozenset({"ltd", "limited"})
+
+#: Everything that is not a letter, digit or space separates words instead:
+#: "Ryman & Co." → "ryman co", "Ryman's" → "ryman s".
+_NAME_SEPARATORS = re.compile(r"[^\w\s]", re.UNICODE)
+
+
+def normalise_contact_name(name: str) -> str:
+    """Lowercase, punctuation-free, space-collapsed, without a legal suffix.
+
+    ``"  RYMAN  STATIONERY Ltd. "`` → ``"ryman stationery"``.  This is the
+    comparison form only — the stored ``contacts.name`` is never rewritten.
+    """
+    lowered = _NAME_SEPARATORS.sub(" ", (name or "").lower())
+    tokens = [t for t in lowered.split() if t and t not in LEGAL_SUFFIX_TOKENS]
+    return " ".join(tokens)
+
+
+def contact_similarity(left: str, right: str) -> float:
+    """How likely are these two names the same supplier? (0.0–1.0)
+
+    * ``1.0`` — equal after normalisation (``"Ryman Ltd"`` ≡ ``"Ryman"``);
+    * ``0.9`` — every word of the shorter name is in the longer one
+      (``"Ryman"`` ⊂ ``"Ryman Stationery"``);
+    * ``difflib.SequenceMatcher.ratio()`` when it clears the threshold —
+      for a spelling drift, not for a string that merely looks similar;
+    * ``0.0`` — below the threshold: a genuinely different name.
+    """
+    a = normalise_contact_name(left)
+    b = normalise_contact_name(right)
+    if not a or not b:
+        return 0.0
+    if a == b:
+        return 1.0
+    a_tokens, b_tokens = set(a.split()), set(b.split())
+    if a_tokens <= b_tokens or b_tokens <= a_tokens:
+        return 0.9
+    ratio = difflib.SequenceMatcher(None, a, b).ratio()
+    return ratio if ratio >= SIMILAR_CONTACT_THRESHOLD else 0.0
 
 
 # ---------------------------------------------------------------------------
@@ -122,6 +180,60 @@ class ContactService:
     # ------------------------------------------------------------------
     # Public API
     # ------------------------------------------------------------------
+
+    @staticmethod
+    async def find_similar(
+        db: AsyncSession,
+        name: str,
+        limit: int = 3,
+        contact_type: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Existing contacts whose name probably IS this one (Contract F50).
+
+        Returns ``[{id, name, type, score}]``, best score first, at most
+        ``limit`` of them.  Only ACTIVE cards are considered — an archived
+        (merged, F51) card must not invite a capture to attach to it.
+
+        ``contact_type`` restricts the answer to the cards that could carry
+        this entry: a bill is a supplier's, so a customer card with a similar
+        name is not a candidate — attaching an expense bill to a customer
+        names the wrong party on the wrong side of the ledger.
+
+        The scoring runs in Python over the active book: a small business
+        has hundreds of contacts, and ``difflib`` cannot run in Postgres
+        without the pg_trgm extension this project does not install.
+        """
+        if not normalise_contact_name(name):
+            return []
+
+        query = select(Contact).where(Contact.status == "active")
+        if contact_type:
+            query = query.where(Contact.type == contact_type)
+        result = await db.scalars(query)
+        rows = result.all()
+        if isawaitable(rows):  # a session double whose .all() is a coroutine
+            rows = await rows
+        scored: list[dict[str, Any]] = []
+        for contact in rows or ():
+            # The type is filtered in SQL AND here: a session double that
+            # ignores the predicate (test fakes do) must not answer with a
+            # customer card for a supplier's bill.
+            if contact_type and getattr(contact, "type", None) != contact_type:
+                continue
+            score = contact_similarity(name, getattr(contact, "name", "") or "")
+            if score <= 0.0:
+                continue
+            scored.append(
+                {
+                    "id": contact.id,
+                    "name": contact.name,
+                    "type": contact.type,
+                    "score": round(score, 3),
+                }
+            )
+
+        scored.sort(key=lambda c: (-c["score"], (c["name"] or "").lower()))
+        return scored[: max(0, int(limit))]
 
     @staticmethod
     async def create_contact(

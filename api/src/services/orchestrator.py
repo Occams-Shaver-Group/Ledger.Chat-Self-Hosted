@@ -37,7 +37,7 @@ from src.constructors.facts import (
 )
 from src.models.transaction import Transaction
 from src.services.coa_service import CoaService
-from src.services.contact_service import ContactService
+from src.services.contact_service import SIMILAR_CONTACT_THRESHOLD, ContactService
 from src.services.entity_service import (
     AmbiguousEntityError,
     get_ledger_for_entity,
@@ -58,6 +58,7 @@ logger = logging.getLogger(__name__)
 
 __all__ = [
     "LLMError",
+    "DuplicateDocumentError",
     "EntityScopeError",
     "OrchestrateResult",
     "PostResult",
@@ -215,6 +216,10 @@ class OrchestrateResult:
     # preview carries the one this account is usually paid to, if any.
     counterparty_required: bool = False
     suggested_counterparty: dict[str, Any] | None = None
+    # Contract F50 — the existing cards the captured name looks like, best
+    # first ({id, name, type, score}); set only when one of them blocked
+    # creation, so the UI can show what it nearly became a twin of.
+    similar_contacts: list[dict[str, Any]] | None = None
     # Contract F29 — the deterministic query answer (status == "answer").
     query_type: str | None = None
     data: dict[str, Any] | None = None
@@ -238,6 +243,7 @@ class OrchestrateResult:
         contact: dict[str, Any] | None = None,
         counterparty_required: bool = False,
         suggested_counterparty: dict[str, Any] | None = None,
+        similar_contacts: list[dict[str, Any]] | None = None,
     ) -> OrchestrateResult:
         return cls(
             status="preview",
@@ -249,6 +255,7 @@ class OrchestrateResult:
             contact=contact,
             counterparty_required=counterparty_required,
             suggested_counterparty=suggested_counterparty,
+            similar_contacts=similar_contacts,
         )
 
     @classmethod
@@ -698,25 +705,33 @@ def _format_pounds(pence: int | None) -> str:
 
 
 async def _find_duplicate_document(
-    db: Any, contact_id: uuid.UUID, document_reference: str
+    db: Any,
+    contact_id: uuid.UUID,
+    document_reference: str,
+    exclude_id: uuid.UUID | None = None,
 ) -> Transaction | None:
-    """The oldest draft/posted entry with this supplier's invoice number."""
+    """The oldest draft/posted entry with this supplier's invoice number.
+
+    ``exclude_id`` skips the entry being posted: a draft is a draft/posted
+    row with this very pair, so without it every entry would duplicate
+    itself.
+    """
+    query = select(Transaction).where(
+        Transaction.contact_id == contact_id,
+        Transaction.document_reference == document_reference,
+        Transaction.status.in_(("draft", "posted")),
+    )
+    if exclude_id is not None:
+        query = query.where(Transaction.id != exclude_id)
     result = await db.execute(
-        select(Transaction)
-        .where(
-            Transaction.contact_id == contact_id,
-            Transaction.document_reference == document_reference,
-            Transaction.status.in_(("draft", "posted")),
-        )
-        .order_by(Transaction.created_at)
-        .limit(1)
+        query.order_by(Transaction.created_at).limit(1)
     )
     existing = result.scalar_one_or_none()
     return existing if isinstance(existing, Transaction) else None
 
 
 async def _resolve_contact(
-    db: Any, skill_id: str, facts: Any
+    db: Any, skill_id: str, facts: Any, *, name: str | None = None
 ) -> tuple[Any, bool] | None:
     """Find-or-create the counterparty contact — never blocks the draft.
 
@@ -724,8 +739,13 @@ async def _resolve_contact(
     or a contact-service failure).  A failure is logged as a warning and
     degrades to a draft WITHOUT a contact: the drop is best-effort, the
     transaction is not negotiable.
+
+    ``name`` overrides the name derived from the facts (Contract F50): the
+    capture said "Ryman Ltd" and the card is "Ryman", so the name that is
+    looked up is the one that exists — an exact lookup, not a merge.
     """
-    name, email, vat_number = _derive_contact_identity(skill_id, facts)
+    derived_name, email, vat_number = _derive_contact_identity(skill_id, facts)
+    name = name or derived_name
     if not name:
         return None
     contact_type = CONTACT_TYPE_BY_SKILL.get(skill_id, "supplier")
@@ -748,6 +768,42 @@ async def _resolve_contact(
         except Exception:  # best-effort recovery only
             logger.warning("Contact auto-creation rollback failed", exc_info=True)
         return None
+
+
+def _same_capture_name(captured: str, stored: str) -> bool:
+    """Is this the exact capture find-or-create already resolves today?
+
+    The F29 name lookup is ``lower(Contact.name) == lower(captured)`` — case
+    only.  A name that matches that way is "the same card" and must keep
+    today's behaviour (attach silently, ``created: false``); anything looser
+    (a legal suffix, odd spacing, punctuation) is the new F50 path.
+    """
+    return (captured or "").strip().lower() == (stored or "").strip().lower()
+
+
+async def _find_similar_contacts(
+    db: Any, name: str, contact_type: str | None = None
+) -> list[dict[str, Any]]:
+    """Existing cards the captured name looks like, best first (F50).
+
+    A read-only convenience on top of the F29 find-or-create, so it is
+    best-effort: a lookup that fails (or a session that cannot answer)
+    degrades to "nothing similar" — i.e. exactly today's behaviour — rather
+    than blocking a capture the user needs.
+    """
+    try:
+        return await ContactService.find_similar(
+            db, name, limit=3, contact_type=contact_type
+        )
+    except Exception as exc:  # noqa: BLE001 — the draft matters more
+        logger.warning(
+            "Similar-contact lookup failed for %r (%s: %s) — resolving the "
+            "counterparty as before",
+            name,
+            exc.__class__.__name__,
+            exc,
+        )
+        return []
 
 
 # ---------------------------------------------------------------------------
@@ -1178,10 +1234,49 @@ async def _classify_and_preview(
     else:
         description_text = ""
 
-    # ---- 5) contact auto-creation (Contract F29) — best-effort: the
-    #         counterparty is resolved/created and stamped on the draft,
-    #         and a failure degrades to a draft WITHOUT a contact.
-    resolved_contact = await _resolve_contact(db, skill_id, facts)
+    # ---- 5) contact auto-creation (Contract F29) with a near-duplicate
+    #         guard (Contract F50).  The OCR'd variant of a supplier we
+    #         already have — "RYMAN STATIONERY" for "Ryman" — must not become
+    #         a second card: creation is refused and the preview asks, with
+    #         the card we have proposed.  A name that IS the existing one
+    #         (after case/spacing/punctuation/legal form) still attaches
+    #         silently, exactly as today; a genuinely different name —
+    #         "Ryder" is not "Ryman" — is created as today.
+    #
+    #         Two cards can be equally close ("Ryman" and "Ryman Ltd" both
+    #         equal a capture of "Ryman Ltd").  Attaching to whichever sorts
+    #         first picks the wrong twin in silence — worse than asking —
+    #         so an equally-close tie is asked about too, unless the capture
+    #         names one of them exactly.
+    captured_name = _derive_contact_identity(skill_id, facts)[0]
+    contact_type = CONTACT_TYPE_BY_SKILL.get(skill_id, "supplier")
+    similar_contacts: list[dict[str, Any]] = (
+        await _find_similar_contacts(db, captured_name, contact_type)
+        if captured_name
+        else []
+    )
+    best_similar: dict[str, Any] | None = similar_contacts[0] if similar_contacts else None
+    equally_close = [c for c in similar_contacts if c["score"] >= 1.0]
+    exact_similar: dict[str, Any] | None = next(
+        (c for c in equally_close if _same_capture_name(captured_name or "", c["name"])),
+        None,
+    )
+    blocked_by_similarity = bool(
+        best_similar is not None
+        and SIMILAR_CONTACT_THRESHOLD <= best_similar["score"] < 1.0
+    ) or (exact_similar is None and len(equally_close) > 1)
+    resolved_contact: tuple[Any, bool] | None = None
+    if not blocked_by_similarity:
+        attach_name: str | None = None
+        # Same name up to case/spacing/punctuation/legal form: look up the
+        # name that exists ("Ryman"), not the OCR'd variant ("Ryman Ltd"),
+        # so find-or-create finds instead of creating.  A plain case
+        # difference is today's exact capture and is left untouched.
+        if exact_similar is None and len(equally_close) == 1:
+            attach_name = equally_close[0]["name"]
+        resolved_contact = await _resolve_contact(
+            db, skill_id, facts, name=attach_name
+        )
     contact_payload: dict[str, Any] | None = None
     contact_id: uuid.UUID | None = None
     if resolved_contact is not None:
@@ -1199,16 +1294,24 @@ async def _classify_and_preview(
     #          the supplier's own number; the same number for the same
     #          supplier in draft or posted IS the same bill, so the second
     #          capture is refused BEFORE any draft exists.
+    #
+    #          Only a RESOLVED supplier is checked.  While F50 is asking
+    #          "Ryman or Ryman Stationery?", the card is the human's to
+    #          choose: refusing the entry against a card nobody picked would
+    #          block a legitimate first bill at a supplier the capture only
+    #          resembled.  Once the counterparty is attached, the posting
+    #          gate runs the same check against the card that was chosen.
     document_reference = (
         _document_reference(facts) if skill_id == "supplier-invoice" else None
     )
+    duplicate_contact_id = contact_id
     if (
         skill_id == "supplier-invoice"
-        and contact_id is not None
+        and duplicate_contact_id is not None
         and document_reference is not None
     ):
         existing = await _find_duplicate_document(
-            db, contact_id, document_reference
+            db, duplicate_contact_id, document_reference
         )
         if existing is not None:
             return OrchestrateResult.failure(
@@ -1225,11 +1328,24 @@ async def _classify_and_preview(
     # ---- 5c) counterparty still missing? A purchase or a sale names its
     #          other side (F46). The draft is kept, so nothing the user said is
     #          lost, but the preview asks — with the usual answer proposed.
+    #          F50: when a near-duplicate blocked creation, the proposed
+    #          answer is the existing card ("Ryman"), not the last supplier
+    #          on the account — the question is "is this Ryman?", not "who
+    #          was this?".
     counterparty_required = bool(
         contact_id is None and skill_id in CONTACT_NAME_FACT_FIELDS
     )
     suggested_counterparty: dict[str, Any] | None = None
-    if counterparty_required:
+    if counterparty_required and blocked_by_similarity and best_similar is not None:
+        # ``suggested_by`` tells the ask-apart from F46's "who was this?": a
+        # name match is "you already have this card", not "the last 3
+        # payments went there" — there are no payments behind it.
+        suggested_counterparty = {
+            "name": best_similar["name"],
+            "uses": None,
+            "suggested_by": "similar_name",
+        }
+    elif counterparty_required:
         suggested_counterparty = await _suggest_counterparty(
             db, nature_account_ids or leg_account_ids, scope_id
         )
@@ -1268,6 +1384,14 @@ async def _classify_and_preview(
         return OrchestrateResult.failure("transaction_error", str(exc))
 
     # ---- 7) PREVIEW (nothing posted) --------------------------------------
+    similar_payload: list[dict[str, Any]] | None = None
+    if blocked_by_similarity and similar_contacts:
+        # JSON-safe: the id goes out as a string, like every other id.
+        similar_payload = [
+            {**candidate, "id": str(candidate["id"])}
+            for candidate in similar_contacts
+        ]
+
     return OrchestrateResult.preview(
         transaction_id=transaction.id,
         skill_id=skill_id,
@@ -1277,6 +1401,7 @@ async def _classify_and_preview(
         contact=contact_payload,
         counterparty_required=counterparty_required,
         suggested_counterparty=suggested_counterparty,
+        similar_contacts=similar_payload,
     )
 
 
@@ -1301,6 +1426,32 @@ class ApprovalRequiredError(Exception):
         self.status_code = 409
         super().__init__(
             f"posting requires approval request {approval_id} to be approved"
+        )
+
+
+class DuplicateDocumentError(Exception):
+    """This bill is already in the book (F48).
+
+    Raised at posting when the draft carries a supplier invoice number that
+    an existing draft or posted entry already has for the same card — the
+    moment the pair becomes complete, because a capture that had to ask
+    "which supplier?" only learns the answer then.
+    """
+
+    def __init__(
+        self,
+        transaction_id: uuid.UUID,
+        existing_id: uuid.UUID,
+        document_reference: str,
+    ) -> None:
+        self.transaction_id = transaction_id
+        self.existing_id = existing_id
+        self.document_reference = document_reference
+        self.status_code = 409
+        super().__init__(
+            f"invoice {document_reference} for this supplier is already "
+            f"recorded as transaction {existing_id}; this entry is not a "
+            "second bill"
         )
 
 
@@ -1407,6 +1558,24 @@ async def _enforce_approval(
             db, account_ids, getattr(transaction, "entity_id", None)
         )
         raise CounterpartyRequiredError(transaction.id, suggestion)
+
+    # ---- the same bill twice (F48) — a capture whose supplier was asked
+    #      about reaches posting with the human's chosen card on the row,
+    #      which is the first moment the pair (supplier, number) is known.
+    #      Checked here so that asking "which supplier?" cannot become a
+    #      way to enter the bill twice, and so that every posting route
+    #      (approve, /transactions/{id}/post, the chat tool executor)
+    #      inherits the one gate.
+    contact_id = getattr(transaction, "contact_id", None)
+    document_reference = getattr(transaction, "document_reference", None)
+    if isinstance(contact_id, uuid.UUID) and isinstance(document_reference, str) and document_reference:
+        existing = await _find_duplicate_document(
+            db, contact_id, document_reference, exclude_id=transaction.id
+        )
+        if existing is not None:
+            raise DuplicateDocumentError(
+                transaction.id, existing.id, document_reference
+            )
 
     amount = transaction.total_amount or 0
     if amount < AUTO_APPROVE_THRESHOLD:

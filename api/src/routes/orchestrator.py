@@ -50,6 +50,7 @@ from src.services.orchestrator import (
     OrchestrateResult,
     ApprovalRequiredError,
     CounterpartyRequiredError,
+    DuplicateDocumentError,
     approve_entry,
     orchestrate_document,
     orchestrate_message,
@@ -184,6 +185,9 @@ def _preview_content(result: OrchestrateResult) -> dict[str, Any]:
         # F46 — the entry needs a counterparty; the UI asks before approving.
         "counterparty_required": result.counterparty_required,
         "suggested_counterparty": result.suggested_counterparty,
+        # F50 — the existing cards the captured name looks like; present only
+        # when one of them stopped a near-duplicate being created.
+        "similar_contacts": result.similar_contacts,
     }
 
 
@@ -550,6 +554,15 @@ async def approve(
                 "type": "counterparty_required",
                 "transaction_id": str(exc.transaction_id),
                 "suggestion": exc.suggestion,
+                "message": str(exc),
+            },
+        )
+    except DuplicateDocumentError as exc:
+        raise HTTPException(
+            status_code=exc.status_code,
+            detail={
+                "type": "duplicate_document",
+                "transaction_id": str(exc.existing_id),
                 "message": str(exc),
             },
         )

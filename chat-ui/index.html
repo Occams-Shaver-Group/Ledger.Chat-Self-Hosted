@@ -1733,8 +1733,17 @@ function askCounterparty(p) {
   wrap.style.display = 'block';
   input.value = sug && sug.name ? sug.name : '';
   if (sug && sug.name) {
-    hint.textContent = 'The last ' + sug.uses + ' payment(s) on this account went to ' +
-      sug.name + '. Change it if not, or type "cash" for a private seller.';
+    if (sug.suggested_by === 'similar_name') {
+      // F50: the name on the document looks like a card you already have.
+      // Not a payment history — say what it actually is, or the hint would
+      // read "the last null payment(s)".
+      hint.textContent = 'You already have ' + sug.name +
+        ' in your contacts. Keep it if this is the same supplier, change it ' +
+        'if not, or type "cash" for a private seller.';
+    } else {
+      hint.textContent = 'The last ' + sug.uses + ' payment(s) on this account went to ' +
+        sug.name + '. Change it if not, or type "cash" for a private seller.';
+    }
   } else {
     hint.textContent = 'No previous counterparty on this account. A supplier name, or ' +
       '"cash" for a private seller.';
