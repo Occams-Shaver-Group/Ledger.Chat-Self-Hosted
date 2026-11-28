@@ -198,3 +198,95 @@ def test_an_existing_contact_keeps_its_own_name_and_type(monkeypatch) -> None:
     )
 
     assert calls == {"name": "apple", "type": "supplier"}
+
+
+# ---------------------------------------------------------------------------
+# The posting gate: a flagged draft cannot post without its counterparty
+# ---------------------------------------------------------------------------
+
+
+def _account_id_result(account_id):
+    result = MagicMock()
+    result.all.return_value = [(account_id,)]
+    return result
+
+
+@pytest.mark.asyncio
+async def test_the_gate_refuses_a_flagged_draft_with_nothing_named() -> None:
+    """The live phone bill: an expense draft with no counterparty must ask."""
+    from src.services.orchestrator import (
+        CounterpartyRequiredError,
+        _enforce_approval,
+    )
+
+    db = AsyncMock()
+    db.execute = AsyncMock(return_value=_account_id_result(uuid.uuid4()))
+    tx = MagicMock(
+        id=uuid.uuid4(),
+        contact_id=None,
+        counterparty_required=True,
+        total_amount=20000,
+        entity_id=None,
+    )
+
+    with patch(
+        "src.services.orchestrator._suggest_counterparty",
+        new_callable=AsyncMock,
+        return_value={"name": "BT Business", "uses": 3},
+    ):
+        with pytest.raises(CounterpartyRequiredError) as exc:
+            await _enforce_approval(db, tx, uuid.uuid4())
+
+    assert exc.value.suggestion == {"name": "BT Business", "uses": 3}
+    assert "BT Business" in str(exc.value)
+    assert "'cash'" in str(exc.value)
+
+
+@pytest.mark.asyncio
+async def test_the_gate_lets_an_unflagged_journal_post() -> None:
+    """Payroll and VAT journals carry expense legs but need no counterparty."""
+    from src.services.orchestrator import _enforce_approval
+
+    db = AsyncMock()
+    db.execute = AsyncMock(return_value=_account_id_result(uuid.uuid4()))
+    tx = MagicMock(
+        id=uuid.uuid4(),
+        contact_id=None,
+        counterparty_required=False,
+        total_amount=100,  # below the approval threshold too
+        entity_id=None,
+    )
+
+    await _enforce_approval(db, tx, uuid.uuid4())  # must not raise
+
+
+@pytest.mark.asyncio
+async def test_the_gate_lets_a_named_draft_post() -> None:
+    from src.services.orchestrator import _enforce_approval
+
+    db = AsyncMock()
+    db.execute = AsyncMock(return_value=_account_id_result(uuid.uuid4()))
+    tx = MagicMock(
+        id=uuid.uuid4(),
+        contact_id=uuid.uuid4(),
+        counterparty_required=True,
+        total_amount=100,
+        entity_id=None,
+    )
+
+    await _enforce_approval(db, tx, uuid.uuid4())
+
+
+@pytest.mark.asyncio
+async def test_the_suggestion_names_the_most_recent_counterparty() -> None:
+    """'Who was the phone bill from?' should offer the usual answer."""
+    from src.services.contact_service import suggest_counterparty
+
+    db = AsyncMock()
+    result = MagicMock()
+    result.first.return_value = ("BT Business", 4, None)
+    db.execute = AsyncMock(return_value=result)
+
+    suggestion = await suggest_counterparty(db, [uuid.uuid4()])
+
+    assert suggestion == {"name": "BT Business", "uses": 4}

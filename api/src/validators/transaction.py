@@ -82,6 +82,13 @@ class TransactionCreate(BaseModel):
         ...,
         description="Client-generated UUID to prevent duplicate transactions",
     )
+    counterparty_required: bool = Field(
+        default=False,
+        description=(
+            "Captured as a purchase or sale that named no counterparty; it "
+            "cannot post until one is recorded (F46)"
+        ),
+    )
 
     @model_validator(mode="after")
     def balanced_transaction(self) -> "TransactionCreate":

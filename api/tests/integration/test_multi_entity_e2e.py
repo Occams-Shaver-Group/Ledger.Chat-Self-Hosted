@@ -188,6 +188,7 @@ _SQLITE_SCHEMA = [
         reference VARCHAR(14) UNIQUE,
         description TEXT,
         contact_id CHAR(36),
+        counterparty_required BOOLEAN NOT NULL DEFAULT 0,
         total_amount INTEGER,
         currency VARCHAR(3) NOT NULL DEFAULT 'GBP',
         status VARCHAR(10) NOT NULL DEFAULT 'draft',

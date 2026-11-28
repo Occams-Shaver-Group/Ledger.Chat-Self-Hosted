@@ -394,6 +394,9 @@ class TransactionService:
             effective_date=data.effective_date,
             idempotency_key=data.idempotency_key,
             total_amount=total_amount,
+            counterparty_required=bool(
+                getattr(data, "counterparty_required", False)
+            ),
         )
         db.add(transaction)
         await db.flush()  # Get transaction.id for postings

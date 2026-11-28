@@ -569,7 +569,7 @@ async def test_transaction_message_still_routes_to_the_constructor(
         _result(scalar=None),  # idempotency check
         _result(scalars=[coa["5000"], coa["2220"], coa["2000"]]),
     ]
-    contact = MagicMock()
+    contact = MagicMock(id=uuid.uuid4())
     with patch.object(
         ContactService, "find_or_create", AsyncMock(return_value=(contact, True))
     ):

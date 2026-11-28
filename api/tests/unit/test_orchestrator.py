@@ -603,6 +603,7 @@ async def test_orchestrate_contact_failure_degrades_to_draft_without_contact(
         _result(scalar=coa["5000"]),
         _result(scalar=coa["2220"]),
         _result(scalar=coa["2000"]),
+        _result(scalars=[]),  # counterparty suggestion (F46) — none
         _result(scalar=None),  # idempotency check
         _result(scalars=[coa["5000"], coa["2220"], coa["2000"]]),
     ]
@@ -624,6 +625,10 @@ async def test_orchestrate_contact_failure_degrades_to_draft_without_contact(
     drafts = [o for o in mock_db.added if isinstance(o, Transaction)]
     assert len(drafts) == 1
     assert drafts[0].contact_id is None
+    # F46: the draft is kept (nothing said is lost) but flagged, so it cannot
+    # post until a counterparty is recorded, and the preview asks for one.
+    assert drafts[0].counterparty_required is True
+    assert result.counterparty_required is True
     assert result.total_pence == 12000
     mock_db.rollback.assert_awaited()  # the aborted statement is cleared
     assert any(

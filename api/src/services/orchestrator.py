@@ -210,6 +210,10 @@ class OrchestrateResult:
     formance_preview: list[dict[str, str]] | None = None
     # Contract F29 — {id, name, created} for the auto-created/found contact.
     contact: dict[str, Any] | None = None
+    # Contract F46 — the entry needs a counterparty and none was given; the
+    # preview carries the one this account is usually paid to, if any.
+    counterparty_required: bool = False
+    suggested_counterparty: dict[str, Any] | None = None
     # Contract F29 — the deterministic query answer (status == "answer").
     query_type: str | None = None
     data: dict[str, Any] | None = None
@@ -228,6 +232,8 @@ class OrchestrateResult:
         total_pence: int,
         formance_preview: list[dict[str, str]],
         contact: dict[str, Any] | None = None,
+        counterparty_required: bool = False,
+        suggested_counterparty: dict[str, Any] | None = None,
     ) -> OrchestrateResult:
         return cls(
             status="preview",
@@ -237,6 +243,8 @@ class OrchestrateResult:
             total_pence=total_pence,
             formance_preview=formance_preview,
             contact=contact,
+            counterparty_required=counterparty_required,
+            suggested_counterparty=suggested_counterparty,
         )
 
     @classmethod
@@ -965,6 +973,8 @@ async def _classify_and_preview(
     # ---- 4) resolve account codes via the COA -> PostingCreate rows ------
     legs: list[PreviewLeg] = []
     postings: list[PostingCreate] = []
+    leg_account_ids: list[uuid.UUID] = []
+    nature_account_ids: list[uuid.UUID] = []
     for leg in entry.legs:
         account = await CoaService.get_account_by_code(
             db, leg.account, entity_id=scope_id
@@ -982,6 +992,9 @@ async def _classify_and_preview(
                 description=leg.description,
             )
         )
+        leg_account_ids.append(account.id)
+        if account.category in ("Expense", "Revenue"):
+            nature_account_ids.append(account.id)
         legs.append(
             PreviewLeg(
                 code=leg.account,
@@ -1015,6 +1028,18 @@ async def _classify_and_preview(
             "created": bool(contact_created),
         }
 
+    # ---- 5b) counterparty still missing? A purchase or a sale names its
+    #          other side (F46). The draft is kept, so nothing the user said is
+    #          lost, but the preview asks — with the usual answer proposed.
+    counterparty_required = bool(
+        contact_id is None and skill_id in CONTACT_NAME_FACT_FIELDS
+    )
+    suggested_counterparty: dict[str, Any] | None = None
+    if counterparty_required:
+        suggested_counterparty = await _suggest_counterparty(
+            db, nature_account_ids or leg_account_ids, scope_id
+        )
+
     # ---- 6) draft via TransactionService.create_transaction --------------
     try:
         transaction = await TransactionService.create_transaction(
@@ -1025,6 +1050,7 @@ async def _classify_and_preview(
                 effective_date=_derive_effective_date(facts),
                 idempotency_key=uuid.uuid4(),
                 postings=postings,
+                counterparty_required=counterparty_required,
             ),
             entity_id=scope_id,
         )
@@ -1041,6 +1067,8 @@ async def _classify_and_preview(
         total_pence=total_pence,
         formance_preview=entry.formance_postings,
         contact=contact_payload,
+        counterparty_required=counterparty_required,
+        suggested_counterparty=suggested_counterparty,
     )
 
 
@@ -1068,6 +1096,75 @@ class ApprovalRequiredError(Exception):
         )
 
 
+class CounterpartyRequiredError(Exception):
+    """A purchase or a sale cannot post without naming its other side.
+
+    Carries the counterparty this account is usually paid to, so the caller can
+    ask a question with an answer in it rather than a blank demand.
+    """
+
+    def __init__(
+        self,
+        transaction_id: uuid.UUID,
+        suggestion: dict[str, Any] | None = None,
+    ) -> None:
+        self.transaction_id = transaction_id
+        self.suggestion = suggestion
+        self.status_code = 422
+        if suggestion:
+            hint = (
+                f"the usual counterparty here is {suggestion['name']!r} "
+                f"({suggestion['uses']} past payment(s))"
+            )
+        else:
+            hint = "no previous counterparty on these accounts"
+        super().__init__(
+            "this entry has an expense or revenue line and no counterparty: "
+            f"name who it was with, or 'cash'. Suggestion — {hint}."
+        )
+
+
+async def _posting_account_ids(db: Any, transaction: Any) -> list[uuid.UUID]:
+    """The accounts whose history suggests a counterparty.
+
+    Expense and revenue accounts, not the bank leg: "who was the phone bill
+    from?" is answered by past phone bills, not by whatever was paid last from
+    the bank — that is how a phone bill ended up being offered "Cash".
+
+    Best-effort by design: a suggestion is never worth failing a refusal for.
+    """
+    from src.models.account import Account
+    from src.models.transaction import Posting
+
+    try:
+        stmt = (
+            select(Posting.account_id, Account.category)
+            .join(Account, Account.id == Posting.account_id)
+            .where(Posting.transaction_id == transaction.id)
+        )
+        rows = (await db.execute(stmt)).all()
+        nature = [
+            row[0] for row in rows if row[1] in ("Expense", "Revenue")
+        ]
+        return nature or [row[0] for row in rows]
+    except Exception:  # noqa: BLE001
+        logger.warning("posting account lookup failed", exc_info=True)
+        return []
+
+
+async def _suggest_counterparty(
+    db: Any, account_ids: list[uuid.UUID], entity_id: uuid.UUID | None
+) -> dict[str, Any] | None:
+    """The counterparty this account is usually paid to (or paid by)."""
+    from src.services.contact_service import suggest_counterparty
+
+    try:
+        return await suggest_counterparty(db, account_ids, entity_id=entity_id)
+    except Exception:  # noqa: BLE001 — a suggestion is never worth a failure
+        logger.warning("counterparty suggestion failed", exc_info=True)
+        return None
+
+
 async def _enforce_approval(
     db: Any, transaction: Any, user_id: uuid.UUID | None
 ) -> None:
@@ -1077,6 +1174,11 @@ async def _enforce_approval(
     nothing changes; at or above it the post needs an approved
     ApprovalRequest linked to the transaction. One is created (pending) on
     the first attempt so the caller has an id to approve.
+
+    It also refuses a post with no counterparty on a row that has an expense
+    or revenue leg (Contract F46): a purchase or a sale names its other side,
+    and the draft cannot be committed without one. Journals — depreciation,
+    accruals, VAT, opening balances — have no expense/revenue leg and pass.
     """
     from src.models.approval import ApprovalRequest
     from src.services.approval_service import AUTO_APPROVE_THRESHOLD, ApprovalService
@@ -1084,6 +1186,20 @@ async def _enforce_approval(
 
     if user_id is None:
         return  # service-level callers/tests keep the legacy path
+
+    # ---- counterparty gate (F46) — before the threshold, because a missing
+    #      counterparty is a question about the entry, not about its size.
+    #      The requirement is the one the capturer recorded on the row:
+    #      account classes cannot tell a phone bill from a payroll journal.
+    if getattr(transaction, "counterparty_required", False) and not getattr(
+        transaction, "contact_id", None
+    ):
+        account_ids = await _posting_account_ids(db, transaction)
+        suggestion = await _suggest_counterparty(
+            db, account_ids, getattr(transaction, "entity_id", None)
+        )
+        raise CounterpartyRequiredError(transaction.id, suggestion)
+
     amount = transaction.total_amount or 0
     if amount < AUTO_APPROVE_THRESHOLD:
         return

@@ -471,6 +471,13 @@
   /* A prompt, not an error: journals (opening balances, depreciation, VAT)
      legitimately have no counterparty, so this must not shout. */
   .cp-missing { color:#e0a458; font-size:10.5px; letter-spacing:.03em; }
+  .cp-ask { margin:10px 0 12px; padding:10px 12px; border:1px solid #3a3325;
+    background:rgba(224,164,88,.06); border-radius:12px; }
+  .cp-ask label { display:block; font-size:11px; letter-spacing:.04em;
+    text-transform:uppercase; color:#e0a458; margin-bottom:6px; }
+  .cp-ask input { width:100%; background:#0b0c0e; border:1px solid var(--border5);
+    border-radius:8px; color:var(--text); padding:7px 9px; font-family:inherit; font-size:13px; }
+  .cp-ask-hint { font-size:11px; color:var(--text-dim); margin-top:6px; line-height:1.4; }
   .cp-set { background:none; border:1px solid var(--border5); color:var(--text-dim);
     font-size:10px; padding:1px 6px; border-radius:6px; cursor:pointer; font-family:inherit; }
   .cp-set:hover { border-color:var(--accent); color:var(--accent); }
@@ -675,6 +682,12 @@
 
       <div class="orch-body" id="preview-body" style="display:none">
         <div id="preview-skill"></div>
+        <div class="cp-ask" id="preview-counterparty-wrap" style="display:none">
+          <label for="preview-counterparty">Who was this paid to?</label>
+          <input type="text" id="preview-counterparty" placeholder="Supplier name, or cash"
+                 oninput="document.getElementById('preview-approve').disabled = !this.value.trim()" />
+          <div class="cp-ask-hint" id="preview-counterparty-hint"></div>
+        </div>
         <div id="preview-legs"></div>
         <div class="orch-total" id="preview-total"></div>
         <div id="preview-formance"></div>
@@ -1678,6 +1691,32 @@ function setPreviewStatus(text, tone) {
   el.className = 'orch-status' + (tone ? ' ' + tone : '');
 }
 
+function askCounterparty(p) {
+  var wrap = document.getElementById('preview-counterparty-wrap');
+  var input = document.getElementById('preview-counterparty');
+  var hint = document.getElementById('preview-counterparty-hint');
+  var approveBtn = document.getElementById('preview-approve');
+  var need = !!(p && p.counterparty_required && !(p.contact && p.contact.name));
+  OrchState.counterpartyRequired = need;
+  if (!wrap || !input) return;
+  if (!need) {
+    wrap.style.display = 'none';
+    input.value = '';
+    return;
+  }
+  var sug = p.suggested_counterparty || null;
+  wrap.style.display = 'block';
+  input.value = sug && sug.name ? sug.name : '';
+  if (sug && sug.name) {
+    hint.textContent = 'The last ' + sug.uses + ' payment(s) on this account went to ' +
+      sug.name + '. Change it if not, or type "cash" for a private seller.';
+  } else {
+    hint.textContent = 'No previous counterparty on this account. A supplier name, or ' +
+      '"cash" for a private seller.';
+  }
+  if (approveBtn) approveBtn.disabled = !input.value.trim();
+}
+
 function renderPreview(data) {
   var body = document.getElementById('preview-body');
   var approveBtn = document.getElementById('preview-approve');
@@ -1747,6 +1786,8 @@ function renderPreview(data) {
   if (body) body.style.display = 'flex';
   if (approveBtn) approveBtn.disabled = false;
   if (rejectBtn) rejectBtn.disabled = false;
+  // F46 — and then let the counterparty question have the last word on it.
+  askCounterparty(p);
   // Contract F38 — a document preview carries source_text (the extracted
   // text): show it in the collapsible panel, escaped, or hide the panel
   // for message/pending previews that have none.
@@ -1918,6 +1959,34 @@ async function requestOrchestratorPreview(text) {
 async function approvePreview() {
   if (!OrchState.transactionId) return;
   var btn = document.getElementById('preview-approve');
+  // The counterparty is part of the entry: it is recorded before the post,
+  // because a purchase or a sale that names nobody cannot be audited (F46).
+  if (OrchState.counterpartyRequired) {
+    var cpInput = document.getElementById('preview-counterparty');
+    var cp = cpInput ? cpInput.value.trim() : '';
+    if (!cp) {
+      setPreviewStatus('Name who this was paid to (or "cash") before approving.', 'error');
+      return;
+    }
+    setPreviewStatus('Recording the counterparty…', 'working');
+    try {
+      var cpResp = await fetch('/api/transactions/' + encodeURIComponent(OrchState.transactionId) + '/counterparty', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ contact: cp })
+      });
+      var cpData = {};
+      try { cpData = await cpResp.json(); } catch (e) {}
+      if (!cpResp.ok) {
+        setPreviewStatus('Counterparty not recorded: ' + ((cpData && (cpData.detail || cpData.message)) || cpResp.status), 'error');
+        return;
+      }
+      OrchState.counterpartyRequired = false;
+    } catch (e) {
+      setPreviewStatus('Counterparty not recorded: ' + e.message, 'error');
+      return;
+    }
+  }
   if (btn) btn.disabled = true;
   setPreviewStatus('Posting to the ledger & mirroring to Formance…', 'working');
   try {

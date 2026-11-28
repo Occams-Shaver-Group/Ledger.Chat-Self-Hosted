@@ -47,6 +47,7 @@ from src.services.orchestrator import (
     EntityScopeError,
     OrchestrateResult,
     ApprovalRequiredError,
+    CounterpartyRequiredError,
     approve_entry,
     orchestrate_document,
     orchestrate_message,
@@ -138,6 +139,9 @@ def _preview_content(result: OrchestrateResult) -> dict[str, Any]:
         "total_pence": result.total_pence,
         "formance_preview": result.formance_preview,
         "contact": result.contact,
+        # F46 — the entry needs a counterparty; the UI asks before approving.
+        "counterparty_required": result.counterparty_required,
+        "suggested_counterparty": result.suggested_counterparty,
     }
 
 
@@ -429,6 +433,16 @@ async def approve(
             detail={
                 "type": "approval_required",
                 "approval_id": str(exc.approval_id),
+                "message": str(exc),
+            },
+        )
+    except CounterpartyRequiredError as exc:
+        raise HTTPException(
+            status_code=exc.status_code,
+            detail={
+                "type": "counterparty_required",
+                "transaction_id": str(exc.transaction_id),
+                "suggestion": exc.suggestion,
                 "message": str(exc),
             },
         )

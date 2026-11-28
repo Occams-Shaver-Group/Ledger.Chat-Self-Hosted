@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import uuid
-from typing import Optional
+from typing import Any, Optional
 
 from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -381,3 +381,43 @@ async def resolve_counterparty(
     return await ContactService.find_or_create(
         db, name=cleaned, type=default_type
     )
+
+
+async def suggest_counterparty(
+    db: AsyncSession,
+    account_ids: list[uuid.UUID],
+    *,
+    entity_id: Optional[uuid.UUID] = None,
+) -> Optional[dict[str, Any]]:
+    """The counterparty this account is usually paid to, if there is one.
+
+    Asked at capture ("who was the phone bill from?") the useful answer is
+    usually the last one: a business pays the same broadband supplier every
+    month. This returns the most recently used contact on those accounts, with
+    how many times it has been used, so the question can propose rather than
+    interrogate — and still be a question.
+    """
+    if not account_ids:
+        return None
+
+    from src.models.contact import Contact
+    from src.models.transaction import Posting, Transaction
+
+    stmt = (
+        select(Contact.name, func.count().label("uses"),
+               func.max(Transaction.effective_date).label("last"))
+        .select_from(Contact)
+        .join(Transaction, Transaction.contact_id == Contact.id)
+        .join(Posting, Posting.transaction_id == Transaction.id)
+        .where(Posting.account_id.in_(account_ids))
+        .group_by(Contact.name)
+        .order_by(func.max(Transaction.effective_date).desc())
+        .limit(1)
+    )
+    if entity_id is not None:
+        stmt = stmt.where(Transaction.entity_id == entity_id)
+
+    row = (await db.execute(stmt)).first()
+    if row is None:
+        return None
+    return {"name": row[0], "uses": int(row[1])}

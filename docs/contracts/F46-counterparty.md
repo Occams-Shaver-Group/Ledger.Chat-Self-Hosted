@@ -64,6 +64,34 @@ land in the supplier list). An explicit `type` overrides it, and an existing
 name keeps the type it already had — stamping the MacBook Pro with `Apple`
 attached it to the existing supplier rather than creating a second one.
 
+## Second pass: the UI pipeline, and asking with the answer in it
+
+The first pass fixed the chat-tool path. The owner then sent *"i just paid for
+the office phone bill for 200 quid"* through the **UI**, which uses the
+orchestrator (F6), and the draft still went through blank: that path's contact
+step was "best-effort — a failure degrades to a draft WITHOUT a contact, never
+a blocked transaction". Right for a failure to *find* a contact, wrong for a
+missing one. Third time this codebase has implemented a policy twice.
+
+- The requirement is **recorded on the row** (`transactions.counterparty_required`,
+  migration 026) by the capturer, which knows what it captured. It is not
+  guessed at posting time from account classes: payroll and VAT journals carry
+  expense legs and legitimately have no counterparty, so "Expense on the row"
+  cannot tell a phone bill from a wage run.
+- The **posting gate refuses** (`_enforce_approval`, so every posting path is
+  covered) with a `counterparty_required` 422 that carries a suggestion.
+- The **preview panel asks**: "Who was this paid to?" with the suggestion
+  pre-filled and **Approve disabled** until it is answered. Approving then
+  records the counterparty and posts, in that order.
+- The **suggestion comes from the nature side of the entry** — expense/revenue
+  accounts, never the bank leg. (First attempt suggested "Cash" for a phone
+  bill because the last payment *from the bank* was the photocopier.)
+  Measured against the live ledger: Office Equipment → `Cash` (1 use),
+  Office Supplies → `Ryman` (1 use), Telephone & Internet → none yet, so the
+  first phone bill asks from scratch and the second proposes the answer.
+
+Journals still pass untouched: an unflagged row posts without a counterparty.
+
 A dash read as "nothing to show"; the gap is now visible and one click from
 being closed.
 

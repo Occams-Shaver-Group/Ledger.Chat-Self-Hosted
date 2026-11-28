@@ -15,7 +15,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from src.config.database import get_db
 from src.middleware.auth import get_current_user
 from src.models.user import User
-from src.services.orchestrator import ApprovalRequiredError, ensure_approved
+from src.services.orchestrator import (
+    ApprovalRequiredError,
+    CounterpartyRequiredError,
+    ensure_approved,
+)
 from src.services.transaction_service import (
     AccountNotFoundError,
     EntityScopeMismatchError,
@@ -111,6 +115,16 @@ async def post_transaction(
             db, transaction_id, entity_id=entity_id
         )
         return TransactionService._transaction_to_response(transaction)
+    except CounterpartyRequiredError as exc:
+        raise HTTPException(
+            status_code=exc.status_code,
+            detail={
+                "type": "counterparty_required",
+                "transaction_id": str(exc.transaction_id),
+                "suggestion": exc.suggestion,
+                "message": str(exc),
+            },
+        )
     except ApprovalRequiredError as exc:
         raise HTTPException(
             status_code=exc.status_code,

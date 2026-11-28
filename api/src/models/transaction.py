@@ -7,6 +7,7 @@ from datetime import datetime, date
 from typing import Optional
 
 from sqlalchemy import (
+    Boolean,
     CheckConstraint,
     Date,
     DateTime,
@@ -63,6 +64,17 @@ class Transaction(Base):
         UUID(as_uuid=True),
         nullable=True,
         comment="Optional FK to contacts (Module 6)",
+    )
+    counterparty_required: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        default=False,
+        server_default=text("false"),
+        comment=(
+            "True when the entry was captured as a purchase or a sale that "
+            "named no counterparty: it may not post until one is recorded "
+            "(F46). Journals leave it false and need none."
+        ),
     )
     total_amount: Mapped[Optional[int]] = mapped_column(
         Integer,
