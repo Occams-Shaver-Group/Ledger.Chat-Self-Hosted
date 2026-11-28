@@ -835,11 +835,24 @@ async def _memory_search(db: AsyncSession, params: dict) -> Any:
     admin_url = katra_url.replace("/mcp", "").replace(":3113", ":9013") + "/api/v1/memory/episodic/events"
     query = params.get("query", "")
     limit = int(params.get("limit", 5))
+    # No hardcoded credential (review finding 32): the key comes from the
+    # environment. Unset means the tool is not configured — say so instead
+    # of sending a guess to whatever host KATRA_MCP_URL points at.
+    katra_key = os.getenv("KATRA_ADMIN_KEY") or os.getenv("KATRA_API_KEY")
+    if not katra_key:
+        return {
+            "found": 0,
+            "events": [],
+            "error": (
+                "memory search is not configured: set KATRA_ADMIN_KEY "
+                "(or KATRA_API_KEY) in the API environment"
+            ),
+        }
     try:
         async with httpx.AsyncClient(timeout=10) as client:
             resp = await client.get(
                 f"{admin_url}?limit={limit}",
-                headers={"Authorization": "Bearer katra-admin-key-2026"},
+                headers={"Authorization": f"Bearer {katra_key}"},
             )
             resp.raise_for_status()
             data = resp.json()

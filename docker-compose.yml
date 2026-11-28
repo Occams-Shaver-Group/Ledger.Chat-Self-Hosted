@@ -18,8 +18,8 @@ services:
     container_name: accounting-postgres
     restart: unless-stopped
     environment:
-      POSTGRES_USER: ${DB_USER:-accounting}
-      POSTGRES_PASSWORD: ${DB_PASSWORD:-accounting}
+      POSTGRES_USER: ${DB_USER:?DB_USER is required (see .env.example)}
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?DB_PASSWORD is required (see .env.example)}
       POSTGRES_DB: ${DB_NAME:-accounting}
     ports:
       - "127.0.0.1:${DB_PORT:-5432}:5432"
@@ -29,7 +29,7 @@ services:
     networks:
       - accounting-net
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${DB_USER:-accounting}"]
+      test: ["CMD-SHELL", "pg_isready -U ${DB_USER:?DB_USER is required (see .env.example)}"]
       interval: 5s
       timeout: 5s
       retries: 5
@@ -55,8 +55,8 @@ services:
     container_name: accounting-minio
     restart: unless-stopped
     environment:
-      MINIO_ROOT_USER: ${MINIO_USER:-minioadmin}
-      MINIO_ROOT_PASSWORD: ${MINIO_PASSWORD:-minioadmin}
+      MINIO_ROOT_USER: ${MINIO_USER:?MINIO_USER is required (see .env.example)}
+      MINIO_ROOT_PASSWORD: ${MINIO_PASSWORD:?MINIO_PASSWORD is required (see .env.example)}
     ports:
       - "127.0.0.1:${MINIO_PORT:-9000}:9000"
       - "127.0.0.1:${MINIO_CONSOLE_PORT:-9001}:9001"
@@ -76,15 +76,15 @@ services:
     container_name: accounting-formance-pg
     restart: unless-stopped
     environment:
-      POSTGRES_USER: ${DB_USER:-accounting}
-      POSTGRES_PASSWORD: ${DB_PASSWORD:-accounting}
+      POSTGRES_USER: ${DB_USER:?DB_USER is required (see .env.example)}
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?DB_PASSWORD is required (see .env.example)}
       POSTGRES_DB: formance
     volumes:
       - formance_data:/var/lib/postgresql/data
     networks:
       - accounting-net
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${DB_USER:-accounting} -d formance"]
+      test: ["CMD-SHELL", "pg_isready -U ${DB_USER:?DB_USER is required (see .env.example)} -d formance"]
       interval: 5s
       timeout: 5s
       retries: 5
@@ -94,7 +94,7 @@ services:
     container_name: accounting-formance
     restart: unless-stopped
     environment:
-      POSTGRES_URI: postgresql://${DB_USER:-accounting}:${DB_PASSWORD:-accounting}@formance-postgres:5432/formance?sslmode=disable
+      POSTGRES_URI: postgresql://${DB_USER:?DB_USER is required (see .env.example)}:${DB_PASSWORD:?DB_PASSWORD is required (see .env.example)}@formance-postgres:5432/formance?sslmode=disable
     ports:
       # Host access for the F14 live e2e suite (curl/_info, tests/live).
       - "127.0.0.1:${FORNANCE_PORT:-3068}:3068"
@@ -118,14 +118,14 @@ services:
     ports:
       - "127.0.0.1:${API_PORT:-8000}:8000"
     environment:
-      DATABASE_URL: postgresql+asyncpg://${DB_USER:-accounting}:${DB_PASSWORD:-accounting}@postgres:5432/${DB_NAME:-accounting}
+      DATABASE_URL: postgresql+asyncpg://${DB_USER:?DB_USER is required (see .env.example)}:${DB_PASSWORD:?DB_PASSWORD is required (see .env.example)}@postgres:5432/${DB_NAME:-accounting}
       REDIS_URL: redis://redis:6379/0
       MINIO_ENDPOINT: minio:9000
-      MINIO_ACCESS_KEY: ${MINIO_USER:-minioadmin}
-      MINIO_SECRET_KEY: ${MINIO_PASSWORD:-minioadmin}
+      MINIO_ACCESS_KEY: ${MINIO_USER:?MINIO_USER is required (see .env.example)}
+      MINIO_SECRET_KEY: ${MINIO_PASSWORD:?MINIO_PASSWORD is required (see .env.example)}
       FORNANCE_LEDGER_URL: http://formance-ledger:3068
       KATRA_MCP_URL: http://accounting-katra-server:3113/mcp
-      KATRA_API_KEY: ${KATRA_API_KEY:-katra-mcp-key-2026}
+      KATRA_API_KEY: ${KATRA_API_KEY:?KATRA_API_KEY is required (see .env.example)}
       LOG_LEVEL: ${LOG_LEVEL:-info}
       LLM_API_URL: ${LLM_API_URL:-https://api.deepseek.com/v1/chat/completions}
       LLM_API_KEY: ${LLM_API_KEY:-}
@@ -133,8 +133,8 @@ services:
       LLM_TEMPERATURE: ${LLM_TEMPERATURE:-0.1}
       # Auth: generate with scripts/gen-jwt-keys.sh and paste the two
       # one-line values into .env (\n escapes are expanded by the app).
-      JWT_PRIVATE_KEY: ${JWT_PRIVATE_KEY:-}
-      JWT_PUBLIC_KEY: ${JWT_PUBLIC_KEY:-}
+      JWT_PRIVATE_KEY: ${JWT_PRIVATE_KEY:?JWT_PRIVATE_KEY is required (run scripts/gen-jwt-keys.sh; see .env.example)}
+      JWT_PUBLIC_KEY: ${JWT_PUBLIC_KEY:?JWT_PUBLIC_KEY is required (run scripts/gen-jwt-keys.sh; see .env.example)}
       LLM_TIMEOUT: ${LLM_TIMEOUT:-60}
     volumes:
       - ./api:/app
@@ -193,7 +193,7 @@ services:
       - katra_mongo_data:/data/db
     environment:
       MONGO_INITDB_ROOT_USERNAME: katra_admin
-      MONGO_INITDB_ROOT_PASSWORD: ${KATRA_MONGO_PASS:-katra-accounting-2026}
+      MONGO_INITDB_ROOT_PASSWORD: ${KATRA_MONGO_PASS:?KATRA_MONGO_PASS is required (see .env.example)}
     command: ["--bind_ip_all", "--auth"]
     networks:
       - accounting-net
@@ -227,8 +227,8 @@ services:
     volumes:
       - katra_minio_data:/data
     environment:
-      MINIO_ROOT_USER: ${KATRA_MINIO_USER:-katra-admin}
-      MINIO_ROOT_PASSWORD: ${KATRA_MINIO_PASS:-katra-accounting-2026}
+      MINIO_ROOT_USER: ${KATRA_MINIO_USER:?KATRA_MINIO_USER is required (see .env.example)}
+      MINIO_ROOT_PASSWORD: ${KATRA_MINIO_PASS:?KATRA_MINIO_PASS is required (see .env.example)}
     command: server /data --console-address ":9003"
     networks:
       - accounting-net
@@ -246,16 +246,16 @@ services:
     environment:
       PORT: "9013"
       MCP_PORT: "3113"
-      MONGODB_URI: mongodb://katra_admin:${KATRA_MONGO_PASS:-katra-accounting-2026}@accounting-katra-mongo:27017/katra_accounting?authSource=admin
+      MONGODB_URI: mongodb://katra_admin:${KATRA_MONGO_PASS:?KATRA_MONGO_PASS is required (see .env.example)}@accounting-katra-mongo:27017/katra_accounting?authSource=admin
       REDIS_URL: redis://accounting-katra-redis:6379
       MINIO_ENDPOINT: accounting-katra-minio
       MINIO_PORT: "9000"
-      MINIO_ACCESS_KEY: ${KATRA_MINIO_USER:-katra-admin}
-      MINIO_SECRET_KEY: ${KATRA_MINIO_PASS:-katra-accounting-2026}
+      MINIO_ACCESS_KEY: ${KATRA_MINIO_USER:?KATRA_MINIO_USER is required (see .env.example)}
+      MINIO_SECRET_KEY: ${KATRA_MINIO_PASS:?KATRA_MINIO_PASS is required (see .env.example)}
       MINIO_USE_SSL: "false"
       KATRA_ENABLED: "true"
-      MCP_API_KEY: katra-mcp-key-2026
-      KATRA_API_KEY: katra-admin-key-2026
+      MCP_API_KEY: ${MCP_API_KEY:?MCP_API_KEY is required (see .env.example)}
+      KATRA_API_KEY: ${KATRA_API_KEY:?KATRA_API_KEY is required (see .env.example)}
     depends_on:
       accounting-katra-mongo:
         condition: service_healthy
