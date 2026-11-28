@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import uuid
 from datetime import date, datetime
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -273,6 +274,42 @@ class TestExtractData:
         assert result.status == "extracted"
 
     @pytest.mark.asyncio
+    async def test_extract_stores_json_serializable_data(
+        self, mock_db: AsyncMock, sample_document: Document
+    ) -> None:
+        """extraction_data must survive the JSONB encoder.
+
+        Regression: ``model_dump()`` kept ``datetime.date`` objects, so the
+        live Postgres write failed with "Object of type date is not JSON
+        serializable" and the upload 500'd after storing the file.
+        """
+        mock_result = MagicMock()
+        mock_result.scalar_one_or_none.return_value = sample_document
+        mock_db.execute.return_value = mock_result
+
+        with patch.object(DocumentService, "_simulate_extraction") as simulate:
+            simulate.return_value = ExtractionResult(
+                supplier_name="Amazon Business",
+                invoice_date=date(2026, 6, 15),
+                due_date=date(2026, 7, 15),
+                invoice_number="INV-20260615-9999",
+                total_amount_pence=35000,
+                vat_amount_pence=5833,
+                currency="GBP",
+                line_items=[],
+                confidence_score=0.92,
+            )
+            await DocumentService.extract_data(mock_db, sample_document.id)
+
+        stored = json.dumps(sample_document.extraction_data)  # must not raise
+        assert json.loads(stored)["invoice_date"] == "2026-06-15"
+        # and it still parses back into the typed model
+        assert (
+            ExtractionResult(**sample_document.extraction_data).invoice_date
+            == date(2026, 6, 15)
+        )
+
+    @pytest.mark.asyncio
     async def test_extract_stores_confidence(
         self, mock_db: AsyncMock, sample_document: Document
     ) -> None:
@@ -485,6 +522,11 @@ class TestConfirmExtraction:
         assert sample_document_extracted.extraction_data["supplier_name"] == "Amazon Business UK Ltd"
         assert sample_document_extracted.extraction_data["total_amount_pence"] == 30000
         assert result.confidence_score == 1.0
+        json.dumps(sample_document_extracted.extraction_data)  # JSONB-safe
+        assert (
+            sample_document_extracted.extraction_data["invoice_date"]
+            == "2026-06-15"
+        )
 
 
 # ---------------------------------------------------------------------------

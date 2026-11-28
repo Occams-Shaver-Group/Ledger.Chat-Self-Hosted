@@ -204,8 +204,10 @@ class DocumentService:
         # Run simulated extraction
         extraction = DocumentService._simulate_extraction(document.filename)
 
-        # Update document with extraction results
-        document.extraction_data = extraction.model_dump()
+        # JSON mode: extraction_data is a JSONB column, and a raw
+        # model_dump() carries datetime.date objects the JSON encoder
+        # rejects (a live upload 500'd on exactly this).
+        document.extraction_data = extraction.model_dump(mode="json")
         document.confidence_score = extraction.confidence_score
         document.status = "extracted"
         await db.commit()
@@ -297,7 +299,7 @@ class DocumentService:
             raise ExtractionAlreadyConfirmedError(str(document_id))
 
         if corrected_data:
-            document.extraction_data = corrected_data.model_dump()
+            document.extraction_data = corrected_data.model_dump(mode="json")
             document.confidence_score = 1.0  # Human-verified
 
         document.status = "reviewed"
