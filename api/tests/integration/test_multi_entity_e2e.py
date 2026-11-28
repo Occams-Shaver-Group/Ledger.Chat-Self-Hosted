@@ -28,6 +28,7 @@ from __future__ import annotations
 import copy
 import json
 import uuid
+from types import SimpleNamespace
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -39,6 +40,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 from sqlalchemy.pool import StaticPool
 
 from src.config.database import Base
+import src.models.approval  # noqa: F401 — registers approval_requests
 from src.models.account import Account
 from src.models.bank_account import BankAccount
 from src.models.transaction import Transaction
@@ -79,6 +81,34 @@ from src.validators.entity import (
 from src.validators.transaction import PostingCreate, TransactionCreate
 
 _SQLITE_SCHEMA = [
+    """
+    CREATE TABLE IF NOT EXISTS approval_requests (
+        id CHAR(36) PRIMARY KEY NOT NULL,
+        transaction_id CHAR(36) REFERENCES transactions(id) ON DELETE SET NULL,
+        invoice_id CHAR(36),
+        vat_return_id CHAR(36),
+        status VARCHAR(20) NOT NULL DEFAULT 'pending',
+        requested_by CHAR(36) NOT NULL REFERENCES users(id),
+        current_level INTEGER NOT NULL DEFAULT 1,
+        total_levels INTEGER NOT NULL DEFAULT 1,
+        reason TEXT,
+        threshold_amount INTEGER NOT NULL DEFAULT 0,
+        created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS approval_steps (
+        id CHAR(36) PRIMARY KEY NOT NULL,
+        approval_request_id CHAR(36) NOT NULL REFERENCES approval_requests(id) ON DELETE CASCADE,
+        level INTEGER NOT NULL,
+        status VARCHAR(20) NOT NULL DEFAULT 'pending',
+        approver_id CHAR(36),
+        comment TEXT,
+        decided_at DATETIME,
+        created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+    )
+    """,
     """
     CREATE TABLE IF NOT EXISTS users (
         id CHAR(36) PRIMARY KEY NOT NULL DEFAULT (gen_random_uuid()),
@@ -526,7 +556,10 @@ async def test_multi_entity_e2e(monkeypatch) -> None:
             # ---- explicit per-entity ledger resolution helpers ----
             assert await get_ledger_for_entity(db, entity_a.id) == entity_a.ledger_name
             assert await get_ledger_for_entity(db, entity_b.id) == entity_b.ledger_name
-            assert await get_ledger_for_entity(db, uuid.uuid4()) == "main"
+            from src.services.entity_service import EntityNotFoundError
+
+            with pytest.raises(EntityNotFoundError):
+                await get_ledger_for_entity(db, uuid.uuid4())
             assert await get_ledger_for_entity(db, None) == "main"
 
             # ---- deactivating B leaves a single active entity ----
@@ -883,9 +916,27 @@ async def test_f19_approve_scoped_parity_and_pending_isolation(monkeypatch) -> N
             assert json.loads(resp.body)["type"] == "ambiguous_entity"
 
             # An explicit scope approves B's draft to B's ledger + parity.
+            # Above the auto-approval threshold the post needs an approved
+            # request (review finding 19), so satisfy the gate first.
+            from src.models.approval import ApprovalRequest
+
+            db.add(
+                ApprovalRequest(
+                    id=uuid.uuid4(),
+                    transaction_id=draft_b.id,
+                    status="approved",
+                    requested_by=owner.id,
+                    current_level=1,
+                    total_levels=1,
+                    reason="test",
+                    threshold_amount=draft_b.total_amount or 0,
+                )
+            )
+            await db.commit()
             resp = await approve_route(
                 TransactionRef(transaction_id=draft_b.id),
                 entity_id=entity_b.id,
+                current_user=SimpleNamespace(id=owner.id),
                 db=db,
             )
             assert resp["status"] == "posted"

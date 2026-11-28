@@ -265,16 +265,23 @@ async def test_get_ledger_for_entity_known_entity(mock_db: AsyncMock) -> None:
 
 
 @pytest.mark.asyncio
-async def test_get_ledger_for_entity_unknown_is_main(mock_db: AsyncMock) -> None:
+async def test_get_ledger_for_entity_unknown_raises(mock_db: AsyncMock) -> None:
+    """Review finding 27: never fail open to 'main' for an unknown entity."""
+    from src.services.entity_service import EntityNotFoundError
+
     mock_db.execute.return_value = _scalar_result(None)
-    assert await get_ledger_for_entity(mock_db, uuid.uuid4()) == "main"
+    with pytest.raises(EntityNotFoundError):
+        await get_ledger_for_entity(mock_db, uuid.uuid4())
 
 
 @pytest.mark.asyncio
-async def test_get_ledger_for_entity_failure_is_main(mock_db: AsyncMock) -> None:
-    """A lookup failure (e.g. no entities table) degrades to 'main'."""
+async def test_get_ledger_for_entity_failure_raises(mock_db: AsyncMock) -> None:
+    """A lookup failure surfaces instead of posting into 'main'."""
+    from src.services.entity_service import EntityServiceError
+
     mock_db.execute = AsyncMock(side_effect=RuntimeError("no such table"))
-    assert await get_ledger_for_entity(mock_db, uuid.uuid4()) == "main"
+    with pytest.raises(EntityServiceError):
+        await get_ledger_for_entity(mock_db, uuid.uuid4())
 
 
 # ---------------------------------------------------------------------------

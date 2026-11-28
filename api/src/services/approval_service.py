@@ -301,14 +301,35 @@ class ApprovalService:
         if user is None:
             raise ApprovalServiceError(f"User '{user_id}' not found", status_code=404)
 
-        # Check role for current level
-        allowed_roles = LEVEL_ROLES.get(approval_request.current_level)
-        if allowed_roles and user.role not in allowed_roles:
-            raise InsufficientRoleError(
-                approval_request.current_level,
-                user.role,
-                allowed_roles,
+        # Distinct approvers: the requester cannot approve, and one user
+        # cannot satisfy two levels (review finding 19).
+        if user_id == approval_request.requested_by:
+            raise ApprovalServiceError(
+                "the requester cannot approve their own request", status_code=403
             )
+        if any(
+            step.status == "approved" and step.approver_id == user_id
+            for step in (approval_request.steps or [])
+        ):
+            raise ApprovalServiceError(
+                "this user has already approved an earlier level", status_code=403
+            )
+
+        # Role hierarchy: the level needs AT LEAST its lowest role, so an
+        # owner or admin is never locked out of a lower level.
+        from src.middleware.auth import ROLE_HIERARCHY, has_permission
+
+        allowed_roles = LEVEL_ROLES.get(approval_request.current_level)
+        if allowed_roles:
+            minimum = min(
+                allowed_roles, key=lambda r: ROLE_HIERARCHY.get(r, -1)
+            )
+            if not has_permission(user.role, minimum):
+                raise InsufficientRoleError(
+                    approval_request.current_level,
+                    user.role,
+                    allowed_roles,
+                )
 
         # Find the current level step
         current_step = None

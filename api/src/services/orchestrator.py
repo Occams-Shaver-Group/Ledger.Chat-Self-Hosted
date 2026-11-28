@@ -25,6 +25,7 @@ from datetime import UTC, date, datetime, timezone
 from typing import Any
 
 import httpx
+from sqlalchemy import select
 from pydantic import ValidationError
 
 from src.constructors import CONSTRUCTORS, ConstructorError, resolve_from_coa
@@ -1043,11 +1044,69 @@ async def _classify_and_preview(
     )
 
 
+class ApprovalRequiredError(Exception):
+    """Posting needs an approved approval request first."""
+
+    def __init__(self, approval_id: uuid.UUID) -> None:
+        self.approval_id = approval_id
+        self.status_code = 409
+        super().__init__(
+            f"posting requires approval request {approval_id} to be approved"
+        )
+
+
+async def _enforce_approval(
+    db: Any, transaction: Any, user_id: uuid.UUID | None
+) -> None:
+    """Refuse to post above the auto-approval threshold without approval.
+
+    The gate was defined but never mounted (review finding 19). Below £500
+    nothing changes; at or above it the post needs an approved
+    ApprovalRequest linked to the transaction. One is created (pending) on
+    the first attempt so the caller has an id to approve.
+    """
+    from src.models.approval import ApprovalRequest
+    from src.services.approval_service import (
+        AUTO_APPROVE_THRESHOLD,
+        calculate_levels,
+    )
+
+    if user_id is None:
+        return  # service-level callers/tests keep the legacy path
+    amount = transaction.total_amount or 0
+    if amount < AUTO_APPROVE_THRESHOLD:
+        return
+
+    result = await db.execute(
+        select(ApprovalRequest)
+        .where(ApprovalRequest.transaction_id == transaction.id)
+        .order_by(ApprovalRequest.created_at.desc())
+    )
+    request = result.scalars().first()
+    if request is not None and request.status == "approved":
+        return
+    if request is None:
+        request = ApprovalRequest(
+            id=uuid.uuid4(),
+            transaction_id=transaction.id,
+            status="pending",
+            requested_by=user_id,
+            current_level=1,
+            total_levels=calculate_levels(amount),
+            reason="Created at posting (threshold gate)",
+            threshold_amount=amount,
+        )
+        db.add(request)
+        await db.commit()
+    raise ApprovalRequiredError(request.id)
+
+
 async def approve_entry(
     db: Any,
     transaction_id: uuid.UUID,
     ledger: str | None = None,
     entity_id: uuid.UUID | None = None,
+    user_id: uuid.UUID | None = None,
 ) -> PostResult:
     """Post a draft: assigns JE ref, mirrors to Formance, verifies parity.
 
@@ -1064,6 +1123,14 @@ async def approve_entry(
     drift the result is still returned with ``parity_ok=False`` — posting
     already happened and parity flags drift, it does not roll back.
     """
+    if user_id is not None:
+        from src.models.transaction import Transaction as TransactionModel
+
+        pending = await db.get(TransactionModel, transaction_id)
+        if pending is None:
+            raise TransactionNotFoundError(transaction_id)
+        await _enforce_approval(db, pending, user_id)
+
     transaction = await TransactionService.post_transaction(
         db, transaction_id, ledger=ledger, entity_id=entity_id
     )

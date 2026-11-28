@@ -41,9 +41,12 @@ from src.services.entity_service import (
     require_active_entity,
     resolve_entity_scope,
 )
+from src.middleware.auth import get_current_user
+from src.models.user import User
 from src.services.orchestrator import (
     EntityScopeError,
     OrchestrateResult,
+    ApprovalRequiredError,
     approve_entry,
     orchestrate_document,
     orchestrate_message,
@@ -406,6 +409,7 @@ async def approve(
     entity_id: Optional[uuid.UUID] = Query(
         None, description="Entity scope (required when several are active)"
     ),
+    current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
     """Post the draft: assigns JE ref, mirrors to Formance, verifies parity."""
@@ -416,7 +420,18 @@ async def approve(
     except EntityNotFoundError as exc:
         return _entity_not_found_response(exc)
     try:
-        result = await approve_entry(db, data.transaction_id, entity_id=scope_id)
+        result = await approve_entry(
+            db, data.transaction_id, entity_id=scope_id, user_id=current_user.id
+        )
+    except ApprovalRequiredError as exc:
+        raise HTTPException(
+            status_code=exc.status_code,
+            detail={
+                "type": "approval_required",
+                "approval_id": str(exc.approval_id),
+                "message": str(exc),
+            },
+        )
     except TransactionNotFoundError as exc:
         raise HTTPException(status_code=404, detail=exc.message)
     except TransactionNotDraftError as exc:

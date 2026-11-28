@@ -22,7 +22,7 @@ services:
       POSTGRES_PASSWORD: ${DB_PASSWORD:-accounting}
       POSTGRES_DB: ${DB_NAME:-accounting}
     ports:
-      - "${DB_PORT:-5432}:5432"
+      - "127.0.0.1:${DB_PORT:-5432}:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
       - ./init:/docker-entrypoint-initdb.d:ro
@@ -39,7 +39,7 @@ services:
     container_name: accounting-redis
     restart: unless-stopped
     ports:
-      - "${REDIS_PORT:-6379}:6379"
+      - "127.0.0.1:${REDIS_PORT:-6379}:6379"
     volumes:
       - redis_data:/data
     networks:
@@ -58,8 +58,8 @@ services:
       MINIO_ROOT_USER: ${MINIO_USER:-minioadmin}
       MINIO_ROOT_PASSWORD: ${MINIO_PASSWORD:-minioadmin}
     ports:
-      - "${MINIO_PORT:-9000}:9000"
-      - "${MINIO_CONSOLE_PORT:-9001}:9001"
+      - "127.0.0.1:${MINIO_PORT:-9000}:9000"
+      - "127.0.0.1:${MINIO_CONSOLE_PORT:-9001}:9001"
     volumes:
       - minio_data:/data
     command: server /data --console-address ":9001"
@@ -97,7 +97,7 @@ services:
       POSTGRES_URI: postgresql://${DB_USER:-accounting}:${DB_PASSWORD:-accounting}@formance-postgres:5432/formance?sslmode=disable
     ports:
       # Host access for the F14 live e2e suite (curl/_info, tests/live).
-      - "${FORNANCE_PORT:-3068}:3068"
+      - "127.0.0.1:${FORNANCE_PORT:-3068}:3068"
     depends_on:
       formance-postgres:
         condition: service_healthy
@@ -116,7 +116,7 @@ services:
     container_name: accounting-api
     restart: unless-stopped
     ports:
-      - "${API_PORT:-8000}:8000"
+      - "127.0.0.1:${API_PORT:-8000}:8000"
     environment:
       DATABASE_URL: postgresql+asyncpg://${DB_USER:-accounting}:${DB_PASSWORD:-accounting}@postgres:5432/${DB_NAME:-accounting}
       REDIS_URL: redis://redis:6379/0
@@ -146,6 +146,11 @@ services:
         condition: service_healthy
       minio:
         condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health')"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
     networks:
       - accounting-net
 
@@ -156,7 +161,7 @@ services:
     container_name: accounting-gateway
     restart: unless-stopped
     ports:
-      - "${MCP_PORT:-3200}:3200"
+      - "127.0.0.1:${MCP_PORT:-3200}:3200"
     environment:
       API_BASE_URL: http://accounting-api:8000
       SKILL_REGISTRY_PATH: /app/skills/registry.yaml
@@ -170,7 +175,12 @@ services:
       - ./skills:/app/skills:ro
     depends_on:
       accounting-api:
-        condition: service_started
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://localhost:3200/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
     networks:
       - accounting-net
 
@@ -265,7 +275,7 @@ services:
     container_name: accounting-chat-ui
     restart: unless-stopped
     ports:
-      - "${UI_PORT:-3002}:3000"
+      - "127.0.0.1:${UI_PORT:-3002}:3000"
     environment:
       API_BASE_URL: http://accounting-api:8000
       WS_URL: ws://accounting-api:8000/ws

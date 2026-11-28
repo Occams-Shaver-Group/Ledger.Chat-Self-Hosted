@@ -223,17 +223,21 @@ therefore not evidence that the money paths above work.
 | 9 Settings open proxy | Session required; only `http(s)` URLs accepted | `test_settings_rejects_a_non_http_url` |
 | 10/21 LLM key exfiltration | `/api/llm-config` behind the session; vault mode ignores keys | vault tests |
 | 13 Admin token expiry | Session token supersedes the cached service token | fallback tests |
+| 19 Approval gate | Posts >= £500 need an approved request (auto-created pending); requester cannot self-approve and one user cannot clear two levels | `test_approval_gate.py` |
+| 22/23 VAT rounding | One integer helper (`vat_math`) for invoices, constructors and gross splits; no floats | invoice/constructor suites |
+| 27 Ledger fail-open | Unknown/unreadable entity raises; only NULL scope maps to `main` | multi-entity tests |
+| 12/15/31 Compose (partial) | Loopback binds, migrations entrypoint, API/gateway healthchecks | YAML parse + compose review |
 
 ### Still open (next tranches)
 
 | Finding | Status |
 |---|---|
 | 11 Gateway auth by default | Optional `MCP_AUTH_TOKEN` exists; the deployment must set it |
-| 12 Compose exposure | Bind services to loopback and replace default credentials |
-| 15 Compose boot | Katra build context, migrations entrypoint, healthchecks |
+| 12/32 Default credentials | Bindings are loopback now; compose defaults (`accounting`, `minioadmin`) must be overridden |
+| 15 Compose boot | Migrations run in the API entrypoint; the Katra build context and the `./init` mount still need the owner's source checkout/wiring |
 | 17 Formance outbox | Needs a table + retry worker |
 | 19 Approval gate | `require_approval` still not mounted on posting |
-| 20 Chat tool path bypass | Re-route through the constructor/preview pipeline |
+| 20 Chat tool path (partial) | Chat reports exclude drafts and `gl.record_*` now carry idempotency keys; the handlers still post directly instead of routing through preview/approve |
 | 22/23 VAT rounding | Invoice path still uses float `round()`; one integer helper |
 | 25 Formance `as_at` | Historical balances need timestamp-filtered postings |
 | 26 VAT adjustment overwrite | Unique return per period + dependent-box model |

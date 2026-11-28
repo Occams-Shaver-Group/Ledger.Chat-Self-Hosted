@@ -22,7 +22,7 @@ The short version:
 | Formance mirror + parity checker | Implemented; live suite passes against Formance v2.3.21 |
 | Chat UI (`chat-ui/`) | Implemented: entity switcher, COA/contacts/accounts admin, chat, plain-English books |
 | MCP gateway (`gateway/`) | 44 tools, all mapped; several schemas omit fields the API requires, so the call works only when those are sent |
-| Authentication | **Enforced on every business router.** Chat UI has a session login; the MCP gateway takes an optional bearer token |
+| Authentication | **Enforced on every business router.** Chat UI has a session login; the MCP gateway takes an optional bearer token and logs in to the API for its calls |
 | VAT to the ledger | **Not wired**: VAT returns compute from `VATLine` rows that no production code writes |
 | Reports | **Reversed transactions are excluded**, which restates history; the Postgres balance sheet omits current-year profit and does not balance |
 | Document storage | Upload/extraction exist, storage is simulated (bytes are discarded; download returns zeros) |
@@ -132,12 +132,9 @@ preconditions are:
 1. **Katra source checkout.** `docker-compose.yml` builds the Katra services
    from `../Projects/katra`. Clone Katra there, or remove the five
    `accounting-katra-*` services if you do not want memory.
-2. **Migrations.** The API does not create its schema at startup and there is
-   no committed `init/` SQL. Run them once the database is up:
-   ```bash
-   docker compose run --rm accounting-api alembic upgrade head
-   ```
-   (17 revisions; head `017`.)
+2. **Migrations.** The API container now runs `alembic upgrade head` in its
+   entrypoint before serving (17 revisions; head `017`). Without Docker,
+   `alembic upgrade head` from `api/` is still the manual step.
 3. **LLM provider.** The default is DeepSeek with an empty key, so chat and
    `/api/books` return 401 until you set one:
    ```bash
@@ -215,8 +212,11 @@ tool contracts, scope-mismatched approvals).
   another host — treat that as an admin action.
 - The approval gate (`require_approval`) is **still not mounted** on posting
   (review finding 19).
-- Compose still publishes Postgres, Redis, MinIO and Formance with default
-  credentials (finding 12).
+- Compose now binds Postgres, Redis, MinIO, Formance, the API, the gateway
+  and the UI to `127.0.0.1` by default, and the API/gateway define
+  healthchecks. The **default passwords are still weak** (`accounting`,
+  `minioadmin`) — override `DB_PASSWORD`/`MINIO_PASSWORD`/`KATRA_API_KEY`
+  before exposing anything.
 
 ## Documentation
 

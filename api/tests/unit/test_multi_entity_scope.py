@@ -1044,10 +1044,11 @@ def test_report_route_explicit_entity_skips_active_lookup(
 
 
 @pytest.mark.asyncio
-async def test_approve_entry_unknown_entity_falls_back_to_main(monkeypatch) -> None:
-    """A stamped transaction whose entity row is GONE mirrors to 'main'
-    (get_ledger_for_entity degradation) while the parity scope stays the
-    tx's entity_id — consistent, never a crash."""
+async def test_approve_entry_unknown_entity_raises(monkeypatch) -> None:
+    """A stamped transaction whose entity row is gone must NOT post into
+    'main' (review finding 27) — resolution fails loud."""
+    from src.services.entity_service import EntityNotFoundError
+
     monkeypatch.setenv("FORNANCE_LEDGER_URL", "http://formance:3068")
     ghost_id = uuid.uuid4()
     draft = make_draft(entity_id=ghost_id)
@@ -1055,27 +1056,11 @@ async def test_approve_entry_unknown_entity_falls_back_to_main(monkeypatch) -> N
     db.execute.side_effect = [
         make_result(scalar=draft),
         make_result(scalar=None),
-        make_result(scalar=None),  # get_ledger_for_entity -> unknown -> 'main'
-        make_result(scalars=[]),
-        make_result(scalar=None),  # parity ledger lookup -> 'main'
+        make_result(scalar=None),  # get_ledger_for_entity -> not found
     ]
-    parity = ParityReport(ok=True, summary="Ledger parity OK")
 
-    with (
-        patch(
-            "src.services.transaction_service.formance_client.create_transaction",
-            AsyncMock(return_value={"txid": 1}),
-        ),
-        patch(
-            "src.services.orchestrator.verify_parity",
-            AsyncMock(return_value=parity),
-        ) as mock_parity,
-    ):
-        result = await approve_entry(db, draft.id)
-
-    assert result.parity_ok is True
-    assert mock_parity.await_args.args[1] == "main"
-    assert mock_parity.await_args.kwargs["entity_id"] == ghost_id
+    with pytest.raises(EntityNotFoundError):
+        await approve_entry(db, draft.id)
 
 
 @pytest.mark.asyncio

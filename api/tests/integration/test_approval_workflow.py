@@ -212,7 +212,7 @@ async def test_three_level_approval_workflow(
         status="pending",
         current_level=1,
         total_levels=3,
-        requested_by=bookkeeper.id,
+        requested_by=uuid.uuid4(),
         threshold_amount=500000,
         reason="Large purchase",
         created_at=NOW,

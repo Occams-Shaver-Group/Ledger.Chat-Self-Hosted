@@ -73,28 +73,16 @@ class ContactNotFoundError(InvoiceServiceError):
 # VAT calculation
 # ---------------------------------------------------------------------------
 
-VAT_MULTIPLIERS: dict[str, float] = {
-    "20%": 0.20,
-    "5%": 0.05,
-    "0%": 0.00,
-    "exempt": 0.00,
-}
-
-
 def _calculate_vat(unit_price: int, quantity: int, vat_rate: str) -> tuple[int, int]:
     """Calculate vat_amount and line_total for a line item.
 
-    Returns (vat_amount, line_total) both in pence.
+    Uses the same integer helper as the constructors and the VAT engine
+    (review finding 22): no float rounding, no per-path disagreement.
     """
+    from src.services.vat_math import vat_from_net
+
     net = unit_price * quantity
-    multiplier = VAT_MULTIPLIERS.get(vat_rate, 0.0)
-
-    if multiplier == 0.0:
-        vat_amount = 0
-    else:
-        # Banker's rounding: use round()
-        vat_amount = round(net * multiplier)
-
+    vat_amount = vat_from_net(net, vat_rate)
     line_total = net + vat_amount
     return vat_amount, line_total
 

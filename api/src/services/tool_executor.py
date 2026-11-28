@@ -279,6 +279,7 @@ async def _gl_record_expense(db: AsyncSession, params: dict) -> Any:
     ]
 
     tx_data = TransactionCreate(
+        idempotency_key=uuid.uuid4(),
         description=description,
         contact_id=contact_id,
         effective_date=date.fromisoformat(params["date"]) if params.get("date") else date.today(),
@@ -317,6 +318,7 @@ async def _gl_record_income(db: AsyncSession, params: dict) -> Any:
         PostingCreate(account_id=income_acct.id, debit_amount=0, credit_amount=amount, description=description),
     ]
     tx_data = TransactionCreate(
+        idempotency_key=uuid.uuid4(),
         description=description,
         contact_id=contact_id,
         effective_date=date.fromisoformat(params["date"]) if params.get("date") else date.today(),
@@ -343,6 +345,7 @@ async def _gl_record_transfer(db: AsyncSession, params: dict) -> Any:
         PostingCreate(account_id=from_acct.id, debit_amount=0, credit_amount=amount, description="Transfer out"),
     ]
     tx_data = TransactionCreate(
+        idempotency_key=uuid.uuid4(),
         description=params.get("description", "Bank transfer"),
         effective_date=date.fromisoformat(params["date"]) if params.get("date") else date.today(),
         postings=postings,
@@ -865,13 +868,22 @@ async def _report_trial_balance(db: AsyncSession, params: dict) -> Any:
     total_credits = 0
     for acct in accounts:
         # Sum debits and credits for this account
+        in_scope = select(Transaction.id).where(
+            Transaction.status.in_(("posted", "reversed"))
+        )
         debit_result = await db.execute(
             select(func.coalesce(func.sum(Posting.debit_amount), 0))
-            .where(Posting.account_id == acct.id)
+            .where(
+                Posting.account_id == acct.id,
+                Posting.transaction_id.in_(in_scope),
+            )
         )
         credit_result = await db.execute(
             select(func.coalesce(func.sum(Posting.credit_amount), 0))
-            .where(Posting.account_id == acct.id)
+            .where(
+                Posting.account_id == acct.id,
+                Posting.transaction_id.in_(in_scope),
+            )
         )
         debits = debit_result.scalar() or 0
         credits = credit_result.scalar() or 0
@@ -919,13 +931,13 @@ async def _direct_pl(db: AsyncSession, start_date: date, end_date: date) -> dict
         debit_q = select(func.coalesce(func.sum(Posting.debit_amount), 0)).where(
             Posting.account_id == acct.id,
             Posting.transaction_id.in_(
-                select(Transaction.id).where(Transaction.effective_date.between(start_date, end_date))
+                select(Transaction.id).where(Transaction.status.in_(("posted","reversed")), Transaction.effective_date.between(start_date, end_date))
             )
         )
         credit_q = select(func.coalesce(func.sum(Posting.credit_amount), 0)).where(
             Posting.account_id == acct.id,
             Posting.transaction_id.in_(
-                select(Transaction.id).where(Transaction.effective_date.between(start_date, end_date))
+                select(Transaction.id).where(Transaction.status.in_(("posted","reversed")), Transaction.effective_date.between(start_date, end_date))
             )
         )
         debits = (await db.execute(debit_q)).scalar() or 0
@@ -965,13 +977,13 @@ async def _direct_bs(db: AsyncSession, as_at: date) -> dict:
             debit_q = select(func.coalesce(func.sum(Posting.debit_amount), 0)).where(
                 Posting.account_id == acct.id,
                 Posting.transaction_id.in_(
-                    select(Transaction.id).where(Transaction.effective_date <= as_at)
+                    select(Transaction.id).where(Transaction.status.in_(("posted","reversed")), Transaction.effective_date <= as_at)
                 )
             )
             credit_q = select(func.coalesce(func.sum(Posting.credit_amount), 0)).where(
                 Posting.account_id == acct.id,
                 Posting.transaction_id.in_(
-                    select(Transaction.id).where(Transaction.effective_date <= as_at)
+                    select(Transaction.id).where(Transaction.status.in_(("posted","reversed")), Transaction.effective_date <= as_at)
                 )
             )
             debits = (await db.execute(debit_q)).scalar() or 0

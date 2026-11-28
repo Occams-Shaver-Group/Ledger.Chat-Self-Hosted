@@ -153,11 +153,11 @@ class TestVatCalculation:
         assert total == 10000
 
     def test_vat_rounding(self) -> None:
-        """Should handle rounding correctly (banker's rounding)."""
+        """Integer floor convention shared with the constructors."""
         vat, total = _calculate_vat(9999, 1, "20%")
-        # 9999 * 0.20 = 1999.8, rounds to 2000
-        assert vat == 2000
-        assert total == 11999
+        # 9999 * 20 // 100 = 1999 (floor; no float, no banker's rounding)
+        assert vat == 1999
+        assert total == 11998
 
 
 # ======================================================================

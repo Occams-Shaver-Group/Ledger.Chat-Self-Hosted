@@ -215,27 +215,24 @@ async def get_ledger_for_entity(
     db: AsyncSession,
     entity_id: Optional[uuid.UUID],
 ) -> str:
-    """Return the entity's ledger_name, else ``"main"`` (legacy scope).
+    """Return the entity's ledger_name, or ``"main"`` for a NULL scope.
 
-    ``None``/unknown entity_id → ``"main"`` WITHOUT a query (the legacy
-    global ledger).  Any lookup failure (e.g. a pre-F11 schema without the
-    ``entities`` table) also degrades to ``"main"`` so the no-entity
-    system keeps behaving exactly as before.
+    A NULL entity_id is the legacy global ledger and returns ``"main"``
+    without a query. An UNKNOWN or unreadable entity raises instead of
+    falling back: silently posting one company's entry into ``main`` is a
+    data-integrity fault (review finding 27).
     """
     if entity_id is None:
         return "main"
     try:
         result = await db.execute(select(Entity).where(Entity.id == entity_id))
         entity = result.scalar_one_or_none()
-    except Exception as exc:  # noqa: BLE001 — resolution is best-effort
-        logger.warning(
-            "get_ledger_for_entity: entity lookup failed (%s); "
-            "falling back to 'main'",
-            exc,
-        )
-        return "main"
+    except Exception as exc:  # noqa: BLE001 — surface, never fail open
+        raise EntityServiceError(
+            f"ledger resolution failed for entity {entity_id}: {exc}"
+        ) from exc
     if entity is None:
-        return "main"
+        raise EntityNotFoundError(entity_id)
     return entity.ledger_name
 
 

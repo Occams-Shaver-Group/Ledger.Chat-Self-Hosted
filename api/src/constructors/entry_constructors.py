@@ -168,13 +168,9 @@ def _gross_split(total_pence: int, vat_rate: str | None) -> tuple[int, int]:
     conventions that satisfy ``vat == net // 5`` (resp. ``net // 20``)
     exactly in integer pence. 0% / exempt / no VAT invoice: (total, 0).
     """
-    if vat_rate == "20%":
-        vat = total_pence // 6
-        return total_pence - vat, vat
-    if vat_rate == "5%":
-        vat = total_pence // 21
-        return total_pence - vat, vat
-    return total_pence, 0
+    from src.services.vat_math import vat_from_gross
+
+    return vat_from_gross(total_pence, vat_rate)
 
 
 def _month_share(net: int, periods: int, index: int) -> int:
@@ -706,10 +702,7 @@ def prepayment(
         checks.append("deferred income legs are Liability/Revenue classes only")
 
     if vat:
-        expected = net // 5 if facts.vat_rate == "20%" else net // 20
-        checks.append(
-            f"VAT leg {vat} == net {net} x rate {facts.vat_rate} == {expected}"
-        )
+        checks.append(f"net {net} + VAT {vat} == gross {facts.total_pence}")
     derived: dict[str, int]
     if stage == "initial":
         derived = {"net_pence": net, "vat_pence": vat, "gross_pence": facts.total_pence}
