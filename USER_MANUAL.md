@@ -1,8 +1,45 @@
 
 # Agentic Accounting — User Manual
 
-**Version 0.1.0 (MVP)**  
-**Last updated: June 2026**
+**Version 0.2.0**  
+**Last reviewed against code: 2026-11-28 (commit a5eb2bf)**
+
+---
+
+> ## Documentation status — read this first
+>
+> This manual was written in June 2026 for the MVP and has **not** been fully
+> rewritten for the current code. It is accurate about concepts and data
+> model, and inaccurate in the places listed below. Where the two disagree,
+> the code and [`README.md`](README.md) win; the review in
+> [`docs/reviews/2026-11-28-code-review.md`](docs/reviews/2026-11-28-code-review.md)
+> carries the evidence.
+>
+> **Verified and corrected in this revision:** installation prerequisites
+> (§2b), the LLM provider requirement, the Katra service names (§2c), the
+> chat UI port (3002, §3a), the approval tiers (§6), document storage
+> (§11), and the Docker command names (§12).
+>
+> **Still aspirational — do not rely on these:**
+> - The chat UI is **not** “the same conversational experience” as the MCP
+>   tools. It supports 11 transaction skills and 5 query types; it has no
+>   invoice, bank-import, reconciliation, VAT, recurring, approval or
+>   transaction-list/undo commands. Admin work (COA, contacts, entities,
+>   accounts, reports, books) is done through forms, not chat.
+> - Invoice email, invoice view-tracking, and “mark as paid posts income” are
+>   not implemented; `mark_paid` changes status and the contact balance only.
+> - Documents are not stored in MinIO: upload extracts text and keeps
+>   metadata, but the bytes are discarded and download returns zeros.
+> - Report schedules are stored but never executed or emailed.
+> - Auth/RBAC is enforced only on the auth, approvals and entity routes. The
+>   rest of the API, the chat UI and the MCP gateway are unauthenticated —
+>   keep them on a trusted network.
+> - Personas (Professional/Friendly/Minimal) do not exist; the prompt is
+>   fixed.
+>
+> Sections not listed above should still be read critically; the June 2026
+> text predates multi-entity, Formance reports, document upload, the
+> vault-backed LLM, and the chat UI admin panels.
 
 ---
 
@@ -56,7 +93,7 @@ Agentic Accounting offers two distinct pathways to the same underlying system:
 
 | Pathway | How You Interact | Best For |
 |---|---|---|
-| **Pathway A: User-Directed** | Typing natural language in a chat UI (`http://localhost:3000`) | Day-to-day bookkeeping by business owners; quick lookups; anyone who prefers typing questions |
+| **Pathway A: User-Directed** | Typing natural language in a chat UI (`http://localhost:3002`, `--profile ui`) | Day-to-day bookkeeping by business owners; quick lookups; anyone who prefers typing questions |
 | **Pathway B: AI Agent-Directed** | An MCP-compatible AI agent (Claude Code, OpenClaw, Kolega Code) calls tools autonomously on your behalf | Complex multi-step workflows; batch operations; developers integrating accounting into agent pipelines |
 
 Both pathways use the same MCP gateway (port 3200) and the same accounting API (port 8000). They differ only in how you issue commands—directly in a chatbox or through an AI agent that reasons and chains multiple tools together.
@@ -76,7 +113,7 @@ Both pathways use the same MCP gateway (port 3200) and the same accounting API (
 | **Disk Space** | 2 GB free | 10 GB free (for stored documents) |
 | **Docker** | Docker 24+ with Docker Compose v2 | Latest stable |
 | **Python** | 3.11+ (development only) | 3.12+ |
-| **Available Ports** | 3000, 3200, 5432, 6379, 8000, 9000, 9001 | These must not be in use (add 3113 for Katra memory) |
+| **Available Ports** | 3002, 3200, 5432, 6379, 8000, 9000, 9001 | These must not be in use (add 3068 for Formance and 3113/9013 for Katra) |
 
 **Optional (Pathway B only):**
 - Claude Code (Claude Desktop or VS Code extension)
@@ -86,63 +123,88 @@ Both pathways use the same MCP gateway (port 3200) and the same accounting API (
 
 ### 2b. Installation
 
-Three commands get you running:
+There is **no `.env.example`** and the stack does not come up from a bare
+`docker compose up -d`. The working sequence is:
 
 ```bash
 # Step 1: Clone the repository
-git clone https://github.com/kolegadev/agentic-accounting.git
-cd agentic-accounting
+git clone https://github.com/kolegadev/agentic-accounting-v3.git
+cd agentic-accounting-v3
 
-# Step 2: (Optional) Customise environment variables
-cp .env.example .env
-# Edit .env to change passwords or port mappings if needed
+# Step 2: Provide an LLM key (chat and "books in plain English" need one)
+export LLM_API_KEY=...            # DeepSeek by default
+# ...or point at a Katra vault secret instead of holding a key:
+# export LLM_VAULT_URL=http://127.0.0.1:9012
+# export LLM_VAULT_SECRET_ID=team:my-team/DEEPSEEK_API_KEY
 
-# Step 3: Start all core services
-docker compose up -d
+# Step 3: The five accounting-katra-* services build from ../Projects/katra.
+# Clone Katra there, or remove those services from docker-compose.yml.
+
+# Step 4: Start the core services
+docker compose up -d postgres redis minio formance-postgres formance-ledger accounting-api
+
+# Step 5: Create the schema — the API does NOT run migrations on boot
+docker compose run --rm accounting-api alembic upgrade head   # 17 revisions
+
+# Step 6: Gateway and UI
+docker compose up -d mcp-gateway
+docker compose --profile ui up -d chat-ui
 ```
 
-**What happens:**
-- PostgreSQL 16 (primary double-entry ledger)
-- Redis 7 (caching & session store)
-- MinIO (document & statement object storage)
+**What runs:**
+- PostgreSQL 16 (application tables) and Formance Postgres (ledger)
+- Redis 7 (chat state)
+- MinIO (object store — not used by document upload yet)
 - Accounting API (FastAPI on port 8000)
-- MCP Gateway (port 3200 — the bridge for both pathways)
-- Formance Ledger (v2, dual-entry verification engine)
+- MCP Gateway (port 3200, matching the compose mapping and the image)
+- Formance Ledger (v2, cross-check engine, port 3068)
+- Chat UI (host port 3002, only with `--profile ui`)
 
-**Verify everything is healthy:**
+**Verify:**
 
 ```bash
-docker compose ps
-# All services should show "healthy" or "running"
-
-curl http://localhost:3200/health
-# → {"status":"ok"}
+docker compose ps                  # only 7 of 12 services define healthchecks
+curl http://localhost:8000/health  # → {"status":"ok"}
+curl http://localhost:3200/health  # → {"status":"ok"} when the gateway port is aligned
 ```
 
-### 2c. Optional: Enable Cognitive Memory (Katra)
+### 2c. Optional: Cognitive Memory (Katra)
 
-Katra-Agentic-Memory provides persistent conversation context across sessions and agents. Without it, conversations are stored in Redis with a 1-hour TTL — restarting your agent loses context. With Katra, every conversation turn is persisted as an episodic event, enabling cross-agent continuity: start a conversation in Claude Code and continue it in OpenClaw or Kolega Code without losing context.
+Katra-Agentic-Memory provides persistent, searchable memory across sessions.
+In `docker-compose.yml` it is **five services that are always defined** —
+`accounting-katra-mongo`, `accounting-katra-redis`, `accounting-katra-minio`,
+`accounting-katra-server` (MCP on 3113, HTTP API on 9013) — not an optional
+profile. There is no `katra-memory` service and no `--profile memory`.
 
-**To enable Katra:**
-```bash
-docker compose --profile memory up -d
-```
+The Katra source is expected at `../Projects/katra` next to this repo; without
+that checkout the compose build fails, so either clone it there or delete the
+five `accounting-katra-*` services.
 
-This adds the `katra-memory` service on port 3113 (MCP). The accounting API automatically detects Katra and uses it as the primary conversation persistence layer, with Redis as a fast cache. If Katra is unreachable, the system degrades gracefully to Redis-only mode.
+The API reaches Katra through `KATRA_MCP_URL`
+(`http://accounting-katra-server:3113/mcp`) and `KATRA_API_KEY`. If Katra is
+unreachable the accounting flows still run; memory features degrade.
 
-**Katra provides four memory types:**
-- **Episodic Memory** — stores every conversation turn (user message, assistant response, tool calls)
-- **Semantic Search** — retrieves relevant past conversations by meaning
-- **Knowledge Graph** — tracks relationships between entities (contacts, invoices, transactions)
-- **Temporal Memory** — time-series awareness for trends and deadline detection
+> Reality check: the chat UI does **not** send conversations to Katra. Katra
+> is used by the agent-directed pathway and by the optional vault-backed LLM
+> transport (contract F43). The “four memory types” below describe Katra
+> itself, not what this application currently stores.
 
-**To disable Katra:** Set `KATRA_ENABLED=false` in your environment or `.env` file.
+**Katra provides:**
+- Episodic memory (conversation turns), semantic search, a knowledge graph
+  and temporal summaries — when a client writes them.
 
 ### 2d. First-Time Setup
 
 Before you can record anything, the system needs to know about your business. This setup works identically whether you use the Chat UI (Pathway A) or an AI agent (Pathway B).
 
 #### The "Set Up My Business" Conversation
+
+> **Current reality.** The chat UI has no setup wizard. Create the entity in
+> the UI (“New company” form) or via `POST /api/v1/entities/`, then initialise
+> its books with `POST /api/v1/entities/{entity_id}/setup`, which loads the
+> chosen COA template and opening balances. The conversational wizard
+> described below is the intended flow and is **not implemented** in the
+> current orchestrator.
 
 Start a conversation with:
 
@@ -234,16 +296,26 @@ docker compose --profile ui up -d
 Open your browser to:
 
 ```
-http://localhost:3000
+http://localhost:3002
 ```
 
-You will see a chat interface. The initial "Set Up My Business" flow runs automatically on first visit. After setup, you are ready to bookkeep.
+You will see the ledger.chat interface: an entity switcher, tabs for the
+dashboard, chart of accounts, contacts, accounts, reports and a chat panel.
+There is **no automatic “Set Up My Business” wizard** — create the company
+with the “New company” form (or `POST /api/v1/entities/`), then initialise its
+books with `POST /api/v1/entities/{id}/setup`.
 
 **How the chat works:**
 - Type natural language into the chatbox
-- The system parses your intent (expense, income, invoice, report, etc.)
-- It may ask clarifying questions (e.g., "Which VAT rate?")
-- Confirmed actions create real accounting entries immediately
+- The API asks the LLM to classify the message into one of 11 constructor
+  skills (expense, income, transfer, sales/purchase invoice and their
+  payments, prepayment, …) or one of 5 query types (`trial_balance`,
+  `account_balance`, `accounts`, `contacts`, `pending`)
+- It builds a **draft** which you review and approve; nothing posts until you
+  approve it
+- It cannot create invoice records, import banks, run reconciliation, file
+  VAT, manage recurring templates or undo a posted entry — use the forms or
+  the API for those
 
 **Keyboard shortcuts:**
 - `Enter` — send message
@@ -400,17 +472,19 @@ Invoice statuses:
 
 #### Sending an Invoice
 
-> **You:** Send invoice INV-2026-0012 to john@abcltd.com  
-> **System:** INV-2026-0012 sent to john@abcltd.com. Status: Sent. PDF generated and attached.
+> **You:** Send invoice INV-2026-0012  
+> **System:** INV-2026-0012 marked as sent. PDF available at `GET /api/v1/invoices/{id}/pdf`.
 
-> **Important:** In the MVP, emails are output to a local file rather than actually sent via SMTP. Full email delivery comes in Phase 2. You can download the PDF via `GET /api/v1/invoices/{id}/pdf`.
+> **Important:** there is **no email delivery and no view tracking**. “Send” flips the status to `sent` and posts the GL entry; nothing leaves the machine. The PDF is only produced when you request it.
 
 #### Marking an Invoice as Paid
 
-> **You:** Mark invoice INV-2026-0012 as paid — £960 received today  
-> **System:** INV-2026-0012 marked as Paid. £960.00 recorded as income against ABC Ltd. AR balance updated.
+> **You:** Mark invoice INV-2026-0012 as paid  
+> **System:** INV-2026-0012 marked as Paid. Contact AR balance updated.
 
-The system automatically records the corresponding income transaction in the ledger.
+`mark_paid` changes the invoice status and the contact's balance. It does
+**not** create a bank receipt or post an income transaction — record the
+receipt separately (review finding 28).
 
 #### Credit Notes
 
@@ -671,6 +745,14 @@ No manual data export, no copy-paste, no cloud sync — Katra stores everything 
 
 All tools use **SSE transport** on `http://localhost:3200/sse`. Amounts are in **pence** (integers). IDs are **UUIDs**.
 
+> **These tables are the June 2026 design, not the current contract.** The
+> agent-verified required parameters, per-tool status and the API payload
+> shapes are in [`SKILL.md`](SKILL.md); eight tools listed here fail with 422
+> as written (`gl.record_*`, `recon.start`, `invoice.create`, `report.run`,
+> `report.schedule`), `bank.import_*` drop the required `account_id`, and the
+> four `vat.*` tools are broken by a path-substitution bug (review finding 14).
+> For `gl.*` you must send `postings` and `idempotency_key`.
+
 ---
 
 #### Chart of Accounts (4 tools)
@@ -912,9 +994,8 @@ Agentic Accounting supports multi-user access with five role levels. Only Owners
 
 ### Creating Users
 
-**Via Chat UI (Pathway A):**
-> **You:** Create a user for my bookkeeper — name Sarah Jones, email sarah@example.com, role bookkeeper  
-> **System:** Created. Sarah Jones (sarah@example.com) added as Bookkeeper. They'll receive setup instructions.
+**Via Chat UI (Pathway A):** not available — the UI only lists users
+(`GET /api/users`); it has no create-user form.
 
 **Via API/Agent (Pathway B):**
 ```
@@ -984,21 +1065,20 @@ For businesses that need internal controls, approval workflows add a review step
 
 | Transaction Amount | Approval Levels |
 |---|---|
-| **< £500** | Auto-approved (no human review) |
-| **£500 – £2,000** | 1 level: Admin or Accountant |
-| **£2,000 – £10,000** | 2 levels: Accountant → Admin |
-| **> £10,000** | 3 levels: Accountant → Admin → Owner |
+| **< £500** | Auto-approved (1 level) |
+| **£500 – £2,000** | 2 levels: level 1 bookkeeper/accountant, level 2 accountant/admin |
+| **> £2,000** | 3 levels: + level 3 admin/owner |
+
+> **Reality check.** This is the *service* rule
+> (`ApprovalService.calculate_levels`). The gate is **not mounted** on the
+> posting path: `/orchestrator/approve` posts without consulting an approval
+> request, the routes are unauthenticated, and self-approval is possible. See
+> review findings 7 and 19. There is no £10,000 tier.
 
 ### Approving or Rejecting
 
-**Via Chat UI:**
-
-> **System:** ⚠️ Approval needed: £3,200 invoice payment to ABC Ltd. Your approval is required.  
-> **You:** Approve — looks correct  
-> **System:** Approved. Payment processed. Advancing to next level: Admin review.
-
-> **You:** Reject — wrong amount, should be £2,300  
-> **System:** Rejected. Request cancelled. Reason: "wrong amount." Requester notified.
+**Via Chat UI:** not available. The chat UI has no approvals screen; approval
+requests are a pure API surface today.
 
 **Via API/Agent:**
 
@@ -1028,17 +1108,12 @@ POST /api/v1/approvals/{approval_id}/reject
 
 ## 7. Recurring Transactions
 
-Set up templates for transactions or invoices that repeat on a schedule. The system automatically processes them on their due dates.
+Set up templates for transactions or invoices that repeat on a schedule. Templates are stored; processing is a manual call to `POST /api/v1/recurring/process` — nothing schedules it.
 
 ### Setting Up a Recurring Template
 
-**Via Chat UI:**
-
-> **You:** Set up a recurring expense: £29.99 monthly for Adobe Creative Cloud, 20% VAT, starting 1st of next month  
-> **System:** Created recurring template. £29.99/month for Adobe CC. First run: 1 July 2026. Type: transaction. Frequency: monthly.
-
-> **You:** Create a recurring invoice for ABC Ltd: £500 retainer, monthly, no VAT, starts today for 12 months  
-> **System:** Created recurring template. £500.00/month retainer invoice to ABC Ltd. First run: today. End after 12 occurrences.
+**Via Chat UI:** not available — the orchestrator has no recurring skill and
+the UI has no recurring screen. Use the API.
 
 **Via API:**
 
@@ -1063,10 +1138,10 @@ POST /api/v1/recurring/templates
 **Frequencies:**
 - `daily` — every day
 - `weekly` — every 7 days
-- `biweekly` — every 14 days
+- `bi_weekly` — every 14 days
 - `monthly` — same day each month
 - `quarterly` — every 3 months
-- `annually` — once per year
+- `annual` — once per year
 
 **End Conditions (optional):**
 - **End date:** "until 31 December 2026"
@@ -1111,10 +1186,10 @@ The Bank Rules Engine auto-categorises imported bank transactions based on patte
 
 ### Loading Default Rules
 
-The system ships with 50+ pre-built rules covering common UK business expenses:
+The system ships with 96 pre-built rules covering common UK business expenses:
 
 > **You:** Load default bank rules  
-> **System:** Loaded 54 default rules. Categories include: Tesco → Office Supplies, Amazon → Sundry Expenses, Trainline → Travel, Adobe → Software Subscriptions, etc.
+> **System:** Loaded 96 default rules. Categories include: Tesco → Office Supplies, Amazon → Sundry Expenses, Trainline → Travel, Adobe → Software Subscriptions, etc.
 
 ### Viewing Rules
 
@@ -1170,7 +1245,7 @@ lsof -i :5432  # PostgreSQL
 lsof -i :6379  # Redis
 lsof -i :8000  # API
 lsof -i :3200  # MCP Gateway
-lsof -i :3000  # Chat UI
+lsof -i :3002  # Chat UI
 
 # If ports are in use, edit .env to remap:
 #   DB_PORT=5433
@@ -1218,7 +1293,7 @@ curl -X POST http://localhost:3200/message \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}'
 
 # If empty tools list, check skills registry is mounted
-docker compose exec accounting-gateway ls -la /app/skills/
+docker compose exec mcp-gateway ls -la /app/skills/
 ```
 
 #### MCP Agent Can't Connect (Pathway B)
@@ -1259,7 +1334,7 @@ docker compose exec accounting-api alembic current
 
 ```bash
 # Reset database (DESTRUCTIVE — loses all data)
-docker compose down -v postgres
+docker compose down -v
 docker compose up -d postgres
 # Wait 10 seconds, then restart API
 docker compose restart accounting-api
@@ -1267,7 +1342,8 @@ docker compose restart accounting-api
 
 ### Docker Health Checks
 
-All services have built-in health checks:
+Seven of the twelve services define health checks; the API, gateway, chat UI
+and Katra server do not:
 
 | Service | Health Check |
 |---|---|
@@ -1292,10 +1368,15 @@ watch -n 5 'docker compose ps'
 ### Data Storage — Fully Local
 
 - **All financial data** is stored in PostgreSQL, running locally in Docker
-- **No data is transmitted** to external services (unless you use HMRC MTD submission)
-- **Documents and statements** are stored in MinIO (local S3-compatible object storage)
+- **LLM traffic leaves the machine by default**: the compose default is
+  `https://api.deepseek.com`, and the chat/plain-English features send
+  accounting context to it. Set `LLM_VAULT_URL` (F43) or a local provider if
+  that is not acceptable.
+- **HMRC MTD** calls HMRC when you submit; nothing else uses the network.
+- **Documents are not stored**: upload extracts text and keeps metadata, but
+  the bytes are discarded and download returns zeros (review finding 29).
 - **Session data and caches** are stored in Redis
-- **No cloud dependency** — the system operates fully offline after initial Docker image pull
+- The system runs offline only if you also point the LLM at a local model.
 
 ### What Data Is Stored Where
 
@@ -1308,9 +1389,9 @@ watch -n 5 'docker compose ps'
 | Invoices & Credit Notes | PostgreSQL (`invoices`, `invoice_lines`, `credit_notes` tables) | SQL |
 | VAT Returns & Audit Trail | PostgreSQL (`vat_periods`, `vat_returns` tables) | SQL |
 | Users & Permissions | PostgreSQL (`users` table) | SQL |
-| Uploaded CSVs/OFX/PDFs | MinIO (`/data` volume) | Binary |
+| Uploaded CSVs/OFX/PDFs | not persisted (metadata only) | — |
 | Conversation History | Redis (session store) | Key-Value |
-| Generated PDFs (invoices) | MinIO | Binary |
+| Generated PDFs (invoices) | generated on request, not stored | Binary |
 
 ### Backup Procedure
 
@@ -1406,9 +1487,9 @@ cd .. && rm -rf agentic-accounting
 
 | Port | Service | Pathway |
 |---|---|---|
-| 3000 | Chat UI | Pathway A |
+| 3002 | Chat UI (`--profile ui`) | Pathway A |
 | 3200 | MCP Gateway | Both A & B |
-| 3113 | Katra Memory | Cognitive Memory |
+| 3113 / 9013 | Katra MCP / HTTP | Cognitive Memory |
 | 5432 | PostgreSQL | Internal |
 | 6379 | Redis | Internal |
 | 8000 | Accounting API | Internal (proxy) |
@@ -1434,7 +1515,7 @@ open http://localhost:3200/docs
 
 # View service logs
 docker compose logs -f accounting-api
-docker compose logs -f accounting-gateway
+docker compose logs -f mcp-gateway
 
 # Restart everything
 docker compose restart

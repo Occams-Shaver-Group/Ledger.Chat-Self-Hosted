@@ -255,6 +255,10 @@ cd api && .venv/bin/python -m pytest tests/ -q --no-header -p no:cacheprovider -
 
 → 0 failed, 1171 passed, live tests skipped.
 
+> **Stale number.** At commit `a5eb2bf` (2026-11-28) the same command reports
+> `1507 passed, 11 skipped` (chat-ui: 67 passed). Treat this section as the
+> record of the F15 run, not as the current figure.
+
 ```
 cd formance-mcp && .venv/bin/python -m pytest -q
 ```

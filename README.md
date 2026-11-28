@@ -1,202 +1,230 @@
-# Agentic Accounting — Headless LLM-Native Small Business Accounting
+# Agentic Accounting — LLM-native double-entry accounting for UK small businesses
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
-[![Tests](https://img.shields.io/badge/tests-870%20passing-brightgreen.svg)]()
+A self-hosted accounting backend for UK sole traders and limited companies.
+Every operation is an HTTP endpoint and (most of them) an MCP tool, so an LLM
+agent can run the books; a small chat UI covers the same ground for a human.
 
----
-
-## Overview
-
-**Agentic Accounting** is an open-source, local-first, MCP-native double-entry accounting system built for UK small businesses. Unlike traditional accounting software, it has no graphical UI — you operate it entirely through natural language conversation with any MCP-compatible LLM agent (Claude Code, OpenClaw, Kolega Code, etc.).
-
-The system is designed from the ground up for LLM interaction. Every accounting operation is exposed as a discoverable MCP tool with structured schemas, validated server-side. Double-entry invariants (sum-to-zero) are enforced at three independent layers — Pydantic validators, service-layer checks, and database constraints — so the LLM cannot accidentally create an unbalanced transaction. All monetary amounts use **integer pence** exclusively; there are no floating-point values anywhere in the system.
-
-Built for UK sole traders, limited companies, and partnerships — VAT-registered or not — Agentic Accounting gives you complete financial control running locally on your laptop or a Raspberry Pi 5. No cloud subscription, no vendor lock-in, no data leaving your machine.
+Money is **integer pence** everywhere. Double-entry is enforced by validators
+and by the posting service before insert — see
+[What is actually enforced](#what-is-actually-enforced) for the limits.
 
 ---
 
-## Quick Start
+## Project status (2026-11-28)
 
-```bash
-git clone https://github.com/kolegadev/agentic-accounting.git
-cd agentic-accounting
-docker compose up -d
-# Copy SKILL.md to your MCP agent's skills directory
-```
+This repository is **functional but not production-ready**. A full review is
+in [`docs/reviews/2026-11-28-code-review.md`](docs/reviews/2026-11-28-code-review.md).
+The short version:
 
-Then open your MCP agent (Claude Code, OpenClaw, Kolega Code, etc.) and say:
+| Area | State |
+|---|---|
+| Double-entry engine, COA, contacts, transactions, invoices, bank import, reconciliation, VAT records, MTD payloads, reports, multi-entity scoping | Implemented; unit- and integration-tested |
+| Formance mirror + parity checker | Implemented; live suite passes against Formance v2.3.21 |
+| Chat UI (`chat-ui/`) | Implemented: entity switcher, COA/contacts/accounts admin, chat, plain-English books |
+| MCP gateway (`gateway/`) | 45 tools listed, 40 mapped; **several tool contracts do not match the API** and fail at call time |
+| Authentication | **Enforced on 3 of 20 route modules only**; the API, chat UI and gateway are open to anyone who can reach them |
+| VAT to the ledger | **Not wired**: VAT returns compute from `VATLine` rows that no production code writes |
+| Reports | **Reversed transactions are excluded**, which restates history; the Postgres balance sheet omits current-year profit and does not balance |
+| Document storage | Upload/extraction exist, storage is simulated (bytes are discarded; download returns zeros) |
+| Schedules, email | Stored only; no scheduler or mailer runs |
+| `docker compose up` | **Does not work as-is** — see [Running with Docker](#running-with-docker) |
 
-> **"Set up my business."**
-
-The agent will auto-discover all 40 accounting tools and walk you through chart of accounts selection, bank account setup, and initial balances.
-
----
-
-## What's Implemented
-
-### MVP (Phase 1 — 10 Modules)
-
-| Module | Description | Tests |
-|--------|-------------|-------|
-| **M1: Chart of Accounts** | 8 UK COA templates (Sole Trader, Ltd Co, Partnership, Micro-Entity, Property Landlord), 5-category 4-digit numbering, VAT rate metadata per account | 32 |
-| **M2: Core General Ledger** | NL→transaction parsing, double-entry with sum-to-zero at 3 layers (Pydantic + Service + DB), append-only postings, JE-YYYY-NNNN numbering, 7 GL SKILLs | 52 |
-| **M3: Contact Management** | Customer/Supplier/Both types, auto-creation from transactions, duplicate detection (name/email/VAT), AR/AP balance tracking | 56 |
-| **M4: Bank Statement Import** | CSV (auto-detect columns for Monzo, Revolut, Starling, HSBC, Barclays, Lloyds, NatWest + generic) + OFX (1.02/2.1/2.2), FITID/SHA-256 dedup | 61 |
-| **M5: Bank Reconciliation** | 1:1, 1:many, and partial matching, reconciliation report with balance verification | 46 |
-| **M6: Basic Invoicing** | INV lifecycle (Draft → Sent → Viewed → Paid → Overdue → Cancelled), immutability after send, credit notes, PDF generation via WeasyPrint, email tracking | 79 |
-| **M7: VAT & MTD Preview** | UK 9-box return (Boxes 1–9), 3 schemes (standard/cash/flat rate), MTD digital-link compliance, VAT audit trail | 60 |
-| **M8: Core Financial Reports** | 5-stage report engine: Profit & Loss, Balance Sheet, Trial Balance, Aged Receivables, Aged Payables — multiple output formats | 49 |
-| **M9: LLM Chat Interface** | WebSocket chat, 40-SKILL registry, rule-based intent router, 3 personas (Accountant, Bookkeeper, Business Owner), natural date parsing, conversation state in Redis | 63 |
-| **M10: MCP Gateway + SKILL.md** | MCP protocol server (SSE transport, port 3200), SKILL.md auto-installer, Docker Compose orchestration | 8 |
-
-### Phase 2: Automation (8 Features)
-
-| Feature | Description | Tests |
-|---------|-------------|-------|
-| **Formance Ledger** | Production-grade double-entry ledger (MIT-licensed) running as Docker service, API adapter for hybrid operation | 15 |
-| **Multi-User Auth** | 5 roles (Owner/Admin/Accountant/Bookkeeper/Viewer), JWT RS256 tokens, bcrypt password hashing, RBAC middleware on all endpoints | 40 |
-| **Approval Workflows** | Threshold-based routing (<£500 auto, £500–£2k single approver, >£2k dual approver), 1–3 level approval chains, role enforcement | 30 |
-| **HMRC MTD Submission** | OAuth 2.0 to HMRC, fraud prevention headers (Gov-Client-*), retry with exponential backoff, obligation checking before submission | 36 |
-| **Bank Rules Engine** | 96 pre-built UK merchant/pattern rules, priority-ordered first-match execution, 6 condition operators (equals/contains/starts_with/regex/amount_gt/amount_lt), 3 action types (categorize/flag/ignore) | 38 |
-| **Recurring Transactions** | 6 frequencies (daily/weekly/monthly/quarterly/biannually/annually), 3 end conditions (after N occurrences/on date/never), skip/pause/resume lifecycle, auto-generation with idempotency | 44 |
-| **Open Banking Feeds** | Multi-provider abstraction layer (TrueLayer/Plaid/SaltEdge/Yodlee), mock provider with 25 realistic UK merchant profiles for testing | 39 |
-| **Document OCR** | Upload support (JPEG/PNG/PDF), simulated extraction for 17 UK suppliers (Tesco, Sainsbury's, Amazon Business, etc.), human review confirmation step | 40 |
-
-**Total: 870 tests pass, 40 SKILLs, 15 database migrations, 110+ source files**
+Do not put real books in this without reading the review first.
 
 ---
 
 ## Architecture
 
-Agentic Accounting follows a clean modular architecture designed for headless LLM operation:
-
-- **Python 3.11+ / FastAPI** — async API server with SQLAlchemy 2.0 + PostgreSQL 16 for the primary ledger
-- **MCP Gateway** (port 3200) — exposes all 40 accounting tools via the Model Context Protocol using SSE transport
-- **Katra-Agentic-Memory** — cognitive memory layer positioned between the API services and the data layer, providing cross-session conversation persistence with episodic, semantic, knowledge graph, and temporal memory stores. Conversations started in one MCP agent can continue in another without loss of context. Katra is an optional profile: `docker compose --profile memory up -d`
-- **Docker Compose** — 9 containerized services: `postgres`, `redis`, `minio`, `formance-postgres`, `formance-ledger`, `accounting-api`, `mcp-gateway`, `katra-memory` (optional, `--profile memory`), `chat-ui` (optional, profile-activated)
-- **Double-entry invariants** enforced at 3 independent layers:
-  1. **Pydantic validators** — reject unbalanced or zero-amount postings at the API boundary
-  2. **Service-layer checks** — validate account existence, period integrity, and business rules
-  3. **Database constraints** — CHECK constraints guarantee `debit_amount > 0 XOR credit_amount > 0` per posting row
-- **All monetary amounts in INTEGER PENCE** — no floats, no decimals, no rounding errors
-- **Append-only postings** — transactions are never updated or deleted; corrections are made via reversing journal entries preserving a complete audit trail
-- **40 SKILLs** registered in `skills/registry.yaml`, automatically discovered by MCP agents via `tools/list`
-
 ```
-          ┌─────────────┐
-          │  MCP Agent  │  (Claude Code, OpenClaw, Kolega Code…)
-          └──────┬──────┘
-                 │ SSE (port 3200)
-          ┌──────▼──────┐
-          │ MCP Gateway │  SKILL.md + registry.yaml → 40 tools
-          └──────┬──────┘
-                 │ HTTP
-          ┌──────▼──────┐
-          │ Accounting  │  FastAPI (port 8000)
-          │    API      │  Routes → Services → Models → DB
-          └──────┬──────┘
-                 │
-    ┌────────────▼────────────────────────┐
-    │      Katra-Agentic-Memory           │
-    │  episodic · semantic · knowledge    │
-    │  graph · temporal memory            │
-    └──┬────────────┬───────────┬─────────┘
-       │            │           │
-  ┌────▼────┐ ┌─────▼────┐ ┌───▼──────────┐
-  │Postgres │ │  Redis   │ │  Formance    │
-  │   16    │ │    7     │ │  Ledger v2   │
-  └─────────┘ └──────────┘ └──────────────┘
+                    ┌──────────────┐        ┌──────────────┐
+   MCP agent ──────►│ mcp-gateway  │───────►│              │
+   (SSE :3200)      │ 45 tools     │        │ accounting-  │      ┌──────────────┐
+                    └──────────────┘        │ api          │─────►│ Formance     │
+                    ┌──────────────┐        │ FastAPI      │      │ ledger :3068 │
+   Browser ────────►│ chat-ui      │───────►│ 121 ops      │      └──────────────┘
+   (:3002)          │ :3000        │        │ :8000        │      ┌──────────────┐
+                    └──────────────┘        └──────┬───────┘─────►│ Postgres     │
+                                                   │              └──────────────┘
+                                                   └─────────────►│ Redis, MinIO │
+                                                                  └──────────────┘
 ```
+
+| Service | Container port | Host default | Notes |
+|---|---|---|---|
+| `accounting-api` | 8000 | `${API_PORT:-8000}` | FastAPI, 121 operations |
+| `mcp-gateway` | 3200 | `${MCP_PORT:-3200}` | SSE transport, 45 tools |
+| `chat-ui` | 3000 | `${UI_PORT:-3002}` | only with `--profile ui` |
+| `postgres` | 5432 | 5432 | app database |
+| `redis` | 6379 | 6379 | chat state |
+| `minio` | 9000 / 9001 | 9000 / 9001 | object store (not used by documents yet) |
+| `formance-ledger` | 3068 | `${FORNANCE_PORT:-3068}` | double-entry engine + reports |
+| `formance-postgres` | — | — | Formance storage |
+| `accounting-katra-server` | 3113 / 9013 | same | MCP + HTTP API |
+| `accounting-katra-{mongo,redis,minio}` | — | — | Katra backing services |
+
+Twelve services in total in `docker-compose.yml`.
 
 ---
 
-## Xero Feature Parity
+## What is actually enforced
 
-| Feature | Xero | This System | Status |
-|---------|------|-------------|--------|
-| Chart of Accounts | ✅ Templates + custom | ✅ 8 UK templates + CRUD | **MVP** |
-| Double-Entry GL | ✅ | ✅ 3-layer validation, append-only | **MVP** |
-| Bank Reconciliation | ✅ Auto + manual | ✅ Manual (MVP) + rules engine | **MVP** |
-| Bank Feeds | ✅ Direct feeds | ✅ Open Banking abstraction | **Phase 2** |
-| Invoicing | ✅ Full lifecycle | ✅ Full lifecycle + credit notes | **MVP** |
-| VAT Returns | ✅ MTD submission | ✅ 9-box + MTD submission | **Phase 2** |
-| Financial Reports | ✅ P&L, BS, TB, Ageing | ✅ P&L, BS, TB, AR/AP Ageing | **MVP** |
-| Multi-Currency | ✅ 160+ currencies | ❌ (Phase 3) | **Roadmap** |
-| Payroll | ✅ UK RTI | ❌ (Phase 3) | **Roadmap** |
-| Inventory | ✅ | ❌ (Phase 3) | **Roadmap** |
-| Fixed Assets | ✅ | ❌ (Phase 3) | **Roadmap** |
-| Purchase Orders | ✅ | ❌ (Phase 3) | **Roadmap** |
-| Multi-User | ✅ 5+ roles | ✅ 5 roles, JWT, RBAC | **Phase 2** |
-| Approval Workflows | ✅ | ✅ Threshold-based, 1–3 levels | **Phase 2** |
-| Document OCR | ✅ Hubdoc | ✅ Simulated (17 suppliers) | **Phase 2** |
-| Open API | ✅ | ✅ MCP protocol (40 tools) | **MVP** |
-| Mobile App | ✅ | ❌ (web chat only) | **Roadmap** |
-| AI Assistant | ❌ (bolt-on) | ✅ Native LLM chat | **MVP** |
-| Local-First | ❌ (cloud-only) | ✅ Docker Compose, offline | **MVP** |
-| Open Source | ❌ (proprietary) | ✅ MIT + Apache 2.0 | **MVP** |
-| Self-Hosted | ❌ | ✅ Laptop or Raspberry Pi 5 | **MVP** |
-
-**Xero parity: ~75%** (MVP + Phase 2 combined)
+- **Integer pence.** No float is accepted in transaction, invoice or VAT
+  models. (Some invoice/VAT *calculations* still round through floats — see the
+  review, findings 22–23.)
+- **Balanced entries.** `TransactionCreate` validates debits == credits and
+  rejects zero/negative totals; `post_transaction` re-checks before insert.
+  There is **no database-level sum-to-zero trigger**, so the "three layers"
+  claim in older docs is two layers in practice.
+- **Immutable postings.** Journal entries are append-only; corrections are
+  reversals.
+- **Formance parity.** `ledger_parity.py` compares Postgres and Formance
+  exactly, including duplicate rows and foreign addresses.
 
 ---
 
-## Development Roadmap
+## Features
 
+**Implemented and tested**
+
+- Chart of accounts: 8 UK templates (sole trader, limited company,
+  partnership, micro-entity, property landlord, …), 4-digit categories, VAT
+  rate metadata, per-account CRUD and drill-down.
+- Transactions: constructors for the common UK patterns (expense, income,
+  transfer, sales/purchase invoice, payments, prepayments), preview → approve
+  → post, reversal with a compensating entry, JE numbering, audit trail.
+- Contacts: customers/suppliers/both, find-or-create from a transaction,
+  AR/AP balances, archive.
+- Invoices: draft → sent → paid/overdue → cancelled, PDF generation,
+  credit notes, contact balances.
+- Bank: CSV (8 UK banks + generic) and OFX import, dedup, 96 merchant rules,
+  reconciliation sessions (1:1, 1:many, partial), open-banking provider
+  abstraction.
+- VAT: periods, 9-box returns, three schemes, adjustments, audit trail, MTD
+  connection/submission scaffolding.
+- Reports: Postgres P&L / balance sheet / trial balance / AR / AP aging, plus
+  Formance report types with a cross-check. Formats: JSON, CSV, HTML, PDF.
+- Multi-entity: entities, per-entity COA/ledger, scoping on most read paths.
+- Documents: PDF/JPG upload → OCR/text extraction → draft transaction →
+  review and confirm.
+- Approvals: threshold tiers and a multi-level service (see limits).
+- Recurring templates: CRUD, pause/resume, process.
+- Chat UI: 25 routes — health, entity switcher, COA/contact/account CRUD,
+  chat (11 constructor skills + 5 query types), plain-English books, reports.
+- MCP gateway: 45 tool definitions over SSE.
+- Katra memory integration (optional) and vault-backed LLM calls
+  (`LLM_VAULT_URL`, contract F43).
+
+**Not implemented, despite older docs**
+
+- Email of invoices (status changes only; no mailer).
+- Stored documents (simulated MinIO keys; download returns zeros).
+- Scheduled report execution and delivery.
+- RBAC on business routes; approval thresholds on the posting path.
+- Background mirroring/outbox for Formance.
+
+---
+
+## Running with Docker
+
+`docker compose up -d` does **not** work from a clean checkout today. The real
+preconditions are:
+
+1. **Katra source checkout.** `docker-compose.yml` builds the Katra services
+   from `../Projects/katra`. Clone Katra there, or remove the five
+   `accounting-katra-*` services if you do not want memory.
+2. **Migrations.** The API does not create its schema at startup and there is
+   no committed `init/` SQL. Run them once the database is up:
+   ```bash
+   docker compose run --rm accounting-api alembic upgrade head
+   ```
+   (17 revisions; head `017`.)
+3. **LLM provider.** The default is DeepSeek with an empty key, so chat and
+   `/api/books` return 401 until you set one:
+   ```bash
+   export LLM_API_KEY=...        # or LLM_VAULT_URL for a Katra-vault key
+   ```
+4. **UI profile.** The chat UI is behind a profile:
+   `docker compose --profile ui up -d`, then <http://localhost:3002>.
+5. **Gateway port.** `gateway/Dockerfile` now listens on 3200, matching the
+   compose mapping and every documented URL (it previously listened on 3112).
+
+---
+
+## API surface
+
+121 operations over 19 routers, described by the live OpenAPI schema at
+`/docs` and `/openapi.json`. Groups: auth, entities, coa, contacts,
+transactions, orchestrator, chat, invoices, bank, bank rules, reconciliation,
+vat, mtd, reports, formance reports, documents, approvals, recurring,
+open banking.
+
+The chat UI and MCP gateway sit on top of these; they do not have privileged
+access to anything the API does not expose.
+
+## MCP surface (honest count)
+
+- `skills/registry.yaml` defines **45** tools.
+- `gateway/src/tool_registry.py` maps **40**; five are listed but have no
+  endpoint (`coa.load_template`, `coa.detail`, `report.trial_balance`,
+  `business.set_profile`, `memory.search`) and answer "Unknown tool".
+- Of the 40 mapped tools, a subset fails at call time because the advertised
+  arguments do not match the API request model (`gl.record_expense`,
+  `gl.record_income`, `gl.record_transfer`, `gl.journal_entry`, `recon.start`,
+  `invoice.create`, `report.run`, `report.schedule`, `bank.import_csv`,
+  `bank.import_ofx`, and the `vat.*` tools whose path substitution is broken).
+- [`SKILL.md`](SKILL.md) records the API-verified required parameters for
+  every tool, and the review lists each failure with its cause.
+
+---
+
+## Testing
+
+```bash
+cd api      && .venv/bin/python -m pytest -q   # 1507 passed, 11 skipped
+cd chat-ui  && .venv/bin/python -m pytest -q   #   67 passed
 ```
-Phase 1 (MVP) ✅ — 10 modules, 8 weeks
-Phase 2 (Automation) ✅ — 8 features, Open Banking / HMRC / Document / Recurring
-Phase 3 (Scale) 🔜 — Multi-currency (150+), UK Payroll RTI, Inventory,
-                    Fixed Assets, Purchase Orders/Bills, IFRS 18 P&L,
-                    Advanced Reports, Custom Report Builder,
-                    ML-Powered Reconciliation
-Phase 4 (Enterprise) 🔮 — Multi-Entity consolidation, Project Tracking,
-                          API Platform (OpenAPI 3.0, SDKs), App Marketplace,
-                          White-Label, XBRL/iXBRL Filing, CIS,
-                          Property Management
-```
 
----
+The suite is green, and the review documents what it does **not** cover
+(invoice→GL posting, production VAT lines, reversed transactions, gateway
+tool contracts, scope-mismatched approvals).
 
-## Tech Stack
+## Security posture
 
-| Component | Technology |
-|-----------|-----------|
-| **Language** | Python 3.11+ |
-| **API Framework** | FastAPI (async) |
-| **ORM** | SQLAlchemy 2.0 (async) |
-| **Database** | PostgreSQL 16 |
-| **Cache / Sessions** | Redis 7 |
-| **Cognitive Memory** | Katra-Agentic-Memory (Apache 2.0) |
-| **Object Storage** | MinIO |
-| **Production Ledger** | Formance Ledger v2 (MIT) |
-| **Containerization** | Docker Compose |
-| **Agent Protocol** | MCP (SSE transport, port 3200) |
-| **PDF Generation** | WeasyPrint |
-| **Templating** | Jinja2 |
-| **OFX Parsing** | ofxparse |
-| **PDF/Image OCR** | Simulated extraction engine (17 UK supplier profiles) |
+Read findings 7–12 in the review before exposing this to any network.
 
----
+- The **API has no auth on 17 of 20 route modules**; the chat UI and MCP
+  gateway have none at all. Bind them to loopback or a private tailnet only.
+- The JWT machinery exists (RS256, 15-minute tokens) but needs a key pair and
+  a first-user bootstrap that the compose file does not provide.
+- The chat UI can be told at runtime which upstream to talk to
+  (`POST /api/settings`) and which LLM endpoint to use; both are
+  unauthenticated. Treat them as trusted-network-only until fixed.
+- Compose publishes Postgres, Redis, MinIO and Formance with default
+  credentials.
+
+## Documentation
+
+- [`SKILL.md`](SKILL.md) — agent-facing tool reference with **verified**
+  parameter contracts and per-tool status.
+- [`USER_MANUAL.md`](USER_MANUAL.md) — operator manual. Sections marked
+  “unverified/aspirational” describe intended behaviour, not current code.
+- [`MCP_DOCUMENTATION.md`](MCP_DOCUMENTATION.md) — protocol detail and the
+  original tool reference.
+- [`docs/contracts/`](docs/contracts/) — 30 feature contracts (F1–F43),
+  including [`F43`](docs/contracts/F43-katra-vault-llm.md) for vault-backed
+  LLM keys.
+- [`docs/reviews/2026-11-28-code-review.md`](docs/reviews/2026-11-28-code-review.md)
+  — this review, with evidence.
 
 ## Contributing
 
-We welcome contributions! Here's how to get started:
-
-1. **Fork the repository** and clone it locally
-2. **Start the services**: `docker compose up -d`
-3. **Run the tests**: `docker compose exec accounting-api pytest -v`
-4. **Read the contracts**: Module contracts live in `documents/CONTRACT_M*.md`
-5. **Pick an issue**: Check the GitHub Issues for bugs and features labeled `good first issue`
-6. **Follow the patterns**: Modules follow a consistent structure — `models/` → `services/` → `routes/` → `validators/` → `tests/`
-
-All contributions must pass the existing 870-test suite and include tests for new functionality. Code is formatted with Ruff (line-length 100) and type-checked with mypy (strict mode).
-
----
+`ruff` (line length 100) and `mypy` (strict) are configured in
+`api/pyproject.toml`. A change that touches money must come with a test that
+drives the full path (constructor → posting → report), not just the service
+method.
 
 ## License
 
-- **Application code**: [MIT License](https://opensource.org/licenses/MIT)
-- **Katra-Agentic-Memory** (if used): [Apache 2.0](https://www.apache.org/licenses/LICENSE-2.0)
-- **Formance Ledger**: [MIT License](https://github.com/formancehq/ledger/blob/main/LICENSE)
-
-See the `LICENSE` file in the repository root for full terms.
+No `LICENSE` file is currently included in this repository. The README
+previously linked to one and to an MIT badge; treat the terms as undecided
+until the owner adds a license.

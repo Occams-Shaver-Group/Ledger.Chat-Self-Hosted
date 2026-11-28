@@ -14,8 +14,9 @@ RUN pip install --no-cache-dir -r requirements.txt
 # Copy source code
 COPY src/ ./src/
 
-# Expose the MCP Gateway port
-EXPOSE 3112
+# Expose the MCP Gateway port (must match docker-compose's `${MCP_PORT:-3200}`
+# mapping and the SSE URL every document advertises)
+EXPOSE 3200
 
 # Run the server
-CMD ["uvicorn", "src.server:app", "--host", "0.0.0.0", "--port", "3112", "--log-level", "info"]
+CMD ["uvicorn", "src.server:app", "--host", "0.0.0.0", "--port", "3200", "--log-level", "info"]

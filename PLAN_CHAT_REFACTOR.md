@@ -1,5 +1,12 @@
 # Chat System Refactoring Plan
 
+> **Historical document (June 2026). Superseded by the code.** It describes a
+> refactor that has since happened: `intent_router.py` is gone and
+> `chat_service` uses `LLMRouter` + `ToolExecutor`. It is kept for the design
+> rationale. Do not read it as a description of current behaviour; the chat
+> path is documented in `README.md` and reviewed in
+> `docs/reviews/2026-11-28-code-review.md`.
+
 ## Problem
 The current chat_service.py uses a REGEX-based intent_router.py that:
 - Matches keywords → maps to skill IDs

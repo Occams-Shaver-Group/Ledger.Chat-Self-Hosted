@@ -1,0 +1,47 @@
+# Feature contracts
+
+Each file records the contract for one feature: goal, exact changes, tests and
+deployment notes. They are historical records of how a feature was specified;
+the code and `README.md` describe what exists now.
+
+| Contract | Feature |
+|---|---|
+| [F0](F0-baseline-repair.md) | Baseline repair |
+| [F1](F1-formance-mirror.md) | Formance mirror |
+| [F2](F2-ledger-parity.md) | Ledger parity |
+| [F3](F3-skill-catalog.md) | Skill catalogue |
+| [F4](F4-constructors.md) | Constructors |
+| [F5](F5-formance-mcp.md) | Formance MCP |
+| [F6](F6-orchestrator.md) | Orchestrator (classify → construct → preview → approve) |
+| [F7](F7-chatui-rewire.md) | Chat UI rewire |
+| [F8](F8-report-catalog.md) | Report catalogue |
+| [F9](F9-formance-reports.md) | Formance reports |
+| [F10](F10-reports-ui.md) | Reports UI |
+| [F11](F11-entity-setup.md) | Entity setup |
+| [F12](F12-entity-ledger-wiring.md) | Entity ledger wiring |
+| [F13](F13-parity-hardening.md) | Parity hardening |
+| [F14](F14-live-formance-e2e.md) | Live Formance e2e |
+| [F15](F15-formance-mcp-wire-fix.md) | Formance MCP wire fix |
+| [F16](F16-us-gaap-catalog.md) | US GAAP catalogue |
+| [F18](F18-multi-entity-core.md) | Multi-entity core |
+| [F19](F19-multi-entity-scope.md) | Multi-entity scope |
+| [F20](F20-multi-entity-ui.md) | Multi-entity UI |
+| [F23](F23-unify-ui.md) | Unify UI |
+| [F24](F24-bs-current-profit.md) | Balance sheet current profit |
+| [F27](F27-admin-ui.md) | Admin UI |
+| [F29](F29-chat-capabilities.md) | Chat capabilities |
+| [F30](F30-ar-ap-reports.md) | AR/AP reports |
+| [F36b](F36b-card-purchase.md) | Card purchase |
+| [F37](F37-ledger-aging-account-drilldown.md) | Ledger-derived aging + drill-down |
+| [F38](F38-document-upload.md) | Document upload |
+| [F42](F42-counterparty-contacts.md) | Counterparty contacts |
+| [F43](F43-katra-vault-llm.md) | LLM key in the Katra Vault |
+
+## Gap
+
+The code references contract numbers that have **no document in this
+directory**: F39 (COA entity scoping, `api/src/routes/coa.py`), F40 (balance
+sheet prior-period profit, `api/src/services/report_service.py`) and F41
+(Postgres retained earnings, `api/src/services/report_service.py`). F17, F21,
+F22, F25, F26, F28, F31–F36a were either folded into later contracts or never
+written. The numbered commits on `main` are the record of those features.

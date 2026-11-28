@@ -1,11 +1,13 @@
 ---
 name: agentic-accounting
-version: "0.1.0"
+version: "0.2.0"
 description: |
-  Agentic Accounting — a headless, LLM-native double-entry accounting system 
-  for UK small businesses. Exposes 40+ MCP tools for chart of accounts 
-  management, general ledger, contacts, bank statement import, reconciliation, 
-  invoicing, VAT returns, and financial reporting.
+  Agentic Accounting — a self-hosted, LLM-native double-entry accounting
+  backend for UK small businesses. Exposes 45 MCP tool definitions over SSE
+  for chart of accounts, general ledger, contacts, bank statement import,
+  reconciliation, invoicing, VAT, and reports. Verified against commit
+  a5eb2bf (2026-11-28): 40 tools have endpoint mappings, 5 do not, and some
+  contracts require fields the tool schema omits — see "Tool catalogue".
 server:
   url: http://localhost:3200/sse
   transport: sse
@@ -17,482 +19,235 @@ server:
 
 ## Overview
 
-Agentic Accounting is a fully headless, LLM-native double-entry accounting system 
-designed for UK small businesses. This MCP server (port 3200, SSE transport) 
-exposes **40+ tools** across 8 domains that any MCP-compatible agent can invoke 
-to manage real business finances.
+Agentic Accounting is a double-entry accounting backend for UK small
+businesses. The API is FastAPI (121 operations); `mcp-gateway` exposes 45
+tools over the Model Context Protocol (SSE transport) and proxies them to the
+API. All money is **integer pence**.
 
-All financial data is stored in a PostgreSQL database with full audit trails 
-(immutable transactions, digital-link VAT records, reconciliation logs).
+**Read this before relying on a tool.** The gateway forwards arguments to the
+API almost unvalidated: a tool's advertised schema is not the API contract.
+Where this document says "also send", the call fails with 422 unless you do.
+Unknown arguments are passed through, so sending the API fields is enough —
+you do not need the schema to list them.
 
-## Quick Start
+The full review of what works and why is in
+[`docs/reviews/2026-11-28-code-review.md`](docs/reviews/2026-11-28-code-review.md).
+
+## Quick start (true preconditions)
 
 ```bash
-# Clone and start all services
-git clone <repo-url> && cd agentic-accounting
-docker compose up -d
+git clone <repo-url> && cd agentic-accounting-v3
 
-# Verify health
-curl http://localhost:3200/health
-# → {"status":"ok"}
+# The Katra services build from ../Projects/katra — clone Katra there first,
+# or remove the five accounting-katra-* services if you do not want memory.
 
-# Verify tools available
+docker compose up -d postgres redis minio formance-postgres formance-ledger accounting-api
+docker compose run --rm accounting-api alembic upgrade head   # schema is NOT created on boot
+docker compose up -d mcp-gateway
+
+curl http://localhost:3200/health        # → {"status":"ok"}
 curl -X POST http://localhost:3200/message \
   -H "Content-Type: application/json" \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}'
 ```
 
-## Tool Reference
+The LLM-backed features (chat, `/api/books`) need `LLM_API_URL` +
+`LLM_API_KEY`, or `LLM_VAULT_URL` for a Katra-vault key (contract F43); the
+compose default is DeepSeek with an empty key.
 
-### Chart of Accounts (COA) — 4 tools
+## Connection
 
-| Tool ID | Description | Required Parameters |
-|---------|-------------|---------------------|
-| `coa.list` | List all accounts in the chart of accounts | _(none)_ |
-| `coa.add_account` | Create a new account (e.g., 5210 Marketing) | `code`, `name`, `category`, `type` |
-| `coa.edit_account` | Update an existing account's name, code, or category | `account_id` |
-| `coa.set_vat_rate` | Set/update the default VAT rate on an account | `account_id`, `vat_rate` |
-
-**Examples:**
 ```
-"Show me my chart of accounts"
-"Add a new expense account 5210 for Marketing"
-"Rename account 5210 to 'Digital Marketing'"
-"Set VAT rate to 20% on the marketing account"
+URL:       http://localhost:3200/sse
+Transport: SSE
 ```
 
-**Categories:** Asset, Liability, Equity, Revenue, Expense  
-**VAT Rates:** `20%`, `5%`, `0%`, `exempt`
-
-### General Ledger (GL) — 7 tools
-
-| Tool ID | Description | Required Parameters |
-|---------|-------------|---------------------|
-| `gl.record_expense` | Record a business expense with VAT | `description`, `amount` |
-| `gl.record_income` | Record revenue/income received | `description`, `amount` |
-| `gl.record_transfer` | Transfer between bank accounts | `from_account`, `to_account`, `amount` |
-| `gl.journal_entry` | Create a manual journal entry with debits/credits | `date`, `postings` |
-| `gl.list_transactions` | Browse/search recent transactions | _(none)_ |
-| `gl.transaction_detail` | Get full detail of a specific transaction | `transaction_id` |
-| `gl.undo_transaction` | Reverse/delete a previously recorded transaction | `transaction_id` |
-
-**Examples:**
-```
-"Paid £50 for office supplies at Tesco"
-"Received £1,200 from Acme Ltd for consulting"
-"Transfer £500 from current account to savings"
-"Create a journal entry to correct depreciation"
-"Show me all transactions from last month"
-"Undo the last expense I recorded"
+```json
+{
+  "mcpServers": {
+    "agentic-accounting": {
+      "url": "http://localhost:3200/sse",
+      "transport": "sse"
+    }
+  }
+}
 ```
 
-**Postings format:**
+Port 3200 is what `docker-compose.yml` publishes and what
+`gateway/Dockerfile` starts uvicorn on. (Images built before 2026-11-28
+listened on 3112; rebuild if port 3200 refuses.)
+
+## Tool catalogue (verified 2026-11-28)
+
+Legend:
+**✓** works as described ·
+**⚠** works only if you also send the API fields listed ·
+**✗** broken (reason given) — do not promise the user it will work.
+
+### Chart of accounts — 4 tools
+
+| Tool | Status | Required arguments |
+|---|---|---|
+| `coa.list` | ✓ | — |
+| `coa.add_account` | ✓ | `code`, `name`, `category`, `type` |
+| `coa.edit_account` | ✓ | `account_id` (path) + any of code/name/category/type |
+| `coa.set_vat_rate` | ✓ | `account_id`, `vat_rate` |
+
+Categories: `Asset`, `Liability`, `Equity`, `Revenue`, `Expense`.
+VAT rates: `20%`, `5%`, `0%`, `exempt`.
+
+### General ledger — 7 tools
+
+| Tool | Status | Required arguments |
+|---|---|---|
+| `gl.record_expense` | ⚠ | also `postings`, `idempotency_key` |
+| `gl.record_income` | ⚠ | also `postings`, `idempotency_key` |
+| `gl.record_transfer` | ⚠ | also `postings`, `idempotency_key` |
+| `gl.journal_entry` | ⚠ | also `postings`, `idempotency_key` |
+| `gl.list_transactions` | ⚠ | works; **date filters are silently dropped** |
+| `gl.transaction_detail` | ✓ | `transaction_id` |
+| `gl.undo_transaction` | ✓ | `transaction_id` (posts a reversal) |
+
+**Posting shape** (the only shape the API accepts; `amount` is pence):
+
 ```json
 {
   "date": "2025-06-15",
-  "reference": "JE-2025-001",
-  "description": "Correct depreciation for Q2",
+  "description": "Office supplies",
   "postings": [
-    {"account_id": "uuid-here", "amount": 50000, "side": "debit"},
-    {"account_id": "uuid-here", "amount": 50000, "side": "credit"}
+    {"account_id": "uuid", "amount": 5000, "side": "debit"},
+    {"account_id": "uuid", "amount": 5000, "side": "credit"}
+  ],
+  "idempotency_key": "caller-generated-unique-string"
+}
+```
+
+A retried call with the same `idempotency_key` returns **409** and the
+existing transaction id (not a second posting).
+
+### Contacts — 5 tools
+
+| Tool | Status | Required arguments |
+|---|---|---|
+| `contact.create` | ✓ | `name`, `type` (`customer`/`supplier`/`both`/`other`) |
+| `contact.edit` | ✓ | `contact_id` + fields |
+| `contact.list` | ✓ | — |
+| `contact.detail` | ✓ | `contact_id` |
+| `contact.archive` | ✓ | `contact_id` |
+
+### Bank import and reconciliation — 11 tools
+
+| Tool | Status | Required arguments |
+|---|---|---|
+| `bank.import_csv` | ✗ | API also needs `account_id` **as a query param**; the gateway drops it → 422 |
+| `bank.import_ofx` | ✗ | same |
+| `bank.list_accounts` | ✓ | — |
+| `bank.add_account` | ✓ | `name` |
+| `bank.transactions` | ✓ | `account_id` (query) |
+| `bank.categorize` | ⚠ | only `category`/`contact_id` take effect; `account_id`/`vat_rate` are ignored by the API |
+| `recon.start` | ⚠ | also `start_date`, `end_date`, `opening_balance`, `closing_balance` |
+| `recon.match` | ⚠ | also `bank_transaction_id`, `transaction_ids` |
+| `recon.create_and_match` | ⚠ | also `bank_transaction_id`, `description`, `debit_account_id`, `credit_account_id`, `amount` |
+| `recon.status` | ✓ | `session_id` |
+| `recon.report` | ✓ | `session_id` |
+
+CSV import recognises Monzo, Revolut, Starling, HSBC, Barclays, Lloyds,
+NatWest and a generic layout; OFX 1.02/2.1/2.2.
+
+### Invoices — 6 tools
+
+| Tool | Status | Required arguments |
+|---|---|---|
+| `invoice.create` | ⚠ | also `issue_date`, `due_date` |
+| `invoice.send` | ✓ | `invoice_id` (flips status and posts the GL entry) |
+| `invoice.list` | ✓ | — |
+| `invoice.mark_paid` | ✓ | `invoice_id` (status + contact balance; **no GL posting**) |
+| `invoice.credit_note` | ⚠ | `invoice_id`, `reason`; full-value credit only |
+| `invoice.overdue` | ✓ | — |
+
+```json
+{
+  "contact_id": "uuid",
+  "issue_date": "2025-06-15",
+  "due_date": "2025-07-15",
+  "lines": [
+    {"description": "Website design", "quantity": 1, "unit_price": 250000, "vat_rate": "20%"}
   ]
 }
 ```
 
-### Contacts — 5 tools
-
-| Tool ID | Description | Required Parameters |
-|---------|-------------|---------------------|
-| `contact.create` | Add a new customer, supplier, or other contact | `name`, `type` |
-| `contact.edit` | Update an existing contact's details | `contact_id` |
-| `contact.list` | List all contacts, filterable by type | _(none)_ |
-| `contact.detail` | Get full details of a specific contact | `contact_id` |
-| `contact.archive` | Archive (soft-delete) a contact | `contact_id` |
-
-**Contact Types:** `customer`, `supplier`, `both`, `other`
-
-**Examples:**
-```
-"Add a new supplier called 'Office Supplies Ltd'"
-"Update Acme Ltd's phone number to 020 7946 0000"
-"Show me all my customers"
-"Archive the old supplier XYZ Corp"
-```
-
-### Bank Statement Import — 6 tools
-
-| Tool ID | Description | Required Parameters |
-|---------|-------------|---------------------|
-| `bank.import_csv` | Import a CSV bank statement | `bank_account_id`, `file_path` |
-| `bank.import_ofx` | Import an OFX/QFX bank statement | `bank_account_id`, `file_path` |
-| `bank.list_accounts` | List connected bank accounts | _(none)_ |
-| `bank.add_account` | Add a new bank account to track | `name` |
-| `bank.transactions` | List imported bank transactions | `bank_account_id` |
-| `bank.categorize` | Assign a bank transaction to an account/category | `bank_transaction_id`, `account_id` |
-
-**Supported CSV Formats:** Monzo, Revolut, Starling, HSBC, Barclays, Lloyds, NatWest, Generic  
-**Supported OFX Versions:** 1.02, 2.1, 2.2
-
-**Examples:**
-```
-"Import my Monzo bank statement CSV"
-"Import my HSBC OFX statement"
-"Show me my bank accounts"
-"Show unmatched transactions from my current account"
-"Categorize this transaction as marketing expense"
-```
-
-### Reconciliation — 5 tools
-
-| Tool ID | Description | Required Parameters |
-|---------|-------------|---------------------|
-| `recon.start` | Start a new bank reconciliation session | `bank_account_id` |
-| `recon.match` | Match a bank transaction to a GL transaction | `reconciliation_id`, `bank_transaction_id`, `transaction_id` |
-| `recon.create_and_match` | Create a new GL transaction AND match to bank line | `reconciliation_id`, `bank_transaction_id` |
-| `recon.status` | Check reconciliation session progress | `reconciliation_id` |
-| `recon.report` | Generate reconciliation summary report | `reconciliation_id` |
-
-**Examples:**
-```
-"Start a bank reconciliation for my current account"
-"Match this bank transaction to the recorded expense"
-"Create an expense for this bank transaction and match it"
-"How's my reconciliation going?"
-"Show me the reconciliation report"
-```
-
-### Invoices — 6 tools
-
-| Tool ID | Description | Required Parameters |
-|---------|-------------|---------------------|
-| `invoice.create` | Create a new sales invoice for a customer | `contact_id`, `lines` |
-| `invoice.send` | Send a draft invoice to the customer | `invoice_id` |
-| `invoice.list` | List invoices, filterable by status | _(none)_ |
-| `invoice.mark_paid` | Mark an invoice as paid | `invoice_id` |
-| `invoice.credit_note` | Issue a credit note against an invoice | `invoice_id` |
-| `invoice.overdue` | List all overdue invoices | _(none)_ |
-
-**Invoice Statuses:** `draft`, `sent`, `viewed`, `paid`, `overdue`
-
-**Line items format:**
-```json
-{
-  "contact_id": "uuid-here",
-  "issue_date": "2025-06-15",
-  "due_date": "2025-07-15",
-  "lines": [
-    {"description": "Website design", "quantity": 1, "unit_price": 250000, "vat_rate": "20%"},
-    {"description": "Hosting setup", "quantity": 1, "unit_price": 25000, "vat_rate": "20%"}
-  ],
-  "notes": "Payment due within 30 days"
-}
-```
-
-**Examples:**
-```
-"Create an invoice for Acme Ltd for £2,500 for website design"
-"Send invoice INV-001 to the customer"
-"Show me all unpaid invoices"
-"Mark invoice INV-001 as paid"
-"Issue a credit note for £100 on INV-001 due to overcharge"
-"Which invoices are overdue?"
-```
+Invoice statuses: `draft`, `sent`, `viewed`, `paid`, `overdue`, `cancelled`.
 
 ### VAT — 4 tools
 
-| Tool ID | Description | Required Parameters |
-|---------|-------------|---------------------|
-| `vat.preview_return` | Preview VAT return before filing (9-box UK format) | `start_date`, `end_date` |
-| `vat.transaction_detail` | See which transactions are in a VAT return | `vat_period_id` |
-| `vat.adjustment` | Add a manual adjustment to a VAT return box | `vat_period_id`, `amount`, `reason` |
-| `vat.audit_trail` | View the MTD digital-link audit trail | `vat_period_id` |
+| Tool | Status | Required arguments |
+|---|---|---|
+| `vat.preview_return` | ✗ | maps to `/api/v1/vat/preview`, which does not exist |
+| `vat.transaction_detail` | ✗ | path substitution leaves a literal `{vat_period_id}` in the URL |
+| `vat.adjustment` | ✗ | same substitution bug |
+| `vat.audit_trail` | ✗ | same substitution bug |
 
-**9-Box UK VAT Return:**
-- Box 1: VAT due on sales (output VAT)
-- Box 2: VAT due on EU acquisitions
-- Box 3: Total output VAT (Box 1 + Box 2)
-- Box 4: VAT reclaimed on purchases (input VAT)
-- Box 5: Net VAT (Box 3 - Box 4)
-- Box 6: Total sales excluding VAT
-- Box 7: Total purchases excluding VAT
-- Box 8: EU sales
-- Box 9: EU acquisitions
-
-**Examples:**
-```
-"Show me my VAT return for Q2 2025"
-"What transactions are in my Q2 VAT return?"
-"Add a £50 adjustment for fuel scale charge on my VAT return"
-"Show me the audit trail for my VAT return"
-```
+The underlying API works (`POST /api/v1/vat/periods`,
+`POST /api/v1/vat/periods/{id}/calculate`,
+`GET /api/v1/vat/returns/{return_id}/audit`); call it over HTTP directly until
+the gateway is fixed. **VAT returns currently compute from `VATLine` rows that
+no production code writes** — expect zeros (review finding 1).
 
 ### Reports — 3 tools
 
-| Tool ID | Description | Required Parameters |
-|---------|-------------|---------------------|
-| `report.run` | Generate a financial report | `report_type` |
-| `report.list` | List available report types | _(none)_ |
-| `report.schedule` | Schedule a recurring report (daily/weekly/monthly/quarterly) | `report_type`, `frequency` |
+| Tool | Status | Required arguments |
+|---|---|---|
+| `report.run` | ⚠ | also `template_name`, `start_date`, `end_date` |
+| `report.list` | ✓ | — |
+| `report.schedule` | ⚠ | also `template_id`, `schedule`, `next_run` (stored only; no scheduler runs it) |
 
-**Report Types:** `profit_and_loss`, `balance_sheet`, `trial_balance`, `aged_receivables`, `aged_payables`
+Report template names come from `report.list` (e.g. `profit_and_loss`,
+`balance_sheet`, `trial_balance`, `aged_ar`, `aged_ap`). Formats: `json`,
+`csv`, `html`, `pdf`.
 
-**Examples:**
-```
-"Run a Profit & Loss for last month"
-"What reports can I run?"
-"Send me a P&L report every month"
-```
+### Listed but not callable — 5 tools
 
-## Server Configuration
+`coa.load_template`, `coa.detail`, `report.trial_balance`,
+`business.set_profile`, `memory.search` appear in `tools/list` but have no
+endpoint mapping and answer "Unknown tool".
 
-The MCP agent should connect to:
+## Environment variables
 
-```
-URL: http://localhost:3200/sse
-Transport: SSE (Server-Sent Events)
-```
+| Variable | Read by | Notes |
+|---|---|---|
+| `API_BASE_URL` | gateway | upstream API, default `http://accounting-api:8000` |
+| `SKILL_REGISTRY_PATH` | gateway | default `/app/skills/registry.yaml` |
+| `LLM_API_URL` / `LLM_API_KEY` / `LLM_MODEL` | API + chat-ui | provider config |
+| `LLM_VAULT_URL` (+ `LLM_VAULT_KEY_FILE`, `LLM_VAULT_SECRET_ID`, `LLM_VAULT_SERVICE`) | API + chat-ui | vault mode; the process never holds the key (F43) |
 
-### YAML Configuration (for agents that support SKILL.md)
+`MCP_PORT` is set in compose but the server does not read it; the port comes
+from the uvicorn CMD.
 
-```yaml
-servers:
-  - name: agentic-accounting
-    url: http://localhost:3200/sse
-    transport: sse
-```
-
-### JSON Configuration Example
-
-```json
-{
-  "mcpServers": {
-    "agentic-accounting": {
-      "url": "http://localhost:3200/sse",
-      "transport": "sse"
-    }
-  }
-}
-```
-
-## Setup Instructions
-
-### Prerequisites
-
-- Docker and Docker Compose v2
-- 4 GB RAM minimum (8 GB recommended)
-- Ports 5432, 6379, 8000, 9000, 9001, 3200 available
-
-### Installation
+## Health verification
 
 ```bash
-# 1. Clone the repository
-git clone <repo-url>
-cd agentic-accounting
+curl http://localhost:3200/health          # {"status":"ok"} — reports the gateway, not the API
+curl http://localhost:3200/                 # service info + tool count
+curl -N http://localhost:3200/sse           # SSE stream (heartbeat every 30 s)
 
-# 2. (Optional) Configure environment variables
-cp .env.example .env
-# Edit .env to set DB_PASSWORD, MINIO_PASSWORD, etc.
-
-# 3. Start all services
-docker compose up -d
-
-# 4. Wait for services to be healthy
-docker compose ps
-
-# 5. Verify the gateway
-curl http://localhost:3200/health
-```
-
-### Service Architecture
-
-| Service | Port | Purpose |
-|---------|------|---------|
-| Postgres 16 | 5432 | Primary database (double-entry ledger) |
-| Redis 7 | 6379 | Caching & session store |
-| MinIO | 9000/9001 | Document & statement storage |
-| accounting-api | 8000 | Headless REST API (FastAPI) |
-| **MCP Gateway** | **3200** | **MCP protocol gateway (this service)** |
-| chat-ui | 3000 | Optional chat interface (profile: ui) |
-
-### Environment Variables
-
-| Variable | Default | Description |
-|----------|---------|-------------|
-| `MCP_PORT` | 3200 | Gateway listen port |
-| `API_BASE_URL` | `http://accounting-api:8000` | Accounting API URL |
-| `SKILL_REGISTRY_PATH` | `/app/skills/registry.yaml` | Tool registry path |
-| `MCP_TRANSPORT` | `sse` | MCP transport method |
-
-## Health Verification
-
-```bash
-# Gateway health check
-curl http://localhost:3200/health
-# → {"status":"ok"}
-
-# Service info
-curl http://localhost:3200/
-# → Returns service info, tools count, endpoints
-
-# MCP Initialize
-curl -X POST http://localhost:3200/message \
-  -H "Content-Type: application/json" \
+curl -X POST http://localhost:3200/message -H 'Content-Type: application/json' \
   -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}'
-
-# MCP Tools List (returns all 40+ tools)
-curl -X POST http://localhost:3200/message \
-  -H "Content-Type: application/json" \
-  -d '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}'
-
-# SSE Connection Test
-curl -N http://localhost:3200/sse
-# Should stream SSE events
 ```
 
 ## Troubleshooting
 
-### Gateway won't start
+| Symptom | Cause |
+|---|---|
+| `422` on `gl.*` | missing `postings` / `idempotency_key` |
+| `422` on `recon.start` | missing dates or opening/closing balances |
+| `422` on `report.run` | `report_type` is not a field; send `template_name` + dates |
+| `Unknown tool` | one of the five unmapped tools |
+| Literal `{vat_period_id}` in an error | VAT param-map bug; call the API directly |
+| Connection refused on 3200 | image predates the 2026-11-28 port fix (was 3112) — rebuild |
+| `401` from the LLM | no `LLM_API_KEY` and no `LLM_VAULT_URL` |
 
-```bash
-# Check logs
-docker compose logs mcp-gateway
+## Security
 
-# Verify the skills registry is mounted
-docker compose exec mcp-gateway ls -la /app/skills/
-
-# Check API connectivity
-docker compose exec mcp-gateway curl -s http://accounting-api:8000/health
-```
-
-### Tools return 404 errors
-
-The accounting-api service may not be ready. Wait for all services:
-```bash
-docker compose ps  # All services should show "healthy"
-```
-
-### SSE connection drops
-
-SSE connections have a 30-second heartbeat. Ensure your client handles reconnection:
-- The `endpoint` event provides the message POST URL
-- Reconnect on connection loss
-
-### File imports fail
-
-File paths must be accessible from within the container:
-- Mount files in a shared volume (`./data:/app/data`)
-- Use absolute paths or paths relative to `/app/`
-
-## Data Privacy Notice
-
-- All financial data is stored locally in PostgreSQL
-- No data is transmitted to external services
-- MinIO stores documents/statements locally
-- The system operates entirely offline after initial setup
-- Database backups should be configured as per your data retention policy
-- UK VAT data is stored with full MTD digital-link audit trails
-
-## Uninstall Instructions
-
-```bash
-# Stop all services and remove containers
-docker compose down
-
-# Remove all data volumes (DESTRUCTIVE)
-docker compose down -v
-
-# Remove Docker images
-docker rmi agentic-accounting-mcp-gateway agentic-accounting-api
-
-# Remove cloned repository
-cd .. && rm -rf agentic-accounting
-```
-
-## Agent Compatibility
-
-| Agent | Compatible | SSE Support | Notes |
-|-------|-----------|-------------|-------|
-| **OpenClaw** | ✅ Yes | ✅ | Native MCP SSE client — auto-discovers via SKILL.md |
-| **Claude Code** | ✅ Yes | ✅ | Full MCP support — add to mcpServers config |
-| **Kolega Code** | ✅ Yes | ✅ | Native MCP integration via SKILL.md discovery |
-| **Continue.dev** | ✅ Yes | ✅ | Add to mcpServers in config.json |
-| **Cursor** | ✅ Yes | ✅ | MCP server configuration via settings |
-| **Zed** | ⚠️ Partial | ⚠️ | May require stdio transport (not yet supported) |
-| **Copilot (VS Code)** | ⚠️ Partial | ⚠️ | Limited MCP support in current versions |
-
-### Configuring Your Agent
-
-#### Claude Code / Claude Desktop
-```json
-{
-  "mcpServers": {
-    "agentic-accounting": {
-      "url": "http://localhost:3200/sse",
-      "transport": "sse"
-    }
-  }
-}
-```
-
-#### Kolega Code
-Place this SKILL.md at the repository root. Kolega Code auto-discovers the 
-MCP server from the YAML frontmatter and connects automatically.
-
-#### OpenClaw
-OpenClaw reads the SKILL.md frontmatter and establishes an SSE connection.
-Once connected, all 40+ tools are available to the agent.
-
-#### Generic MCP Client
-Any MCP-compatible client can connect to `http://localhost:3200/sse` using 
-the SSE transport. The `initialize`, `tools/list`, `tools/call`, and 
-`resources/list` RPC methods are fully implemented.
-
-## System Dependencies
-
-The project uses the following system-level tools:
-
-### Playwright (browser automation)
-
-Playwright provides headless Chromium for PDF generation, invoice rendering, 
-and browser automation. It is included in all Docker images and available as 
-a dev dependency.
-
-**Installation (local development):**
-```bash
-pip install playwright
-python -m playwright install chromium --with-deps
-```
-
-**Available in:**
-- `api/Dockerfile` — Chromium installed alongside WeasyPrint for PDF rendering
-- `chat-ui/Dockerfile` — Chromium for UI testing and screenshots
-- `api/pyproject.toml` — `playwright>=1.45.0` in dev dependencies
-- `chat-ui/requirements.txt` — `playwright>=1.45.0`
-
-**System packages required (apt, installed in Dockerfiles):**
-```
-libnss3 libnspr4 libatk1.0-0 libatk-bridge2.0-0 libcups2 libdrm2
-libdbus-1-3 libxkbcommon0 libxcomposite1 libxdamage1 libxfixes3
-libxrandr2 libgbm1 libpango-1.0-0 libcairo2 libasound2
-fonts-liberation fonts-noto-color-emoji
-```
-
-### WeasyPrint (PDF generation)
-
-Used for invoice and financial report PDF rendering.
-
-**System packages required (apt):**
-```
-libpango-1.0-0 libpangocairo-1.0-0 libgdk-pixbuf2.0-0
-libffi-dev shared-mime-info
-```
-
-## API Documentation
-
-Full OpenAPI documentation is available at:
-- Gateway: http://localhost:3200/docs
-- Accounting API: http://localhost:8000/docs
-
-## License
-
-See LICENSE file in the repository.
+The gateway has **no authentication** and `CORS: *`; `bank.import_csv` and
+`bank.import_ofx` read a path on the **server** filesystem. Bind the gateway to
+loopback or a private network, and never expose it to the internet.
