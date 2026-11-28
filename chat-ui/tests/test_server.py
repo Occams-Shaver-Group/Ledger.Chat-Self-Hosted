@@ -1512,3 +1512,69 @@ def test_approving_a_request_forwards_with_the_callers_path(
     assert echo["method"] == "POST"
     assert echo["path"] == f"/api/v1/approvals/{approval_id}/approve"
     assert json.loads(echo["body"]) == {"comment": "ok"}
+
+
+# ---------------------------------------------------------------------------
+# Session validity — the page asks the API, not the cookie jar
+#
+# A cookie that exists is not a session. The UI used /api/account, which never
+# looked at the token, so an expired one left the app open with every call
+# 401 and no login form: the lockout this covers.
+# ---------------------------------------------------------------------------
+
+
+def test_session_reports_the_user_for_a_valid_cookie(
+    client: TestClient, monkeypatch
+) -> None:
+    _set_transport(
+        monkeypatch,
+        lambda req: httpx.Response(200, json={"id": "u1", "email": "john@kolega.ai"}),
+    )
+
+    resp = client.get("/api/session")
+
+    assert resp.status_code == 200
+    assert resp.json()["status"] == "ok"
+    assert resp.json()["user"]["email"] == "john@kolega.ai"
+
+
+def test_session_calls_the_api_with_the_callers_own_token(
+    client: TestClient, upstream
+) -> None:
+    client.get("/api/session")
+
+    assert upstream[0].headers["authorization"] == "Bearer test-token"
+
+
+def test_session_rejects_an_expired_cookie_and_clears_it(
+    client: TestClient, monkeypatch
+) -> None:
+    _set_transport(monkeypatch, lambda req: httpx.Response(401, json={"detail": "expired"}))
+
+    resp = client.get("/api/session")
+
+    assert resp.status_code == 401
+    assert resp.json()["type"] == "session_expired"
+    # The dead cookie is dropped, so the next load starts clean.
+    assert "aa_session" in resp.headers.get("set-cookie", "")
+
+
+def test_session_survives_the_api_being_down(client: TestClient, monkeypatch) -> None:
+    def boom(request):
+        raise httpx.ConnectError("down")
+
+    _set_transport(monkeypatch, boom)
+
+    resp = client.get("/api/session")
+
+    # An unreachable API is not an expired session: do not throw the user out.
+    assert resp.status_code == 503
+
+
+def test_session_without_a_cookie_is_unauthenticated(monkeypatch) -> None:
+    bare = TestClient(server.app)
+
+    resp = bare.get("/api/session")
+
+    assert resp.status_code == 401
+    assert resp.json()["type"] == "unauthenticated"

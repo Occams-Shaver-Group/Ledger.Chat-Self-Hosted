@@ -152,6 +152,49 @@ async def health():
         return {"status": "ok", "backend": "unreachable"}
 
 
+@app.get("/api/session")
+async def session_status():
+    """Is the cookie in this browser still a valid session?
+
+    The middleware only proves a cookie was *present*, and an access token
+    expires (ACCESS_TOKEN_TTL, 15 minutes by default). Asking the API who the
+    token belongs to is the only honest answer, and the page needs it: it is
+    what decides whether to show the login form.
+    """
+    headers = _session_auth_headers()
+    if not headers:
+        return JSONResponse(
+            status_code=401,
+            content={"status": "error", "type": "unauthenticated"},
+        )
+    try:
+        client = _get_upstream_client()
+        resp = await client.get(f"{API_BASE_URL}/api/v1/auth/me", headers=headers)
+    except httpx.HTTPError:
+        # The API is down, not the session: do not throw the user out for it.
+        return JSONResponse(
+            status_code=503,
+            content={"status": "error", "type": "upstream_unreachable"},
+        )
+    if resp.status_code == 401:
+        expired = JSONResponse(
+            status_code=401,
+            content={"status": "error", "type": "session_expired"},
+        )
+        expired.delete_cookie("aa_session", path="/")
+        return expired
+    if resp.status_code != 200:
+        return JSONResponse(
+            status_code=502,
+            content={"status": "error", "type": "upstream_error"},
+        )
+    try:
+        user = resp.json()
+    except ValueError:
+        user = {}
+    return {"status": "ok", "user": user}
+
+
 @app.get("/api/account")
 async def account():
     """Return backend connection info."""
@@ -539,10 +582,13 @@ async def _admin_login() -> str | None:
 
 
 async def _admin_auth_headers() -> dict[str, str]:
-    """Authorization for admin forwards.
+    """Authorization for forwards.
 
-    Prefers the logged-in user's session token; falls back to the owner
-    service account only when there is no session (tests, scripts).
+    A session cookie wins. The owner service account is a fallback for callers
+    with no session at all (scripts, tests) — never for a cookie that was
+    presented and rejected. Silently upgrading an expired or forged token to
+    the owner identity is how a read route kept answering 200 for a session
+    that had ended, which is what hid the login form.
     """
     session = _session_auth_headers()
     if session:

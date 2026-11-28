@@ -1268,8 +1268,20 @@ function setStatus(ok, text) {
   if (statusText) statusText.textContent = text;
 }
 
-function showLogin() {
+function showLogin(expired) {
   document.getElementById('login-overlay').classList.add('open');
+  var err = document.getElementById('login-error');
+  if (err) {
+    if (expired) {
+      err.textContent = 'Your session expired — sign in again.';
+      err.style.display = 'block';
+    } else {
+      err.style.display = 'none';
+    }
+  }
+  // Drop the dead token so the next reload starts clean instead of sending a
+  // cookie the API will reject.
+  fetch('/api/logout', { method: 'POST' }).catch(function () {});
   var el = document.getElementById('login-email');
   if (el) setTimeout(function(){ el.focus(); }, 50);
 }
@@ -1301,8 +1313,14 @@ window.doLogin = async function() {
 
 async function ensureSession() {
   try {
-    var resp = await fetch('/api/account');
-    if (resp.status === 401) { showLogin(); return false; }
+    var resp = await fetch('/api/session');
+    if (resp.status === 401) {
+      var why = {};
+      try { why = await resp.json(); } catch (e) {}
+      showLogin(why.type === 'session_expired');
+      return false;
+    }
+    if (resp.status === 503) return true;  // API down, not a dead session
     return true;
   } catch (e) {
     return true;  // let checkBackend report the transport failure
