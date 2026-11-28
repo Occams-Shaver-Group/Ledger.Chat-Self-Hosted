@@ -168,7 +168,8 @@ async def test_a_due_report_is_claimed_before_it_is_sent() -> None:
     db = _db(_template(), schedule)
 
     with patch.object(
-        SchedulerService, "_generate", new_callable=AsyncMock, return_value=b"{}"
+        SchedulerService, "_build_report", new_callable=AsyncMock,
+                return_value=({"report_type": "profit_and_loss", "report": {}}, b"{}")
     ):
         await SchedulerService.run_schedule(db, schedule, now=NOW)
 
@@ -186,7 +187,8 @@ async def test_records_sent_only_when_the_mailer_accepted_it(monkeypatch) -> Non
 
     with (
         patch.object(
-            SchedulerService, "_generate", new_callable=AsyncMock, return_value=b"{}"
+            SchedulerService, "_build_report", new_callable=AsyncMock,
+                return_value=({"report_type": "profit_and_loss", "report": {}}, b"{}")
         ),
         patch(
             "src.scheduler.service.send_email", new_callable=AsyncMock
@@ -207,7 +209,8 @@ async def test_records_no_mailer_when_smtp_is_unset(monkeypatch) -> None:
     db = _db(_template(), schedule)
 
     with patch.object(
-        SchedulerService, "_generate", new_callable=AsyncMock, return_value=b"{}"
+        SchedulerService, "_build_report", new_callable=AsyncMock,
+                return_value=({"report_type": "profit_and_loss", "report": {}}, b"{}")
     ):
         result = await SchedulerService.run_schedule(db, schedule, now=NOW)
 
@@ -223,7 +226,8 @@ async def test_without_a_recipient_it_generates_and_says_so(monkeypatch) -> None
     db = _db(_template(), schedule)
 
     with patch.object(
-        SchedulerService, "_generate", new_callable=AsyncMock, return_value=b"{}"
+        SchedulerService, "_build_report", new_callable=AsyncMock,
+                return_value=({"report_type": "profit_and_loss", "report": {}}, b"{}")
     ):
         result = await SchedulerService.run_schedule(db, schedule, now=NOW)
 
@@ -239,7 +243,7 @@ async def test_a_failure_is_recorded_not_raised(monkeypatch) -> None:
 
     with patch.object(
         SchedulerService,
-        "_generate",
+        "_build_report",
         new_callable=AsyncMock,
         side_effect=RuntimeError("report blew up"),
     ):
@@ -301,7 +305,8 @@ async def test_smtp_refusal_is_a_failure_not_a_silent_success(monkeypatch) -> No
 
     with (
         patch.object(
-            SchedulerService, "_generate", new_callable=AsyncMock, return_value=b"{}"
+            SchedulerService, "_build_report", new_callable=AsyncMock,
+                return_value=({"report_type": "profit_and_loss", "report": {}}, b"{}")
         ),
         patch(
             "src.scheduler.service.send_email",

@@ -72,12 +72,15 @@ def _send_blocking(
     attachment_name: Optional[str],
     attachment_bytes: Optional[bytes],
     content_type: str,
+    html: Optional[str] = None,
 ) -> None:
     message = EmailMessage()
     message["From"] = settings["sender"]
     message["To"] = to
     message["Subject"] = subject
     message.set_content(body)
+    if html:
+        message.add_alternative(html, subtype="html")
     if attachment_name and attachment_bytes is not None:
         maintype, _, subtype = content_type.partition("/")
         message.add_attachment(
@@ -119,11 +122,18 @@ async def send_email(
     attachment_name: Optional[str] = None,
     attachment_bytes: Optional[bytes] = None,
     content_type: str = "application/json",
+    html: Optional[str] = None,
+    inline_attachment: bool = True,
 ) -> None:
     """Deliver one message, or raise.
 
     Prefers the capability broker (AgentMail) when it is configured, because
     that path keeps the key out of this process; falls back to SMTP.
+
+    `inline_attachment=False` is for a caller that has already rendered the
+    report into the body: repeating it as a JSON block makes the email longer
+    without making it clearer. SMTP still attaches it, because an SMTP client
+    can open a file and the body may be a summary.
 
     Raises:
         MailerNotConfiguredError when neither path is configured.
@@ -137,9 +147,9 @@ async def send_email(
             to,
             subject,
             body,
-            attachment_name=attachment_name,
-            attachment_bytes=attachment_bytes,
-            html=body if content_type == "text/html" else None,
+            attachment_name=attachment_name if inline_attachment else None,
+            attachment_bytes=attachment_bytes if inline_attachment else None,
+            html=html or (body if content_type == "text/html" else None),
         )
         return
 
@@ -160,6 +170,7 @@ async def send_email(
         attachment_name,
         attachment_bytes,
         content_type,
+        html,
     )
 
 

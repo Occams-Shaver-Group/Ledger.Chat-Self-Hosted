@@ -146,8 +146,22 @@ class SchedulerService:
                 end_date=end_date,
                 format=schedule.format,
             )
-            report = await SchedulerService._generate(db, request)
+            payload, report = await SchedulerService._build_report(db, request)
             report_size = len(report)
+            from src.scheduler.render import render_html, render_text
+
+            email_title = (
+                f"{template.display_name}: "
+                f"{start_date.isoformat()} to {end_date.isoformat()}"
+            )
+            body_text = (
+                SchedulerService._email_body(
+                    template.display_name, start_date, end_date
+                )
+                + "\n"
+                + render_text(payload, title=email_title)
+            )
+            body_html = render_html(payload, title=email_title)
 
             if not schedule.recipient_email:
                 status = STATUS_GENERATED
@@ -160,13 +174,9 @@ class SchedulerService:
             else:
                 await send_email(
                     schedule.recipient_email,
-                    subject=(
-                        f"{template.display_name}: "
-                        f"{start_date.isoformat()} to {end_date.isoformat()}"
-                    ),
-                    body=SchedulerService._email_body(
-                        template.display_name, start_date, end_date
-                    ),
+                    subject=email_title,
+                    body=body_text,
+                    html=body_html,
                     attachment_name=(
                         f"{template.name}-{end_date.isoformat()}.{schedule.format}"
                     ),
@@ -174,6 +184,10 @@ class SchedulerService:
                     content_type=_CONTENT_TYPES.get(
                         schedule.format, "application/octet-stream"
                     ),
+                    # The body already renders the report; appending the raw
+                    # file as well made a JSON block the last thing a reader
+                    # saw. SMTP clients still get a real attachment.
+                    inline_attachment=False,
                 )
                 status = STATUS_SENT
         except MailerNotConfiguredError as exc:
@@ -233,11 +247,15 @@ class SchedulerService:
         return {"reports": reports, "recurring_processed": recurring}
 
     @staticmethod
-    async def _generate(db: AsyncSession, request: ReportRunRequest) -> bytes:
-        """Render the report in the schedule's format.
+    async def _build_report(
+        db: AsyncSession, request: ReportRunRequest
+    ) -> tuple[dict[str, Any], bytes]:
+        """Return the report as (payload, bytes in the schedule's format).
 
-        JSON is the canonical shape every report method returns; the other
-        formats serialise that dict rather than inventing a second code path.
+        The payload is what the email body is rendered from; the bytes are
+        what an attachment (or an SMTP attachment) would carry. Both come from
+        one `ReportService.run`, so a recipient and a download cannot
+        disagree.
         """
         from src.services.report_service import ReportService
 
@@ -245,14 +263,14 @@ class SchedulerService:
         payload = result.model_dump()
 
         if request.format == "csv":
-            return SchedulerService._to_csv(payload).encode("utf-8")
+            return payload, SchedulerService._to_csv(payload).encode("utf-8")
         if request.format == "html":
-            return SchedulerService._to_html(payload).encode("utf-8")
+            return payload, SchedulerService._to_html(payload).encode("utf-8")
         if request.format == "pdf":
-            return SchedulerService._to_pdf(payload)
+            return payload, SchedulerService._to_pdf(payload)
         import json
 
-        return json.dumps(payload, indent=2, default=str).encode("utf-8")
+        return payload, json.dumps(payload, indent=2, default=str).encode("utf-8")
 
     @staticmethod
     def _email_body(display_name: str, start_date: date, end_date: date) -> str:
