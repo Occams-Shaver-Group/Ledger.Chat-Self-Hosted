@@ -31,9 +31,9 @@
 > - Documents are not stored in MinIO: upload extracts text and keeps
 >   metadata, but the bytes are discarded and download returns zeros.
 > - Report schedules are stored but never executed or emailed.
-> - Auth/RBAC is enforced only on the auth, approvals and entity routes. The
->   rest of the API, the chat UI and the MCP gateway are unauthenticated —
->   keep them on a trusted network.
+> - Auth is enforced on every business route and the chat UI has a session
+>   login (2026-11-28). The approval *thresholds* are still not mounted on
+>   the posting path (review finding 19).
 > - Personas (Professional/Friendly/Minimal) do not exist; the prompt is
 >   fixed.
 >
@@ -146,10 +146,18 @@ docker compose up -d postgres redis minio formance-postgres formance-ledger acco
 # Step 5: Create the schema — the API does NOT run migrations on boot
 docker compose run --rm accounting-api alembic upgrade head   # 17 revisions
 
-# Step 6: Gateway and UI
+# Step 6: JWT keys (one pair per deployment)
+./scripts/gen-jwt-keys.sh    # paste the two printed lines into .env
+
+# Step 7: Gateway and UI
 docker compose up -d mcp-gateway
 docker compose --profile ui up -d chat-ui
 ```
+
+The first registration on an empty database creates the owner without a
+token (`POST /api/v1/auth/register`); every later registration needs an
+owner/admin token. The UI asks for those credentials once and keeps them in
+an HttpOnly session cookie.
 
 **What runs:**
 - PostgreSQL 16 (application tables) and Formance Postgres (ledger)

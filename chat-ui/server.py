@@ -16,9 +16,10 @@ import os
 import sys
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
+from contextvars import ContextVar
 
 import httpx
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, Request, Response
 from fastapi.responses import HTMLResponse, JSONResponse
 import uvicorn
 
@@ -37,6 +38,80 @@ API_BASE_URL = os.getenv("API_BASE_URL", "http://accounting-api:8000")
 logger = logging.getLogger(__name__)
 
 app = FastAPI(title="Agentic Accounting Chat UI", version="0.2.0")
+
+# ── Session ────────────────────────────────────────────────────────────────
+# The browser holds the API access token in an HttpOnly cookie; every
+# forward carries it. The API is the authority — chat-ui only refuses to
+# proxy a request that has no session at all.
+_session_token_var: ContextVar[str] = ContextVar("aa_session_token", default="")
+_PUBLIC_PATHS = {"/", "/api/login", "/api/logout", "/api/health", "/favicon.ico"}
+
+
+@app.middleware("http")
+async def _require_session(request: Request, call_next):
+    path = request.url.path
+    if path.startswith("/api/") and path not in _PUBLIC_PATHS:
+        token = request.cookies.get("aa_session", "")
+        if not token:
+            return JSONResponse(
+                status_code=401,
+                content={"status": "error", "type": "unauthenticated"},
+            )
+        marker = _session_token_var.set(token)
+        try:
+            return await call_next(request)
+        finally:
+            _session_token_var.reset(marker)
+    return await call_next(request)
+
+
+def _session_auth_headers() -> dict[str, str]:
+    token = _session_token_var.get()
+    return {"Authorization": f"Bearer {token}"} if token else {}
+
+
+@app.post("/api/login")
+async def login(data: dict, response: Response):
+    """Exchange owner (or any) credentials for a session cookie."""
+    email = (data or {}).get("email", "")
+    password = (data or {}).get("password", "")
+    if not email or not password:
+        return JSONResponse(
+            status_code=400,
+            content={"status": "error", "type": "missing_credentials"},
+        )
+    try:
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            resp = await client.post(
+                f"{API_BASE_URL}/api/v1/auth/login",
+                json={"email": email, "password": password},
+            )
+    except httpx.HTTPError:
+        return JSONResponse(
+            status_code=502,
+            content={"status": "error", "type": "upstream_unreachable"},
+        )
+    payload = {}
+    try:
+        payload = resp.json()
+    except ValueError:
+        pass
+    token = payload.get("access_token") if resp.status_code == 200 else None
+    if not token:
+        return JSONResponse(
+            status_code=401,
+            content={"status": "error", "type": "invalid_credentials"},
+        )
+    response.set_cookie(
+        "aa_session", token, httponly=True, samesite="lax", path="/"
+    )
+    return {"status": "ok", "user": payload.get("user")}
+
+
+@app.post("/api/logout")
+async def logout(response: Response):
+    response.delete_cookie("aa_session", path="/")
+    return {"status": "ok"}
 
 UI_DIR = Path(__file__).parent
 
@@ -157,6 +232,16 @@ async def update_settings(data: dict):
     global API_BASE_URL
     new_url = (data.get("api_base_url") or "").strip()
     if new_url:
+        parsed = httpx.URL(new_url)
+        if parsed.scheme not in ("http", "https") or not parsed.host:
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "status": "error",
+                    "type": "invalid_api_url",
+                    "message": "api_base_url must be an http(s) URL",
+                },
+            )
         API_BASE_URL = new_url
         return {"status": "ok", "updated": ["api_base_url"], "message": "Settings saved. Reconnect to use new URL."}
     return {"status": "ok", "updated": [], "message": "No settings changed."}
@@ -213,12 +298,21 @@ _ORCHESTRATOR_ROUTES = {
 }
 
 
+async def _inject_session(request: httpx.Request) -> None:
+    """Attach the browser session's token to every upstream request."""
+    token = _session_token_var.get()
+    if token and "authorization" not in request.headers:
+        request.headers["authorization"] = f"Bearer {token}"
+
+
 def _get_upstream_client() -> httpx.AsyncClient:
     """Return the injectable upstream client (tests replace this seam)."""
     global _upstream_client
     if _upstream_client is None:
         _upstream_client = httpx.AsyncClient(
-            timeout=10.0, transport=_ColdBootRetryTransport()
+            timeout=10.0,
+            transport=_ColdBootRetryTransport(),
+            event_hooks={"request": [_inject_session]},
         )
     return _upstream_client
 
@@ -233,7 +327,9 @@ def _get_llm_upstream_client() -> httpx.AsyncClient:
     global _llm_upstream_client
     if _llm_upstream_client is None:
         _llm_upstream_client = httpx.AsyncClient(
-            timeout=65.0, transport=_ColdBootRetryTransport()
+            timeout=65.0,
+            transport=_ColdBootRetryTransport(),
+            event_hooks={"request": [_inject_session]},
         )
     return _llm_upstream_client
 
@@ -443,7 +539,14 @@ async def _admin_login() -> str | None:
 
 
 async def _admin_auth_headers() -> dict[str, str]:
-    """Authorization header carrying the owner token; EMPTY on login failure."""
+    """Authorization for admin forwards.
+
+    Prefers the logged-in user's session token; falls back to the owner
+    service account only when there is no session (tests, scripts).
+    """
+    session = _session_auth_headers()
+    if session:
+        return session
     token = await _admin_login()
     return {"Authorization": f"Bearer {token}"} if token else {}
 

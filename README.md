@@ -22,7 +22,7 @@ The short version:
 | Formance mirror + parity checker | Implemented; live suite passes against Formance v2.3.21 |
 | Chat UI (`chat-ui/`) | Implemented: entity switcher, COA/contacts/accounts admin, chat, plain-English books |
 | MCP gateway (`gateway/`) | 44 tools, all mapped; several schemas omit fields the API requires, so the call works only when those are sent |
-| Authentication | **Enforced on 3 of 20 route modules only**; the API, chat UI and gateway are open to anyone who can reach them |
+| Authentication | **Enforced on every business router.** Chat UI has a session login; the MCP gateway takes an optional bearer token |
 | VAT to the ledger | **Not wired**: VAT returns compute from `VATLine` rows that no production code writes |
 | Reports | **Reversed transactions are excluded**, which restates history; the Postgres balance sheet omits current-year profit and does not balance |
 | Document storage | Upload/extraction exist, storage is simulated (bytes are discarded; download returns zeros) |
@@ -143,9 +143,16 @@ preconditions are:
    ```bash
    export LLM_API_KEY=...        # or LLM_VAULT_URL for a Katra-vault key
    ```
-4. **UI profile.** The chat UI is behind a profile:
+4. **JWT keys + first user.** Generate an RS256 pair and put the two
+   one-line values in `.env`:
+   ```bash
+   ./scripts/gen-jwt-keys.sh
+   ```
+   Then the first `POST /api/v1/auth/register` creates the owner without a
+   token; log in to the UI with those credentials.
+5. **UI profile.** The chat UI is behind a profile:
    `docker compose --profile ui up -d`, then <http://localhost:3002>.
-5. **Gateway port.** `gateway/Dockerfile` now listens on 3200, matching the
+6. **Gateway port.** `gateway/Dockerfile` now listens on 3200, matching the
    compose mapping and every documented URL (it previously listened on 3112).
 
 ---
@@ -193,17 +200,23 @@ tool contracts, scope-mismatched approvals).
 
 ## Security posture
 
-Read findings 7–12 in the review before exposing this to any network.
-
-- The **API has no auth on 17 of 20 route modules**; the chat UI and MCP
-  gateway have none at all. Bind them to loopback or a private tailnet only.
-- The JWT machinery exists (RS256, 15-minute tokens) but needs a key pair and
-  a first-user bootstrap that the compose file does not provide.
-- The chat UI can be told at runtime which upstream to talk to
-  (`POST /api/settings`) and which LLM endpoint to use; both are
-  unauthenticated. Treat them as trusted-network-only until fixed.
-- Compose publishes Postgres, Redis, MinIO and Formance with default
-  credentials.
+- **Every business router requires a JWT** (RS256, 15-minute tokens). The
+  first registration on an empty deployment creates the owner without a
+  token; every later registration needs an owner/admin.
+- **Chat UI:** `/api/*` requires an `aa_session` cookie, set by `POST
+  /api/login` after the API authenticates the credentials; the cookie is
+  HttpOnly and every forward carries the token. The page at `/` is public
+  and contains no data.
+- **MCP gateway:** set `MCP_AUTH_TOKEN` to require `Authorization: Bearer` on
+  `/sse` and `/message`. CORS is restricted to `UI_ORIGIN`
+  (default `http://localhost:3002`); imports are confined to `IMPORT_DIR`.
+- **Settings endpoints** are behind the session and `api_base_url` must be
+  an `http(s)` URL. They still let an authenticated owner point the UI at
+  another host — treat that as an admin action.
+- The approval gate (`require_approval`) is **still not mounted** on posting
+  (review finding 19).
+- Compose still publishes Postgres, Redis, MinIO and Formance with default
+  credentials (finding 12).
 
 ## Documentation
 

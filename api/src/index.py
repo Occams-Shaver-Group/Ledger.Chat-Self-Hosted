@@ -5,11 +5,12 @@ from __future__ import annotations
 from contextlib import asynccontextmanager
 from typing import AsyncGenerator
 
-from fastapi import FastAPI
+from fastapi import Depends, FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from src.config.database import close_db_connection
 from src.routes.approvals import router as approvals_router
+from src.middleware.auth import get_current_user
 from src.routes.auth import router as auth_router
 from src.routes.bank import router as bank_router
 from src.routes.bank_rules import router as bank_rules_router
@@ -54,25 +55,28 @@ app.add_middleware(
 )
 
 # ---- Routers ---------------------------------------------------------------
-app.include_router(approvals_router)
+# Every business router requires an authenticated user. The auth router
+# handles its own login/register rules (first-user bootstrap needs no token).
+_AUTH = [Depends(get_current_user)]
+app.include_router(approvals_router, dependencies=_AUTH)
 app.include_router(auth_router)
-app.include_router(bank_router)
-app.include_router(bank_rules_router)
-app.include_router(chat_router)
-app.include_router(coa_router)
-app.include_router(contacts_router)
-app.include_router(documents_router)
-app.include_router(entities_router)
-app.include_router(formance_reports_router)
-app.include_router(invoices_router)
-app.include_router(mtd_router)
-app.include_router(open_banking_router)
-app.include_router(orchestrator_router)
-app.include_router(reconciliation_router)
-app.include_router(recurring_router)
-app.include_router(reports_router)
-app.include_router(transactions_router)
-app.include_router(vat_router)
+app.include_router(bank_router, dependencies=_AUTH)
+app.include_router(bank_rules_router, dependencies=_AUTH)
+app.include_router(chat_router, dependencies=_AUTH)
+app.include_router(coa_router, dependencies=_AUTH)
+app.include_router(contacts_router, dependencies=_AUTH)
+app.include_router(documents_router, dependencies=_AUTH)
+app.include_router(entities_router, dependencies=_AUTH)
+app.include_router(formance_reports_router, dependencies=_AUTH)
+app.include_router(invoices_router, dependencies=_AUTH)
+app.include_router(mtd_router, dependencies=_AUTH)
+app.include_router(open_banking_router, dependencies=_AUTH)
+app.include_router(orchestrator_router, dependencies=_AUTH)
+app.include_router(reconciliation_router, dependencies=_AUTH)
+app.include_router(recurring_router, dependencies=_AUTH)
+app.include_router(reports_router, dependencies=_AUTH)
+app.include_router(transactions_router, dependencies=_AUTH)
+app.include_router(vat_router, dependencies=_AUTH)
 
 
 # ---- Health Check ----------------------------------------------------------

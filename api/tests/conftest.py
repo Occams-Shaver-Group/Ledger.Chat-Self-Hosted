@@ -60,3 +60,32 @@ def sample_account_response_dict() -> dict:
         "created_at": NOW.isoformat(),
         "updated_at": NOW.isoformat(),
     }
+
+@pytest.fixture(autouse=True)
+def _authenticated_by_default():
+    """Every API router now requires a user; tests get a fake owner.
+
+    Tests that exercise the real dependency override it themselves — this
+    fixture only installs a default and restores whatever was there.
+    """
+    from types import SimpleNamespace
+
+    from src.index import app
+    from src.middleware.auth import get_current_user
+
+    sentinel = object()
+    previous = app.dependency_overrides.get(get_current_user, sentinel)
+    if previous is sentinel:
+        app.dependency_overrides[get_current_user] = lambda: SimpleNamespace(
+            id=uuid.uuid4(),
+            email="test-owner@example.com",
+            role="owner",
+            is_active=True,
+        )
+    try:
+        yield
+    finally:
+        if previous is sentinel:
+            app.dependency_overrides.pop(get_current_user, None)
+        else:
+            app.dependency_overrides[get_current_user] = previous

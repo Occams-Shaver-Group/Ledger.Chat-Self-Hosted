@@ -244,6 +244,36 @@ async def handle_resources_read(
 # ── API Proxy ──────────────────────────────────────────────────────────────
 
 
+_API_TOKEN: str | None = None
+
+
+async def _api_auth_headers() -> Dict[str, str]:
+    """Service credential for the accounting API.
+
+    The API requires a JWT on every business route, so the gateway logs in
+    with API_AUTH_EMAIL/API_AUTH_PASSWORD (set in compose) and caches the
+    token. No credentials configured -> no header (local-trust deployments).
+    """
+    global _API_TOKEN
+    if _API_TOKEN:
+        return {"Authorization": f"Bearer {_API_TOKEN}"}
+    email = os.getenv("API_AUTH_EMAIL", "")
+    password = os.getenv("API_AUTH_PASSWORD", "")
+    if not email or not password:
+        return {}
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            resp = await client.post(
+                f"{API_BASE_URL}/api/v1/auth/login",
+                json={"email": email, "password": password},
+            )
+        if resp.status_code == 200:
+            _API_TOKEN = resp.json().get("access_token")
+    except (httpx.HTTPError, ValueError):
+        return {}
+    return {"Authorization": f"Bearer {_API_TOKEN}"} if _API_TOKEN else {}
+
+
 def _build_path(
     path_template: str,
     arguments: Dict[str, Any],
@@ -313,16 +343,17 @@ async def proxy_to_api(
                 body[api_key] = mapped_args[tool_key]
 
     url = f"{API_BASE_URL}{path}"
+    auth = await _api_auth_headers()
 
     async with httpx.AsyncClient(timeout=30.0) as client:
         if method == "GET":
-            resp = await client.get(url, params=query_dict if query_dict else None)
+            resp = await client.get(url, params=query_dict if query_dict else None, headers=auth)
         elif method == "POST":
-            resp = await client.post(url, json=body if body else None, params=query_dict if query_dict else None)
+            resp = await client.post(url, json=body if body else None, params=query_dict if query_dict else None, headers=auth)
         elif method == "PATCH":
-            resp = await client.patch(url, json=body if body else None)
+            resp = await client.patch(url, json=body if body else None, headers=auth)
         elif method == "PUT":
-            resp = await client.put(url, json=body if body else None)
+            resp = await client.put(url, json=body if body else None, headers=auth)
         elif method == "POST_FILE":
             return await _proxy_file_upload(url, mapped_args, query_dict, arguments)
         else:
@@ -371,6 +402,7 @@ async def _proxy_file_upload(
             url,
             params=query_dict if query_dict else None,
             files={"file": (filename, file_content)},
+            headers=await _api_auth_headers(),
         )
 
         if resp.status_code >= 400:
@@ -391,6 +423,7 @@ async def _handle_vat_preview(arguments: Dict[str, Any]) -> Dict[str, Any]:
     if not start_date or not end_date:
         raise RuntimeError("start_date and end_date are required for VAT preview")
 
+    auth = await _api_auth_headers()
     async with httpx.AsyncClient(timeout=60.0) as client:
         # Step 1: Create VAT period
         create_url = f"{API_BASE_URL}/api/v1/vat/periods"
@@ -398,7 +431,7 @@ async def _handle_vat_preview(arguments: Dict[str, Any]) -> Dict[str, Any]:
             "start_date": start_date,
             "end_date": end_date,
             "scheme": "standard",
-        })
+        }, headers=auth)
 
         if create_resp.status_code >= 400:
             raise RuntimeError(f"Failed to create VAT period: {create_resp.text[:300]}")
@@ -411,7 +444,7 @@ async def _handle_vat_preview(arguments: Dict[str, Any]) -> Dict[str, Any]:
 
         # Step 2: Calculate the return
         calc_url = f"{API_BASE_URL}/api/v1/vat/periods/{period_id}/calculate"
-        calc_resp = await client.post(calc_url)
+        calc_resp = await client.post(calc_url, headers=auth)
 
         if calc_resp.status_code >= 400:
             raise RuntimeError(f"Failed to calculate VAT return: {calc_resp.text[:300]}")

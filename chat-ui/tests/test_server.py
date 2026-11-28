@@ -32,8 +32,12 @@ TX_BODY = {"transaction_id": "8f0b3c9a-1111-4a2b-9c3d-000000000001"}
 
 @pytest.fixture
 def client() -> TestClient:
-    """Return a FastAPI TestClient for the chat-ui app."""
-    return TestClient(server.app)
+    """Return a FastAPI TestClient with a session cookie.
+
+    Every /api route requires a session; the suite-wide cookie stands in for
+    a logged-in user (the API validates the token itself).
+    """
+    return TestClient(server.app, cookies={"aa_session": "test-token"})
 
 
 @pytest.fixture
@@ -662,6 +666,7 @@ def test_owner_login_uses_env_credentials(
     client: TestClient, admin_upstream, monkeypatch
 ) -> None:
     """The login call carries OWNER_EMAIL/OWNER_PASSWORD from env."""
+    monkeypatch.setattr(server, "_session_auth_headers", lambda: {})
     monkeypatch.setattr(server, "OWNER_EMAIL", "owner@example.com")
     monkeypatch.setattr(server, "OWNER_PASSWORD", "s3cret-pass")
     client.get("/api/users")
@@ -685,7 +690,7 @@ def test_post_entities_forwards_body_and_admin_header(
     req = reqs[0]
     assert req.method == "POST"
     assert json.loads(req.content) == ADMIN_ENTITY_BODY
-    assert req.headers.get("authorization") == "Bearer tok-owner-1"
+    assert req.headers.get("authorization") == "Bearer test-token"
 
 
 def test_patch_entities_forwards_body_and_admin_header(
@@ -704,7 +709,7 @@ def test_patch_entities_forwards_body_and_admin_header(
     req = reqs[0]
     assert req.method == "PATCH"
     assert json.loads(req.content) == patch_body
-    assert req.headers.get("authorization") == "Bearer tok-owner-1"
+    assert req.headers.get("authorization") == "Bearer test-token"
 
 
 def test_post_entities_forwards_query_string(
@@ -811,13 +816,14 @@ def test_get_users_forwards_admin_header(client: TestClient, admin_upstream) -> 
     reqs = [r for r in admin_upstream if r.url.path == "/api/v1/auth/users"]
     assert len(reqs) == 1
     assert reqs[0].method == "GET"
-    assert reqs[0].headers.get("authorization") == "Bearer tok-owner-1"
+    assert reqs[0].headers.get("authorization") == "Bearer test-token"
 
 
 def test_owner_login_called_once_across_requests(
-    client: TestClient, admin_upstream
+    client: TestClient, admin_upstream, monkeypatch
 ) -> None:
-    """F27: the token is fetched ONCE and cached across admin calls."""
+    """F27: the fallback token is fetched ONCE and cached across admin calls."""
+    monkeypatch.setattr(server, "_session_auth_headers", lambda: {})
     client.post("/api/entities", json=ADMIN_ENTITY_BODY)
     client.get("/api/users")
     client.patch(f"/api/entities/{ENTITY_PATCH_ID}", json={"name": "X Ltd"})
@@ -832,6 +838,7 @@ def test_failed_owner_login_degrades_to_empty_headers(
     """A failed login logs a warning and the admin call forwards WITHOUT a
     token — the upstream 401 passes through to the UI."""
     _reset_admin_login(monkeypatch)
+    monkeypatch.setattr(server, "_session_auth_headers", lambda: {})
     captured: list[httpx.Request] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -1386,3 +1393,79 @@ def test_f42_counterparty_columns_and_contact_edit_modal() -> None:
     assert 'id="contact-edit-postcode"' in html
     assert "'/api/contacts/' + encodeURIComponent(editContactId || '')" in html
     assert "method: 'PATCH'" in html
+
+
+# ── Session auth ───────────────────────────────────────────────────────────
+
+
+def test_api_requires_a_session() -> None:
+    """No cookie -> 401 before any upstream call."""
+    anon = TestClient(server.app)
+    resp = anon.get("/api/entities")
+    assert resp.status_code == 401
+    assert resp.json()["type"] == "unauthenticated"
+
+
+def test_login_sets_the_session_cookie(monkeypatch) -> None:
+    anon = TestClient(server.app)
+    saved = {}
+
+    class _FakeClient:
+        def __init__(self, *a, **k):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        async def post(self, url, json=None, **k):
+            saved["url"] = url
+            saved["json"] = json
+            import httpx
+
+            return httpx.Response(
+                200,
+                json={"access_token": "tok-123", "user": {"email": json["email"]}},
+            )
+
+    monkeypatch.setattr(server.httpx, "AsyncClient", _FakeClient)
+    resp = anon.post(
+        "/api/login", json={"email": "owner@example.com", "password": "pw"}
+    )
+    assert resp.status_code == 200
+    assert resp.cookies.get("aa_session") == "tok-123"
+    assert saved["url"].endswith("/api/v1/auth/login")
+
+
+def test_login_rejects_bad_credentials(monkeypatch) -> None:
+    anon = TestClient(server.app)
+
+    class _FakeClient:
+        def __init__(self, *a, **k):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        async def post(self, url, json=None, **k):
+            import httpx
+
+            return httpx.Response(401, json={"detail": "bad"})
+
+    monkeypatch.setattr(server.httpx, "AsyncClient", _FakeClient)
+    resp = anon.post(
+        "/api/login", json={"email": "owner@example.com", "password": "wrong"}
+    )
+    assert resp.status_code == 401
+    assert "aa_session" not in resp.cookies
+
+
+def test_settings_rejects_a_non_http_url(client: TestClient) -> None:
+    resp = client.post("/api/settings", json={"api_base_url": "file:///etc/passwd"})
+    assert resp.status_code == 400
+    assert resp.json()["type"] == "invalid_api_url"

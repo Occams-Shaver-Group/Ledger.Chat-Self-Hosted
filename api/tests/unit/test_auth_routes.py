@@ -109,6 +109,12 @@ async def test_register_success(client: TestClient) -> None:
         app.dependency_overrides[get_current_user] = lambda: mock_owner
         app.dependency_overrides[require_role] = lambda *roles: (lambda: mock_owner)
 
+        from src.config.database import get_db
+
+        mock_db = AsyncMock()
+        mock_db.scalar = AsyncMock(return_value=0)  # first-user bootstrap
+        app.dependency_overrides[get_db] = lambda: mock_db
+
         with patch("src.routes.auth.AuthService.create_user", new_callable=AsyncMock) as mock_create:
             mock_create.return_value = mock_user
             response = client.post("/api/v1/auth/register", json={
@@ -138,8 +144,16 @@ async def test_register_duplicate_email(client: TestClient) -> None:
         created_at=None, updated_at=None,
     )
 
-    app.dependency_overrides[get_current_user] = lambda: mock_admin
+    from src.middleware.auth import get_optional_user
+
+    app.dependency_overrides[get_optional_user] = lambda: mock_admin
     app.dependency_overrides[require_role] = lambda *roles: (lambda: mock_admin)
+
+    from src.config.database import get_db
+
+    mock_db = AsyncMock()
+    mock_db.scalar = AsyncMock(return_value=1)  # users exist -> auth path
+    app.dependency_overrides[get_db] = lambda: mock_db
 
     with patch("src.routes.auth.AuthService.create_user", new_callable=AsyncMock) as mock_create:
         mock_create.side_effect = DuplicateEmailError("test@example.com")

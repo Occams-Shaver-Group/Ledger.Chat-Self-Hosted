@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import uuid
+from typing import Optional
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.config.database import get_db
-from src.middleware.auth import get_current_user, require_role
+from src.middleware.auth import get_current_user, get_optional_user, require_role
 from src.models.user import User
 from src.services.auth_service import (
     AuthService,
@@ -28,6 +30,7 @@ from src.validators.auth import (
 )
 
 router = APIRouter(prefix="/api/v1/auth", tags=["Authentication"])
+_bearer_scheme = HTTPBearer(auto_error=False)
 
 
 # ---------------------------------------------------------------------------
@@ -43,10 +46,30 @@ router = APIRouter(prefix="/api/v1/auth", tags=["Authentication"])
 )
 async def register(
     data: UserCreate,
-    current_user: User = Depends(require_role("owner", "admin")),
+    current_user: Optional[User] = Depends(get_optional_user),
     db: AsyncSession = Depends(get_db),
 ) -> UserResponse:
-    """Register a new user. Requires Owner or Admin role."""
+    """Register a user.
+
+    The FIRST user bootstraps an empty deployment and is always an owner;
+    every later registration requires an owner/admin token.
+    """
+    from sqlalchemy import func, select
+
+    from src.middleware.auth import get_current_user, has_permission
+    from src.models.user import User as UserModel
+
+    total = await db.scalar(select(func.count()).select_from(UserModel))
+    if not total:
+        data = data.model_copy(update={"role": "owner"})
+        try:
+            return await AuthService.create_user(db, data)
+        except DuplicateEmailError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.message)
+
+    if current_user is None or not has_permission(current_user.role, "admin"):
+        raise HTTPException(status_code=403, detail="Registration requires an owner or admin")
+
     try:
         return await AuthService.create_user(db, data)
     except DuplicateEmailError as exc:

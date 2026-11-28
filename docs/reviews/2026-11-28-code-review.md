@@ -218,24 +218,27 @@ therefore not evidence that the money paths above work.
 | 18 Double posting | `post/reverse` load the row `FOR UPDATE` | existing transaction suite |
 | 24 JE sequence at 9,999 | Order by numeric suffix length, not the string | — (SQL-level) |
 | 28 Credit note left the GL | Credit notes post a reversing journal; AR no longer double-counts | invoice suite |
+| 7 Auth on 3 of 20 routers | Every business router requires a JWT; first user bootstraps as owner | auth suite + live 401 |
+| 8 chat-ui routes open | Every `/api` route needs an `aa_session` cookie set by `/api/login` | 4 session tests |
+| 9 Settings open proxy | Session required; only `http(s)` URLs accepted | `test_settings_rejects_a_non_http_url` |
+| 10/21 LLM key exfiltration | `/api/llm-config` behind the session; vault mode ignores keys | vault tests |
+| 13 Admin token expiry | Session token supersedes the cached service token | fallback tests |
 
 ### Still open (next tranches)
 
-| Finding | Why it is not in this tranche |
+| Finding | Status |
 |---|---|
-| 7, 19 Authentication + approval gate | Needs a bootstrap user, JWT keys for compose, a chat-ui login, and a test-auth fixture; changing it without those locks the owner out |
-| 8–10 chat-ui open proxy / key exfiltration | Depends on 7 (a session to authenticate the routes) |
-| 11 gateway auth | Optional `MCP_AUTH_TOKEN` added; enforcement by default still needs the deployment to set it |
-| 12 compose exposure | Bind-to-loopback + secret changes are a deployment decision |
-| 13 admin token expiry | Small, but only meaningful once chat-ui has a session model |
-| 15 compose boot | Katra context + migrations entrypoint + healthchecks |
-| 17 Formance outbox | Needs a table + worker |
-| 20 chat tool path bypass | Must be re-routed through the constructor/preview pipeline |
-| 21 llm-config route auth | Depends on 7 |
-| 22/23 VAT rounding | Invoice path still uses float `round()`; one integer helper needed |
+| 11 Gateway auth by default | Optional `MCP_AUTH_TOKEN` exists; the deployment must set it |
+| 12 Compose exposure | Bind services to loopback and replace default credentials |
+| 15 Compose boot | Katra build context, migrations entrypoint, healthchecks |
+| 17 Formance outbox | Needs a table + retry worker |
+| 19 Approval gate | `require_approval` still not mounted on posting |
+| 20 Chat tool path bypass | Re-route through the constructor/preview pipeline |
+| 22/23 VAT rounding | Invoice path still uses float `round()`; one integer helper |
 | 25 Formance `as_at` | Historical balances need timestamp-filtered postings |
-| 26 VAT adjustment overwrite | Needs a uniqueness model per period |
-| 27 ledger fail-open to `main` | Behaviour change in `get_ledger_for_entity` |
-| 29 documents not stored | Needs real object storage |
-| 30 scheduler/mailer | New infrastructure |
-| 31/32 health + credentials | Compose/Docker changes |
+| 26 VAT adjustment overwrite | Unique return per period + dependent-box model |
+| 27 Ledger fail-open to `main` | Behaviour change in `get_ledger_for_entity` |
+| 29 Documents not stored | Needs real object storage |
+| 30 Scheduler/mailer | New infrastructure |
+| 31/32 Health + credentials | Compose/Docker changes |
+

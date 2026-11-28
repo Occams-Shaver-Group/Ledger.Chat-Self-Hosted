@@ -731,6 +731,21 @@
 </div>
 
 <!-- ═══════════ SETTINGS MODAL ═══════════ -->
+<div class="modal-overlay" id="login-overlay">
+  <div class="modal" style="max-width:360px">
+    <div class="modal-header"><span>Sign in to ledger.chat</span></div>
+    <div class="modal-body settings-form">
+      <label>Email</label>
+      <input type="email" id="login-email" autocomplete="username" placeholder="you@example.com" />
+      <label>Password</label>
+      <input type="password" id="login-password" autocomplete="current-password"
+             onkeydown="if(event.key==='Enter'){doLogin();}" />
+      <div id="login-error" style="color:var(--red);font-size:12px;display:none"></div>
+      <button class="modal-btn-primary" id="login-btn" onclick="doLogin()">Sign in</button>
+    </div>
+  </div>
+</div>
+
 <div class="modal-overlay" id="modal-overlay" onclick="closeSettings()">
   <div class="modal-panel" style="width:90%;max-width:440px" onclick="event.stopPropagation()">
     <div class="modal-header" style="border-bottom:none;padding-bottom:0">
@@ -1241,7 +1256,49 @@ function setStatus(ok, text) {
   if (statusText) statusText.textContent = text;
 }
 
+function showLogin() {
+  document.getElementById('login-overlay').classList.add('open');
+  var el = document.getElementById('login-email');
+  if (el) setTimeout(function(){ el.focus(); }, 50);
+}
+
+window.doLogin = async function() {
+  var btn = document.getElementById('login-btn');
+  var err = document.getElementById('login-error');
+  var email = document.getElementById('login-email').value.trim();
+  var password = document.getElementById('login-password').value;
+  err.style.display = 'none';
+  btn.disabled = true;
+  btn.textContent = 'Signing in…';
+  try {
+    var resp = await fetch('/api/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: email, password: password }),
+    });
+    if (resp.ok) { location.reload(); return; }
+    err.textContent = resp.status === 401 ? 'Wrong email or password.' : 'Sign-in failed.';
+    err.style.display = 'block';
+  } catch (e) {
+    err.textContent = 'Server unreachable.';
+    err.style.display = 'block';
+  }
+  btn.disabled = false;
+  btn.textContent = 'Sign in';
+};
+
+async function ensureSession() {
+  try {
+    var resp = await fetch('/api/account');
+    if (resp.status === 401) { showLogin(); return false; }
+    return true;
+  } catch (e) {
+    return true;  // let checkBackend report the transport failure
+  }
+}
+
 async function checkBackend() {
+  if (!(await ensureSession())) return;
   try {
     var resp = await fetch('/api/health');
     var data = await resp.json();

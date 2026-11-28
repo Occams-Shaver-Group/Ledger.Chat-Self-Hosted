@@ -137,6 +137,24 @@ async def get_current_user(
     return user
 
 
+async def get_optional_user(
+    request: Request,
+    credentials: Optional[HTTPAuthorizationCredentials] = Depends(_bearer_scheme),
+    db: AsyncSession = Depends(get_db),
+) -> Optional[User]:
+    """Like get_current_user, but returns None instead of raising.
+
+    Used by the registration route, where an empty deployment must be able
+    to create its first (owner) user without a token.
+    """
+    if credentials is None:
+        return None
+    try:
+        return await get_current_user(request, credentials, db)
+    except HTTPException:
+        return None
+
+
 # ---------------------------------------------------------------------------
 # Role-based access control
 # ---------------------------------------------------------------------------

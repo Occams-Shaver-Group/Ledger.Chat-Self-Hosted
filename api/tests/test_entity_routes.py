@@ -131,6 +131,11 @@ def _override_auth(user: User) -> None:
 
 def test_create_entity_requires_auth(client: TestClient) -> None:
     """Missing token -> 401."""
+    from src.index import app
+    from src.middleware.auth import get_current_user
+
+    # Drop the suite-wide bypass: this test exercises the real dependency.
+    app.dependency_overrides.pop(get_current_user, None)
     resp = client.post("/api/v1/entities", json={"name": "Acme"})
     assert resp.status_code == 401
 

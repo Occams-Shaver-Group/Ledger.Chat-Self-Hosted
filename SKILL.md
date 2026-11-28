@@ -250,7 +250,9 @@ curl -X POST http://localhost:3200/message -H 'Content-Type: application/json' \
 
 ## Security
 
-Set `MCP_AUTH_TOKEN` to require `Authorization: Bearer <token>` on `/sse` and
-`/message`; with no token the gateway is local-trust only. CORS is restricted
+The accounting API requires a JWT on every business router, so gateway calls
+now need a token: set `MCP_AUTH_TOKEN` to require `Authorization: Bearer
+<token>` on `/sse` and `/message`, and configure the gateway→API credential
+for its own upstream calls. With no token the gateway is local-trust only. CORS is restricted
 to `UI_ORIGIN` (default `http://localhost:3002`). `bank.import_csv/ofx` read
 only inside `IMPORT_DIR` (default `/app/imports`).

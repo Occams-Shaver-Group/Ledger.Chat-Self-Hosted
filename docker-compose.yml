@@ -131,6 +131,10 @@ services:
       LLM_API_KEY: ${LLM_API_KEY:-}
       LLM_MODEL: ${LLM_MODEL:-deepseek-v4-pro}
       LLM_TEMPERATURE: ${LLM_TEMPERATURE:-0.1}
+      # Auth: generate with scripts/gen-jwt-keys.sh and paste the two
+      # one-line values into .env (\n escapes are expanded by the app).
+      JWT_PRIVATE_KEY: ${JWT_PRIVATE_KEY:-}
+      JWT_PUBLIC_KEY: ${JWT_PUBLIC_KEY:-}
       LLM_TIMEOUT: ${LLM_TIMEOUT:-60}
     volumes:
       - ./api:/app
@@ -158,6 +162,10 @@ services:
       SKILL_REGISTRY_PATH: /app/skills/registry.yaml
       MCP_TRANSPORT: sse
       MCP_PORT: 3200
+      # Service credential for the protected accounting API (the first
+      # registered owner). Empty = local-trust, gateway calls will 401.
+      API_AUTH_EMAIL: ${OWNER_EMAIL:-}
+      API_AUTH_PASSWORD: ${OWNER_PASSWORD:-}
     volumes:
       - ./skills:/app/skills:ro
     depends_on:
