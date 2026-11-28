@@ -21,10 +21,17 @@ from src.services.tool_executor import ToolExecutor
 client = TestClient(app)
 
 
-class _FakeKatra:
-    """Stand-in for the Katra client with memory persistence disabled."""
+class _FakeMemory:
+    """Stand-in for a memory backend with persistence disabled."""
 
+    backend = "none"
     enabled = False
+
+    async def store_conversation_event(self, *a, **k) -> str:  # noqa: ANN002, ANN003
+        return ""
+
+    async def get_recent_events(self, *a, **k) -> list:  # noqa: ANN002, ANN003
+        return []
 
 
 @contextmanager
@@ -41,7 +48,7 @@ def _mock_chat_pipeline(route_results: list[dict]) -> Iterator[None]:
     fake_redis.set = AsyncMock()
     with (
         patch.object(ChatService, "_get_redis", AsyncMock(return_value=fake_redis)),
-        patch.object(ChatService, "_get_katra", return_value=_FakeKatra()),
+        patch.object(ChatService, "_get_memory", return_value=_FakeMemory()),
         patch.object(ChatService, "_get_account_count", AsyncMock(return_value=1)),
         patch.object(LLMRouter, "route", AsyncMock(side_effect=list(route_results))),
         patch.object(

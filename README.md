@@ -158,6 +158,24 @@ preconditions are:
 6. **Gateway token.** `MCP_AUTH_TOKEN` is required; the gateway refuses to
    start without it. Generate one with `openssl rand -hex 32`.
 
+### Chat memory
+
+`MEMORY_BACKEND` chooses where a conversation turn outlives its Redis
+session. The seam is two operations (`store_conversation_event`,
+`get_recent_events`), so the choice is a deployment decision, not a code one:
+
+| Value | Store | When |
+|---|---|---|
+| `postgres` (default) | `chat_memory_turns`, scoped by `user_id`, GIN index on `to_tsvector` | Free tier: no extra service, backed up with the ledger |
+| `katra` | the Katra MCP client | An existing Katra deployment |
+| `none` | Redis only (1 h TTL) | Stateless installs |
+
+`agmt` is not available in this build: the per-account AGMT store work is a
+separate tranche, and a backend that silently stored nothing would be worse
+than one that says so. Measured on the reference host for that decision: an
+AGMT process has a 350 MB floor and costs ~8 KB of RAM per stored turn, which
+is why raw transcripts belong in Postgres and AGMT is for distilled memory.
+
 ---
 
 ## API surface

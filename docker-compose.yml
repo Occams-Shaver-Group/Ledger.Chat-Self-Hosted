@@ -127,6 +127,8 @@ services:
       FORNANCE_LEDGER_URL: http://formance-ledger:3068
       KATRA_MCP_URL: ${KATRA_MCP_URL:-http://accounting-katra-server:3113/mcp}
       KATRA_ENABLED: ${KATRA_ENABLED:-false}
+      # Durable chat memory: postgres (default, no extra service), katra, none.
+      MEMORY_BACKEND: ${MEMORY_BACKEND:-postgres}
       KATRA_API_KEY: ${KATRA_API_KEY:?KATRA_API_KEY is required (see .env.example)}
       LOG_LEVEL: ${LOG_LEVEL:-info}
       LLM_API_URL: ${LLM_API_URL:-https://api.deepseek.com/v1/chat/completions}

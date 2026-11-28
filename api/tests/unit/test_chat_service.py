@@ -14,10 +14,17 @@ from src.services.llm_router import LLMRouter
 from src.services.tool_executor import ToolExecutor
 
 
-class _FakeKatra:
-    """Stand-in for the Katra client with memory persistence disabled."""
+class _FakeMemory:
+    """Stand-in for a memory backend with persistence disabled."""
 
+    backend = "none"
     enabled = False
+
+    async def store_conversation_event(self, *a, **k) -> str:  # noqa: ANN002, ANN003
+        return ""
+
+    async def get_recent_events(self, *a, **k) -> list:  # noqa: ANN002, ANN003
+        return []
 
 
 @pytest.fixture
@@ -31,10 +38,10 @@ def mock_redis() -> AsyncMock:
 
 @pytest.fixture
 def chat_service(mock_redis: AsyncMock) -> ChatService:
-    """Return a ChatService with mocked Redis and disabled Katra."""
+    """Return a ChatService with mocked Redis and no durable memory."""
     svc = ChatService()
     svc._redis = mock_redis
-    svc._katra = _FakeKatra()
+    svc._memory = _FakeMemory()
     return svc
 
 

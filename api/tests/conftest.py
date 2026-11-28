@@ -11,6 +11,11 @@ import pytest
 # (not at module-import time), so this works for all test files.
 os.environ["DATABASE_URL"] = "postgresql+asyncpg://test:test@localhost:5432/test_db"
 
+# Durable chat memory defaults to the database in production; in tests it is
+# off unless a test selects a backend, so no test opens a connection just to
+# remember a turn.
+os.environ.setdefault("MEMORY_BACKEND", "none")
+
 from src.models.account import Account
 
 NOW = datetime(2026, 6, 27, 12, 0, 0, tzinfo=timezone.utc)

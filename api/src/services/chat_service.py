@@ -42,17 +42,23 @@ class ChatService:
         self._llm_router = LLMRouter()
         self._tool_executor = ToolExecutor()
         self._registry = SkillRegistry()
-        self._katra = None
+        self._memory = None
 
     # ------------------------------------------------------------------
-    # Katra / Redis helpers
+    # Durable memory / Redis helpers
     # ------------------------------------------------------------------
-    def _get_katra(self):
-        if self._katra is not None:
-            return self._katra
-        from src.services.katra_client import get_katra_client
-        self._katra = get_katra_client()
-        return self._katra
+    def _get_memory(self):
+        """The configured durable-memory backend (finding: MEMORY_BACKEND).
+
+        Two operations only — append a turn, read a session's recent turns —
+        so the choice between Postgres, Katra and none stays a deployment
+        decision rather than a chat-code decision.
+        """
+        if self._memory is not None:
+            return self._memory
+        from src.services.memory import get_memory_backend
+        self._memory = get_memory_backend()
+        return self._memory
 
     async def _get_redis(self):
         if self._redis is not None:
@@ -66,21 +72,27 @@ class ChatService:
     def _state_key(session_id: str) -> str:
         return f"chat:state:{session_id}"
 
-    async def get_conversation_state(self, session_id: str) -> dict[str, Any]:
+    async def get_conversation_state(
+        self, session_id: str, user_id: uuid.UUID | None = None,
+    ) -> dict[str, Any]:
         r = await self._get_redis()
         if r is not None:
             raw = await r.get(self._state_key(session_id))
             if raw:
                 return json.loads(raw)
-        katra = self._get_katra()
-        if katra.enabled:
+        memory = self._get_memory()
+        if memory.enabled:
             try:
-                events = await katra.get_recent_events(session_id, limit=MAX_HISTORY)
+                events = await memory.get_recent_events(
+                    session_id, limit=MAX_HISTORY, user_id=user_id,
+                )
                 if events:
                     history = []
                     for ev in events:
                         content = ev.get("content", "")
-                        role = "user" if "user" in str(ev.get("tags", [])) else "assistant"
+                        role = ev.get("role") or (
+                            "user" if "user" in str(ev.get("tags", [])) else "assistant"
+                        )
                         history.append({
                             "role": role, "content": content,
                             "timestamp": ev.get("created_at", datetime.now(timezone.utc).isoformat()),
@@ -91,23 +103,26 @@ class ChatService:
                         await r.set(self._state_key(session_id), json.dumps(state, default=str), ex=SESSION_TTL)
                     return state
             except Exception:
-                logger.debug("Katra recall failed", exc_info=True)
+                logger.debug("Memory recall failed", exc_info=True)
         return {"session_id": session_id, "persona": "professional", "history": [], "context": {}}
 
-    async def save_conversation_state(self, session_id: str, state: dict[str, Any]) -> None:
+    async def save_conversation_state(
+        self, session_id: str, state: dict[str, Any],
+        user_id: uuid.UUID | None = None,
+    ) -> None:
         r = await self._get_redis()
         if r is not None:
             await r.set(self._state_key(session_id), json.dumps(state, default=str), ex=SESSION_TTL)
-        katra = self._get_katra()
-        if katra.enabled:
+        memory = self._get_memory()
+        if memory.enabled:
             try:
                 for entry in state.get("history", [])[-2:]:
-                    await katra.store_conversation_event(
+                    await memory.store_conversation_event(
                         session_id=session_id, role=entry.get("role", "unknown"),
-                        content=str(entry.get("content", "")),
+                        content=str(entry.get("content", "")), user_id=user_id,
                     )
             except Exception:
-                logger.debug("Katra persistence failed", exc_info=True)
+                logger.debug("Memory persistence failed", exc_info=True)
 
     async def _get_account_count(self) -> int:
         try:
@@ -197,7 +212,7 @@ class ChatService:
         on_tool_start: "Callable | None" = None,
     ) -> dict[str, Any]:
         cid = new_correlation_id()
-        state = await self.get_conversation_state(session_id)
+        state = await self.get_conversation_state(session_id, user_id=user_id)
         history: list[dict[str, Any]] = state.get("history", [])
         context: dict[str, Any] = state.get("context", {})
 
@@ -337,7 +352,7 @@ class ChatService:
 
         state["history"] = history
         state["context"] = context
-        await self.save_conversation_state(session_id, state)
+        await self.save_conversation_state(session_id, state, user_id=user_id)
 
         return {
             "session_id": session_id,
