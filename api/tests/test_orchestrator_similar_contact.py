@@ -444,6 +444,32 @@ async def test_two_equally_close_cards_are_asked_about_not_picked(
 
 
 @pytest.mark.asyncio
+async def test_a_both_typed_card_is_the_supplier_we_already_have(
+    coa: dict[str, Account],
+) -> None:
+    """A card filed as BOTH is a supplier — the bill is still theirs.
+
+    Most cards in a small book are "both": the check ignoring them would
+    leave the very card it exists to find invisible, and the twin would be
+    created anyway.
+    """
+    ryman = _contact("Ryman", type_="both")
+    db = _BookDB(coa, [ryman])
+
+    with patch.object(ContactService, "find_or_create", AsyncMock()) as find_or_create:
+        db.queue_preview()
+        result = await orchestrate_message(
+            db, "Invoice from RYMAN STATIONERY", llm=_transport(_invoice("RYMAN STATIONERY"))
+        )
+
+    find_or_create.assert_not_awaited()
+    assert result.status == "preview"
+    assert result.counterparty_required is True
+    assert result.suggested_counterparty["name"] == "Ryman"
+    assert [c.name for c in db.cards()] == ["Ryman"]
+
+
+@pytest.mark.asyncio
 async def test_a_customer_card_is_not_a_supplier_suggestion(
     coa: dict[str, Account],
 ) -> None:

@@ -75,6 +75,17 @@ LEGAL_SUFFIX_TOKENS = frozenset({"ltd", "limited"})
 _NAME_SEPARATORS = re.compile(r"[^\w\s]", re.UNICODE)
 
 
+def _acceptable_types(contact_type: str | None) -> tuple[str, ...]:
+    """Which card types can stand for this role (F50).
+
+    A supplier's bill may be against a supplier — or against a card filed as
+    BOTH, which is a supplier by definition.  Ignoring the ``both`` cards
+    would leave the most complete card in the book invisible to the very
+    check meant to find it.
+    """
+    return (contact_type, "both") if contact_type else ()
+
+
 def normalise_contact_name(name: str) -> str:
     """Lowercase, punctuation-free, space-collapsed, without a legal suffix.
 
@@ -197,7 +208,9 @@ class ContactService:
         ``contact_type`` restricts the answer to the cards that could carry
         this entry: a bill is a supplier's, so a customer card with a similar
         name is not a candidate — attaching an expense bill to a customer
-        names the wrong party on the wrong side of the ledger.
+        names the wrong party on the wrong side of the ledger.  A card filed
+        as BOTH can carry either, so it counts as a supplier and as a
+        customer: the "both" Ryman is still the Ryman whose bill this is.
 
         The scoring runs in Python over the active book: a small business
         has hundreds of contacts, and ``difflib`` cannot run in Postgres
@@ -206,9 +219,10 @@ class ContactService:
         if not normalise_contact_name(name):
             return []
 
+        acceptable = _acceptable_types(contact_type)
         query = select(Contact).where(Contact.status == "active")
-        if contact_type:
-            query = query.where(Contact.type == contact_type)
+        if acceptable:
+            query = query.where(Contact.type.in_(acceptable))
         result = await db.scalars(query)
         rows = result.all()
         if isawaitable(rows):  # a session double whose .all() is a coroutine
@@ -218,7 +232,7 @@ class ContactService:
             # The type is filtered in SQL AND here: a session double that
             # ignores the predicate (test fakes do) must not answer with a
             # customer card for a supplier's bill.
-            if contact_type and getattr(contact, "type", None) != contact_type:
+            if acceptable and getattr(contact, "type", None) not in acceptable:
                 continue
             score = contact_similarity(name, getattr(contact, "name", "") or "")
             if score <= 0.0:
