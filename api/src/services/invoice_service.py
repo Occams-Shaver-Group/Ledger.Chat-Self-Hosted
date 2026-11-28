@@ -7,7 +7,7 @@ from datetime import date, datetime, timezone
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Optional
 
-from sqlalchemy import func, or_, select, update
+from sqlalchemy import Integer, cast, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -23,6 +23,8 @@ from src.validators.invoice import (
 
 if TYPE_CHECKING:  # imported lazily at runtime to keep model loading light
     from src.models.entity import Entity
+    from src.models.transaction import Transaction
+    from src.validators.transaction import PostingCreate
 
 
 # ---------------------------------------------------------------------------
@@ -100,6 +102,57 @@ class SellerIdentityError(InvoiceServiceError):
         self.missing_fields = list(missing_fields or [])
 
 
+class InvoiceNotApprovedError(InvoiceServiceError):
+    """The invoice's journal entry has not been posted, so it cannot be issued.
+
+    F55: sending is issuing, not posting. An invoice whose DR/CR is still a
+    draft (or does not exist) has not been approved, and issuing it would put
+    a document in a customer's hands for an entry that is not on the books.
+    """
+
+    def __init__(
+        self,
+        invoice_id: uuid.UUID,
+        *,
+        transaction_id: Optional[uuid.UUID] = None,
+        transaction_status: Optional[str] = None,
+    ) -> None:
+        where = (
+            "it has no journal entry yet"
+            if transaction_id is None
+            else f"its journal entry {transaction_id} is still "
+            f"{transaction_status or 'draft'}"
+        )
+        super().__init__(
+            f"Invoice {invoice_id} cannot be sent: {where}. Approve the "
+            "invoice first — approving posts its DR/CR, and only then can the "
+            "document be issued.",
+            status_code=422,
+            error_type="invoice_not_approved",
+        )
+        self.transaction_id = transaction_id
+        self.transaction_status = transaction_status
+
+
+class InvoiceAlreadyPostedError(InvoiceServiceError):
+    """The invoice's journal entry is posted, so the invoice may not be deleted.
+
+    F55: a rejected draft is discarded because nothing reached the ledger.
+    A posted entry is append-only — the invoice must be credited or cancelled,
+    never deleted out from under a live journal.
+    """
+
+    def __init__(self, invoice_id: uuid.UUID, transaction_id: uuid.UUID) -> None:
+        super().__init__(
+            f"Invoice {invoice_id} has already posted its journal entry "
+            f"({transaction_id}) and cannot be deleted. Issue a credit note "
+            "(or cancel the invoice) instead — the ledger is append-only.",
+            status_code=422,
+            error_type="invoice_already_posted",
+        )
+        self.transaction_id = transaction_id
+
+
 #: Fields a seller block must carry before any invoice can be printed (F52).
 SELLER_REQUIRED_FIELDS = ("name", "address_line1", "city", "postcode")
 
@@ -162,18 +215,31 @@ class InvoiceService:
 
     @staticmethod
     async def _generate_inv_reference(db: AsyncSession, issue_date: date) -> str:
-        """Generate the next INV-YYYY-NNNN reference for the given year."""
+        """Generate the next INV-YYYY-NNNN reference for the given year.
+
+        Highest live reference + 1, NOT count + 1 (F55): numbering happens on
+        approval and a rejected draft's row is deleted, so the live references
+        are not necessarily contiguous. Counting would hand out a number that
+        is already taken and the unique constraint would refuse the invoice.
+
+        MAX+1 is collision-free against the rows that still exist, but it does
+        NOT preserve a gap in every case: rejecting a draft whose number is
+        BELOW the highest live one leaves a permanent gap (0001 rejected while
+        0002 is live, the next approval takes 0003), while rejecting the
+        HIGHEST-numbered draft releases the top of the sequence and the next
+        approval reuses that number. Both behaviours are pinned by test.
+        """
         year = issue_date.year
         prefix = f"INV-{year}-"
 
-        # Count existing invoices with references for this year
-        stmt = select(func.count()).where(
-            Invoice.reference.like(f"INV-{year}-%")
+        suffix = cast(func.substr(Invoice.reference, len(prefix) + 1), Integer)
+        stmt = select(func.coalesce(func.max(suffix), 0)).where(
+            Invoice.reference.like(f"{prefix}%")
         )
         result = await db.execute(stmt)
-        count = result.scalar_one() + 1
+        highest = result.scalar_one()
 
-        return f"{prefix}{count:04d}"
+        return f"{prefix}{int(highest) + 1:04d}"
 
     @staticmethod
     async def _generate_cn_reference(db: AsyncSession) -> str:
@@ -333,19 +399,25 @@ class InvoiceService:
         return entity
 
     @staticmethod
-    async def _post_invoice_to_gl(
+    async def build_invoice_postings(
         db: AsyncSession,
         invoice: Invoice,
-    ) -> None:
-        """Post the double-entry journal for a sent invoice.
+    ) -> list[PostingCreate]:
+        """The DR/CR of an invoice, as posting legs (F55).
 
         Debits Accounts Receivable (1100) for the gross amount, credits
         Revenue (4000) for the net subtotal, and credits Output VAT (2210)
-        for the VAT portion. 2210, not 2100: 2100 is a long-term liability in
-        every shipped COA (review finding 2).
+        for the VAT portion.  2210, not 2100: 2100 is a long-term liability
+        in every shipped COA (review finding 2).
+
+        This is the ONE builder: the preview, the draft creation and the
+        approval posting all call it, so what a human is shown cannot drift
+        from what posts. Amounts come from the stored ``subtotal`` and
+        ``vat_total`` — never recomputed from the lines, because
+        ``_calculate_vat`` floors VAT per line and a recomputation would
+        disagree by pennies with the invoice the customer was given.
         """
-        from src.validators.transaction import PostingCreate, TransactionCreate
-        from src.services.transaction_service import TransactionService
+        from src.validators.transaction import PostingCreate
         from src.services.coa_service import CoaService
 
         gross = invoice.subtotal + invoice.vat_total
@@ -386,17 +458,236 @@ class InvoiceService:
                 credit_amount=invoice.vat_total,
                 description=f"{ref} — Output VAT",
             ))
+        return postings
 
-        tx = TransactionCreate(
-            idempotency_key=uuid.uuid4(),
-            description=f"Invoice {ref}",
+    @staticmethod
+    async def post_invoice_gl(
+        db: AsyncSession,
+        invoice: Invoice,
+    ) -> Transaction:
+        """Create the invoice's journal entry as a DRAFT and link it (F55).
+
+        Does NOT post. Posting is :meth:`approve_invoice`'s job, through the
+        approval gate every other path uses. Storing ``transaction_id`` here
+        is what makes a retry reuse the same draft instead of creating a
+        second entry.
+        """
+        from src.models.transaction import Transaction
+        from src.validators.transaction import TransactionCreate
+        from src.services.transaction_service import (
+            IdempotencyConflictError,
+            TransactionService,
+        )
+
+        entity_id = await InvoiceService._resolve_invoice_entity(db)
+        postings = await InvoiceService.build_invoice_postings(db, invoice)
+        # Deterministic key: a double call for the same invoice cannot leave
+        # two journal entries behind, even if the first call's response was
+        # lost before ``transaction_id`` was stored.
+        idempotency_key = uuid.uuid5(
+            uuid.NAMESPACE_URL, f"invoice-posting:{invoice.id}"
+        )
+        data = TransactionCreate(
+            idempotency_key=idempotency_key,
+            description=f"Invoice {invoice.reference or 'INV'}",
             effective_date=invoice.issue_date,
+            contact_id=invoice.contact_id,
             postings=postings,
         )
-        created = await TransactionService.create_transaction(
-            db, tx, entity_id=entity_id
+        try:
+            created = await TransactionService.create_transaction(
+                db, data, entity_id=entity_id
+            )
+        except IdempotencyConflictError as exc:
+            created = await db.get(Transaction, exc.existing_transaction_id)
+            if created is None:
+                raise
+
+        invoice.transaction_id = created.id
+        invoice.updated_at = datetime.now(timezone.utc)
+        await db.commit()
+        await db.refresh(invoice)
+        return created
+
+    @staticmethod
+    async def preview_invoice(
+        db: AsyncSession,
+        invoice_id: uuid.UUID,
+    ) -> dict:
+        """What approving this invoice would post (F55).
+
+        Built by the SAME ``build_invoice_postings`` the posting path calls.
+        ``balanced`` is computed from the legs, not asserted: a preview that
+        needs a plug leg is a bug, and the caller must be able to see it.
+        """
+        from src.models.account import Account
+
+        invoice = await db.get(Invoice, invoice_id)
+        if invoice is None:
+            raise InvoiceNotFoundError(str(invoice_id))
+
+        postings = await InvoiceService.build_invoice_postings(db, invoice)
+        account_ids = {p.account_id for p in postings}
+        accounts: dict[uuid.UUID, "Account"] = {}
+        if account_ids:
+            rows = await db.execute(
+                select(Account).where(Account.id.in_(account_ids))
+            )
+            accounts = {a.id: a for a in rows.scalars().all()}
+
+        legs = []
+        for posting in postings:
+            account = accounts.get(posting.account_id)
+            legs.append(
+                {
+                    "account_code": account.code if account is not None else "",
+                    "account_name": account.name if account is not None else "",
+                    "debit_pence": posting.debit_amount,
+                    "credit_pence": posting.credit_amount,
+                    "description": posting.description,
+                }
+            )
+
+        total_debits = sum(leg["debit_pence"] for leg in legs)
+        total_credits = sum(leg["credit_pence"] for leg in legs)
+        return {
+            "reference": invoice.reference,
+            "legs": legs,
+            "subtotal": invoice.subtotal,
+            "vat_total": invoice.vat_total,
+            "total": invoice.total,
+            "balanced": total_debits == total_credits and total_debits > 0,
+        }
+
+    @staticmethod
+    async def approve_invoice(
+        db: AsyncSession,
+        invoice_id: uuid.UUID,
+        user_id: Optional[uuid.UUID],
+    ) -> dict:
+        """Approve a draft invoice: number it, then post through the gate (F55).
+
+        Returns ``{"status": "posted" | "pending_approval", "transaction_id",
+        "reference", "approval_id"?}``. ``pending_approval`` is not a
+        failure: the journal is a draft and the approval request has to be
+        decided first, after which calling approve again posts it.
+
+        Idempotent and retry-safe by construction:
+        - a posted journal is returned as ``posted`` and posts nothing again;
+        - a draft journal is reused, never recreated, so a retry while
+          pending cannot leave a second transaction behind.
+        """
+        from src.models.transaction import Transaction
+        from src.services.orchestrator import ApprovalRequiredError, ensure_approved
+        from src.services.transaction_service import TransactionService
+
+        invoice = await db.get(
+            Invoice,
+            invoice_id,
+            options=[
+                selectinload(Invoice.lines),
+                selectinload(Invoice.contact),
+            ],
         )
-        await TransactionService.post_transaction(db, created.id)
+        if invoice is None:
+            raise InvoiceNotFoundError(str(invoice_id))
+
+        # ── 1. A posted journal is the truth of "approved" ──────────
+        tx = None
+        if invoice.transaction_id is not None:
+            tx = await db.get(Transaction, invoice.transaction_id)
+            if tx is not None and tx.status == "posted":
+                return {
+                    "status": "posted",
+                    "transaction_id": tx.id,
+                    "reference": invoice.reference,
+                }
+            if tx is not None and tx.status != "draft":
+                raise InvoiceServiceError(
+                    f"Invoice {invoice_id} cannot be approved: its journal "
+                    f"entry {tx.id} is {tx.status}, not draft.",
+                    status_code=422,
+                    error_type="invoice_not_approvable",
+                )
+
+        if invoice.status != "draft":
+            raise InvoiceLifecycleError(invoice_id, invoice.status, "approved")
+
+        # ── 2. Numbering on approval ────────────────────────────────
+        # Committed before the journal so a retry while the approval is
+        # pending keeps the same number (and a rejected draft's gap is the
+        # normal cost of numbering at this point, not a bug).
+        reference = invoice.reference
+        if reference is None:
+            reference = await InvoiceService._generate_inv_reference(
+                db, invoice.issue_date
+            )
+            invoice.reference = reference
+            invoice.updated_at = datetime.now(timezone.utc)
+            await db.commit()
+
+        # ── 3. The draft journal, created once and kept across retries ─
+        if tx is None:
+            tx = await InvoiceService.post_invoice_gl(db, invoice)
+
+        # ── 4. The one gate every posting path uses ────────────────
+        try:
+            await ensure_approved(db, tx.id, user_id)
+        except ApprovalRequiredError as exc:
+            return {
+                "status": "pending_approval",
+                "transaction_id": tx.id,
+                "reference": reference,
+                "approval_id": exc.approval_id,
+            }
+
+        # ── 5. Post, once ──────────────────────────────────────────
+        posted = await TransactionService.post_transaction(db, tx.id)
+        await db.refresh(invoice)
+        return {
+            "status": "posted",
+            "transaction_id": posted.id,
+            "reference": reference,
+        }
+
+    @staticmethod
+    async def reject_invoice(
+        db: AsyncSession,
+        invoice_id: uuid.UUID,
+    ) -> None:
+        """Discard a draft invoice and its journal draft (F55).
+
+        Nothing posted, so there is nothing to reverse: the transaction draft
+        is deleted (a posted journal is append-only and is refused here) and
+        the invoice row goes with it. A rejected draft's reference is released
+        with the row, so numbering is not consumed by a refusal.
+        """
+        from src.models.transaction import Transaction
+
+        invoice = await db.get(
+            Invoice,
+            invoice_id,
+            options=[selectinload(Invoice.lines)],
+        )
+        if invoice is None:
+            raise InvoiceNotFoundError(str(invoice_id))
+
+        if invoice.status != "draft":
+            raise InvoiceLifecycleError(invoice_id, invoice.status, "rejected")
+
+        tx = None
+        if invoice.transaction_id is not None:
+            tx = await db.get(Transaction, invoice.transaction_id)
+            if tx is not None and tx.status != "draft":
+                raise InvoiceAlreadyPostedError(invoice_id, tx.id)
+
+        # One transaction, invoice first: the FK is ON DELETE RESTRICT, so
+        # the row that points at the journal must be gone before it goes.
+        await db.delete(invoice)
+        await db.flush()
+        if tx is not None:
+            await db.delete(tx)
+        await db.commit()
 
     @staticmethod
     async def _post_credit_note_to_gl(
@@ -465,19 +756,27 @@ class InvoiceService:
         db: AsyncSession,
         invoice_id: uuid.UUID,
     ) -> InvoiceResponse:
-        """Send an invoice: Draft → Sent, set reference, archive the PDF.
+        """Send (issue) an approved invoice: Draft → Sent, archive the PDF.
+
+        F55: sending is issuing, not posting. The DR/CR is posted by
+        :meth:`approve_invoice` through the approval gate; send requires that
+        posted journal and otherwise refuses with 422 ``invoice_not_approved``.
+        Nothing is numbered here either — the reference is assigned at
+        approval, so the number the customer sees is the one already posted.
 
         F53: the PDF that is sent is stored once and linked to the invoice in
-        the SAME transaction as the reference and the ``sent`` status, so
-        "sent" implies "the copy exists" and a render failure sends nothing.
-        The document store's own commit is disabled for this call — this
-        method owns the single commit.
+        the SAME transaction as the ``sent`` status, so "sent" implies "the
+        copy exists" and a render failure sends nothing. The document store's
+        own commit is disabled for this call — this method owns the single
+        commit.
 
         Raises:
             InvoiceNotFoundError if invoice does not exist.
             InvoiceLifecycleError if not in Draft status.
+            InvoiceNotApprovedError if the linked journal is not posted.
             SellerIdentityError if the seller cannot be named (F52).
         """
+        from src.models.transaction import Transaction
         from src.services.document_service import DocumentService
 
         invoice = await db.get(
@@ -494,19 +793,36 @@ class InvoiceService:
         if invoice.status != "draft":
             raise InvoiceLifecycleError(invoice_id, invoice.status, "sent")
 
+        # ── The invoice must have been approved (F55) ────────────────
+        tx = None
+        if invoice.transaction_id is not None:
+            tx = await db.get(Transaction, invoice.transaction_id)
+        if tx is None or tx.status != "posted":
+            raise InvoiceNotApprovedError(
+                invoice_id,
+                transaction_id=invoice.transaction_id,
+                transaction_status=tx.status if tx is not None else None,
+            )
+
+        # Approving numbers the invoice before it posts; a posted journal
+        # without a reference is a corrupt state, not something to paper
+        # over with a new number at send time.
+        if invoice.reference is None:
+            raise InvoiceServiceError(
+                f"Invoice {invoice_id} has a posted journal entry ({tx.id}) "
+                "but no reference; the invoice was not approved through the "
+                "approval flow and cannot be issued.",
+                status_code=409,
+                error_type="invoice_reference_missing",
+            )
+
         now = datetime.now(timezone.utc)
         invoice.status = "sent"
         invoice.sent_at = now
         invoice.updated_at = now
 
-        # Generate reference if not already set
-        if invoice.reference is None:
-            invoice.reference = await InvoiceService._generate_inv_reference(
-                db, invoice.issue_date
-            )
-
         # ── Render and keep the copy that was sent (F53) ─────────────
-        # Everything below commits once: status + reference + document.
+        # Everything below commits once: status + document.
         try:
             pdf_bytes = await InvoiceService.generate_pdf(db, invoice)
             await DocumentService.store_document(
@@ -524,9 +840,6 @@ class InvoiceService:
 
         await db.commit()
         await db.refresh(invoice)
-
-        # ── Post journal entries to the General Ledger ──────────────
-        await InvoiceService._post_invoice_to_gl(db, invoice)
 
         return _invoice_to_response(invoice)
 
@@ -667,19 +980,88 @@ class InvoiceService:
     # ------------------------------------------------------------------
 
     @staticmethod
+    async def _post_invoice_reversal(db: AsyncSession, invoice: Invoice) -> None:
+        """Post the compensating entry for a cancelled invoice (F55 fix).
+
+        After F55 an approved-but-unsent invoice is still ``draft`` while its
+        linked journal is ``posted``; cancelling it must not orphan those
+        postings. The original journal is append-only and keeps its
+        ``posted`` status (the invoice's link still points at it); a NEW
+        journal with the same legs, debit and credit swapped, is posted for
+        today. Reusing :meth:`build_invoice_postings` is what makes the
+        reversal the exact mirror of what approval posted — the legs are
+        never reimplemented here.
+        """
+        from src.models.transaction import Transaction
+        from src.services.transaction_service import (
+            IdempotencyConflictError,
+            TransactionService,
+        )
+        from src.validators.transaction import PostingCreate, TransactionCreate
+
+        postings = await InvoiceService.build_invoice_postings(db, invoice)
+        reversed_postings = [
+            PostingCreate(
+                account_id=p.account_id,
+                debit_amount=p.credit_amount,  # swapped
+                credit_amount=p.debit_amount,  # swapped
+                description=f"Reversal of {p.description}",
+            )
+            for p in postings
+        ]
+        reference = invoice.reference or "INV"
+        entity_id = await InvoiceService._resolve_invoice_entity(db)
+        data = TransactionCreate(
+            # Deterministic: a retried cancel cannot post the mirror twice.
+            idempotency_key=uuid.uuid5(
+                uuid.NAMESPACE_URL, f"invoice-cancellation:{invoice.id}"
+            ),
+            description=f"Reversal of {reference} (invoice cancelled)",
+            effective_date=date.today(),
+            contact_id=invoice.contact_id,
+            postings=reversed_postings,
+        )
+        try:
+            reversal = await TransactionService.create_transaction(
+                db, data, entity_id=entity_id
+            )
+        except IdempotencyConflictError as exc:
+            reversal = await db.get(Transaction, exc.existing_transaction_id)
+            if reversal is None:
+                raise
+        # A previous attempt may have posted the mirror and then failed
+        # before the invoice was marked cancelled; posting again would double
+        # it, so only a still-draft reversal is posted.
+        if reversal.status == "draft":
+            await TransactionService.post_transaction(db, reversal.id)
+
+    @staticmethod
     async def cancel_invoice(
         db: AsyncSession,
         invoice_id: uuid.UUID,
     ) -> InvoiceResponse:
         """Cancel a draft invoice: Draft → Cancelled.
 
-        Only draft invoices can be cancelled directly.
-        Sent invoices require a credit note instead.
+        Only draft invoices can be cancelled directly; sent invoices require
+        a credit note instead.
+
+        F55: "draft" is not the same as "nothing posted". An approved-but-
+        unsent invoice is still ``draft`` while its linked journal is
+        ``posted``, and a pending one has a ``draft`` journal. Cancelling
+        therefore handles the linked journal:
+        - posted → post a reversing journal (the same builder's legs, debit
+          and credit swapped, dated today) and keep the original posted;
+        - draft → unlink and discard it (nothing reached the ledger);
+        - none → nothing to do.
+        Without this the invoice was cancelled while its postings stayed live,
+        and both a credit note and a reject then refused: a dead end.
 
         Raises:
             InvoiceNotFoundError if invoice does not exist.
             InvoiceLifecycleError if not in Draft status.
         """
+        from src.models.transaction import Transaction
+
         invoice = await db.get(
             Invoice,
             invoice_id,
@@ -690,6 +1072,20 @@ class InvoiceService:
 
         if invoice.status != "draft":
             raise InvoiceLifecycleError(invoice_id, invoice.status, "cancelled")
+
+        tx = None
+        if invoice.transaction_id is not None:
+            tx = await db.get(Transaction, invoice.transaction_id)
+
+        if tx is not None and tx.status == "posted":
+            await InvoiceService._post_invoice_reversal(db, invoice)
+        elif tx is not None and tx.status == "draft":
+            # Approval pending: nothing posted, so there is nothing to
+            # reverse. Unlink first — the FK is ON DELETE RESTRICT — then
+            # discard the journal draft.
+            invoice.transaction_id = None
+            await db.flush()
+            await db.delete(tx)
 
         invoice.status = "cancelled"
         invoice.updated_at = datetime.now(timezone.utc)

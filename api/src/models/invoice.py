@@ -23,6 +23,7 @@ from sqlalchemy.orm import Mapped, column_property, mapped_column, relationship
 
 from src.config.database import Base
 from src.models.document import Document
+from src.models.transaction import Transaction
 
 VALID_INVOICE_STATUSES = ("draft", "sent", "viewed", "paid", "overdue", "cancelled")
 VALID_VAT_RATES = ("20%", "5%", "0%", "exempt")
@@ -54,6 +55,16 @@ class Invoice(Base):
         nullable=False,
         index=True,
         comment="FK to contacts table",
+    )
+    transaction_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("transactions.id", ondelete="RESTRICT"),
+        nullable=True,
+        index=True,
+        comment=(
+            "The journal entry this invoice posts (F55); NULL until the "
+            "invoice is approved"
+        ),
     )
     status: Mapped[str] = mapped_column(
         String(20),
@@ -147,6 +158,14 @@ class Invoice(Base):
         lazy="selectin",
     )
 
+    # F55 — the invoice's journal entry. Not eager: the status is exposed as
+    # a column property below, and a caller that wants the rows can load it.
+    transaction: Mapped[Optional["Transaction"]] = relationship(
+        "Transaction",
+        foreign_keys=[transaction_id],
+        lazy="select",
+    )
+
     __table_args__ = (
         CheckConstraint(
             f"status = ANY(ARRAY[{', '.join(repr(s) for s in VALID_INVOICE_STATUSES)}])",
@@ -181,6 +200,17 @@ Invoice.pdf_document_id = column_property(
     .order_by(Document.created_at)
     .limit(1)
     .correlate_except(Document)
+    .scalar_subquery()
+)
+
+
+# F55 — "posted" ⇔ approved. The linked transaction's own status is the truth,
+# so there is no invoice status to keep in sync and an approval granted later
+# by a second user needs no hook. One correlated lookup, no N+1.
+Invoice.transaction_status = column_property(
+    select(Transaction.status)
+    .where(Transaction.id == Invoice.transaction_id)
+    .correlate_except(Transaction)
     .scalar_subquery()
 )
 

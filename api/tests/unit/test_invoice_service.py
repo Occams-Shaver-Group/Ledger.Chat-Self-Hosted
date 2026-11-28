@@ -13,9 +13,11 @@ from src.services.invoice_service import (
     ContactNotFoundError,
     InvoiceLifecycleError,
     InvoiceNotFoundError,
+    InvoiceNotApprovedError,
     InvoiceService,
     _calculate_vat,
 )
+from src.services.transaction_service import TransactionService
 from src.validators.invoice import InvoiceCreate, InvoiceLineCreate
 
 NOW = datetime(2026, 6, 27, 12, 0, 0, tzinfo=timezone.utc)
@@ -339,25 +341,33 @@ class TestCreateInvoice:
 
 
 class TestSendInvoice:
-    """Unit tests for send_invoice."""
+    """send issues an APPROVED invoice: it neither numbers nor posts (F55)."""
 
     @pytest.mark.asyncio
     async def test_send_invoice_success(self, mock_db: AsyncMock) -> None:
-        """Should send a draft invoice and generate reference."""
+        """Should send a draft invoice whose journal is already posted."""
         invoice = _make_invoice(status="draft")
-        mock_db.get = AsyncMock(return_value=invoice)
+        # The state approval leaves behind: a number and a POSTED journal.
+        invoice.reference = f"INV-{TODAY.year}-0001"
+        invoice.transaction_id = uuid.uuid4()
+        from types import SimpleNamespace
 
-        # Mock reference count
+        posted = SimpleNamespace(id=invoice.transaction_id, status="posted")
+
+        async def get_by_model(model, pk, **kwargs):
+            if getattr(model, "__tablename__", "") == "transactions":
+                return posted
+            return invoice
+
+        mock_db.get = get_by_model
         mock_db.execute.return_value = _mock_result(None)
 
-        # The GL posting side-effect needs live accounts/transactions, which
-        # the mocked DB cannot provide — mock it at the service boundary.
-        # F53: sending also renders and archives the PDF; the render needs a
-        # real entity and a browser engine, neither of which a mocked session
-        # has. The archive transaction is asserted in the F53 tests against a
-        # real (SQLite) session.
+        # F53: sending renders and archives the PDF; the render needs a real
+        # entity and a browser engine, neither of which a mocked session has.
+        # The archive transaction is asserted in the F53 tests against a real
+        # (SQLite) session. F55: send must call neither the number generator
+        # nor the posting service.
         with (
-            patch.object(InvoiceService, "_post_invoice_to_gl", new=AsyncMock()),
             patch.object(
                 InvoiceService,
                 "generate_pdf",
@@ -367,14 +377,65 @@ class TestSendInvoice:
                 "src.services.document_service.DocumentService.store_document",
                 new=AsyncMock(),
             ),
+            patch.object(
+                InvoiceService, "_generate_inv_reference", new=AsyncMock()
+            ) as number_spy,
+            patch.object(
+                TransactionService, "post_transaction", new=AsyncMock()
+            ) as post_spy,
         ):
             result = await InvoiceService.send_invoice(mock_db, invoice.id)
 
+        number_spy.assert_not_called()  # numbering happened at approval
+        post_spy.assert_not_called()  # the journal posted at approval
         assert result.status == "sent"
         assert result.sent_at is not None
-        assert result.reference is not None
-        assert result.reference.startswith(f"INV-{TODAY.year}-")
+        assert result.reference == f"INV-{TODAY.year}-0001"
         mock_db.commit.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_send_unapproved_invoice_is_refused(
+        self, mock_db: AsyncMock
+    ) -> None:
+        """No journal entry: 422 ``invoice_not_approved``, nothing written."""
+        invoice = _make_invoice(status="draft")
+        mock_db.get = AsyncMock(return_value=invoice)
+
+        with pytest.raises(InvoiceNotApprovedError) as exc_info:
+            await InvoiceService.send_invoice(mock_db, invoice.id)
+
+        assert exc_info.value.status_code == 422
+        assert exc_info.value.error_type == "invoice_not_approved"
+        assert invoice.status == "draft"
+        assert invoice.sent_at is None
+        assert invoice.reference is None
+        mock_db.commit.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_send_with_a_draft_journal_is_refused(
+        self, mock_db: AsyncMock
+    ) -> None:
+        """Pending approval is not approval: the journal is still a draft."""
+        from types import SimpleNamespace
+
+        invoice = _make_invoice(status="draft")
+        invoice.reference = f"INV-{TODAY.year}-0001"
+        invoice.transaction_id = uuid.uuid4()
+        draft = SimpleNamespace(id=invoice.transaction_id, status="draft")
+
+        async def get_by_model(model, pk, **kwargs):
+            if getattr(model, "__tablename__", "") == "transactions":
+                return draft
+            return invoice
+
+        mock_db.get = get_by_model
+
+        with pytest.raises(InvoiceNotApprovedError) as exc_info:
+            await InvoiceService.send_invoice(mock_db, invoice.id)
+
+        assert exc_info.value.transaction_status == "draft"
+        assert "still draft" in exc_info.value.message
+        mock_db.commit.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_send_invoice_not_found(self, mock_db: AsyncMock) -> None:
@@ -701,14 +762,16 @@ class TestGenerateReference:
 
 
 class TestInvoiceLedgerPosting:
-    """The send path posts VAT to 2210 and stamps the entity (finding 2)."""
+    """Approval posts VAT to 2210 and stamps the entity (finding 2, F55)."""
 
     @pytest.mark.asyncio
-    async def test_posts_output_vat_to_2210_with_entity(self, monkeypatch) -> None:
+    async def test_approval_posts_output_vat_to_2210_with_entity(
+        self, monkeypatch
+    ) -> None:
         from types import SimpleNamespace
         from unittest.mock import AsyncMock as _AsyncMock
 
-        from src.services import coa_service, transaction_service
+        from src.services import coa_service, orchestrator, transaction_service
 
         invoice = _make_invoice(status="draft", total=120000)
         invoice.subtotal = 100000
@@ -738,14 +801,16 @@ class TestInvoiceLedgerPosting:
         )
 
         captured = {}
+        created_id = uuid.uuid4()
 
         async def fake_create(db, data, *, entity_id=None):
             captured["tx"] = data
             captured["entity_id"] = entity_id
-            return SimpleNamespace(id=uuid.uuid4())
+            return SimpleNamespace(id=created_id)
 
-        async def fake_post(db, transaction_id, ledger=None):
-            return None
+        async def fake_post(db, transaction_id, ledger=None, **kwargs):
+            captured["posted"] = transaction_id
+            return SimpleNamespace(id=transaction_id, status="posted")
 
         monkeypatch.setattr(
             transaction_service.TransactionService, "create_transaction", fake_create
@@ -753,12 +818,24 @@ class TestInvoiceLedgerPosting:
         monkeypatch.setattr(
             transaction_service.TransactionService, "post_transaction", fake_post
         )
+        # Below the threshold the gate passes without a decision; the gate
+        # itself is exercised for real in test_invoice_approval_flow.py.
+        monkeypatch.setattr(
+            orchestrator, "ensure_approved", _AsyncMock()
+        )
 
         db = AsyncMock()
-        await InvoiceService._post_invoice_to_gl(db, invoice)
+        db.get = AsyncMock(return_value=invoice)
+        result = await InvoiceService.approve_invoice(
+            db, invoice.id, uuid.uuid4()
+        )
 
         tx = captured["tx"]
         assert captured["entity_id"] == entity_id
+        assert captured["posted"] == created_id
+        assert result["status"] == "posted"
+        assert result["transaction_id"] == created_id
+        assert invoice.transaction_id == created_id
         vat_legs = [
             p
             for p in tx.postings
@@ -766,3 +843,5 @@ class TestInvoiceLedgerPosting:
         ]
         assert len(vat_legs) == 1
         assert vat_legs[0].credit_amount == 20000
+        # The linking commit is what makes a retry reuse this transaction.
+        db.commit.assert_awaited()

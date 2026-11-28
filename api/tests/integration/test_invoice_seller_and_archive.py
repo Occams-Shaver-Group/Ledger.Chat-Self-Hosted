@@ -24,7 +24,7 @@ import re
 import uuid
 from datetime import UTC, date, datetime
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import patch
 
 import pytest
 from httpx import ASGITransport, AsyncClient
@@ -38,6 +38,7 @@ from src.models.contact import Contact
 from src.models.document import Document
 from src.models.entity import Entity
 from src.models.invoice import Invoice, InvoiceLine
+from src.models.transaction import Transaction
 from src.services.invoice_service import InvoiceService, SellerIdentityError
 
 NOW = datetime(2026, 11, 28, 12, 0, tzinfo=UTC)
@@ -101,10 +102,51 @@ _SQLITE_SCHEMA = [
     )
     """,
     """
+    CREATE TABLE IF NOT EXISTS transactions (
+        id CHAR(36) PRIMARY KEY NOT NULL DEFAULT (gen_random_uuid()),
+        entity_id CHAR(36),
+        reference VARCHAR(14) UNIQUE,
+        description TEXT,
+        contact_id CHAR(36),
+        document_reference VARCHAR(64),
+        counterparty_required BOOLEAN NOT NULL DEFAULT 0,
+        total_amount INTEGER,
+        currency VARCHAR(3) NOT NULL DEFAULT 'GBP',
+        status VARCHAR(10) NOT NULL DEFAULT 'draft',
+        effective_date DATE,
+        idempotency_key CHAR(36) UNIQUE,
+        recorded_at DATETIME,
+        created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS postings (
+        id CHAR(36) PRIMARY KEY NOT NULL DEFAULT (gen_random_uuid()),
+        transaction_id CHAR(36) NOT NULL REFERENCES transactions(id) ON DELETE CASCADE,
+        account_id CHAR(36) NOT NULL,
+        debit_amount INTEGER NOT NULL DEFAULT 0,
+        credit_amount INTEGER NOT NULL DEFAULT 0,
+        description TEXT,
+        created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS vat_lines (
+        id CHAR(36) PRIMARY KEY NOT NULL DEFAULT (gen_random_uuid()),
+        posting_id CHAR(36) NOT NULL REFERENCES postings(id) ON DELETE CASCADE,
+        vat_rate VARCHAR(10) NOT NULL,
+        vat_amount INTEGER NOT NULL,
+        net_amount INTEGER NOT NULL,
+        vat_type VARCHAR(6) NOT NULL
+    )
+    """,
+    """
     CREATE TABLE IF NOT EXISTS invoices (
         id CHAR(36) PRIMARY KEY NOT NULL DEFAULT (gen_random_uuid()),
         reference VARCHAR(14) UNIQUE,
         contact_id CHAR(36) NOT NULL REFERENCES contacts(id) ON DELETE RESTRICT,
+        transaction_id CHAR(36) REFERENCES transactions(id) ON DELETE RESTRICT,
         status VARCHAR(20) NOT NULL DEFAULT 'draft',
         issue_date DATE NOT NULL,
         due_date DATE NOT NULL,
@@ -340,6 +382,42 @@ async def _count_documents(db: AsyncSession, invoice_id: uuid.UUID | None = None
     return (await db.execute(stmt)).scalar_one()
 
 
+async def _approve(
+    world: SimpleNamespace,
+    reference: str = "INV-2026-0001",
+) -> Transaction:
+    """Stand in for F55 approval: link a POSTED journal and number the invoice.
+
+    Approval itself — numbering on approval, the £500 gate, posting through
+    ``ensure_approved`` — is exercised against the real gate in
+    ``test_invoice_approval_flow.py``. These F53 tests only need the state it
+    leaves behind (a numbered invoice with a posted journal), because
+    ``send_invoice`` now requires exactly that and never posts or numbers.
+    """
+    tx = Transaction(
+        id=uuid.uuid4(),
+        entity_id=world.entity.id,
+        reference="JE-2026-0001",
+        description=f"Invoice {reference}",
+        contact_id=world.contact.id,
+        document_reference=None,
+        counterparty_required=False,
+        total_amount=world.invoice.total,
+        currency="GBP",
+        status="posted",
+        effective_date=TODAY,
+        idempotency_key=uuid.uuid4(),
+        recorded_at=NOW,
+        created_at=NOW,
+        updated_at=NOW,
+    )
+    world.db.add(tx)
+    world.invoice.reference = reference
+    world.invoice.transaction_id = tx.id
+    await world.db.commit()
+    return tx
+
+
 @pytest.fixture
 async def world():
     w = await _make_world()
@@ -479,12 +557,10 @@ async def test_unregistered_seller_needs_no_vat_number(world: SimpleNamespace) -
 
 async def test_send_archives_exactly_one_pdf_document(world: SimpleNamespace) -> None:
     """Send stores one application/pdf row, with digest, linked to the invoice."""
-    with (
-        patch.object(InvoiceService, "_post_invoice_to_gl", new=AsyncMock()),
-        patch(
-            "src.services.invoice_service.render_pdf_bytes",
-            side_effect=_pdf_for_html,
-        ),
+    await _approve(world)
+    with patch(
+        "src.services.invoice_service.render_pdf_bytes",
+        side_effect=_pdf_for_html,
     ):
         sent = await InvoiceService.send_invoice(world.db, world.invoice.id)
 
@@ -521,12 +597,10 @@ async def test_second_fetch_is_byte_identical_after_address_edit(
     world: SimpleNamespace,
 ) -> None:
     """The archived copy wins: editing the entity cannot change a sent PDF."""
-    with (
-        patch.object(InvoiceService, "_post_invoice_to_gl", new=AsyncMock()),
-        patch(
-            "src.services.invoice_service.render_pdf_bytes",
-            side_effect=_pdf_for_html,
-        ),
+    await _approve(world)
+    with patch(
+        "src.services.invoice_service.render_pdf_bytes",
+        side_effect=_pdf_for_html,
     ):
         await InvoiceService.send_invoice(world.db, world.invoice.id)
 
@@ -576,22 +650,22 @@ async def test_failed_render_leaves_no_sent_status_reference_or_document(
 ) -> None:
     """One transaction: a render failure sends nothing at all."""
     invoice_id = world.invoice.id  # read before the rollback expires it
-    with (
-        patch.object(InvoiceService, "_post_invoice_to_gl", new=AsyncMock()) as gl,
-        patch(
-            "src.services.invoice_service.render_pdf_bytes",
-            side_effect=RuntimeError("pdf engine exploded"),
-        ),
+    approved = await _approve(world)
+    approved_id = approved.id  # read before the rollback expires it
+    with patch(
+        "src.services.invoice_service.render_pdf_bytes",
+        side_effect=RuntimeError("pdf engine exploded"),
     ):
         with pytest.raises(RuntimeError, match="pdf engine exploded"):
             await InvoiceService.send_invoice(world.db, invoice_id)
 
-    gl.assert_not_called()
-
     reloaded = await world.db.get(Invoice, invoice_id)
     assert reloaded.status == "draft"
-    assert reloaded.reference is None
+    # The reference and the journal came from approval and are untouched by
+    # the failed send — send neither numbers nor posts (F55).
+    assert reloaded.reference == "INV-2026-0001"
     assert reloaded.sent_at is None
+    assert reloaded.transaction_id == approved_id
     assert await _count_documents(world.db) == 0
 
 
@@ -600,15 +674,13 @@ async def test_send_refuses_incomplete_seller_and_sends_nothing(
 ) -> None:
     """A send the seller block cannot print is refused before any write."""
     invoice_id = world.invoice.id  # read before the rollback expires it
+    await _approve(world)
     world.entity.postcode = None
     await world.db.commit()
 
-    with (
-        patch.object(InvoiceService, "_post_invoice_to_gl", new=AsyncMock()),
-        patch(
-            "src.services.invoice_service.render_pdf_bytes",
-            side_effect=_pdf_for_html,
-        ),
+    with patch(
+        "src.services.invoice_service.render_pdf_bytes",
+        side_effect=_pdf_for_html,
     ):
         with pytest.raises(SellerIdentityError) as exc_info:
             await InvoiceService.send_invoice(world.db, invoice_id)
@@ -618,7 +690,7 @@ async def test_send_refuses_incomplete_seller_and_sends_nothing(
 
     reloaded = await world.db.get(Invoice, invoice_id)
     assert reloaded.status == "draft"
-    assert reloaded.reference is None
+    assert reloaded.reference == "INV-2026-0001"
     assert await _count_documents(world.db) == 0
 
 
@@ -676,12 +748,10 @@ async def test_pdf_route_serves_the_archived_copy_after_send(
 ) -> None:
     """After send the route serves the stored bytes and says ``archived``."""
     invoice_id = world.invoice.id
-    with (
-        patch.object(InvoiceService, "_post_invoice_to_gl", new=AsyncMock()),
-        patch(
-            "src.services.invoice_service.render_pdf_bytes",
-            side_effect=_pdf_for_html,
-        ),
+    await _approve(world)
+    with patch(
+        "src.services.invoice_service.render_pdf_bytes",
+        side_effect=_pdf_for_html,
     ):
         sent = await InvoiceService.send_invoice(world.db, invoice_id)
 

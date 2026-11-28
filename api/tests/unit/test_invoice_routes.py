@@ -35,6 +35,8 @@ from src.validators.invoice import (
 
 INVOICE_ID = uuid.uuid4()
 CONTACT_ID = uuid.uuid4()
+TX_ID = uuid.uuid4()
+APPROVAL_ID = uuid.uuid4()
 NOW = "2026-06-27T12:00:00Z"
 TODAY = date(2026, 6, 27)
 
@@ -67,6 +69,9 @@ SAMPLE_INVOICE_RESPONSE: dict = {
     "paid_at": None,
     "created_at": NOW,
     "updated_at": NOW,
+    # F55 — NULL until the invoice is approved.
+    "transaction_id": None,
+    "transaction_status": None,
     "lines": [SAMPLE_LINE],
 }
 
@@ -270,6 +275,216 @@ async def test_send_invoice_incomplete_seller_says_which_fields(
     assert detail["type"] == "seller_identity_incomplete"
     assert detail["missing_fields"] == ["city", "postcode"]
     assert "city" in detail["message"]
+
+
+# ---------------------------------------------------------------------------
+# GET /{id}/preview, POST /{id}/approve, POST /{id}/reject — F55
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_preview_invoice_returns_legs_and_balances(client: TestClient) -> None:
+    """The preview route returns the DR/CR legs and ``balanced`` as given."""
+    preview = {
+        "reference": None,
+        "legs": [
+            {
+                "account_code": "1100",
+                "account_name": "Accounts Receivable",
+                "debit_pence": 102000,
+                "credit_pence": 0,
+                "description": "INV — Accounts Receivable",
+            },
+            {
+                "account_code": "4000",
+                "account_name": "Sales Revenue",
+                "debit_pence": 0,
+                "credit_pence": 85000,
+                "description": "INV — Revenue",
+            },
+            {
+                "account_code": "2210",
+                "account_name": "VAT Output",
+                "debit_pence": 0,
+                "credit_pence": 17000,
+                "description": "INV — Output VAT",
+            },
+        ],
+        "subtotal": 85000,
+        "vat_total": 17000,
+        "total": 102000,
+        "balanced": True,
+    }
+    with patch(
+        "src.routes.invoices.InvoiceService.preview_invoice",
+        new_callable=AsyncMock,
+    ) as mock_preview:
+        mock_preview.return_value = preview
+        response = client.get(f"/api/v1/invoices/{INVOICE_ID}/preview")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["balanced"] is True
+    assert [leg["account_code"] for leg in body["legs"]] == ["1100", "4000", "2210"]
+    assert body["legs"][0]["debit_pence"] == 102000
+    assert body["total"] == 102000
+
+
+@pytest.mark.asyncio
+async def test_preview_invoice_not_found(client: TestClient) -> None:
+    """Unknown invoice: 404."""
+    with patch(
+        "src.routes.invoices.InvoiceService.preview_invoice",
+        new_callable=AsyncMock,
+    ) as mock_preview:
+        mock_preview.side_effect = InvoiceNotFoundError(str(uuid.uuid4()))
+        response = client.get(f"/api/v1/invoices/{uuid.uuid4()}/preview")
+
+    assert response.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_approve_invoice_posted(client: TestClient) -> None:
+    """Approve returns ``posted`` with the transaction id and reference."""
+    with patch(
+        "src.routes.invoices.InvoiceService.approve_invoice",
+        new_callable=AsyncMock,
+    ) as mock_approve:
+        mock_approve.return_value = {
+            "status": "posted",
+            "transaction_id": TX_ID,
+            "reference": "INV-2026-0001",
+        }
+        response = client.post(f"/api/v1/invoices/{INVOICE_ID}/approve")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["status"] == "posted"
+    assert body["transaction_id"] == str(TX_ID)
+    assert body["reference"] == "INV-2026-0001"
+    # The route passes the CALLER's id: the gate needs a person, not a bot.
+    assert mock_approve.await_args.args[1] == INVOICE_ID
+    assert mock_approve.await_args.args[2] is not None
+
+
+@pytest.mark.asyncio
+async def test_approve_invoice_pending_carries_the_approval_id(
+    client: TestClient,
+) -> None:
+    """``pending_approval`` is a 200 with the id to decide — not an error."""
+    with patch(
+        "src.routes.invoices.InvoiceService.approve_invoice",
+        new_callable=AsyncMock,
+    ) as mock_approve:
+        mock_approve.return_value = {
+            "status": "pending_approval",
+            "transaction_id": TX_ID,
+            "reference": "INV-2026-0001",
+            "approval_id": APPROVAL_ID,
+        }
+        response = client.post(f"/api/v1/invoices/{INVOICE_ID}/approve")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["status"] == "pending_approval"
+    assert body["approval_id"] == str(APPROVAL_ID)
+    assert body["transaction_id"] == str(TX_ID)
+
+
+@pytest.mark.asyncio
+async def test_reject_invoice_deletes_and_returns_204(client: TestClient) -> None:
+    """A rejected draft is gone: 204 with no body."""
+    with patch(
+        "src.routes.invoices.InvoiceService.reject_invoice",
+        new_callable=AsyncMock,
+    ) as mock_reject:
+        response = client.post(f"/api/v1/invoices/{INVOICE_ID}/reject")
+
+    assert response.status_code == 204
+    assert response.content == b""
+    mock_reject.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_reject_posted_invoice_is_422_invoice_already_posted(
+    client: TestClient,
+) -> None:
+    """A posted journal cannot be deleted — the code says so."""
+    from src.services.invoice_service import InvoiceAlreadyPostedError
+
+    with patch(
+        "src.routes.invoices.InvoiceService.reject_invoice",
+        new_callable=AsyncMock,
+    ) as mock_reject:
+        mock_reject.side_effect = InvoiceAlreadyPostedError(INVOICE_ID, TX_ID)
+        response = client.post(f"/api/v1/invoices/{INVOICE_ID}/reject")
+
+    assert response.status_code == 422
+    detail = response.json()["detail"]
+    assert detail["type"] == "invoice_already_posted"
+    assert "credit note" in detail["message"]
+
+
+@pytest.mark.asyncio
+async def test_reject_sent_invoice_is_lifecycle_422(client: TestClient) -> None:
+    """A sent invoice is refused by the status check first — a lifecycle 422.
+
+    Order pinned: a sent invoice's journal is always posted, so a check that
+    looked at the journal first would report ``invoice_already_posted``. The
+    status check runs first, which is the correct answer for a sent invoice.
+    """
+    from src.services.invoice_service import InvoiceLifecycleError
+
+    with patch(
+        "src.routes.invoices.InvoiceService.reject_invoice",
+        new_callable=AsyncMock,
+    ) as mock_reject:
+        mock_reject.side_effect = InvoiceLifecycleError(
+            INVOICE_ID, "sent", "rejected"
+        )
+        response = client.post(f"/api/v1/invoices/{INVOICE_ID}/reject")
+
+    assert response.status_code == 422
+    assert "sent" in response.json()["detail"]
+    assert "invoice_already_posted" not in response.text
+
+
+@pytest.mark.asyncio
+async def test_send_unapproved_invoice_is_422_invoice_not_approved(
+    client: TestClient,
+) -> None:
+    """F55: send refuses an unapproved invoice with an actionable code."""
+    from src.services.invoice_service import InvoiceNotApprovedError
+
+    with patch(
+        "src.routes.invoices.InvoiceService.send_invoice",
+        new_callable=AsyncMock,
+    ) as mock_send:
+        mock_send.side_effect = InvoiceNotApprovedError(INVOICE_ID)
+        response = client.post(f"/api/v1/invoices/{INVOICE_ID}/send")
+
+    assert response.status_code == 422
+    detail = response.json()["detail"]
+    assert detail["type"] == "invoice_not_approved"
+    assert "Approve the invoice first" in detail["message"]
+
+
+@pytest.mark.asyncio
+async def test_get_invoice_reports_the_transaction_link(client: TestClient) -> None:
+    """The response schema carries transaction_id and transaction_status."""
+    with patch(
+        "src.routes.invoices.InvoiceService.get_invoice",
+        new_callable=AsyncMock,
+    ) as mock_get:
+        mock_get.return_value = make_response(
+            transaction_id=TX_ID, transaction_status="posted"
+        )
+        response = client.get(f"/api/v1/invoices/{INVOICE_ID}")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["transaction_id"] == str(TX_ID)
+    assert body["transaction_status"] == "posted"
 
 
 # ---------------------------------------------------------------------------
@@ -613,4 +828,5 @@ async def test_generate_pdf_sent_without_archive_is_409(client: TestClient) -> N
         response = client.get(f"/api/v1/invoices/{INVOICE_ID}/pdf")
 
     assert response.status_code == 409
-    assert "no archived PDF" in response.json()["detail"]
+    assert "no archived PDF" in response.json()["detail"]["message"]
+    assert response.json()["detail"]["type"] == "invoice_pdf_not_archived"

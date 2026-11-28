@@ -11,6 +11,8 @@ from fastapi.responses import StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.config.database import get_db
+from src.middleware.auth import get_current_user
+from src.models.user import User
 from src.services.invoice_service import (
     ContactNotFoundError,
     InvoiceLifecycleError,
@@ -21,8 +23,10 @@ from src.services.invoice_service import (
 )
 from src.validators.invoice import (
     CreditNoteResponse,
+    InvoiceApprovalResponse,
     InvoiceCreate,
     InvoiceListResponse,
+    InvoicePreviewResponse,
     InvoiceResponse,
 )
 
@@ -34,7 +38,9 @@ def _invoice_error(exc: InvoiceServiceError) -> HTTPException:
 
     Seller-identity refusals (F52) carry their reason as a code plus the
     missing field names, so a client can show what to fill in instead of a
-    bare 422.
+    bare 422. Any other refusal with a code (F55: ``invoice_not_approved``,
+    ``invoice_already_posted``) carries it too — a client that has to decide
+    what to offer next needs to branch on the code, not the prose.
     """
     if isinstance(exc, SellerIdentityError):
         return HTTPException(
@@ -44,6 +50,11 @@ def _invoice_error(exc: InvoiceServiceError) -> HTTPException:
                 "message": exc.message,
                 "missing_fields": exc.missing_fields,
             },
+        )
+    if exc.error_type:
+        return HTTPException(
+            status_code=exc.status_code,
+            detail={"type": exc.error_type, "message": exc.message},
         )
     return HTTPException(status_code=exc.status_code, detail=exc.message)
 
@@ -96,9 +107,10 @@ async def send_invoice(
     invoice_id: uuid.UUID,
     db: AsyncSession = Depends(get_db),
 ) -> InvoiceResponse:
-    """Send a draft invoice: Draft → Sent.
+    """Send an approved invoice: Draft → Sent.
 
-    Generates INV-YYYY-NNNN reference, archives the PDF that is sent, and
+    F55: the DR/CR was posted at approval; send requires that posted journal
+    (422 ``invoice_not_approved``), archives the PDF that is issued, and
     enforces immutability. Refused when the seller cannot be named (422).
     """
     try:
@@ -109,6 +121,114 @@ async def send_invoice(
         raise HTTPException(status_code=exc.status_code, detail=exc.message)
     except InvoiceServiceError as exc:
         raise _invoice_error(exc) from exc
+
+
+# ---------------------------------------------------------------------------
+# GET /{invoice_id}/preview — What approving would post (F55)
+# ---------------------------------------------------------------------------
+
+
+@router.get(
+    "/{invoice_id}/preview",
+    response_model=InvoicePreviewResponse,
+    summary="Preview the DR/CR an invoice would post",
+    status_code=status.HTTP_200_OK,
+    responses={
+        404: {"description": "Invoice not found"},
+        422: {"description": "Chart of accounts incomplete"},
+    },
+)
+async def preview_invoice(
+    invoice_id: uuid.UUID,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> InvoicePreviewResponse:
+    """The legs approving this invoice would post, from the same builder.
+
+    ``balanced`` is computed from the legs and must be true — a preview that
+    needs a plug leg is a bug, not a warning.
+    """
+    try:
+        return await InvoiceService.preview_invoice(db, invoice_id)
+    except InvoiceNotFoundError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message)
+    except InvoiceLifecycleError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message)
+    except InvoiceServiceError as exc:
+        raise _invoice_error(exc) from exc
+
+
+# ---------------------------------------------------------------------------
+# POST /{invoice_id}/approve — Number, gate and post (F55)
+# ---------------------------------------------------------------------------
+
+
+@router.post(
+    "/{invoice_id}/approve",
+    response_model=InvoiceApprovalResponse,
+    summary="Approve a draft invoice (posts its DR/CR through the approval gate)",
+    status_code=status.HTTP_200_OK,
+    responses={
+        404: {"description": "Invoice not found"},
+        422: {"description": "Invoice cannot be approved"},
+    },
+)
+async def approve_invoice(
+    invoice_id: uuid.UUID,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> InvoiceApprovalResponse:
+    """Approve a draft invoice: number it, create its journal, then post.
+
+    ``status`` is ``posted`` when the entry reached the ledger, or
+    ``pending_approval`` with an ``approval_id`` when the amount needs a
+    decision first. Calling approve again after that decision is granted
+    posts it — exactly once, because the journal draft is reused.
+    """
+    try:
+        return await InvoiceService.approve_invoice(db, invoice_id, current_user.id)
+    except InvoiceNotFoundError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message)
+    except InvoiceLifecycleError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message)
+    except InvoiceServiceError as exc:
+        raise _invoice_error(exc) from exc
+
+
+# ---------------------------------------------------------------------------
+# POST /{invoice_id}/reject — Discard a draft and its journal draft (F55)
+# ---------------------------------------------------------------------------
+
+
+@router.post(
+    "/{invoice_id}/reject",
+    summary="Reject a draft invoice (discards it and its journal draft)",
+    status_code=status.HTTP_204_NO_CONTENT,
+    responses={
+        204: {"description": "Draft invoice and its journal draft deleted"},
+        404: {"description": "Invoice not found"},
+        422: {"description": "Invoice is posted or not a draft"},
+    },
+)
+async def reject_invoice(
+    invoice_id: uuid.UUID,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> Response:
+    """Reject a draft: discard its transaction draft, then delete the row.
+
+    A posted journal is append-only: rejecting a posted invoice is refused
+    with 422 ``invoice_already_posted`` and nothing is deleted.
+    """
+    try:
+        await InvoiceService.reject_invoice(db, invoice_id)
+    except InvoiceNotFoundError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message)
+    except InvoiceLifecycleError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message)
+    except InvoiceServiceError as exc:
+        raise _invoice_error(exc) from exc
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
 # ---------------------------------------------------------------------------
@@ -279,13 +399,20 @@ async def cancel_invoice(
     invoice_id: uuid.UUID,
     db: AsyncSession = Depends(get_db),
 ) -> InvoiceResponse:
-    """Cancel a draft invoice. Sent invoices require a credit note instead."""
+    """Cancel a draft invoice. Sent invoices require a credit note instead.
+
+    An approved-but-unsent invoice is still draft while its journal is
+    posted; the service posts the reversing journal, so a COA problem is a
+    typed 422 here rather than a 500.
+    """
     try:
         return await InvoiceService.cancel_invoice(db, invoice_id)
     except InvoiceNotFoundError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message)
     except InvoiceLifecycleError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message)
+    except InvoiceServiceError as exc:
+        raise _invoice_error(exc)
 
 
 # ---------------------------------------------------------------------------

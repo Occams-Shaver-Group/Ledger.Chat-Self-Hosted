@@ -4,18 +4,21 @@ from __future__ import annotations
 
 import uuid
 from datetime import date, datetime, timezone
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
 from src.models.contact import Contact
 from src.models.invoice import CreditNote, Invoice, InvoiceLine
+from src.models.transaction import Transaction
 from src.services.invoice_service import (
     ContactNotFoundError,
     InvoiceLifecycleError,
     InvoiceNotFoundError,
     InvoiceService,
 )
+from src.services.transaction_service import TransactionService
 from src.validators.invoice import InvoiceCreate, InvoiceLineCreate
 
 NOW = datetime(2026, 6, 27, 12, 0, 0, tzinfo=timezone.utc)
@@ -245,20 +248,31 @@ class TestFullInvoiceLifecycle:
         db_send = AsyncMock()
         db_send.commit = AsyncMock()
         db_send.refresh = AsyncMock()
-        db_send.get = AsyncMock(return_value=invoice)
 
-        # Reference count mock
+        # F55: approval — not send — numbers the invoice and posts its journal.
+        # The state approval leaves behind is (reference, linked POSTED
+        # transaction); the posting itself is asserted in
+        # test_invoice_approval_flow.py against the real gate and a real
+        # session, and in TestInvoiceLedgerPosting against the service.
+        tx_id = uuid.uuid4()
+        posted_tx = SimpleNamespace(id=tx_id, status="posted")
+        invoice.reference = f"INV-{TODAY.year}-0001"
+        invoice.transaction_id = tx_id
+
+        async def get_by_model(model, pk, **kwargs):
+            return posted_tx if model is Transaction else invoice
+
+        db_send.get = get_by_model
+
+        # Reference count mock (send must not call it any more)
         count_mock = MagicMock()
         count_mock.scalar_one.return_value = 0
         db_send.execute = AsyncMock(return_value=count_mock)
 
-        # The GL posting side-effect needs live accounts/transactions, which
-        # the mocked DB cannot provide — mock it at the service boundary.
-        # F53: sending also renders and archives the PDF (needs a real entity
-        # and a browser engine); the archive transaction is asserted in the
-        # F53 tests against a real session.
+        # F53: sending renders and archives the PDF (needs a real entity and
+        # a browser engine); the archive transaction is asserted in the F53
+        # tests against a real session.
         with (
-            patch.object(InvoiceService, "_post_invoice_to_gl", new=AsyncMock()),
             patch.object(
                 InvoiceService,
                 "generate_pdf",
@@ -268,8 +282,12 @@ class TestFullInvoiceLifecycle:
                 "src.services.document_service.DocumentService.store_document",
                 new=AsyncMock(),
             ),
+            patch.object(
+                TransactionService, "post_transaction", new=AsyncMock()
+            ) as post_spy,
         ):
             sent = await InvoiceService.send_invoice(db_send, inv_id)
+        post_spy.assert_not_called()  # send posts nothing — approval did
         assert sent.status == "sent"
         assert sent.sent_at is not None
         assert sent.reference == f"INV-{TODAY.year}-0001"
@@ -504,20 +522,27 @@ class TestStatusTransitions:
         """Test all valid status transitions."""
         # draft → sent
         invoice = _make_invoice(status="draft")
+        tx_id = uuid.uuid4()
+        posted_tx = SimpleNamespace(id=tx_id, status="posted")
+        invoice.reference = f"INV-{TODAY.year}-0001"
+        invoice.transaction_id = tx_id
+
         db = AsyncMock()
         db.commit = AsyncMock()
         db.refresh = AsyncMock()
-        db.get = AsyncMock(return_value=invoice)
+
+        async def get_by_model(model, pk, **kwargs):
+            return posted_tx if model is Transaction else invoice
+
+        db.get = get_by_model
         # reference count
         count_mock = MagicMock()
         count_mock.scalar_one.return_value = 0
         db.execute = AsyncMock(return_value=count_mock)
 
-        # The GL posting side-effect needs live accounts/transactions, which
-        # the mocked DB cannot provide — mock it at the service boundary.
-        # F53: the PDF render + archive are mocked for the same reason.
+        # F55: the journal was posted at approval, not at send; the PDF
+        # render + archive are mocked for the same reason as before.
         with (
-            patch.object(InvoiceService, "_post_invoice_to_gl", new=AsyncMock()),
             patch.object(
                 InvoiceService,
                 "generate_pdf",
@@ -527,8 +552,12 @@ class TestStatusTransitions:
                 "src.services.document_service.DocumentService.store_document",
                 new=AsyncMock(),
             ),
+            patch.object(
+                TransactionService, "post_transaction", new=AsyncMock()
+            ) as post_spy,
         ):
             result = await InvoiceService.send_invoice(db, invoice.id)
+        post_spy.assert_not_called()
         assert result.status == "sent"
 
         # sent → viewed

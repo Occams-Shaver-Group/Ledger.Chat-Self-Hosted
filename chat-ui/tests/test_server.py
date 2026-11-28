@@ -1691,15 +1691,184 @@ def test_f54_invoice_proxy_upstream_unreachable_returns_502(
     assert body["type"] == "upstream_unreachable"
 
 
+# ── F56 — preview / approve / reject proxies ────────────────────────────────
+
+INVOICE_PREVIEW_BODY = {
+    "reference": None,
+    "legs": [
+        {
+            "account_code": "1100",
+            "account_name": "Accounts Receivable",
+            "debit_pence": 102000,
+            "credit_pence": 0,
+            "description": "INV — Accounts Receivable",
+        },
+        {
+            "account_code": "4000",
+            "account_name": "Sales Revenue",
+            "debit_pence": 0,
+            "credit_pence": 85000,
+            "description": "INV — Revenue",
+        },
+        {
+            "account_code": "2210",
+            "account_name": "Output VAT",
+            "debit_pence": 0,
+            "credit_pence": 17000,
+            "description": "INV — Output VAT",
+        },
+    ],
+    "subtotal": 85000,
+    "vat_total": 17000,
+    "total": 102000,
+    "balanced": True,
+}
+
+
+def test_f56_invoice_preview_proxy_forwards_path_and_caller_token(
+    client: TestClient, monkeypatch
+) -> None:
+    """GET /preview → /api/v1/invoices/{id}/preview with the caller's token.
+
+    The preview is JSON (legs + totals + balanced) and the proxy must not
+    reshape it: the UI renders exactly what the posting builder returned.
+    """
+    _reset_admin_login(monkeypatch)
+    captured: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(request)
+        return httpx.Response(200, json=INVOICE_PREVIEW_BODY)
+
+    _set_transport(monkeypatch, handler)
+    resp = client.get(f"/api/invoices/{INVOICE_ID}/preview")
+
+    assert resp.status_code == 200
+    assert resp.json() == INVOICE_PREVIEW_BODY
+    reqs = [
+        r for r in captured
+        if r.url.path == f"/api/v1/invoices/{INVOICE_ID}/preview"
+    ]
+    assert len(reqs) == 1
+    assert reqs[0].method == "GET"
+    assert reqs[0].headers.get("authorization") == "Bearer test-token"
+
+
+def test_f56_invoice_approve_proxy_passes_200_pending_through(
+    client: TestClient, monkeypatch
+) -> None:
+    """approve is 200 even when it only queued an approval request.
+
+    `status: "pending_approval"` must survive unchanged: the body's status,
+    not the HTTP code, is what stops the UI offering download/send.
+    """
+    _reset_admin_login(monkeypatch)
+    captured: list[httpx.Request] = []
+    pending = {
+        "status": "pending_approval",
+        "transaction_id": "8f0b3c9a-2222-4a2b-9c3d-000000000002",
+        "reference": "INV-2026-0001",
+        "approval_id": "8f0b3c9a-3333-4a2b-9c3d-000000000003",
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(request)
+        return httpx.Response(200, json=pending)
+
+    _set_transport(monkeypatch, handler)
+    resp = client.post(f"/api/invoices/{INVOICE_ID}/approve")
+
+    assert resp.status_code == 200
+    assert resp.json() == pending
+    reqs = [
+        r for r in captured
+        if r.url.path == f"/api/v1/invoices/{INVOICE_ID}/approve"
+    ]
+    assert len(reqs) == 1
+    assert reqs[0].method == "POST"
+    assert reqs[0].headers.get("authorization") == "Bearer test-token"
+
+
+def test_f56_invoice_approve_proxy_passes_typed_422_through(
+    client: TestClient, monkeypatch
+) -> None:
+    """A refusal keeps its status and its {type, message} detail."""
+    _reset_admin_login(monkeypatch)
+    detail = {
+        "type": "invoice_not_approvable",
+        "message": "Invoice is cancelled, not draft.",
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(422, json={"detail": detail})
+
+    _set_transport(monkeypatch, handler)
+    resp = client.post(f"/api/invoices/{INVOICE_ID}/approve")
+
+    assert resp.status_code == 422
+    assert resp.json() == {"detail": detail}
+
+
+def test_f56_invoice_reject_proxy_passes_204_through(
+    client: TestClient, monkeypatch
+) -> None:
+    """reject answers 204 with no body; the proxy must not invent JSON."""
+    _reset_admin_login(monkeypatch)
+    captured: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(request)
+        return httpx.Response(204)
+
+    _set_transport(monkeypatch, handler)
+    resp = client.post(f"/api/invoices/{INVOICE_ID}/reject")
+
+    assert resp.status_code == 204
+    assert resp.content == b""
+    reqs = [
+        r for r in captured
+        if r.url.path == f"/api/v1/invoices/{INVOICE_ID}/reject"
+    ]
+    assert len(reqs) == 1
+    assert reqs[0].method == "POST"
+    assert reqs[0].headers.get("authorization") == "Bearer test-token"
+
+
+def test_f56_invoice_reject_proxy_passes_already_posted_422(
+    client: TestClient, monkeypatch
+) -> None:
+    """Rejecting a posted invoice is refused (422 invoice_already_posted);
+    the type reaches the UI so it can say "cancel/credit note", not "retry"."""
+    _reset_admin_login(monkeypatch)
+    detail = {
+        "type": "invoice_already_posted",
+        "message": "Invoice is already posted; raise a credit note instead.",
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(422, json={"detail": detail})
+
+    _set_transport(monkeypatch, handler)
+    resp = client.post(f"/api/invoices/{INVOICE_ID}/reject")
+
+    assert resp.status_code == 422
+    assert resp.json() == {"detail": detail}
+
+
 def test_f54_invoices_panel_and_new_invoice_contract() -> None:
-    """Static frontend contract: the Invoices section beside Contacts, the
-    new-invoice modal, integer-pence conversion and the API's four VAT rates."""
+    """Static frontend contract: the Invoices section, integer-pence
+    conversion and the API's four VAT rates.
+
+    F56 replaced the modal with a card in the panel (see the F56 tests
+    below); the ids that survived are pinned here so F54's arithmetic and
+    error rendering cannot drift while the layout changed.
+    """
     html = CHATUI_INDEX.read_text(encoding="utf-8")
 
-    # Panel + list + modal DOM ids.
+    # Panel + list + the form that now lives in the expandable card.
     assert 'id="invoices-panel"' in html
     assert 'id="invoices-list"' in html
-    assert 'id="invoice-new-overlay"' in html
+    assert 'id="invoice-card"' in html
     assert 'id="invoice-contact"' in html
     assert 'id="invoice-issue-date"' in html
     assert 'id="invoice-due-date"' in html
@@ -1773,6 +1942,243 @@ def test_f54_pounds_to_pence_rounds_on_strings() -> None:
     )
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == "ok"
+
+
+# ---------------------------------------------------------------------------
+# Contract F56 — the invoice card above Entry preview, and the shared area
+# ---------------------------------------------------------------------------
+
+
+def test_f56_invoices_panel_moved_into_the_preview_column() -> None:
+    """The panel lives in the right column, ABOVE the Entry preview header.
+
+    Before F56 it was the bottom block of the books column (far left). It
+    must not move back there, and it must not push the chat column around:
+    the panel owns its own scroll inside .orch-pane.
+    """
+    html = CHATUI_INDEX.read_text(encoding="utf-8")
+    books = html.index('class="books-pane" id="books-panel"')
+    chat = html.index("<!-- ── MIDDLE: CHAT ── -->")
+    orch = html.index('class="orch-pane" id="orchestrator-preview"')
+    panel = html.index('class="invoices-panel" id="invoices-panel"')
+    entry = html.index('<div class="pane-header-title">Entry preview</div>')
+    assert books < chat < orch < panel < entry
+    # The panel scrolls inside the column, so the chat column never moves.
+    invoices_css = html.split(".invoices-panel {", 1)[1].split("}", 1)[0]
+    assert "overflow-y:auto" in invoices_css
+    assert "max-height" in invoices_css
+
+
+def test_f56_the_modal_is_replaced_by_an_expandable_card() -> None:
+    """+ New opens a blank card in place; a row click opens that invoice."""
+    html = CHATUI_INDEX.read_text(encoding="utf-8")
+    assert 'id="invoice-new-overlay"' not in html
+    assert "function closeInvoiceNew()" not in html
+    assert 'id="invoice-card"' in html
+    assert 'id="invoice-card-close"' in html
+    assert 'id="invoice-card-title"' in html
+    # The card carries its own error area and the details form.
+    assert 'id="invoice-new-error"' in html
+    for dom_id in (
+        "invoice-contact",
+        "invoice-issue-date",
+        "invoice-due-date",
+        "invoice-lines",
+        "invoice-totals",
+        "invoice-notes",
+    ):
+        assert f'id="{dom_id}"' in html
+    # + New and row-click are wired to the card.
+    assert 'onclick="openInvoiceNew()"' in html
+    assert "function openInvoiceCard(invoiceId)" in html
+    assert 'onclick="openInvoiceCard(' in html
+    assert "function closeInvoiceCard(keepPreview)" in html
+
+
+def test_f56_saving_or_selecting_fetches_the_preview() -> None:
+    """Save (create draft) and selection both GET /invoices/{id}/preview,
+    which is built by the same builder that posts."""
+    html = CHATUI_INDEX.read_text(encoding="utf-8")
+    assert "async function refreshInvoicePreview(inv)" in html
+    assert (
+        "'/api/invoices/' + encodeURIComponent(inv.id) + '/preview'"
+        in html
+    )
+    # The card stays open after create: the draft is the one being previewed.
+    assert "await refreshInvoicePreview(created);" in html
+    assert "await refreshInvoicePreview(inv);" in html
+    # Approve / Reject are bound to the selected invoice, not the chat draft.
+    assert "async function approveInvoicePreview()" in html
+    assert "async function rejectInvoicePreview()" in html
+    assert (
+        "'/api/invoices/' + encodeURIComponent(invoiceId) + '/approve'"
+        in html
+    )
+    assert (
+        "'/api/invoices/' + encodeURIComponent(invoiceId) + '/reject'"
+        in html
+    )
+    assert (
+        "document.getElementById('invoice-approve').addEventListener("
+        "'click', approveInvoicePreview)" in html
+    )
+    assert (
+        "document.getElementById('invoice-reject').addEventListener("
+        "'click', rejectInvoicePreview)" in html
+    )
+    # Reject is a 204 with no body: json() must not be called unconditionally.
+    assert "resp.status === 204" in html
+
+
+def test_f56_the_preview_renders_drcr_in_the_chat_visual_language() -> None:
+    """Account code + name, Dr or Cr, amount, totals, balanced indicator."""
+    html = CHATUI_INDEX.read_text(encoding="utf-8")
+    body = html.split("function renderInvoicePreview(inv, p) {", 1)[1]
+    body = body.split("\n// After approve/reject", 1)[0]
+    assert "legs-table" in body
+    assert "leg-code" in body
+    assert "leg-name" in body
+    assert "inv-leg-tag" in body
+    assert "'Dr'" in body and "'Cr'" in body
+    assert "fmtMoney(amount)" in body
+    assert "Subtotal" in body and "VAT" in body and "Total" in body
+    assert "balanced ✓" in body
+    assert "NOT balanced" in body
+    # The rendered legs come from the API's legs, never recomputed here.
+    assert "(p && p.legs) || []" in body
+
+
+def test_f56_download_and_send_are_gated_on_posted() -> None:
+    """The card reveals Download/Send only after approve returned posted."""
+    html = CHATUI_INDEX.read_text(encoding="utf-8")
+    # They start hidden and only setInvoiceCardIssued() shows them.
+    assert (
+        'class="invoice-card-actions" id="invoice-issued-actions" '
+        'style="display:none"' in html
+    )
+    assert "function setInvoiceCardIssued(posted, sent)" in html
+    assert "box.style.display = posted ? 'flex' : 'none';" in html
+    # Send disappears once the invoice is sent; Download stays.
+    assert "sendBtn.style.display = sent ? 'none' : '';" in html
+
+    block = html.split("async function approveInvoicePreview() {", 1)[1]
+    block = block.split("async function rejectInvoicePreview()", 1)[0]
+    assert "if (outcome === 'posted')" in block
+    posted = block.split("outcome === 'posted'", 1)[1]
+    assert "setInvoiceCardIssued(true, false);" in posted
+    assert "Posted — nothing else to do." in posted
+    assert "} else if (outcome === 'pending_approval') {" in block
+    pending = block.split("outcome === 'pending_approval'", 1)[1]
+    assert "setInvoiceCardIssued(false, false);" in pending
+    assert "btn.disabled = false;" in pending   # retry stays available
+    assert "A second approver is needed" in pending
+    # Send is the existing endpoint, then Download only.
+    send = html.split("async function sendInvoiceCard() {", 1)[1]
+    assert "'/api/invoices/' + encodeURIComponent(invoiceId) + '/send'" in send
+    assert "setInvoiceCardIssued(true, true);" in send
+
+
+def test_f56_shared_entry_preview_has_exactly_one_owner() -> None:
+    """Whichever renders last owns the area; each hides the other's buttons.
+
+    A chat render must take the area back, and an invoice selection must
+    forget the chat's transaction id so its Approve cannot post the wrong
+    entry. Both action bars exist, but only one is ever displayed.
+    """
+    html = CHATUI_INDEX.read_text(encoding="utf-8")
+    # renderPreview claims the area on EVERY render (preview, null, answer).
+    render = html.split("function renderPreview(data) {", 1)[1][:800]
+    assert "previewOwnerChat();" in render
+
+    chat_owner = html.split("function previewOwnerChat() {", 1)[1]
+    chat_owner = chat_owner.split("function previewOwnerInvoice", 1)[0]
+    assert "InvoiceState.previewInvoiceId = null;" in chat_owner
+    assert "invoice-preview-actions" in chat_owner
+    assert "chat-preview-actions" in chat_owner
+    # Hidden is not enough: the replaced invoice buttons are disabled too.
+    assert "if (invApprove) invApprove.disabled = true;" in chat_owner
+    assert "if (invReject) invReject.disabled = true;" in chat_owner
+
+    inv_owner = html.split("function previewOwnerInvoice() {", 1)[1]
+    inv_owner = inv_owner.split("function clearEntryPreview", 1)[0]
+    assert "chat-preview-actions" in inv_owner
+    assert "invoice-preview-actions" in inv_owner
+    assert "OrchState.transactionId = null;" in inv_owner
+    assert "document.getElementById('preview-approve')" in inv_owner
+    assert "document.getElementById('preview-reject')" in inv_owner
+
+    # One action bar per source.
+    assert 'id="chat-preview-actions"' in html
+    assert 'id="invoice-preview-actions"' in html
+    assert 'id="preview-approve"' in html
+    assert 'id="preview-reject"' in html
+    assert 'id="invoice-approve"' in html
+    assert 'id="invoice-reject"' in html
+    # An invoice preview in flight when a chat preview lands must not repaint
+    # over it: claims carry a generation and the reply checks it.
+    assert "var myGen = previewGen;" in html
+    assert "if (myGen !== previewGen) return;" in html
+    # Opening + New / rejecting / closing clears the area for neither side.
+    clear = html.split("function clearEntryPreview(text, tone) {", 1)[1]
+    clear = clear.split("\n// What the list row says", 1)[0]
+    assert "chat-preview-actions" in clear
+    assert "invoice-preview-actions" in clear
+    assert "style.display = 'none'" in clear
+
+
+def test_f56_stale_replies_cannot_overwrite_a_newer_card_or_view() -> None:
+    """A reply that lands after another invoice opened must not paint it.
+
+    The success paths already checked ``previewGen``; the error paths and the
+    card's own controls (status line, Download/Send, Approve) did not, so a
+    stale approve/send/reject reply could retitle a newer card or write its
+    error into a newer view. Both guards are now required.
+    """
+    html = CHATUI_INDEX.read_text(encoding="utf-8")
+    assert "function invoiceCardStillShows(invoiceId)" in html
+
+    refresh = html.split("async function refreshInvoicePreview(inv) {", 1)[1]
+    refresh = refresh.split("\n// The invoice's DR/CR", 1)[0]
+    # Both error paths (HTTP failure and network throw) are guarded.
+    assert refresh.count(
+        "if (myGen === previewGen && invoiceCardStillShows(inv.id)) {"
+    ) == 2
+
+    approve = html.split("async function approveInvoicePreview() {", 1)[1]
+    approve = approve.split("async function rejectInvoicePreview()", 1)[0]
+    assert "var cardOwns = invoiceCardStillShows(invoiceId);" in approve
+    assert "if (cardOwns) setInvoiceCardState(inv);" in approve
+    assert "if (cardOwns) setInvoiceCardIssued(true, false);" in approve
+    pending = approve.split("outcome === 'pending_approval'", 1)[1]
+    assert "if (cardOwns) {" in pending
+    assert "setInvoiceCardIssued(false, false);" in pending
+    # The error path cannot re-enable a newer card's Approve button.
+    assert "var failedCardOwns = invoiceCardStillShows(invoiceId);" in approve
+
+    reject = html.split("async function rejectInvoicePreview() {", 1)[1]
+    reject = reject.split("async function sendInvoiceCard()", 1)[0]
+    assert "var cardOwns = invoiceCardStillShows(invoiceId);" in reject
+    assert "if (cardOwns) closeInvoiceCard(!owns);" in reject
+
+    send = html.split("async function sendInvoiceCard() {", 1)[1]
+    assert "var cardOwns = invoiceCardStillShows(invoiceId);" in send
+    assert "if (fresh && cardOwns) {" in send
+    assert "if (cardOwns) setInvoiceCardIssued(true, true);" in send
+
+
+def test_f56_inline_script_parses(tmp_path) -> None:
+    """node --check on the page's inline script (syntax, not behaviour)."""
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node not installed")
+    html = CHATUI_INDEX.read_text(encoding="utf-8")
+    script = html.split("<script>", 1)[1].rsplit("</script>", 1)[0]
+    path = tmp_path / "inline.js"
+    path.write_text(script, encoding="utf-8")
+    result = subprocess.run(
+        [node, "--check", str(path)], capture_output=True, text=True, timeout=30
+    )
+    assert result.returncode == 0, result.stderr
 
 
 # ── Session auth ───────────────────────────────────────────────────────────

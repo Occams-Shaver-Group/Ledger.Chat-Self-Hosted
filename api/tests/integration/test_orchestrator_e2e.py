@@ -120,6 +120,12 @@ _SQLITE_SCHEMA = [
     )
     """,
     """
+    CREATE TABLE IF NOT EXISTS invoices (
+        id CHAR(36) PRIMARY KEY NOT NULL DEFAULT (gen_random_uuid()),
+        transaction_id CHAR(36) REFERENCES transactions(id) ON DELETE RESTRICT
+    )
+    """,
+    """
     CREATE TABLE IF NOT EXISTS vat_lines (
         id CHAR(36) PRIMARY KEY NOT NULL DEFAULT (gen_random_uuid()),
         posting_id CHAR(36) NOT NULL REFERENCES postings(id) ON DELETE CASCADE,

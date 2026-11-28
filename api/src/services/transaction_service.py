@@ -107,6 +107,29 @@ class TransactionNotDraftError(TransactionServiceError):
         )
 
 
+class TransactionOwnedByInvoiceError(TransactionServiceError):
+    """The draft is an invoice's journal — the invoice owns its lifecycle.
+
+    F55: an invoice's journal is created as a draft while approval is
+    pending, so it appears in the generic pending list. The chat's Reject
+    must not discard it: deleting it would either violate the invoice's
+    ``ON DELETE RESTRICT`` link (PostgreSQL) or leave ``invoices.transaction_id``
+    dangling (SQLite without FK enforcement). Refuse with a typed 422 that
+    names the invoice and says where the decision belongs.
+    """
+
+    def __init__(self, transaction_id: uuid.UUID, invoice_id: uuid.UUID) -> None:
+        self.invoice_id = invoice_id
+        super().__init__(
+            f"Transaction '{transaction_id}' is the journal of invoice "
+            f"{invoice_id}; the invoice owns it. Reject or cancel the invoice "
+            "(its card, or POST /api/v1/invoices/{id}/reject or /cancel) — a "
+            "generic draft discard must not delete an invoice's journal.",
+            status_code=422,
+        )
+        self.error_type = "transaction_owned_by_invoice"
+
+
 class IdempotencyConflictError(TransactionServiceError):
     """Duplicate idempotency key detected."""
 
@@ -501,8 +524,15 @@ class TransactionService:
         """Delete a Draft transaction — the only state a transaction may ever
         be deleted in.  Posted/reversed rows are append-only.
 
+        F55 fix: an invoice's journal is a draft while approval is pending,
+        but the invoice owns it. Discarding it here would 500 on PostgreSQL
+        (the invoice FK is ON DELETE RESTRICT) or leave ``invoices.transaction_id``
+        dangling where SQLite FKs are off, so it is refused up front.
+
         Raises TransactionNotFoundError if the transaction does not exist,
-        or TransactionNotDraftError if it is not in draft status.
+        TransactionNotDraftError if it is not in draft status, or
+        TransactionOwnedByInvoiceError (422 ``transaction_owned_by_invoice``)
+        if an invoice links it.
         """
         stmt = select(Transaction).where(Transaction.id == transaction_id)
         result = await db.execute(stmt)
@@ -512,6 +542,18 @@ class TransactionService:
             raise TransactionNotFoundError(transaction_id)
         if transaction.status != "draft":
             raise TransactionNotDraftError(transaction_id, transaction.status)
+
+        from src.models.invoice import Invoice
+
+        owner_id = (
+            await db.execute(
+                select(Invoice.id).where(
+                    Invoice.transaction_id == transaction_id
+                )
+            )
+        ).scalar_one_or_none()
+        if owner_id is not None:
+            raise TransactionOwnedByInvoiceError(transaction_id, owner_id)
 
         await db.delete(transaction)
         await db.commit()
@@ -542,6 +584,7 @@ class TransactionService:
         date_to: Optional[date] = None,
         contact_id: Optional[uuid.UUID] = None,
         entity_id: Optional[uuid.UUID] = None,
+        exclude_invoice_linked: bool = False,
         limit: int = 50,
         offset: int = 0,
     ) -> tuple[list[Transaction], int]:
@@ -549,6 +592,11 @@ class TransactionService:
 
         ``entity_id`` scopes the listing to one entity's transactions;
         ``None`` keeps the legacy global listing (Contract F18).
+
+        ``exclude_invoice_linked`` drops transactions an invoice owns (F55
+        fix): an invoice's journal is a draft while approval is pending, but
+        the generic pending list / chat must never offer it — the invoice's
+        own approve/reject/cancel path owns it.
         """
         stmt = (
             select(Transaction)
@@ -569,6 +617,16 @@ class TransactionService:
             stmt = stmt.where(Transaction.contact_id == contact_id)
         if entity_id is not None:
             stmt = stmt.where(Transaction.entity_id == entity_id)
+        if exclude_invoice_linked:
+            from src.models.invoice import Invoice
+
+            stmt = stmt.where(
+                Transaction.id.notin_(
+                    select(Invoice.transaction_id).where(
+                        Invoice.transaction_id.isnot(None)
+                    )
+                )
+            )
 
         # ---- Count ----
         count_stmt = select(func.count()).select_from(stmt.subquery())

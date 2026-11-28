@@ -30,6 +30,7 @@ from src.services.orchestrator import (
 from src.services.transaction_service import (
     TransactionNotDraftError,
     TransactionNotFoundError,
+    TransactionOwnedByInvoiceError,
     TransactionService,
     UnbalancedTransactionError,
 )
@@ -435,6 +436,29 @@ def test_reject_not_draft_returns_422(client: TestClient) -> None:
     assert "draft" in response.json()["detail"]
 
 
+def test_reject_an_invoice_journal_returns_typed_422(client: TestClient) -> None:
+    """An invoice's journal is refused with its own code, not a bare 422/500.
+
+    F55 fix: the journal draft belongs to the invoice; the chat's generic
+    Reject says so and names the invoice, so the client can point the human
+    at the invoice card instead.
+    """
+    invoice_id = uuid.uuid4()
+    with patch(
+        "src.routes.orchestrator.reject_entry", new_callable=AsyncMock
+    ) as mock:
+        mock.side_effect = TransactionOwnedByInvoiceError(TX_ID, invoice_id)
+        response = client.post(
+            "/api/v1/orchestrator/reject", json={"transaction_id": str(TX_ID)}
+        )
+
+    assert response.status_code == 422
+    body = response.json()
+    assert body["type"] == "transaction_owned_by_invoice"
+    assert body["invoice_id"] == str(invoice_id)
+    assert "invoice" in body["message"]
+
+
 # ---------------------------------------------------------------------------
 # GET /api/v1/orchestrator/pending
 # ---------------------------------------------------------------------------
@@ -460,6 +484,9 @@ def test_pending_lists_drafts_with_legs_newest_first(client: TestClient) -> None
     assert body["transactions"][0]["postings"][0]["debit_amount"] == 10000
     mock.assert_awaited_once()
     assert mock.await_args.kwargs["status"] == "draft"
+    # F55 fix: an invoice's journal is a draft too, but it is never offered
+    # to the chat — the route asks the service to exclude invoice-owned rows.
+    assert mock.await_args.kwargs["exclude_invoice_linked"] is True
 
 
 def test_pending_empty_returns_empty_list(client: TestClient) -> None:

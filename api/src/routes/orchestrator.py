@@ -59,6 +59,7 @@ from src.services.orchestrator import (
 from src.services.transaction_service import (
     TransactionNotDraftError,
     TransactionNotFoundError,
+    TransactionOwnedByInvoiceError,
     TransactionService,
     UnbalancedTransactionError,
 )
@@ -619,6 +620,16 @@ async def reject(
         raise HTTPException(status_code=404, detail=exc.message)
     except TransactionNotDraftError as exc:
         raise HTTPException(status_code=422, detail=exc.message)
+    except TransactionOwnedByInvoiceError as exc:
+        # F55 fix: an invoice's journal is not the chat's to discard.
+        return JSONResponse(
+            status_code=exc.status_code,
+            content={
+                "type": "transaction_owned_by_invoice",
+                "invoice_id": str(exc.invoice_id),
+                "message": exc.message,
+            },
+        )
     except EntityScopeError as exc:
         return JSONResponse(
             status_code=exc.status_code,
@@ -648,7 +659,12 @@ async def pending(
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
     """Return drafts only (status='draft'), newest first, with legs —
-    scoped to the resolved entity (stamped rows) in multi-entity mode."""
+    scoped to the resolved entity (stamped rows) in multi-entity mode.
+
+    An invoice's own journal draft is excluded (F55 fix): it is managed by
+    the invoice's approve/reject/cancel path, and offering it here is what
+    let the chat's generic Reject target (and orphan) it.
+    """
     try:
         scope_id = await _resolve_scope(db, entity_id)
     except AmbiguousEntityError as exc:
@@ -656,7 +672,10 @@ async def pending(
     except EntityNotFoundError as exc:
         return _entity_not_found_response(exc)
     transactions, total = await TransactionService.list_transactions(
-        db, status="draft", entity_id=scope_id
+        db,
+        status="draft",
+        entity_id=scope_id,
+        exclude_invoice_linked=True,
     )
     return {
         "transactions": [

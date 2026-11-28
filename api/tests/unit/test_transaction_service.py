@@ -591,7 +591,11 @@ async def test_discard_draft_success(
     sample_transaction: Transaction,
 ) -> None:
     """Should delete a Draft transaction and commit the deletion."""
-    mock_db.execute.return_value = _mock_result(sample_transaction)
+    # 1: load the transaction, 2: the invoice-ownership check (no invoice).
+    mock_db.execute.side_effect = [
+        _mock_result(sample_transaction),
+        _mock_result(None),
+    ]
 
     await TransactionService.discard_draft(mock_db, sample_transaction.id)
 

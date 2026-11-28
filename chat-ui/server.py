@@ -725,15 +725,17 @@ async def merge_contact(contact_id: str, data: dict):
 
 
 # ---------------------------------------------------------------------------
-# Invoices (Contract F54) — the minimal screen: list, create a draft, send,
-# download the PDF.  All four forward with the CALLER's session token via
-# _admin_auth_headers(): sending assigns the invoice number and posts to the
-# ledger, so the API must see the real person, never the owner service
-# account.  JSON routes mirror status + body untouched; the PDF route passes
-# the upstream bytes, Content-Type and Content-Disposition through and keeps
-# X-Invoice-PDF-Source (archived|rendered).  The collection path keeps its
-# trailing slash: /api/v1/invoices 307-redirects to /invoices/, and a
-# redirect to the private API host is unreachable from the browser.
+# Invoices (Contract F54, extended by F55/F56) — list, create a draft,
+# preview the DR/CR, approve/reject, send, download the PDF.  Every route
+# forwards with the CALLER's session token via _admin_auth_headers():
+# approving posts to the ledger and sending issues the invoice, so the API
+# must see the real person, never the owner service account.  JSON routes
+# mirror status + body untouched (approve is 200 even when the body says
+# pending_approval); the PDF route passes the upstream bytes, Content-Type
+# and Content-Disposition through and keeps X-Invoice-PDF-Source
+# (archived|rendered).  The collection path keeps its trailing slash:
+# /api/v1/invoices 307-redirects to /invoices/, and a redirect to the
+# private API host is unreachable from the browser.
 # ---------------------------------------------------------------------------
 
 
@@ -765,9 +767,67 @@ async def create_invoice(data: dict):
     return _admin_passthrough(resp)
 
 
+@app.get("/api/invoices/{invoice_id}/preview")
+async def preview_invoice(invoice_id: str):
+    """GET → /api/v1/invoices/{id}/preview (F55).
+
+    The DR/CR approving this invoice would post, built by the SAME service
+    function the posting path calls, so the preview cannot drift from what
+    posts. Read-only, but forwarded with the caller's token like the rest.
+    """
+    url = f"{API_BASE_URL}/api/v1/invoices/{invoice_id}/preview"
+    headers = await _admin_auth_headers()
+    try:
+        client = _get_upstream_client()
+        resp = await client.get(url, headers=headers)
+    except httpx.HTTPError as exc:
+        return _admin_unreachable(exc)
+    return _admin_passthrough(resp)
+
+
+@app.post("/api/invoices/{invoice_id}/approve")
+async def approve_invoice(invoice_id: str):
+    """POST → /api/v1/invoices/{id}/approve with the CALLER's token (F55).
+
+    The response is 200 for BOTH outcomes: ``status: "posted"`` when the
+    entry reached the ledger, and ``status: "pending_approval"`` when a
+    second approver must grant the request first. The body's status is the
+    contract — a client keying off 200 alone would offer download/send
+    before anything posted.
+    """
+    url = f"{API_BASE_URL}/api/v1/invoices/{invoice_id}/approve"
+    headers = await _admin_auth_headers()
+    try:
+        client = _get_upstream_client()
+        resp = await client.post(url, headers=headers)
+    except httpx.HTTPError as exc:
+        return _admin_unreachable(exc)
+    return _admin_passthrough(resp)
+
+
+@app.post("/api/invoices/{invoice_id}/reject")
+async def reject_invoice(invoice_id: str):
+    """POST → /api/v1/invoices/{id}/reject (F55; 204, no body).
+
+    A draft and its journal draft are discarded upstream. 204 has no JSON
+    to mirror, so it is passed through as an empty response; every refusal
+    (404, 422 ``invoice_already_posted``) keeps its status + JSON.
+    """
+    url = f"{API_BASE_URL}/api/v1/invoices/{invoice_id}/reject"
+    headers = await _admin_auth_headers()
+    try:
+        client = _get_upstream_client()
+        resp = await client.post(url, headers=headers)
+    except httpx.HTTPError as exc:
+        return _admin_unreachable(exc)
+    if resp.status_code == 204:
+        return Response(status_code=204)
+    return _admin_passthrough(resp)
+
+
 @app.post("/api/invoices/{invoice_id}/send")
 async def send_invoice(invoice_id: str):
-    """POST → /api/v1/invoices/{id}/send (Draft → Sent, reference + GL post)."""
+    """POST → /api/v1/invoices/{id}/send (approved Draft → Sent; F55: issue)."""
     url = f"{API_BASE_URL}/api/v1/invoices/{invoice_id}/send"
     headers = await _admin_auth_headers()
     try:

@@ -527,26 +527,55 @@
     padding:8px 12px 12px; border-top:1px solid var(--border2);
     display:flex; flex-direction:column; gap:6px;
   }
-  /* ── Invoices (F54): the list beside Contacts, plus its new-invoice modal ── */
+  /* ── Invoices (F56): the panel sits above Entry preview in the right
+     column; the card opens in place, so the panel owns its own scroll and
+     the chat column never moves. ── */
   .invoices-panel {
-    flex:none; border-top:1px solid var(--border2);
+    flex:none; border-bottom:1px solid var(--border2);
     display:flex; flex-direction:column; max-height:46%; min-height:0;
-    overflow:hidden;
+    overflow-y:auto;
+  }
+  /* The header stays put while the card (or the list) scrolls under it. */
+  .invoices-panel > .pane-header {
+    position:sticky; top:0; z-index:1; background:var(--topbar-bg);
   }
   .invoices-list {
-    flex:1 1 auto; min-height:110px; overflow-y:auto; padding:8px 12px;
-    display:flex; flex-direction:column; gap:5px;
+    flex:0 0 auto; min-height:0; max-height:132px; overflow-y:auto;
+    padding:8px 12px; display:flex; flex-direction:column; gap:5px;
   }
   .invoice-item {
     background:var(--surface2); border:1px solid var(--border4);
-    border-radius:8px; padding:7px 9px;
+    border-radius:8px; padding:7px 9px; cursor:pointer;
+    transition:border-color .15s;
   }
+  .invoice-item:hover { border-color:#34a795; }
+  .invoice-item.active { border-color:var(--accent); }
   .invoice-row-head { display:flex; align-items:flex-start; gap:6px; }
   .invoice-ref { font-size:12px; font-weight:600; font-family:var(--mono); }
   .invoice-customer { display:block; font-size:11px; color:var(--text-dim2); }
   .invoice-total { flex:none; font-size:12px; font-weight:600; color:var(--text2); }
   .invoice-actions { display:flex; gap:6px; margin-top:6px; }
   .invoice-status { font-size:11px; color:var(--accent); padding:0 12px 8px; line-height:1.4; }
+  .invoice-card {
+    flex:none; border-top:1px solid var(--border2); background:var(--bg);
+    padding:10px 12px 12px; display:flex; flex-direction:column; gap:9px;
+  }
+  .invoice-card-head { display:flex; align-items:center; gap:6px; }
+  .invoice-card-title { font-size:12px; font-weight:700; color:var(--accent); }
+  .invoice-card-sub {
+    font-size:10.5px; color:var(--text-dim3); font-family:var(--mono);
+    overflow:hidden; text-overflow:ellipsis; white-space:nowrap;
+  }
+  .invoice-card .admin-form label { font-size:10px; }
+  .invoice-card .admin-input, .invoice-card .admin-select {
+    padding:6px 8px; font-size:12px;
+  }
+  /* A saved invoice is shown, not edited: dimmed but still readable. */
+  .invoice-card input:disabled, .invoice-card select:disabled {
+    opacity:.8; cursor:not-allowed;
+  }
+  .invoice-card-actions { display:flex; gap:6px; }
+  .invoice-card-actions button { padding:7px; font-size:11.5px; }
   .invoice-line {
     background:var(--surface2); border:1px solid var(--border4);
     border-radius:8px; padding:8px; display:flex; flex-direction:column; gap:6px;
@@ -565,6 +594,17 @@
     padding:8px 0; color:var(--text2);
   }
   .invoice-totals strong { color:var(--text); }
+  /* F56 — the invoice DR/CR rendered into the shared Entry preview. */
+  .inv-leg-tag { font-family:var(--mono); font-size:10.5px; font-weight:700; }
+  .inv-leg-tag.dr { color:var(--blue); }
+  .inv-leg-tag.cr { color:var(--accent); }
+  .invoice-preview-totals {
+    display:flex; flex-wrap:wrap; justify-content:space-between; gap:4px 10px;
+    font-size:11.5px; color:var(--text2); padding-top:8px;
+  }
+  .invoice-preview-totals strong { color:var(--text); }
+  .inv-balanced { color:var(--green); font-family:var(--mono); font-size:10.5px; }
+  .inv-unbalanced { color:var(--red); font-family:var(--mono); font-size:10.5px; }
   .admin-input, .admin-select {
     width:100%; background:var(--bg); border:1px solid var(--border4);
     border-radius:var(--radius); padding:8px 10px; color:var(--text);
@@ -700,23 +740,6 @@
           <div class="admin-error" id="contact-error"></div>
         </div>
       </div>
-
-      <!-- ── INVOICES (F54): drafts, sending, and the archived PDF ── -->
-      <div class="invoices-panel" id="invoices-panel">
-        <div class="pane-header" style="padding:10px 14px">
-          <div class="pane-avatar" style="width:26px;height:26px;font-size:13px">🧾</div>
-          <div>
-            <div class="pane-header-title">Invoices</div>
-            <div class="pane-header-sub">Drafts · sent copies are archived</div>
-          </div>
-          <button class="contact-edit-btn" id="invoice-new-btn" style="margin-left:auto" onclick="openInvoiceNew()">+ New</button>
-        </div>
-        <div class="invoices-list sb" id="invoices-list">
-          <div class="contacts-empty">Loading…</div>
-        </div>
-        <div class="admin-error" id="invoices-error"></div>
-        <div class="invoice-status" id="invoices-status"></div>
-      </div>
     </div>
 
     <!-- ── MIDDLE: CHAT ── -->
@@ -743,6 +766,68 @@
 
     <!-- ── RIGHT: ORCHESTRATOR PREVIEW / APPROVAL (F7) ── -->
     <div class="orch-pane" id="orchestrator-preview">
+      <!-- ── INVOICES (F56): above Entry preview; the card opens in place ── -->
+      <div class="invoices-panel" id="invoices-panel">
+        <div class="pane-header" style="padding:10px 14px">
+          <div class="pane-avatar" style="width:26px;height:26px;font-size:13px">📄</div>
+          <div>
+            <div class="pane-header-title">Invoices</div>
+            <div class="pane-header-sub">Draft → approve → download or send</div>
+          </div>
+          <button class="contact-edit-btn" id="invoice-new-btn" style="margin-left:auto" onclick="openInvoiceNew()">+ New</button>
+        </div>
+        <div class="invoices-list sb" id="invoices-list">
+          <div class="contacts-empty">Loading…</div>
+        </div>
+        <div class="admin-error" id="invoices-error"></div>
+        <div class="invoice-status" id="invoices-status"></div>
+
+        <!-- The expandable card: a blank one from + New, or the clicked invoice. -->
+        <div class="invoice-card" id="invoice-card" style="display:none">
+          <div class="invoice-card-head">
+            <span class="invoice-card-title" id="invoice-card-title">New invoice</span>
+            <span class="invoice-card-sub" id="invoice-card-sub"></span>
+            <button class="contact-edit-btn" id="invoice-card-close" style="margin-left:auto" onclick="closeInvoiceCard()" title="Close the invoice card">✕</button>
+          </div>
+          <div class="admin-form">
+            <div>
+              <label>Customer</label>
+              <select class="admin-select" id="invoice-contact" onchange="onInvoiceContactChange()"></select>
+            </div>
+            <div class="admin-row">
+              <div>
+                <label>Issue date</label>
+                <input class="admin-input" id="invoice-issue-date" type="date" onchange="refreshInvoiceDueDate()" />
+              </div>
+              <div>
+                <label>Due date <span id="invoice-terms-hint" style="text-transform:none;letter-spacing:0;color:var(--text-dim4)"></span></label>
+                <input class="admin-input" id="invoice-due-date" type="date" />
+              </div>
+            </div>
+            <div>
+              <label>Lines <span style="text-transform:none;letter-spacing:0;color:var(--text-dim4)">description · qty · unit price £ · VAT</span></label>
+              <div class="invoice-lines" id="invoice-lines"></div>
+              <button class="modal-btn-secondary" id="invoice-add-line" type="button" onclick="addInvoiceLine()" style="padding:6px 10px;font-size:11.5px;margin-top:6px">+ Add line</button>
+            </div>
+            <div class="invoice-totals" id="invoice-totals"></div>
+            <div>
+              <label>Notes (optional)</label>
+              <input class="admin-input" id="invoice-notes" type="text" maxlength="2000" placeholder="Payment instructions, PO number…" />
+            </div>
+            <div class="admin-error" id="invoice-new-error"></div>
+          </div>
+          <div class="invoice-card-actions" id="invoice-card-actions">
+            <button class="modal-btn-primary" id="invoice-create-submit" onclick="submitInvoice()">Create draft</button>
+            <button class="modal-btn-secondary" onclick="closeInvoiceCard()">Close</button>
+          </div>
+          <!-- F56 — revealed only once the entry has POSTED. -->
+          <div class="invoice-card-actions" id="invoice-issued-actions" style="display:none">
+            <button class="modal-btn-secondary" id="invoice-download" onclick="downloadInvoiceCardPdf()">Download PDF</button>
+            <button class="modal-btn-primary" id="invoice-send" onclick="sendInvoiceCard()">Send</button>
+          </div>
+        </div>
+      </div>
+
       <div class="pane-header">
         <div class="pane-avatar">🧾</div>
         <div>
@@ -771,9 +856,15 @@
         </details>
       </div>
 
-      <div class="orch-actions">
+      <!-- F56 — the Entry preview is SHARED: exactly one action bar shows. -->
+      <div class="orch-actions" id="chat-preview-actions">
         <button class="orch-btn approve" id="preview-approve" disabled>✓ Approve &amp; post</button>
         <button class="orch-btn reject" id="preview-reject" disabled>✗ Reject</button>
+      </div>
+
+      <div class="orch-actions" id="invoice-preview-actions" style="display:none">
+        <button class="orch-btn approve" id="invoice-approve" disabled>✓ Approve invoice</button>
+        <button class="orch-btn reject" id="invoice-reject" disabled>✗ Reject</button>
       </div>
 
       <div class="pending-block">
@@ -1240,47 +1331,6 @@
       <div class="modal-btn-row" style="justify-content:flex-end">
         <button class="modal-btn-secondary" onclick="closeContactEdit()" style="flex:none">Cancel</button>
         <button class="modal-btn-primary" id="contact-edit-submit" onclick="submitContactEdit()" style="flex:none">Save changes</button>
-      </div>
-    </div>
-  </div>
-</div>
-
-<!-- ═══════════ NEW INVOICE MODAL (F54) ═══════════ -->
-<div class="modal-overlay" id="invoice-new-overlay" onclick="closeInvoiceNew()">
-  <div class="modal-panel" style="width:92%;max-width:640px" onclick="event.stopPropagation()">
-    <div class="modal-header">
-      <h2 style="font-size:18px;color:var(--accent);margin:0">New invoice</h2>
-      <button class="modal-close" onclick="closeInvoiceNew()">✕</button>
-    </div>
-    <div class="modal-body admin-form">
-      <div>
-        <label>Customer</label>
-        <select class="admin-select" id="invoice-contact" onchange="onInvoiceContactChange()"></select>
-      </div>
-      <div class="admin-row">
-        <div>
-          <label>Issue date</label>
-          <input class="admin-input" id="invoice-issue-date" type="date" onchange="refreshInvoiceDueDate()" />
-        </div>
-        <div>
-          <label>Due date <span id="invoice-terms-hint" style="text-transform:none;letter-spacing:0;color:var(--text-dim4)"></span></label>
-          <input class="admin-input" id="invoice-due-date" type="date" />
-        </div>
-      </div>
-      <div>
-        <label>Lines <span style="text-transform:none;letter-spacing:0;color:var(--text-dim4)">description · quantity · unit price in pounds · VAT</span></label>
-        <div class="invoice-lines" id="invoice-lines"></div>
-        <button class="modal-btn-secondary" type="button" onclick="addInvoiceLine()" style="padding:6px 10px;font-size:11.5px;margin-top:6px">+ Add line</button>
-      </div>
-      <div class="invoice-totals" id="invoice-totals"></div>
-      <div>
-        <label>Notes (optional)</label>
-        <input class="admin-input" id="invoice-notes" type="text" maxlength="2000" placeholder="Payment instructions, PO number…" />
-      </div>
-      <div class="admin-error" id="invoice-new-error"></div>
-      <div class="modal-btn-row" style="justify-content:flex-end">
-        <button class="modal-btn-secondary" onclick="closeInvoiceNew()" style="flex:none">Cancel</button>
-        <button class="modal-btn-primary" id="invoice-create-submit" onclick="submitInvoice()" style="flex:none">Create draft</button>
       </div>
     </div>
   </div>
@@ -1898,6 +1948,10 @@ function askCounterparty(p) {
 }
 
 function renderPreview(data) {
+  // F56 — the Entry preview is SHARED with the invoice card. A chat render
+  // takes the area back: the invoice's buttons go, and the invoice preview
+  // id with them, so nothing here can approve an invoice behind the user.
+  previewOwnerChat();
   var body = document.getElementById('preview-body');
   var approveBtn = document.getElementById('preview-approve');
   var rejectBtn = document.getElementById('preview-reject');
@@ -3418,7 +3472,10 @@ async function addContact() {
 document.getElementById('contact-add').addEventListener('click', addContact);
 
 // ═══════════════════════════════════════════
-//  INVOICES (F54) — list, create a draft, send, download the PDF.
+//  INVOICES (F54, reshaped by F56) — the panel + card in the right column.
+//  A draft's DR/CR appears in the SHARED Entry preview; approving posts it
+//  through the same approval gate as every other entry, and download/send
+//  are offered only after it posted.
 //  The API speaks INTEGER PENCE; this screen speaks pounds.  Every amount
 //  crosses the boundary through poundsToPence() / fmtMoney() and nowhere
 //  else — a silent 100× error here is the whole feature.
@@ -3505,6 +3562,132 @@ function invoiceContactName(contactId) {
   return c.name || c.company || 'Unknown customer';
 }
 
+// ── F56 — the card, and the SHARED Entry preview ───────────────────
+// The right column's preview area belongs to whichever rendered last: a
+// chat preview (renderPreview) or the selected invoice's DR/CR. Exactly one
+// action bar is visible at a time, and each side forgets the other's
+// target so an Approve click can never post the entry that was on screen
+// before. The card's own state (which invoice, its status) lives here.
+var InvoiceState = {
+  previewInvoiceId: null,   // invoice owning the Entry preview, or null
+  cardInvoiceId: null,      // invoice in the card (null = blank new draft)
+  cardStatus: null,         // draft | sent
+  transactionStatus: null,  // null | draft | posted
+  approvalId: null
+};
+
+// Ownership generation. Every claim of the shared area bumps it, so an
+// invoice preview (or an approve/send reply) that was in flight when a chat
+// preview landed refuses to paint over the newer owner.
+var previewGen = 0;
+
+// Card ownership. An approve/send/reject reply may only touch the card's own
+// controls (status, Download/Send, Approve) while the card still shows the
+// invoice that sent the request — a stale reply must not repaint a newer card.
+function invoiceCardStillShows(invoiceId) {
+  return InvoiceState.cardInvoiceId !== null &&
+    InvoiceState.cardInvoiceId !== undefined &&
+    String(InvoiceState.cardInvoiceId) === String(invoiceId);
+}
+
+function previewOwnerChat() {
+  previewGen++;
+  InvoiceState.previewInvoiceId = null;
+  InvoiceState.approvalId = null;
+  var chatBar = document.getElementById('chat-preview-actions');
+  if (chatBar) chatBar.style.display = '';
+  var invBar = document.getElementById('invoice-preview-actions');
+  if (invBar) invBar.style.display = 'none';
+  // Replaced: the invoice's own buttons are cleared as well as hidden, so a
+  // stale click target cannot outlive the preview it belonged to.
+  var invApprove = document.getElementById('invoice-approve');
+  var invReject = document.getElementById('invoice-reject');
+  if (invApprove) invApprove.disabled = true;
+  if (invReject) invReject.disabled = true;
+}
+
+function previewOwnerInvoice() {
+  previewGen++;
+  var chatBar = document.getElementById('chat-preview-actions');
+  if (chatBar) chatBar.style.display = 'none';
+  var invBar = document.getElementById('invoice-preview-actions');
+  if (invBar) invBar.style.display = '';
+  // The chat's draft is forgotten: its buttons are disabled and its target
+  // cleared, so the invoice's Approve cannot post a chat preview.
+  OrchState.transactionId = null;
+  OrchState.counterpartyRequired = false;
+  askCounterparty(null);
+  hideExtractedText();
+  var approveBtn = document.getElementById('preview-approve');
+  var rejectBtn = document.getElementById('preview-reject');
+  if (approveBtn) approveBtn.disabled = true;
+  if (rejectBtn) rejectBtn.disabled = true;
+}
+
+// Clear the area without giving it to either side (new card, reject, close).
+function clearEntryPreview(text, tone) {
+  InvoiceState.previewInvoiceId = null;
+  InvoiceState.approvalId = null;
+  var chatBar = document.getElementById('chat-preview-actions');
+  if (chatBar) chatBar.style.display = 'none';
+  var invBar = document.getElementById('invoice-preview-actions');
+  if (invBar) invBar.style.display = 'none';
+  var body = document.getElementById('preview-body');
+  if (body) body.style.display = 'none';
+  var skillEl = document.getElementById('preview-skill');
+  if (skillEl) skillEl.innerHTML = '';
+  var legsEl = document.getElementById('preview-legs');
+  if (legsEl) legsEl.innerHTML = '';
+  var totalEl = document.getElementById('preview-total');
+  if (totalEl) totalEl.innerHTML = '';
+  var fpEl = document.getElementById('preview-formance');
+  if (fpEl) fpEl.innerHTML = '';
+  hideExtractedText();
+  var approveBtn = document.getElementById('preview-approve');
+  var rejectBtn = document.getElementById('preview-reject');
+  var invApprove = document.getElementById('invoice-approve');
+  var invReject = document.getElementById('invoice-reject');
+  if (approveBtn) approveBtn.disabled = true;
+  if (rejectBtn) rejectBtn.disabled = true;
+  if (invApprove) invApprove.disabled = true;
+  if (invReject) invReject.disabled = true;
+  OrchState.transactionId = null;
+  setPreviewStatus(text || 'No entry to review — send a message to build a draft.', tone || '');
+}
+
+// What the list row says the invoice is, in one word or two.
+function invoiceStatusLabel(inv) {
+  if (inv.status === 'sent') return 'sent · archived';
+  if (inv.transaction_status === 'posted') return 'posted · ready to send';
+  if (inv.transaction_status === 'draft') return 'awaiting approval';
+  return inv.status || 'draft';
+}
+
+// The customer <select>: the active customer cards, with the invoice's own
+// contact kept as an option even if it is not typed as a customer.
+function populateInvoiceContactSelect(selectedId) {
+  var sel = document.getElementById('invoice-contact');
+  if (!sel) return;
+  var customers = Object.keys(contactCache).map(function(id) { return contactCache[id]; })
+    .filter(function(c) {
+      return c && c.id && c.status !== 'archived' && (c.type === 'customer' || c.type === 'both');
+    });
+  if (selectedId && !customers.some(function(c) { return String(c.id) === String(selectedId); })) {
+    customers.unshift({ id: selectedId, name: invoiceContactName(selectedId) });
+  }
+  customers.sort(function(a, b) { return (a.name || '').localeCompare(b.name || ''); });
+  if (!customers.length) {
+    sel.innerHTML = '<option value="">No customers yet — add one in Contacts first</option>';
+    return;
+  }
+  sel.innerHTML = customers.map(function(c) {
+    var label = c.name || c.company || c.id;
+    if (c.company && c.company !== c.name) label += ' — ' + c.company;
+    return '<option value="' + esc(c.id) + '">' + esc(label) + '</option>';
+  }).join('');
+  if (selectedId) sel.value = String(selectedId);
+}
+
 async function loadInvoices(contactsReady) {
   var list = document.getElementById('invoices-list');
   if (!list) return;
@@ -3519,17 +3702,12 @@ async function loadInvoices(contactsReady) {
     if (contactsReady) await contactsReady;
     invoiceCache = (data && data.invoices) || [];
     if (!invoiceCache.length) {
-      list.innerHTML = '<div class="contacts-empty">No invoices yet. Click “+ New” to draft one for a customer; Send then assigns INV-YYYY-NNNN, posts it to the ledger and archives the PDF.</div>';
+      list.innerHTML = '<div class="contacts-empty">No invoices yet. Click “+ New” to draft one for a customer; approving posts the DR/CR, then you can download or send it.</div>';
       return;
     }
     list.innerHTML = invoiceCache.map(function(inv) {
-      var status = inv.status || 'draft';
-      var actions = '';
-      if (status === 'draft') {
-        actions += '<button class="contact-edit-btn" onclick="sendInvoiceRow(\'' + esc(inv.id) + '\')">Send</button>';
-      }
-      actions += '<button class="contact-edit-btn" onclick="downloadInvoicePdf(\'' + esc(inv.id) + '\')">Download PDF</button>';
-      return '<div class="invoice-item">' +
+      return '<div class="invoice-item" data-invoice-id="' + esc(inv.id) + '"' +
+        ' onclick="openInvoiceCard(\'' + esc(inv.id) + '\')" title="Open this invoice">' +
         '<div class="invoice-row-head">' +
         '<div style="flex:1;min-width:0">' +
         '<span class="invoice-ref">' + esc(inv.reference || 'draft') + '</span>' +
@@ -3537,48 +3715,446 @@ async function loadInvoices(contactsReady) {
         '</div>' +
         '<span class="invoice-total">' + esc(fmtMoney(inv.total)) + '</span>' +
         '</div>' +
-        '<span class="contact-meta">issued ' + esc(inv.issue_date) + ' · due ' + esc(inv.due_date) + ' · ' + esc(status) + '</span>' +
-        '<div class="invoice-actions">' + actions + '</div>' +
+        '<span class="contact-meta">issued ' + esc(inv.issue_date) + ' · due ' + esc(inv.due_date) +
+        ' · ' + esc(invoiceStatusLabel(inv)) + '</span>' +
         '</div>';
     }).join('');
+    markInvoiceListSelection();
   } catch (e) {
     list.innerHTML = '<div class="contacts-empty">Invoices unavailable: ' + esc(e.message) + '</div>';
   }
 }
 
+function markInvoiceListSelection() {
+  var rows = document.querySelectorAll('#invoices-list .invoice-item');
+  Array.prototype.forEach.call(rows, function(row) {
+    if (InvoiceState.cardInvoiceId && row.getAttribute('data-invoice-id') === InvoiceState.cardInvoiceId) {
+      row.classList.add('active');
+    } else {
+      row.classList.remove('active');
+    }
+  });
+}
+
+// + New: a blank card opens in place (no modal). It keeps the card open on
+// save, so the DR/CR appears in the Entry preview right where it is read.
 async function openInvoiceNew() {
   var err = document.getElementById('invoice-new-error');
   if (err) err.textContent = '';
   var status = document.getElementById('invoices-status');
   if (status) status.textContent = '';
   if (!Object.keys(contactCache).length) await loadContacts();
-  var customers = Object.keys(contactCache).map(function(id) { return contactCache[id]; })
-    .filter(function(c) {
-      return c && c.id && c.status !== 'archived' && (c.type === 'customer' || c.type === 'both');
-    })
-    .sort(function(a, b) { return (a.name || '').localeCompare(b.name || ''); });
   var sel = document.getElementById('invoice-contact');
   if (!sel) return;
-  if (!customers.length) {
-    sel.innerHTML = '<option value="">No customers yet — add one in Contacts first</option>';
-  } else {
-    sel.innerHTML = customers.map(function(c) {
-      var label = c.name || c.company || c.id;
-      if (c.company && c.company !== c.name) label += ' — ' + c.company;
-      return '<option value="' + esc(c.id) + '">' + esc(label) + '</option>';
-    }).join('');
-  }
+  InvoiceState.cardInvoiceId = null;
+  InvoiceState.cardStatus = null;
+  InvoiceState.transactionStatus = null;
+  InvoiceState.approvalId = null;
+  populateInvoiceContactSelect(null);
   document.getElementById('invoice-issue-date').value = isoDateLocal(new Date());
   document.getElementById('invoice-notes').value = '';
   document.getElementById('invoice-lines').innerHTML = '';
   addInvoiceLine();
   refreshInvoiceDueDate();
   recalcInvoiceTotals();
-  document.getElementById('invoice-new-overlay').classList.add('open');
+  setInvoiceFormEnabled(true);
+  document.getElementById('invoice-create-submit').style.display = '';
+  document.getElementById('invoice-card-title').textContent = 'New invoice';
+  document.getElementById('invoice-card-sub').textContent = 'not saved yet';
+  setInvoiceCardIssued(false, false);
+  document.getElementById('invoice-card').style.display = 'flex';
+  markInvoiceListSelection();
+  clearEntryPreview('New invoice — fill the details, then Create draft.', 'ready');
 }
 
-function closeInvoiceNew() {
-  document.getElementById('invoice-new-overlay').classList.remove('open');
+function closeInvoiceCard(keepPreview) {
+  var card = document.getElementById('invoice-card');
+  if (card) card.style.display = 'none';
+  InvoiceState.cardInvoiceId = null;
+  InvoiceState.cardStatus = null;
+  InvoiceState.transactionStatus = null;
+  InvoiceState.approvalId = null;
+  markInvoiceListSelection();
+  // keepPreview: the chat took the shared area while we were mid-request.
+  if (!keepPreview) clearEntryPreview('Invoice closed — nothing was posted or sent.', '');
+}
+
+// ── Clicking an invoice opens it in the same card, read-only, and fetches
+// the DR/CR approving it would post (GET /preview) into Entry preview. ──
+async function openInvoiceCard(invoiceId) {
+  var inv = invoiceCache.find(function(x) { return String(x.id) === String(invoiceId); });
+  if (!inv) return;
+  if (!Object.keys(contactCache).length) await loadContacts();
+  InvoiceState.cardInvoiceId = String(inv.id);
+  InvoiceState.cardStatus = inv.status || 'draft';
+  InvoiceState.transactionStatus = inv.transaction_status || null;
+  InvoiceState.approvalId = null;
+  var errEl = document.getElementById('invoice-new-error');
+  if (errEl) errEl.textContent = '';
+  fillInvoiceForm(inv);
+  setInvoiceFormEnabled(false);
+  var createBtn = document.getElementById('invoice-create-submit');
+  if (createBtn) createBtn.style.display = 'none';
+  document.getElementById('invoice-card-title').textContent = inv.reference || 'Draft invoice';
+  setInvoiceCardState(inv);
+  setInvoiceCardIssued(inv.status === 'sent' || inv.transaction_status === 'posted', inv.status === 'sent');
+  document.getElementById('invoice-card').style.display = 'flex';
+  markInvoiceListSelection();
+  await refreshInvoicePreview(inv);
+}
+
+// Fill the one form in the card from a stored invoice. The price field is
+// the pounds string poundsToPence() reads back to the same integer pence.
+function fillInvoiceForm(inv) {
+  populateInvoiceContactSelect(inv.contact_id);
+  var issue = document.getElementById('invoice-issue-date');
+  var due = document.getElementById('invoice-due-date');
+  if (issue) issue.value = inv.issue_date || '';
+  if (due) due.value = inv.due_date || '';
+  var hint = document.getElementById('invoice-terms-hint');
+  if (hint) hint.textContent = '';
+  var notes = document.getElementById('invoice-notes');
+  if (notes) notes.value = inv.notes || '';
+  var wrap = document.getElementById('invoice-lines');
+  if (wrap) wrap.innerHTML = '';
+  var lines = inv.lines || [];
+  if (!lines.length) {
+    addInvoiceLine(true);
+  } else {
+    lines.forEach(function(line) {
+      addInvoiceLine(true);
+      var row = wrap ? wrap.lastElementChild : null;
+      if (!row) return;
+      row.querySelector('.inv-line-desc').value = line.description || '';
+      row.querySelector('.inv-line-qty').value = line.quantity || 1;
+      row.querySelector('.inv-line-price').value = (Number(line.unit_price || 0) / 100).toFixed(2);
+      row.querySelector('.inv-line-vat').value = line.vat_rate || '20%';
+    });
+  }
+  recalcInvoiceTotals();
+}
+
+function setInvoiceFormEnabled(enabled) {
+  var card = document.getElementById('invoice-card');
+  if (!card) return;
+  Array.prototype.forEach.call(card.querySelectorAll('input, select'), function(el) {
+    el.disabled = !enabled;
+  });
+  var addBtn = document.getElementById('invoice-add-line');
+  if (addBtn) addBtn.disabled = !enabled;
+}
+
+function setInvoiceCardState(inv) {
+  setInvoiceCardStateText(
+    inv.status === 'sent' ? 'sent · archived'
+      : inv.transaction_status === 'posted' ? 'posted · ready to download or send'
+      : inv.transaction_status === 'draft' ? 'draft · awaiting a second approver'
+      : 'draft · not posted'
+  );
+}
+
+function setInvoiceCardStateText(text) {
+  var sub = document.getElementById('invoice-card-sub');
+  if (sub) sub.textContent = text;
+}
+
+// Download and Send are offered ONLY after the entry posted. Send goes away
+// once the invoice is sent (its copy is archived, so Download stays).
+function setInvoiceCardIssued(posted, sent) {
+  var box = document.getElementById('invoice-issued-actions');
+  if (box) box.style.display = posted ? 'flex' : 'none';
+  var sendBtn = document.getElementById('invoice-send');
+  if (sendBtn) sendBtn.style.display = sent ? 'none' : '';
+}
+
+async function refreshInvoicePreview(inv) {
+  previewOwnerInvoice();
+  // Claim token: if the chat preview lands while this fetch is in flight it
+  // has already taken the area back, and this reply must not repaint it.
+  var myGen = previewGen;
+  var body = document.getElementById('preview-body');
+  if (body) body.style.display = 'none';
+  var skillEl = document.getElementById('preview-skill');
+  if (skillEl) skillEl.innerHTML = '';
+  var legsEl = document.getElementById('preview-legs');
+  if (legsEl) legsEl.innerHTML = '';
+  var totalEl = document.getElementById('preview-total');
+  if (totalEl) totalEl.innerHTML = '';
+  var fpEl = document.getElementById('preview-formance');
+  if (fpEl) fpEl.innerHTML = '';
+  setPreviewStatus('Loading the DR/CR this invoice would post…', 'working');
+  var errEl = document.getElementById('invoice-new-error');
+  try {
+    var resp = await fetch('/api/invoices/' + encodeURIComponent(inv.id) + '/preview');
+    var data = await resp.json().catch(function() { return null; });
+    if (!resp.ok) {
+      var msg = invoiceApiError(data, resp.status);
+      // A stale reply must not write into a card/preview that moved on.
+      if (myGen === previewGen && invoiceCardStillShows(inv.id)) {
+        if (errEl) errEl.textContent = 'Could not preview the invoice: ' + msg;
+        setPreviewStatus('Could not preview the invoice: ' + msg, 'error');
+      }
+      return;
+    }
+    // A later selection owns the card now — do not paint over it.
+    if (myGen !== previewGen) return;
+    if (InvoiceState.cardInvoiceId !== String(inv.id)) return;
+    renderInvoicePreview(inv, data);
+  } catch (e) {
+    if (myGen === previewGen && invoiceCardStillShows(inv.id)) {
+      if (errEl) errEl.textContent = 'Could not preview the invoice: ' + e.message;
+      setPreviewStatus('Could not preview the invoice: ' + e.message, 'error');
+    }
+  }
+}
+
+// The invoice's DR/CR, in the same visual language as a chat preview:
+// code + account, Dr or Cr, amount, the totals, and a balanced indicator.
+function renderInvoicePreview(inv, p) {
+  previewOwnerInvoice();
+  InvoiceState.previewInvoiceId = String(inv.id);
+  InvoiceState.preview = p || null;
+  var ref = (p && p.reference) || inv.reference || 'draft';
+  var stateText = inv.status === 'sent' ? 'issued · posted'
+    : inv.transaction_status === 'posted' ? 'approved · posted'
+    : inv.transaction_status === 'draft' ? 'journal draft · awaiting approval'
+    : 'draft · not posted';
+  var skillEl = document.getElementById('preview-skill');
+  if (skillEl) {
+    skillEl.innerHTML = '<span class="skill-badge">invoice</span>' +
+      '<span class="skill-badge">' + esc(ref) + '</span>' +
+      '<span class="orch-skill-label">' + esc(invoiceContactName(inv.contact_id)) +
+      ' · ' + esc(stateText) + '</span>';
+  }
+  var legs = (p && p.legs) || [];
+  var legsEl = document.getElementById('preview-legs');
+  if (legsEl) {
+    var rows = legs.map(function(l) {
+      var debit = l.debit_pence || 0;
+      var amount = debit || l.credit_pence || 0;
+      return '<tr>' +
+        '<td class="leg-code">' + esc(l.account_code) + '</td>' +
+        '<td><span class="leg-name">' + esc(l.account_name) + '</span>' +
+        '<span class="leg-desc">' + esc(l.description || '') + '</span></td>' +
+        '<td><span class="inv-leg-tag ' + (debit ? 'dr' : 'cr') + '">' +
+        (debit ? 'Dr' : 'Cr') + '</span></td>' +
+        '<td class="leg-amt num">' + fmtMoney(amount) + '</td>' +
+        '</tr>';
+    }).join('');
+    var balanced = !!(p && p.balanced);
+    legsEl.innerHTML = '<table class="legs-table"><thead><tr>' +
+      '<th>Code</th><th>Account</th><th>Dr/Cr</th><th class="num">Amount</th>' +
+      '</tr></thead><tbody>' + rows + '</tbody></table>' +
+      '<div class="invoice-preview-totals">' +
+      '<span>Subtotal <strong>' + fmtMoney(p ? p.subtotal : 0) + '</strong></span>' +
+      '<span>VAT <strong>' + fmtMoney(p ? p.vat_total : 0) + '</strong></span>' +
+      '<span>Total <strong>' + fmtMoney(p ? p.total : 0) + '</strong></span>' +
+      '<span class="' + (balanced ? 'inv-balanced' : 'inv-unbalanced') + '">' +
+      (balanced ? 'balanced ✓' : 'NOT balanced') + '</span>' +
+      '</div>';
+  }
+  var totalEl = document.getElementById('preview-total');
+  if (totalEl) {
+    totalEl.innerHTML = '<span class="orch-total-label">Invoice total</span>' +
+      '<span class="orch-total-value">' + fmtMoney(p ? p.total : 0) + '</span>';
+  }
+  var body = document.getElementById('preview-body');
+  if (body) body.style.display = 'flex';
+
+  var canDecide = inv.status === 'draft' && inv.transaction_status !== 'posted';
+  var invApprove = document.getElementById('invoice-approve');
+  var invReject = document.getElementById('invoice-reject');
+  if (invApprove) invApprove.disabled = !canDecide;
+  if (invReject) invReject.disabled = !canDecide;
+  if (inv.status === 'sent') {
+    setPreviewStatus('Sent — posted and archived. Download the copy that was issued; nothing else to do.', 'posted');
+  } else if (inv.transaction_status === 'posted') {
+    setPreviewStatus('Posted — nothing else to do. ' + ref +
+      ' is in the ledger; download or send it from the card.', 'posted');
+  } else if (inv.transaction_status === 'draft') {
+    setPreviewStatus('A second approver is needed — the journal is a draft. ' +
+      'Nothing posted yet; press Approve again once the request is granted.', 'clarify');
+  } else {
+    setPreviewStatus('Invoice draft — review the DR/CR, then approve or reject.', 'ready');
+  }
+}
+
+// After approve/reject the server's own record is the truth: re-read the
+// list, then repaint the card from it.
+async function refreshInvoiceAfterDecision(invoiceId) {
+  var previous = invoiceCache.find(function(x) { return String(x.id) === String(invoiceId); }) || null;
+  await loadInvoices();
+  return invoiceCache.find(function(x) { return String(x.id) === String(invoiceId); }) || previous;
+}
+
+async function approveInvoicePreview() {
+  var invoiceId = InvoiceState.previewInvoiceId;
+  if (!invoiceId) return;
+  var myGen = previewGen;
+  var btn = document.getElementById('invoice-approve');
+  if (btn) btn.disabled = true;
+  var errEl = document.getElementById('invoice-new-error');
+  if (errEl) errEl.textContent = '';
+  setPreviewStatus('Approving — the entry posts through the approval gate…', 'working');
+  try {
+    var resp = await fetch('/api/invoices/' + encodeURIComponent(invoiceId) + '/approve', {
+      method: 'POST'
+    });
+    var data = await resp.json().catch(function() { return null; });
+    if (!resp.ok) {
+      var failure = 'Approval failed: ' + invoiceApiError(data, resp.status);
+      var failedCardOwns = invoiceCardStillShows(invoiceId);
+      if (failedCardOwns && errEl) errEl.textContent = failure;
+      if (myGen === previewGen) setPreviewStatus(failure, 'error');
+      if (failedCardOwns && btn) btn.disabled = false;
+      return;
+    }
+    var outcome = (data && data.status) || '';
+    var fresh = await refreshInvoiceAfterDecision(invoiceId);
+    var inv = fresh || {
+      id: invoiceId,
+      status: 'draft',
+      transaction_status: outcome === 'posted' ? 'posted' : 'draft',
+      reference: data && data.reference
+    };
+    // The response is the truth even if the list read back stale: posted is
+    // what stops Approve and reveals Download/Send.
+    if (outcome === 'posted') inv.transaction_status = 'posted';
+    if (outcome === 'pending_approval') inv.transaction_status = 'draft';
+    // Only repaint the SHARED area if the invoice still owns it, and the
+    // card's own controls only if the card still shows THIS invoice — a
+    // reply that lands after another invoice was opened must not retitle it.
+    var owns = myGen === previewGen;
+    var cardOwns = invoiceCardStillShows(invoiceId);
+    if (owns) renderInvoicePreview(inv, InvoiceState.preview);
+    if (cardOwns) setInvoiceCardState(inv);
+    if (outcome === 'posted') {
+      if (cardOwns) setInvoiceCardIssued(true, false);
+      if (owns) {
+        setPreviewStatus('Posted — nothing else to do. ' + ((data && data.reference) || 'The invoice') +
+          ' is in the ledger; download or send it from the card.', 'posted');
+      }
+      loadBooks();
+      loadPendingDrafts();
+    } else if (outcome === 'pending_approval') {
+      if (cardOwns) {
+        InvoiceState.approvalId = (data && data.approval_id) || null;
+        setInvoiceCardIssued(false, false);
+        // Retrying after the second approval is granted is the workflow, so
+        // Approve stays live; nothing is downloadable or sendable yet.
+        if (btn) btn.disabled = false;
+      }
+      if (owns) {
+        setPreviewStatus('A second approver is needed — approval ' +
+          String((data && data.approval_id) || '').slice(0, 8) +
+          ' is pending. Nothing posted yet; press Approve again once it is granted.', 'clarify');
+      }
+    } else {
+      if (owns) setPreviewStatus('Approval returned an unexpected status: ' + outcome, 'error');
+      if (cardOwns && btn) btn.disabled = false;
+    }
+  } catch (e) {
+    if (myGen === previewGen) {
+      setPreviewStatus('Approval failed: ' + e.message, 'error');
+    }
+    if (invoiceCardStillShows(invoiceId) && btn) btn.disabled = false;
+  }
+}
+
+async function rejectInvoicePreview() {
+  var invoiceId = InvoiceState.previewInvoiceId;
+  if (!invoiceId) return;
+  var myGen = previewGen;
+  var btn = document.getElementById('invoice-reject');
+  if (btn) btn.disabled = true;
+  setPreviewStatus('Rejecting the draft…', 'working');
+  try {
+    var resp = await fetch('/api/invoices/' + encodeURIComponent(invoiceId) + '/reject', {
+      method: 'POST'
+    });
+    var data = resp.status === 204 ? null : await resp.json().catch(function() { return null; });
+    if (!resp.ok) {
+      var failure = 'Reject failed: ' + invoiceApiError(data, resp.status);
+      if (myGen === previewGen) setPreviewStatus(failure, 'error');
+      if (invoiceCardStillShows(invoiceId) && btn) btn.disabled = false;
+      return;
+    }
+    // The card closes only if it still shows the invoice that was rejected
+    // (the draft is gone); the shared area is only cleared if the invoice
+    // still owns it — a chat preview or a newer card stays.
+    var owns = myGen === previewGen;
+    var cardOwns = invoiceCardStillShows(invoiceId);
+    if (cardOwns) closeInvoiceCard(!owns);
+    if (owns) {
+      setPreviewStatus('Draft rejected — the invoice and its journal draft are gone; nothing posted.', 'rejected');
+    }
+    var statusEl = document.getElementById('invoices-status');
+    if (cardOwns && statusEl) statusEl.textContent = 'Draft rejected and discarded.';
+    await loadInvoices();
+  } catch (e) {
+    if (myGen === previewGen) setPreviewStatus('Reject failed: ' + e.message, 'error');
+    if (invoiceCardStillShows(invoiceId) && btn) btn.disabled = false;
+  }
+}
+
+async function sendInvoiceCard() {
+  var invoiceId = InvoiceState.cardInvoiceId;
+  if (!invoiceId) return;
+  var inv = invoiceCache.find(function(x) { return String(x.id) === String(invoiceId); }) || {};
+  if (!window.confirm('Send ' + (inv.reference || 'this invoice') +
+      '? Sending archives the PDF and marks it sent. The ledger entry was posted at approval.')) {
+    return;
+  }
+  var errEl = document.getElementById('invoice-new-error');
+  var statusEl = document.getElementById('invoices-status');
+  if (errEl) errEl.textContent = '';
+  if (statusEl) statusEl.textContent = '';
+  var myGen = previewGen;
+  var btn = document.getElementById('invoice-send');
+  if (btn) btn.disabled = true;
+  try {
+    var resp = await fetch('/api/invoices/' + encodeURIComponent(invoiceId) + '/send', {
+      method: 'POST'
+    });
+    var data = await resp.json().catch(function() { return null; });
+    if (!resp.ok) {
+      // invoice_not_approved is a 422 with {type, message}: sending is
+      // issuing, so approve first. Show it readably, never a stack trace.
+      if (invoiceCardStillShows(invoiceId)) {
+        if (errEl) errEl.textContent = 'Could not send the invoice: ' + invoiceApiError(data, resp.status);
+        if (btn) btn.disabled = false;
+      }
+      return;
+    }
+    var fresh = await refreshInvoiceAfterDecision(invoiceId);
+    var owns = myGen === previewGen;
+    var cardOwns = invoiceCardStillShows(invoiceId);
+    if (fresh && cardOwns) {
+      // Sending is what the server just did; render it as sent even if the
+      // list read back a stale draft.
+      fresh.status = 'sent';
+      fresh.transaction_status = 'posted';
+      InvoiceState.cardStatus = 'sent';
+      setInvoiceCardState(fresh);
+      if (owns) renderInvoicePreview(fresh, InvoiceState.preview);
+    }
+    if (cardOwns) setInvoiceCardIssued(true, true);
+    if (cardOwns && statusEl) statusEl.textContent = ((data && data.reference) || 'Invoice') +
+      ' sent — the PDF is archived.';
+    if (owns) {
+      setPreviewStatus('Sent — the PDF was archived and the invoice is marked sent. ' +
+        'Download the copy that was issued.', 'posted');
+    }
+  } catch (e) {
+    if (invoiceCardStillShows(invoiceId)) {
+      if (errEl) errEl.textContent = 'Could not send the invoice: ' + e.message;
+      if (btn) btn.disabled = false;
+    }
+  }
+}
+
+function downloadInvoiceCardPdf() {
+  if (InvoiceState.cardInvoiceId) downloadInvoicePdf(InvoiceState.cardInvoiceId);
 }
 
 function onInvoiceContactChange() {
@@ -3600,7 +4176,7 @@ function refreshInvoiceDueDate() {
   if (hint) hint.textContent = contact.payment_terms ? '(' + contact.payment_terms + ')' : '(default 30 days)';
 }
 
-function addInvoiceLine() {
+function addInvoiceLine(readOnly) {
   var wrap = document.getElementById('invoice-lines');
   if (!wrap) return;
   var row = document.createElement('div');
@@ -3620,7 +4196,7 @@ function addInvoiceLine() {
     '<span>VAT <span class="inv-line-vat-amt">£0.00</span></span></div>';
   wrap.appendChild(row);
   var price = row.querySelector('.inv-line-price');
-  if (price) price.focus();
+  if (price && !readOnly) price.focus();
   if (price) price.addEventListener('input', recalcInvoiceTotals);
   row.querySelector('.inv-line-qty').addEventListener('input', recalcInvoiceTotals);
   row.querySelector('.inv-line-vat').addEventListener('change', recalcInvoiceTotals);
@@ -3726,40 +4302,29 @@ async function submitInvoice() {
       errEl.textContent = 'Could not create the invoice: ' + invoiceApiError(data, resp.status);
       return;
     }
-    closeInvoiceNew();
+    // F56: the card STAYS OPEN on the draft it just saved, and the DR/CR
+    // approving it would post appears in the Entry preview right below.
     await loadInvoices();
+    var created = invoiceCache.find(function(x) { return String(x.id) === String(data.id); }) || data;
+    InvoiceState.cardInvoiceId = String(created.id);
+    InvoiceState.cardStatus = created.status || 'draft';
+    InvoiceState.transactionStatus = created.transaction_status || null;
+    fillInvoiceForm(created);
+    setInvoiceFormEnabled(false);
+    if (btn) btn.style.display = 'none';
+    document.getElementById('invoice-card-title').textContent =
+      created.reference || 'Draft invoice';
+    setInvoiceCardState(created);
+    setInvoiceCardIssued(false, false);
+    document.getElementById('invoice-card').style.display = 'flex';
+    markInvoiceListSelection();
     var statusEl = document.getElementById('invoices-status');
-    if (statusEl) statusEl.textContent = 'Draft created. Send it to assign a reference and post it to the ledger.';
+    if (statusEl) statusEl.textContent = 'Draft saved. Review the DR/CR in Entry preview, then approve or reject it.';
+    await refreshInvoicePreview(created);
   } catch (e) {
     errEl.textContent = 'Could not create the invoice: ' + e.message;
   } finally {
     if (btn) btn.disabled = false;
-  }
-}
-
-async function sendInvoiceRow(invoiceId) {
-  var inv = invoiceCache.find(function(x) { return String(x.id) === String(invoiceId); }) || {};
-  if (!window.confirm('Send ' + (inv.reference || 'this draft') +
-      '? Sending assigns the invoice number, posts it to the ledger and archives the PDF. It cannot be edited afterwards.')) {
-    return;
-  }
-  var errEl = document.getElementById('invoices-error');
-  var statusEl = document.getElementById('invoices-status');
-  if (errEl) errEl.textContent = '';
-  if (statusEl) statusEl.textContent = '';
-  try {
-    var resp = await fetch('/api/invoices/' + encodeURIComponent(invoiceId) + '/send', { method: 'POST' });
-    var data = await resp.json().catch(function() { return null; });
-    if (!resp.ok) {
-      // The most likely refusal is a seller identity not yet configured (422
-      // seller_identity_incomplete) — name every missing field readably.
-      if (errEl) errEl.textContent = 'Could not send the invoice: ' + invoiceApiError(data, resp.status);
-      return;
-    }
-    await loadInvoices();
-    if (statusEl) statusEl.textContent = ((data && data.reference) || 'Invoice') + ' sent and posted to the ledger.';
-  } catch (e) {
-    if (errEl) errEl.textContent = 'Could not send the invoice: ' + e.message;
   }
 }
 
@@ -3768,6 +4333,9 @@ async function sendInvoiceRow(invoiceId) {
 function downloadInvoicePdf(invoiceId) {
   window.open('/api/invoices/' + encodeURIComponent(invoiceId) + '/pdf', '_blank', 'noopener');
 }
+
+document.getElementById('invoice-approve').addEventListener('click', approveInvoicePreview);
+document.getElementById('invoice-reject').addEventListener('click', rejectInvoicePreview);
 
 // ═══════════════════════════════════════════
 //  INIT — entities first (they set the scope), then every pane fans out

@@ -988,7 +988,8 @@ async def test_approve_missing_transaction_raises(mock_db: AsyncMock) -> None:
 @pytest.mark.asyncio
 async def test_reject_discards_draft(mock_db: AsyncMock) -> None:
     draft = _draft_transaction()
-    mock_db.execute.return_value = _result(scalar=draft)
+    # 1: discard_draft's load, 2: the invoice-ownership check (no invoice).
+    mock_db.execute.side_effect = [_result(scalar=draft), _result(scalar=None)]
 
     result = await reject_entry(mock_db, draft.id)
 
@@ -1035,7 +1036,13 @@ async def test_reject_entry_matching_entity_scope_discards(
     entity_id = uuid.uuid4()
     draft = _draft_transaction()
     draft.entity_id = entity_id
-    mock_db.execute.return_value = _result(scalar=draft)
+    # 1: the entity-scope ownership read, 2: discard_draft's load,
+    # 3: the invoice-ownership check (no invoice).
+    mock_db.execute.side_effect = [
+        _result(scalar=draft),
+        _result(scalar=draft),
+        _result(scalar=None),
+    ]
 
     result = await reject_entry(mock_db, draft.id, entity_id=entity_id)
 
@@ -1087,15 +1094,19 @@ async def test_reject_entry_null_scoped_draft_refused_from_entity(
 async def test_reject_entry_null_scope_legacy_unchanged(
     mock_db: AsyncMock,
 ) -> None:
-    """entity_id=None keeps the legacy discard path — no ownership query."""
+    """entity_id=None keeps the legacy discard path — no entity-scope query.
+
+    discard_draft still makes its own load plus the invoice-ownership check
+    (F55 fix); the legacy path adds no third read.
+    """
     draft = _draft_transaction()
     draft.entity_id = uuid.uuid4()  # even a stamped draft discards unscoped
-    mock_db.execute.return_value = _result(scalar=draft)
+    mock_db.execute.side_effect = [_result(scalar=draft), _result(scalar=None)]
 
     result = await reject_entry(mock_db, draft.id)
 
     assert result.status == "discarded"
-    assert mock_db.execute.call_count == 1  # only discard_draft's load
+    assert mock_db.execute.call_count == 2  # discard_draft's load + invoice check
     mock_db.delete.assert_called_once_with(draft)
 
 

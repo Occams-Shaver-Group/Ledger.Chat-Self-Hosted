@@ -110,9 +110,47 @@ class InvoiceResponse(BaseModel):
     updated_at: datetime
     # F53 — the archived copy of the invoice as sent (None until sent).
     pdf_document_id: Optional[uuid.UUID] = None
+    # F55 — the journal entry the invoice posts (None until approved) and its
+    # own status, the truth of "approved": posted ⇔ approved.
+    transaction_id: Optional[uuid.UUID] = None
+    transaction_status: Optional[str] = None
     lines: list[InvoiceLineResponse] = Field(default_factory=list)
 
     model_config = {"from_attributes": True}
+
+
+class InvoicePreviewLeg(BaseModel):
+    """One DR/CR leg of an invoice's journal, as the preview shows it (F55)."""
+
+    account_code: str
+    account_name: str
+    debit_pence: int = 0
+    credit_pence: int = 0
+    description: Optional[str] = None
+
+
+class InvoicePreviewResponse(BaseModel):
+    """What approving this invoice would post, before it posts (F55)."""
+
+    reference: Optional[str] = None
+    legs: list[InvoicePreviewLeg] = Field(default_factory=list)
+    subtotal: int
+    vat_total: int
+    total: int
+    balanced: bool
+
+
+class InvoiceApprovalResponse(BaseModel):
+    """The outcome of ``POST /invoices/{id}/approve`` (F55).
+
+    ``pending_approval`` is not an error: the transaction is a draft and the
+    approval request (``approval_id``) is what has to be decided first.
+    """
+
+    status: str
+    transaction_id: uuid.UUID
+    reference: Optional[str] = None
+    approval_id: Optional[uuid.UUID] = None
 
 
 class InvoiceListResponse(BaseModel):
