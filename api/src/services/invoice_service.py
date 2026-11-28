@@ -834,9 +834,12 @@ class InvoiceService:
         env = Environment(loader=FileSystemLoader(str(templates_dir)))
         template = env.get_template("invoice_template.html")
 
-        # Convert monetary amounts for display
+        # Convert monetary amounts for display. The thousands separator is
+        # not decoration: an invoice that reads "£12500.00" is the kind of
+        # thing a customer misreads, and every accounting system prints the
+        # comma.
         def pence_to_pounds(pence: int) -> str:
-            return f"{pence / 100:.2f}"
+            return f"{pence / 100:,.2f}"
 
         # A plain view of the seller: the template prints these attributes
         # directly, with no ``| default(...)`` literals anywhere.

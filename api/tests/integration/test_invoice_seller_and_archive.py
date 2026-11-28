@@ -778,3 +778,21 @@ async def test_restoring_the_same_bytes_never_steals_an_existing_link() -> None:
     finally:
         await world.db.close()
         await world.engine.dispose()
+
+
+async def test_amounts_print_with_a_thousands_separator(world: SimpleNamespace) -> None:
+    """£12500.00 is a figure a customer misreads; invoices print £12,500.00."""
+    from src.services.invoice_service import InvoiceService
+
+    world.invoice.subtotal = 1_000_000
+    world.invoice.vat_total = 250_000
+    world.invoice.total = 1_250_000
+    for line in world.invoice.lines:
+        line.unit_price = 500_000
+        line.quantity = 2
+        line.vat_amount = 250_000
+        line.line_total = 1_250_000
+
+    html = await InvoiceService.render_invoice_html(world.db, world.invoice)
+    assert "&pound;12,500.00" in html
+    assert "&pound;12500.00" not in html
