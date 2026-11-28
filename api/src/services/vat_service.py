@@ -493,6 +493,15 @@ class VatService:
 
         if data.box_number < 1 or data.box_number > 9:
             raise VatBoxOutOfRangeError(data.box_number)
+        if data.box_number in (3, 5):
+            # box3 = box1 + box2 and box5 = box3 - box4 are derived; an
+            # adjustment written to them was silently overwritten by the next
+            # recalculation (review finding 26).
+            raise VatServiceError(
+                "boxes 3 and 5 are derived (3 = 1 + 2, 5 = 3 - 4); "
+                "adjust the input boxes instead",
+                status_code=422,
+            )
 
         # Get current box value
         box_attr = f"box{data.box_number}"

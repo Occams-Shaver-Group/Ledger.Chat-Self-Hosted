@@ -597,3 +597,47 @@ async def test_mirror_timestamp_uses_effective_date_not_wall_clock(monkeypatch) 
 
     assert result is not None
     assert posted[0]["timestamp"] == "2024-01-15T00:00:00Z"
+
+
+@pytest.mark.asyncio
+async def test_mirror_retries_a_transient_failure(monkeypatch) -> None:
+    """One failed mirror request is retried before giving up (finding 17)."""
+    monkeypatch.setenv("FORNANCE_LEDGER_URL", "http://formance:3068")
+    debit, credit = make_account("1000"), make_account("4000")
+    txn = Transaction(
+        id=uuid.uuid4(),
+        reference="JE-2026-0001",
+        description="retry",
+        status="posted",
+        effective_date=date(2026, 6, 1),
+        total_amount=100,
+        currency="GBP",
+        postings=[
+            orm_posting(debit, debit=100),
+            orm_posting(credit, credit=100),
+        ],
+    )
+    db = AsyncMock()
+    account_result = MagicMock()
+    account_result.scalars.return_value.all.return_value = [debit, credit]
+    db.execute = AsyncMock(return_value=account_result)
+
+    calls = {"n": 0}
+
+    async def flaky(**kwargs):
+        calls["n"] += 1
+        if calls["n"] < 3:
+            raise httpx.ConnectError("down")
+        return {"txid": 7}
+
+    async def no_sleep(_seconds):
+        return None
+
+    monkeypatch.setattr(
+        "src.services.transaction_service.formance_client.create_transaction", flaky
+    )
+    monkeypatch.setattr("src.services.transaction_service.asyncio.sleep", no_sleep)
+
+    result = await TransactionService._post_to_formance(db, txn, ledger="main")
+    assert result == {"txid": 7}
+    assert calls["n"] == 3

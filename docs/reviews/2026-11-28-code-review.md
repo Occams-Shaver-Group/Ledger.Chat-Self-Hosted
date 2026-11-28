@@ -226,6 +226,8 @@ therefore not evidence that the money paths above work.
 | 19 Approval gate | Posts >= £500 need an approved request (auto-created pending); requester cannot self-approve and one user cannot clear two levels | `test_approval_gate.py` |
 | 22/23 VAT rounding | One integer helper (`vat_math`) for invoices, constructors and gross splits; no floats | invoice/constructor suites |
 | 27 Ledger fail-open | Unknown/unreadable entity raises; only NULL scope maps to `main` | multi-entity tests |
+| 26 VAT adjustments (partial) | Boxes 3/5 (derived) are refused with 422; a duplicate unadjusted return per period is still possible |
+| 17 Formance mirror (partial) | The mirror retries a transient failure 3x with backoff; a durable outbox is still missing |
 | 12/15/31 Compose (partial) | Loopback binds, migrations entrypoint, API/gateway healthchecks | YAML parse + compose review |
 
 ### Still open (next tranches)

@@ -841,3 +841,26 @@ class TestBox5Correctness:
         result = await VatService.calculate_return(db, period.id)
         assert result.vat_return.box5 < 0
         assert result.vat_return.box5 == -2500  # 500 - 3000
+
+
+class TestAdjustmentGuards:
+    """Boxes 3 and 5 are derived and may not be adjusted (finding 26)."""
+
+    @pytest.mark.asyncio
+    async def test_adjustment_to_a_derived_box_is_rejected(self) -> None:
+        from src.services.vat_service import VatServiceError
+
+        adjustment = type("A", (), {"box_number": 5, "amount": 100, "reason": "x",
+                                    "source_reference": None})()
+        db = AsyncMock()
+        period = _make_period()
+        vat_return = type(
+            "R", (), {"id": uuid.uuid4(), "period_id": period.id, "adjustments": []}
+        )()
+        db.get = AsyncMock(return_value=vat_return)
+
+        with pytest.raises(VatServiceError) as excinfo:
+            await VatService.add_adjustment(db, vat_return.id, adjustment)
+        assert excinfo.value.status_code == 422
+        db.add.assert_not_called()
+        db.commit.assert_not_awaited()

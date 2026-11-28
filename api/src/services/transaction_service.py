@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
+import asyncio
 import uuid
 from collections.abc import Mapping
 from datetime import date, datetime, timezone
@@ -841,7 +842,10 @@ class TransactionService:
             if not formance_postings:
                 return None
 
-            result = await formance_client.create_transaction(
+            # Transient outage protection: the durable outbox is still a
+            # follow-up, but a short retry keeps a mirror from being dropped
+            # on one failed request (review finding 17).
+            payload = dict(
                 ledger=ledger,
                 postings=formance_postings,
                 reference=transaction.reference or str(transaction.id),
@@ -855,6 +859,18 @@ class TransactionService:
                     "description": transaction.description or "",
                 },
             )
+            result = None
+            last_exc: Exception | None = None
+            for attempt in range(3):
+                try:
+                    result = await formance_client.create_transaction(**payload)
+                    break
+                except Exception as exc:  # noqa: BLE001 — retried below
+                    last_exc = exc
+                    if attempt < 2:
+                        await asyncio.sleep(0.5 * (2**attempt))
+            if result is None and last_exc is not None:
+                raise last_exc
             logger.info(
                 "Posted transaction %s to Formance Ledger (txid=%s)",
                 transaction.reference or transaction.id,
