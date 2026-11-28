@@ -5,14 +5,17 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import uuid
 from typing import Any, Optional
 
-from fastapi import APIRouter, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, Depends, WebSocket, WebSocketDisconnect
 import logging
 
 logger = logging.getLogger("accounting-api.chat")
 from pydantic import BaseModel
 
+from src.middleware.auth import get_current_user
+from src.models.user import User
 from src.services import llm_config as llm_cfg
 from src.services.chat_service import ChatService
 from src.services.skill_registry import SkillRegistry
@@ -24,6 +27,11 @@ from src.validators.chat import (
 )
 
 router = APIRouter(prefix="/api/v1", tags=["Chat"])
+# The socket cannot use the HTTP dependency: ``HTTPBearer`` needs a Request,
+# and a websocket scope has none — the app-level ``Depends(get_current_user)``
+# turns the handshake into a 500. It authenticates itself in
+# ``_authenticate_websocket`` and is mounted without that dependency.
+ws_router = APIRouter(prefix="/api/v1", tags=["Chat"])
 
 _chat_service = ChatService()
 _registry = SkillRegistry()
@@ -32,9 +40,47 @@ _registry = SkillRegistry()
 # ---------------------------------------------------------------------------
 # WebSocket /ws/chat/{session_id}
 # ---------------------------------------------------------------------------
-@router.websocket("/ws/chat/{session_id}")
+async def _authenticate_websocket(websocket: WebSocket) -> "User | None":
+    """Resolve the user for a WebSocket handshake, or None.
+
+    Router-level ``Depends(get_current_user)`` does not apply to websockets,
+    so this endpoint used to accept any socket and run tools for it — the
+    same second path around the posting gate as the tool executor (finding
+    20). Browsers cannot set headers on a WebSocket, so the token may arrive
+    as ``?token=`` as well as ``Authorization: Bearer``.
+    """
+    from src.config.database import get_db
+    from src.services.auth_service import decode_access_token
+
+    token = websocket.query_params.get("token")
+    if not token:
+        header = websocket.headers.get("authorization", "")
+        if header.lower().startswith("bearer "):
+            token = header[7:]
+    if not token:
+        return None
+    try:
+        payload = decode_access_token(token)
+    except Exception:  # noqa: BLE001 — an unreadable token is simply unauthorised
+        return None
+    if not payload or not payload.get("sub"):
+        return None
+    try:
+        user_id = uuid.UUID(str(payload["sub"]))
+    except (TypeError, ValueError):
+        return None
+    async for db in get_db():
+        return await db.get(User, user_id)
+    return None
+
+
+@ws_router.websocket("/ws/chat/{session_id}")
 async def chat_websocket(websocket: WebSocket, session_id: str) -> None:
     """WebSocket endpoint for multi-turn LLM chat."""
+    user = await _authenticate_websocket(websocket)
+    if user is None:
+        await websocket.close(code=4401)
+        return
     await websocket.accept()
     PROCESSING_TIMEOUT = float(os.getenv("WS_PROCESSING_TIMEOUT", "120"))
     _cancel_current = False  # flag for stop requests
@@ -95,6 +141,7 @@ async def chat_websocket(websocket: WebSocket, session_id: str) -> None:
                 result = await asyncio.wait_for(
                     _chat_service.process_message(
                         session_id, content,
+                        user_id=user.id,
                         cancel_event=cancel_event,
                         on_tool_start=_send_progress,
                     ),
@@ -214,7 +261,10 @@ class ChatMessageResponse(BaseModel):
     response_model=ChatMessageResponse,
     summary="Process a chat message via REST (fallback for WS-unavailable clients)",
 )
-async def chat_message(body: ChatMessageRequest) -> ChatMessageResponse:
+async def chat_message(
+    body: ChatMessageRequest,
+    current_user: User = Depends(get_current_user),
+) -> ChatMessageResponse:
     """Process a chat message through the same pipeline as the WebSocket endpoint.
 
     This is the fallback REST endpoint used by the Chat UI when WebSocket
@@ -222,7 +272,9 @@ async def chat_message(body: ChatMessageRequest) -> ChatMessageResponse:
     formatted response and tool-call metadata.
     """
     try:
-        result = await _chat_service.process_message(body.session_id, body.message)
+        result = await _chat_service.process_message(
+            body.session_id, body.message, user_id=current_user.id
+        )
     except Exception as exc:
         logger.error("Chat processing failed (session %s): %s", body.session_id, exc)
         from fastapi import HTTPException

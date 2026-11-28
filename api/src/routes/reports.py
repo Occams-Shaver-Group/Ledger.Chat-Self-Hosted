@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import uuid
-from typing import Optional
+from typing import Any, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.config.database import get_db
+from src.models.report import ScheduledReport
 from src.services.report_service import (
     InvalidReportParameterError,
     ReportService,
@@ -221,6 +222,44 @@ async def get_schedule(
             detail=f"Scheduled report '{schedule_id}' not found",
         )
     return sched
+
+
+# ---------------------------------------------------------------------------
+# POST /schedules/{schedule_id}/run — Run a schedule now
+# ---------------------------------------------------------------------------
+
+
+@router.post(
+    "/schedules/{schedule_id}/run",
+    summary="Run a scheduled report now",
+    status_code=status.HTTP_200_OK,
+    responses={
+        404: {"description": "Schedule not found"},
+        422: {"description": "Schedule is inactive"},
+    },
+)
+async def run_schedule(
+    schedule_id: uuid.UUID,
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """Generate and (when SMTP is configured) mail one schedule immediately.
+
+    The outcome is honest: ``sent`` only when the mailer accepted the
+    message, ``no_mailer`` when a recipient exists but SMTP is not set,
+    ``generated`` when there is no recipient, ``failed`` when something
+    raised (``error`` says what).
+    """
+    from src.scheduler.service import SchedulerService
+
+    schedule = await db.get(ScheduledReport, schedule_id)
+    if schedule is None:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Scheduled report '{schedule_id}' not found",
+        )
+    if not schedule.is_active:
+        raise HTTPException(status_code=422, detail="Schedule is not active")
+    return await SchedulerService.run_schedule(db, schedule)
 
 
 # ---------------------------------------------------------------------------

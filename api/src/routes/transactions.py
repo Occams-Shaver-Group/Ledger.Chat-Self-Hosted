@@ -12,6 +12,9 @@ from fastapi.responses import JSONResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.config.database import get_db
+from src.middleware.auth import get_current_user
+from src.models.user import User
+from src.services.orchestrator import ApprovalRequiredError, ensure_approved
 from src.services.transaction_service import (
     AccountNotFoundError,
     EntityScopeMismatchError,
@@ -91,14 +94,31 @@ async def post_transaction(
     entity_id: Optional[uuid.UUID] = Query(
         None, description="Entity scope; a mismatched scope is a 403"
     ),
+    current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> TransactionResponse:
-    """Post a Draft transaction — validates double-entry and assigns JE reference."""
+    """Post a Draft transaction — validates double-entry and assigns JE reference.
+
+    The threshold gate is enforced here too (review findings 19 and 20): this
+    route posts through the service, not ``approve_entry``, so without this
+    check a client could create a draft and post it with no approval at all —
+    a second door around the gate.
+    """
     try:
+        await ensure_approved(db, transaction_id, current_user.id)
         transaction = await TransactionService.post_transaction(
             db, transaction_id, entity_id=entity_id
         )
         return TransactionService._transaction_to_response(transaction)
+    except ApprovalRequiredError as exc:
+        raise HTTPException(
+            status_code=exc.status_code,
+            detail={
+                "type": "approval_required",
+                "approval_id": str(exc.approval_id),
+                "message": str(exc),
+            },
+        )
     except TransactionNotFoundError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message)
     except TransactionNotDraftError as exc:

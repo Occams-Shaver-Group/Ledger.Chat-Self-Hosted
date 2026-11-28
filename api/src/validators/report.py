@@ -120,6 +120,11 @@ class ScheduledReportResponse(BaseModel):
     format: str
     is_active: bool
     created_at: datetime
+    # Run bookkeeping (finding 30): what the runner last did with this row.
+    last_run: Optional[datetime] = None
+    last_status: Optional[str] = None
+    last_error: Optional[str] = None
+    run_count: int = 0
 
     model_config = {"from_attributes": True}
 

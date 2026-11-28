@@ -1,0 +1,403 @@
+"""Scheduled report runner (review finding 30).
+
+Before this module a schedule was a row nobody read: ``next_run`` was
+stored, never compared to a clock, and ``recipient_email`` was written,
+never used. :meth:`SchedulerService.run_due` closes that loop.
+
+Delivery is **at-most-once by design**. A due schedule is claimed by moving
+``next_run`` forward and committing BEFORE the report is generated and sent
+(SQLAlchemy ``FOR UPDATE SKIP LOCKED`` on Postgres, ignored by SQLite). If
+the process dies mid-send the report is skipped until the next period — a
+missing email is a smaller harm than mailing the same report twice for a
+client who reconciles from their inbox.
+
+Every run records what actually happened in ``last_status``:
+
+    sent          the report was generated and the mailer accepted it
+    generated     there is no recipient, so only generation happened
+    no_mailer     a recipient exists but SMTP is not configured
+    failed        generation or delivery raised; ``last_error`` says what
+
+Nothing is reported as sent unless the SMTP server took it.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from datetime import date, datetime, timezone
+from typing import Any, Optional
+
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from src.models.report import ReportTemplate, ScheduledReport
+from src.scheduler.mailer import (
+    MailerNotConfiguredError,
+    mailer_configured,
+    next_run_after,
+    period_for,
+    send_email,
+    utcnow,
+)
+from src.validators.report import ReportRunRequest
+
+logger = logging.getLogger(__name__)
+
+STATUS_SENT = "sent"
+STATUS_GENERATED = "generated"
+STATUS_NO_MAILER = "no_mailer"
+STATUS_FAILED = "failed"
+
+_CONTENT_TYPES = {
+    "json": "application/json",
+    "csv": "text/csv",
+    "html": "text/html",
+    "pdf": "application/pdf",
+}
+
+
+class SchedulerService:
+    """Runs due scheduled reports. Stateless; take a session per call."""
+
+    @staticmethod
+    async def due_schedules(
+        db: AsyncSession,
+        *,
+        now: Optional[datetime] = None,
+        limit: int = 50,
+    ) -> list[ScheduledReport]:
+        """Active schedules whose next run has arrived, locked for claiming."""
+        moment = now or utcnow()
+        stmt = (
+            select(ScheduledReport)
+            .where(
+                ScheduledReport.is_active.is_(True),
+                ScheduledReport.next_run <= moment,
+            )
+            .order_by(ScheduledReport.next_run)
+            .limit(limit)
+            .with_for_update(skip_locked=True)
+        )
+        result = await db.execute(stmt)
+        return list(result.scalars().all())
+
+    @staticmethod
+    async def run_due(
+        db: AsyncSession,
+        *,
+        now: Optional[datetime] = None,
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        """Claim and run every schedule that is due. Never raises."""
+        moment = now or utcnow()
+        schedules = await SchedulerService.due_schedules(
+            db, now=moment, limit=limit
+        )
+        results: list[dict[str, Any]] = []
+        for schedule in schedules:
+            results.append(
+                await SchedulerService.run_schedule(db, schedule, now=moment)
+            )
+        return results
+
+    @staticmethod
+    async def run_schedule(
+        db: AsyncSession,
+        schedule: ScheduledReport,
+        *,
+        now: Optional[datetime] = None,
+    ) -> dict[str, Any]:
+        """Run one schedule, recording the outcome. Never raises."""
+        moment = now or utcnow()
+        schedule_id = schedule.id
+        template = await db.get(ReportTemplate, schedule.template_id)
+        template_name = template.name if template is not None else None
+
+        # Claim first: if we die mid-send, the next period is not this one.
+        claimed_for = schedule.next_run
+        try:
+            schedule.next_run = next_run_after(schedule.schedule, moment)
+        except ValueError as exc:  # a row whose schedule value is bogus
+            schedule.is_active = False
+            schedule.last_run = moment
+            schedule.last_status = STATUS_FAILED
+            schedule.last_error = str(exc)[:2000]
+            await db.commit()
+            return {
+                "schedule_id": str(schedule_id),
+                "status": STATUS_FAILED,
+                "error": str(exc),
+            }
+        await db.commit()
+
+        status = STATUS_GENERATED
+        error: Optional[str] = None
+        report_size = 0
+        try:
+            if template is None:
+                raise LookupError(
+                    f"report template {schedule.template_id} no longer exists"
+                )
+            start_date, end_date = period_for(schedule.schedule, moment)
+            request = ReportRunRequest(
+                template_name=template.name,
+                start_date=start_date,
+                end_date=end_date,
+                format=schedule.format,
+            )
+            report = await SchedulerService._generate(db, request)
+            report_size = len(report)
+
+            if not schedule.recipient_email:
+                status = STATUS_GENERATED
+            elif not mailer_configured():
+                status = STATUS_NO_MAILER
+                error = (
+                    "SMTP_HOST is not configured — the report was generated "
+                    "but not sent"
+                )
+            else:
+                await send_email(
+                    schedule.recipient_email,
+                    subject=(
+                        f"{template.display_name}: "
+                        f"{start_date.isoformat()} to {end_date.isoformat()}"
+                    ),
+                    body=SchedulerService._email_body(
+                        template.display_name, start_date, end_date
+                    ),
+                    attachment_name=(
+                        f"{template.name}-{end_date.isoformat()}.{schedule.format}"
+                    ),
+                    attachment_bytes=report,
+                    content_type=_CONTENT_TYPES.get(
+                        schedule.format, "application/octet-stream"
+                    ),
+                )
+                status = STATUS_SENT
+        except MailerNotConfiguredError as exc:
+            status = STATUS_NO_MAILER
+            error = str(exc)
+        except Exception as exc:  # noqa: BLE001 — recorded, never raised
+            logger.exception("Scheduled report %s failed", schedule_id)
+            status = STATUS_FAILED
+            error = f"{type(exc).__name__}: {exc}"[:2000]
+
+        # The claim moved next_run already; refresh the row we hold.
+        row = await db.get(ScheduledReport, schedule_id)
+        if row is not None:
+            row.last_run = moment
+            row.last_status = status
+            row.last_error = error
+            row.run_count = (row.run_count or 0) + 1
+            await db.commit()
+
+        return {
+            "schedule_id": str(schedule_id),
+            "template": template_name,
+            "claimed_for": claimed_for.isoformat() if claimed_for else None,
+            "next_run": (row.next_run.isoformat() if row is not None else None),
+            "status": status,
+            "error": error,
+            "bytes": report_size,
+        }
+
+    @staticmethod
+    async def run_tick(
+        db: AsyncSession,
+        *,
+        now: Optional[datetime] = None,
+    ) -> dict[str, Any]:
+        """One pass of all work that is due: reports, then recurring templates.
+
+        Recurring templates had the same shape of defect as report schedules —
+        ``next_run_date`` was stored and only compared to today when a client
+        called ``POST /recurring/process``. A failure in either half is logged
+        and does not stop the other.
+        """
+        reports: list[dict[str, Any]] = []
+        try:
+            reports = await SchedulerService.run_due(db, now=now)
+        except Exception:  # noqa: BLE001 — logged, the tick continues
+            logger.exception("Scheduled-report pass failed")
+
+        recurring: Optional[int] = None
+        try:
+            from src.services.recurring_service import RecurringService
+
+            recurring = await RecurringService.process_due_templates(db)
+        except Exception:  # noqa: BLE001 — logged, the tick continues
+            logger.exception("Recurring-template pass failed")
+
+        return {"reports": reports, "recurring_processed": recurring}
+
+    @staticmethod
+    async def _generate(db: AsyncSession, request: ReportRunRequest) -> bytes:
+        """Render the report in the schedule's format.
+
+        JSON is the canonical shape every report method returns; the other
+        formats serialise that dict rather than inventing a second code path.
+        """
+        from src.services.report_service import ReportService
+
+        result = await ReportService.run(db, request)
+        payload = result.model_dump()
+
+        if request.format == "csv":
+            return SchedulerService._to_csv(payload).encode("utf-8")
+        if request.format == "html":
+            return SchedulerService._to_html(payload).encode("utf-8")
+        if request.format == "pdf":
+            return SchedulerService._to_pdf(payload)
+        import json
+
+        return json.dumps(payload, indent=2, default=str).encode("utf-8")
+
+    @staticmethod
+    def _email_body(display_name: str, start_date: date, end_date: date) -> str:
+        return (
+            f"{display_name}\n"
+            f"Period: {start_date.isoformat()} to {end_date.isoformat()}\n\n"
+            "The report is attached. It was produced from the posted ledger "
+            "as at the end of the period; nothing has been edited.\n"
+        )
+
+    @staticmethod
+    def _to_csv(payload: dict[str, Any]) -> str:
+        import csv
+        import io
+
+        buffer = io.StringIO()
+        writer = csv.writer(buffer)
+
+        def flatten(value: Any, prefix: str = "") -> None:
+            if isinstance(value, dict):
+                for key, inner in value.items():
+                    flatten(inner, f"{prefix}{key}.")
+            elif isinstance(value, list):
+                for index, inner in enumerate(value):
+                    flatten(inner, f"{prefix}{index}.")
+            else:
+                writer.writerow([prefix.rstrip("."), value])
+
+        flatten(payload)
+        return buffer.getvalue()
+
+    @staticmethod
+    def _to_html(payload: dict[str, Any]) -> str:
+        import html
+        import json
+
+        body = html.escape(json.dumps(payload, indent=2, default=str))
+        return (
+            "<!doctype html><meta charset=\"utf-8\">"
+            "<title>Scheduled report</title>"
+            f"<pre>{body}</pre>"
+        )
+
+    @staticmethod
+    def _to_pdf(payload: dict[str, Any]) -> bytes:
+        """A minimal single-page PDF. Raises if the text cannot be encoded.
+
+        Deliberately dependency-free: a report that cannot be rendered must
+        fail loudly and be recorded as ``failed``, not be sent as an empty
+        attachment.
+        """
+        import json
+
+        text = json.dumps(payload, indent=2, default=str)
+        if len(text) > 3000:
+            text = text[:3000] + "\n... (truncated; use json or csv for the full report)"
+        escaped = (
+            text.replace("\\", r"\\").replace("(", r"\(").replace(")", r"\)")
+        )
+        lines = escaped.splitlines() or [""]
+        content_lines = ["BT", "/F1 9 Tf", "12 TL", "40 800 Td"]
+        for line in lines:
+            content_lines.append(f"({line}) Tj T*")
+        content_lines.append("ET")
+        stream = "\n".join(content_lines).encode("latin-1", "replace")
+
+        objects = [
+            b"<< /Type /Catalog /Pages 2 0 R >>",
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] "
+            b"/Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>",
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Courier >>",
+            b"<< /Length " + str(len(stream)).encode() + b" >>\nstream\n"
+            + stream + b"\nendstream",
+        ]
+        out = bytearray(b"%PDF-1.4\n")
+        offsets = []
+        for index, obj in enumerate(objects, start=1):
+            offsets.append(len(out))
+            out += f"{index} 0 obj\n".encode() + obj + b"\nendobj\n"
+        xref_at = len(out)
+        out += f"xref\n0 {len(objects) + 1}\n".encode()
+        out += b"0000000000 65535 f \n"
+        for offset in offsets:
+            out += f"{offset:010d} 00000 n \n".encode()
+        out += (
+            f"trailer\n<< /Size {len(objects) + 1} /Root 1 0 R >>\n"
+            f"startxref\n{xref_at}\n%%EOF\n"
+        ).encode()
+        return bytes(out)
+
+
+async def run_forever(interval_seconds: float = 60.0) -> None:
+    """The background loop started by the app lifespan.
+
+    Swallows every error: a scheduler that can take the API down is worse
+    than a scheduler that misses a period and says so in the log.
+    """
+    from src.config.database import get_db
+
+    logger.info("Scheduled-report runner started (every %ss)", interval_seconds)
+    while True:
+        try:
+            async for db in get_db():
+                result = await SchedulerService.run_tick(db)
+                if result["reports"] or result["recurring_processed"]:
+                    logger.info("Scheduler tick: %s", result)
+                break
+        except asyncio.CancelledError:
+            logger.info("Scheduled-report runner stopped")
+            raise
+        except Exception:  # noqa: BLE001 — logged, loop continues
+            logger.exception("Scheduled-report tick failed")
+        await asyncio.sleep(interval_seconds)
+
+
+def scheduler_enabled() -> bool:
+    import os
+
+    return os.getenv("SCHEDULER_ENABLED", "1").strip().lower() not in {
+        "0",
+        "false",
+        "no",
+        "off",
+    }
+
+
+def scheduler_interval() -> float:
+    import os
+
+    try:
+        return max(5.0, float(os.getenv("SCHEDULER_INTERVAL_SECONDS", "60")))
+    except ValueError:
+        return 60.0
+
+
+__all__ = [
+    "SchedulerService",
+    "STATUS_FAILED",
+    "STATUS_GENERATED",
+    "STATUS_NO_MAILER",
+    "STATUS_SENT",
+    "next_run_after",
+    "period_for",
+    "run_forever",
+    "scheduler_enabled",
+    "scheduler_interval",
+]

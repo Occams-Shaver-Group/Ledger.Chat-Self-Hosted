@@ -12,6 +12,7 @@ from sqlalchemy import (
     DateTime,
     ForeignKey,
     Index,
+    Integer,
     String,
     Text,
     text,
@@ -151,6 +152,28 @@ class ScheduledReport(Base):
         DateTime(timezone=True),
         nullable=False,
         server_default=text("now()"),
+    )
+    # ── Run bookkeeping (review finding 30: schedules used to never run) ──
+    last_run: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+        comment="When the runner last attempted this schedule",
+    )
+    last_status: Mapped[Optional[str]] = mapped_column(
+        String(20),
+        nullable=True,
+        comment="Outcome of the last attempt: sent|generated|no_mailer|failed",
+    )
+    last_error: Mapped[Optional[str]] = mapped_column(
+        Text,
+        nullable=True,
+        comment="Why the last attempt failed, or why it was not sent",
+    )
+    run_count: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        server_default=text("0"),
+        comment="Attempts recorded by the runner",
     )
 
     # Relationships

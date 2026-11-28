@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
+import logging
 import os
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from typing import AsyncGenerator
 
 from fastapi import Depends, FastAPI
@@ -15,7 +17,7 @@ from src.middleware.auth import get_current_user
 from src.routes.auth import router as auth_router
 from src.routes.bank import router as bank_router
 from src.routes.bank_rules import router as bank_rules_router
-from src.routes.chat import router as chat_router
+from src.routes.chat import router as chat_router, ws_router as chat_ws_router
 from src.routes.coa import router as coa_router
 from src.routes.contacts import router as contacts_router
 from src.routes.documents import router as documents_router
@@ -32,6 +34,13 @@ from src.routes.reports import router as reports_router
 from src.routes.transactions import router as transactions_router
 from src.routes.vat import router as vat_router
 from src.services.ledger_outbox import LedgerOutboxService
+from src.scheduler.service import (
+    run_forever as run_scheduled_reports,
+    scheduler_enabled,
+    scheduler_interval,
+)
+
+logger = logging.getLogger(__name__)
 
 
 @asynccontextmanager
@@ -45,7 +54,24 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     """
     if os.getenv("FORNANCE_LEDGER_URL"):
         await LedgerOutboxService.replay_pending_safely()
+    # Review finding 30: a schedule stored a next_run nobody compared to a
+    # clock. The runner ticks in-process; SCHEDULER_ENABLED=0 turns it off
+    # for tests and for a deployment that runs the loop on a timer instead.
+    scheduler_task: "asyncio.Task[None] | None" = None
+    if scheduler_enabled():
+        scheduler_task = asyncio.create_task(
+            run_scheduled_reports(scheduler_interval())
+        )
+        # uvicorn's root logger is above INFO, so the app logger's line would
+        # vanish from journalctl. Say it on the logger the operator reads.
+        logging.getLogger("uvicorn.error").info(
+            "Scheduled-report runner enabled (every %ss)", scheduler_interval()
+        )
     yield
+    if scheduler_task is not None:
+        scheduler_task.cancel()
+        with suppress(asyncio.CancelledError):
+            await scheduler_task
     await close_db_connection()
 
 
@@ -74,6 +100,8 @@ app.include_router(auth_router)
 app.include_router(bank_router, dependencies=_AUTH)
 app.include_router(bank_rules_router, dependencies=_AUTH)
 app.include_router(chat_router, dependencies=_AUTH)
+# No HTTP dependency here: the socket authenticates its own handshake.
+app.include_router(chat_ws_router)
 app.include_router(coa_router, dependencies=_AUTH)
 app.include_router(contacts_router, dependencies=_AUTH)
 app.include_router(documents_router, dependencies=_AUTH)

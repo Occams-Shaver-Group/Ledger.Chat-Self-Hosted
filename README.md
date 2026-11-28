@@ -22,11 +22,12 @@ The short version:
 | Formance mirror + parity checker | Implemented; live suite passes against Formance v2.3.21 |
 | Chat UI (`chat-ui/`) | Implemented: entity switcher, COA/contacts/accounts admin, chat, plain-English books |
 | MCP gateway (`gateway/`) | 44 tools, all mapped; several schemas omit fields the API requires, so the call works only when those are sent |
-| Authentication | **Enforced on every business router.** Chat UI has a session login; the MCP gateway takes an optional bearer token and logs in to the API for its calls |
-| VAT to the ledger | **Not wired**: VAT returns compute from `VATLine` rows that no production code writes |
-| Reports | **Reversed transactions are excluded**, which restates history; the Postgres balance sheet omits current-year profit and does not balance |
-| Document storage | Upload/extraction exist, storage is simulated (bytes are discarded; download returns zeros) |
-| Schedules, email | Stored only; no scheduler or mailer runs |
+| Authentication | **Enforced everywhere.** Every business router requires a JWT; the chat UI has a session login; the MCP gateway requires `MCP_AUTH_TOKEN` and refuses to start without it; the chat socket authenticates its handshake |
+| Posting gate | **Enforced on every posting path** — REST post, orchestrator approve and the chat tools. At or above £500 a draft needs an approved request |
+| VAT to the ledger | Wired: return boxes derive from the 2210/2220 and Revenue/Expense movements, so a filing reflects the ledger |
+| Reports | Reversed originals are included, so a reversal nets to zero; the Postgres balance sheet carries current-period profit and balances |
+| Document storage | Stored in Postgres with a SHA-256 content address (25 MiB cap); downloads return the bytes |
+| Schedules, email | A runner ticks every 60 s, runs due report schedules and recurring templates, and mails reports when SMTP is configured — recording `sent` / `generated` / `no_mailer` / `failed` |
 | `docker compose up` | **Does not work as-is** — see [Running with Docker](#running-with-docker) |
 
 Do not put real books in this without reading the review first.
@@ -116,9 +117,8 @@ Twelve services in total in `docker-compose.yml`.
 
 **Not implemented, despite older docs**
 
-- Email of invoices (status changes only; no mailer).
-- Stored documents (simulated MinIO keys; download returns zeros).
-- Scheduled report execution and delivery.
+- Emailing *invoices* (status changes only; the mailer exists for scheduled reports).
+- Object-store documents (bytes live in Postgres; an object store is the scale path).
 - RBAC on business routes; approval thresholds on the posting path.
 - Background mirroring/outbox for Formance.
 
@@ -213,13 +213,12 @@ tool contracts, scope-mismatched approvals).
 - **Settings endpoints** are behind the session and `api_base_url` must be
   an `http(s)` URL. They still let an authenticated owner point the UI at
   another host — treat that as an admin action.
-- The approval gate (`require_approval`) is **still not mounted** on posting
-  (review finding 19).
-- Compose now binds Postgres, Redis, MinIO, Formance, the API, the gateway
-  and the UI to `127.0.0.1` by default, and the API/gateway define
-  healthchecks. The **default passwords are still weak** (`accounting`,
-  `minioadmin`) — override `DB_PASSWORD`/`MINIO_PASSWORD`/`KATRA_API_KEY`
-  before exposing anything.
+- The approval gate is mounted on **every** posting path: the orchestrator's
+  approve, `POST /transactions/{id}/post` and the chat tools all call
+  `ensure_approved` (review findings 19 and 20).
+- Compose binds Postgres, Redis, MinIO, Formance, the API, the gateway and
+  the UI to `127.0.0.1` by default, requires every secret
+  (`${VAR:?…}`, see `.env.example`) and defines API/gateway healthchecks.
 
 ## Documentation
 

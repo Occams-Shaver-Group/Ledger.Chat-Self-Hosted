@@ -12,6 +12,7 @@ import json
 import logging
 import os
 import re
+import uuid
 from datetime import datetime, timezone
 from typing import Any, Callable
 
@@ -191,6 +192,7 @@ class ChatService:
         session_id: str,
         message: str,
         *,
+        user_id: uuid.UUID | None = None,
         cancel_event: "asyncio.Event | None" = None,
         on_tool_start: "Callable | None" = None,
     ) -> dict[str, Any]:
@@ -280,7 +282,9 @@ class ChatService:
             try:
                 from src.config.database import get_db
                 async for db in get_db():
-                    tool_result = await self._tool_executor.execute(db, skill_id, params)
+                    tool_result = await self._tool_executor.execute(
+                        db, skill_id, params, user_id=user_id
+                    )
                     break
                 else:
                     tool_result = {"success": False, "error": "Database unavailable"}

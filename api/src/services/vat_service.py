@@ -505,6 +505,27 @@ class VatService:
             return None
         return _return_to_response(vat_return)
 
+    @staticmethod
+    async def get_return_for_period(
+        db: AsyncSession,
+        period_id: uuid.UUID,
+    ) -> Optional[VatReturnResponse]:
+        """The return calculated for this period, or None.
+
+        A period holds at most one return (migration 019), so this is the
+        bridge the chat tools need: callers name a period, the return id is
+        what the adjustment and audit endpoints actually take.
+        """
+        result = await db.execute(
+            select(VatReturn)
+            .where(VatReturn.period_id == period_id)
+            .options(selectinload(VatReturn.adjustments))
+        )
+        vat_return = result.scalars().first()
+        if vat_return is None:
+            return None
+        return _return_to_response(vat_return)
+
     # ------------------------------------------------------------------
     # Add adjustment
     # ------------------------------------------------------------------

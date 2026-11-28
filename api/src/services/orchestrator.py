@@ -1101,6 +1101,26 @@ async def _enforce_approval(
     raise ApprovalRequiredError(request.id)
 
 
+async def ensure_approved(
+    db: Any,
+    transaction_id: uuid.UUID,
+    user_id: uuid.UUID | None,
+) -> None:
+    """Raise :class:`ApprovalRequiredError` unless this draft may be posted.
+
+    The public form of the threshold gate, for write paths that post through
+    ``TransactionService.post_transaction`` rather than ``approve_entry``
+    (the REST post route and the chat tool executor). Every posting path
+    must call this: a gate that only guards one route is a suggestion.
+    """
+    from src.models.transaction import Transaction as TransactionModel
+
+    transaction = await db.get(TransactionModel, transaction_id)
+    if transaction is None:
+        raise TransactionNotFoundError(transaction_id)
+    await _enforce_approval(db, transaction, user_id)
+
+
 async def approve_entry(
     db: Any,
     transaction_id: uuid.UUID,

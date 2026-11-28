@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import logging
 import uuid
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -19,6 +19,57 @@ logger = logging.getLogger(__name__)
 
 class ToolExecutorError(Exception):
     """A tool execution failed at the service layer."""
+
+
+# Tools whose handler takes the authenticated user as a third argument.
+# Everything that moves money is in here: the handler can then apply the
+# posting gate and attribute the draft (review finding 20).
+_USER_AWARE: set[str] = {
+    "gl.record_expense",
+    "gl.record_income",
+    "gl.record_transfer",
+    "gl.journal_entry",
+}
+
+
+async def _post_with_approval(
+    db: AsyncSession,
+    transaction_id: uuid.UUID,
+    user_id: uuid.UUID | None,
+    tool_name: str,
+):
+    """Post a draft through the approval gate, never around it.
+
+    ``ToolExecutor`` used to call ``post_transaction`` directly, so the chat
+    path could post anything an LLM produced. It now takes the same gate as
+    the REST routes: below the threshold it posts, at or above it the draft
+    stays a draft and ``ApprovalRequiredError`` carries the request id.
+    """
+    from src.services.orchestrator import ApprovalRequiredError, ensure_approved
+    from src.services.transaction_service import TransactionService
+
+    if user_id is None:
+        raise ToolExecutorError(
+            f"{tool_name} moves money and needs an authenticated user; "
+            "the chat path cannot post anonymously"
+        )
+    await ensure_approved(db, transaction_id, user_id)
+    return await TransactionService.post_transaction(db, transaction_id)
+
+
+def _pending_approval(transaction: Any, exc: Any) -> dict[str, Any]:
+    """The result a tool returns when the draft is waiting for approval."""
+    return {
+        "status": "pending_approval",
+        "transaction_id": str(transaction.id),
+        "approval_id": str(exc.approval_id),
+        "amount": transaction.total_amount,
+        "message": (
+            "Created as a DRAFT. It is at or above the auto-approval "
+            "threshold, so it needs an approved request before it can post: "
+            f"approval_id {exc.approval_id}."
+        ),
+    }
 
 
 class ToolExecutor:
@@ -58,8 +109,12 @@ class ToolExecutor:
         db: AsyncSession,
         skill_id: str,
         params: dict[str, Any],
+        user_id: uuid.UUID | None = None,
     ) -> dict[str, Any]:
         """Execute a tool by skill_id with the given params.
+
+        ``user_id`` is the authenticated caller. Money-moving tools require
+        it and route through the posting gate; read-only tools ignore it.
 
         Returns a dict with at least {"success": True, "result": ...}
         or {"success": False, "error": "..."}.
@@ -67,10 +122,22 @@ class ToolExecutor:
         if skill_id not in ToolExecutor.SUPPORTED_TOOLS:
             return {"success": False, "error": f"Unknown tool: {skill_id}"}
 
+        approval_required: dict[str, Any] | None = None
         try:
             handler = _HANDLERS.get(skill_id)
             if handler is None:
                 return {"success": False, "error": f"No handler for tool: {skill_id}"}
+            # Refuse BEFORE the handler runs: a money tool with no identity
+            # used to create a draft and only then fail at the gate, leaving
+            # junk in the ledger (finding 20).
+            if skill_id in _USER_AWARE and user_id is None:
+                return {
+                    "success": False,
+                    "error": (
+                        f"{skill_id} moves money and needs an authenticated "
+                        "user; the chat path cannot post anonymously"
+                    ),
+                }
             # ── I6: tool execution path ──────────────────────────────
             log_event(
                 module="tool_executor", function="execute", event="entry",
@@ -79,17 +146,27 @@ class ToolExecutor:
                     "params_keys": list(params.keys()) if params else [],
                     "handler_exists": handler is not None,
                     "via_mcp_gateway": False,
+                    "authenticated": user_id is not None,
                 },
             )
-            result = await handler(db, params)
+            if skill_id in _USER_AWARE:
+                result = await handler(db, params, user_id)
+            else:
+                result = await handler(db, params)
+            if isinstance(result, dict) and result.get("status") == "pending_approval":
+                approval_required = result
             log_event(
                 module="tool_executor", function="execute", event="exit",
                 state_snapshot={
                     "skill_id": skill_id,
                     "success": True,
+                    "approval_required": approval_required is not None,
                 },
             )
-            return {"success": True, "result": result}
+            payload: dict[str, Any] = {"success": True, "result": result}
+            if approval_required is not None:
+                payload["approval_required"] = approval_required
+            return payload
         except Exception as exc:
             logger.exception("Tool %s failed: %s", skill_id, exc)
             return {"success": False, "error": str(exc)}
@@ -242,7 +319,9 @@ async def _coa_set_vat_rate(db: AsyncSession, params: dict) -> Any:
 
 # ── GL ──────────────────────────────────────────────────────────────
 
-async def _gl_record_expense(db: AsyncSession, params: dict) -> Any:
+async def _gl_record_expense(
+    db: AsyncSession, params: dict, user_id: uuid.UUID | None = None,
+) -> Any:
     from src.services.coa_service import CoaService
     from src.services.contact_service import ContactService
     from src.services.transaction_service import TransactionService
@@ -285,12 +364,19 @@ async def _gl_record_expense(db: AsyncSession, params: dict) -> Any:
         effective_date=date.fromisoformat(params["date"]) if params.get("date") else date.today(),
         postings=postings,
     )
+    from src.services.orchestrator import ApprovalRequiredError
+
     tx = await TransactionService.create_transaction(db, tx_data)
-    posted = await TransactionService.post_transaction(db, tx.id)
+    try:
+        posted = await _post_with_approval(db, tx.id, user_id, "gl.record_expense")
+    except ApprovalRequiredError as exc:
+        return _pending_approval(tx, exc)
     return TransactionService._transaction_to_response(posted).model_dump()
 
 
-async def _gl_record_income(db: AsyncSession, params: dict) -> Any:
+async def _gl_record_income(
+    db: AsyncSession, params: dict, user_id: uuid.UUID | None = None,
+) -> Any:
     from src.services.coa_service import CoaService
     from src.services.contact_service import ContactService
     from src.services.transaction_service import TransactionService
@@ -324,12 +410,19 @@ async def _gl_record_income(db: AsyncSession, params: dict) -> Any:
         effective_date=date.fromisoformat(params["date"]) if params.get("date") else date.today(),
         postings=postings,
     )
+    from src.services.orchestrator import ApprovalRequiredError
+
     tx = await TransactionService.create_transaction(db, tx_data)
-    posted = await TransactionService.post_transaction(db, tx.id)
+    try:
+        posted = await _post_with_approval(db, tx.id, user_id, "gl.record_income")
+    except ApprovalRequiredError as exc:
+        return _pending_approval(tx, exc)
     return TransactionService._transaction_to_response(posted).model_dump()
 
 
-async def _gl_record_transfer(db: AsyncSession, params: dict) -> Any:
+async def _gl_record_transfer(
+    db: AsyncSession, params: dict, user_id: uuid.UUID | None = None,
+) -> Any:
     from src.services.coa_service import CoaService
     from src.services.transaction_service import TransactionService
     from src.validators.transaction import PostingCreate, TransactionCreate
@@ -350,12 +443,19 @@ async def _gl_record_transfer(db: AsyncSession, params: dict) -> Any:
         effective_date=date.fromisoformat(params["date"]) if params.get("date") else date.today(),
         postings=postings,
     )
+    from src.services.orchestrator import ApprovalRequiredError
+
     tx = await TransactionService.create_transaction(db, tx_data)
-    posted = await TransactionService.post_transaction(db, tx.id)
+    try:
+        posted = await _post_with_approval(db, tx.id, user_id, "gl.record_transfer")
+    except ApprovalRequiredError as exc:
+        return _pending_approval(tx, exc)
     return TransactionService._transaction_to_response(posted).model_dump()
 
 
-async def _gl_journal_entry(db: AsyncSession, params: dict) -> Any:
+async def _gl_journal_entry(
+    db: AsyncSession, params: dict, user_id: uuid.UUID | None = None,
+) -> Any:
     from src.services.transaction_service import TransactionService
     from src.validators.transaction import PostingCreate, TransactionCreate
 
@@ -400,8 +500,13 @@ async def _gl_journal_entry(db: AsyncSession, params: dict) -> Any:
         effective_date=date.fromisoformat(params["date"]) if params.get("date") else date.today(),
         postings=postings,
     )
+    from src.services.orchestrator import ApprovalRequiredError
+
     tx = await TransactionService.create_transaction(db, tx_data)
-    posted = await TransactionService.post_transaction(db, tx.id)
+    try:
+        posted = await _post_with_approval(db, tx.id, user_id, "gl.journal_entry")
+    except ApprovalRequiredError as exc:
+        return _pending_approval(tx, exc)
     return TransactionService._transaction_to_response(posted).model_dump()
 
 
@@ -738,11 +843,37 @@ async def _invoice_mark_paid(db: AsyncSession, params: dict) -> Any:
 
 
 async def _invoice_credit_note(db: AsyncSession, params: dict) -> Any:
+    """Credit an invoice.
+
+    ``create_credit_note`` reverses the original total, or computes from
+    ``lines``. There is no ``amount`` argument, and inventing one here would
+    mean choosing a VAT rate for the user — so the tool refuses it by name
+    instead of silently crediting the wrong figure (review finding 20).
+    """
     from src.services.invoice_service import InvoiceService
+    from src.validators.invoice import InvoiceLineCreate
+
+    if params.get("amount") is not None and not params.get("lines"):
+        raise ToolExecutorError(
+            "invoice.credit_note does not take a bare amount: a partial credit "
+            "needs its own VAT rate. Pass lines[{description, quantity, "
+            "unit_price, vat_rate}], or omit both for a full reversal."
+        )
+    lines = None
+    if params.get("lines"):
+        lines = [
+            InvoiceLineCreate(
+                description=ln.get("description", "Credit"),
+                quantity=int(ln.get("quantity", 1)),
+                unit_price=int(ln.get("unit_price", 0)),
+                vat_rate=ln.get("vat_rate", "20%"),
+            )
+            for ln in params["lines"]
+        ]
     cn = await InvoiceService.create_credit_note(
         db, uuid.UUID(params["invoice_id"]),
-        reason=params.get("reason", ""),
-        amount=int(params.get("amount", 0)) if params.get("amount") else None,
+        reason=params.get("reason"),
+        lines=lines,
     )
     return cn.model_dump()
 
@@ -756,36 +887,84 @@ async def _invoice_overdue(db: AsyncSession, params: dict) -> Any:
 # ── VAT ─────────────────────────────────────────────────────────────
 
 async def _vat_preview_return(db: AsyncSession, params: dict) -> Any:
+    """Calculate (and store) the return for a period.
+
+    ``calculate_return`` takes a PERIOD id, not two dates. Given dates, find
+    the period that contains them; if none does, say so and list the periods
+    rather than inventing one (review finding 20).
+    """
     from src.services.vat_service import VatService
-    vat_return = await VatService.calculate_return(
-        db,
-        date.fromisoformat(params["start_date"]),
-        date.fromisoformat(params["end_date"]),
-    )
+
+    period_id = params.get("vat_period_id") or params.get("period_id")
+    if not period_id:
+        start = date.fromisoformat(params["start_date"]) if params.get("start_date") else None
+        end = date.fromisoformat(params["end_date"]) if params.get("end_date") else None
+        if start is None or end is None:
+            raise ToolExecutorError(
+                "vat.preview_return needs vat_period_id, or both start_date "
+                "and end_date of an existing period"
+            )
+        periods, _ = await VatService.list_periods(db)
+        match = next(
+            (p for p in periods if p.start_date == start and p.end_date == end),
+            None,
+        )
+        if match is None:
+            available = ", ".join(
+                f"{p.start_date}..{p.end_date}" for p in periods[:8]
+            ) or "none"
+            raise ToolExecutorError(
+                f"No VAT period runs {start}..{end}. Existing periods: {available}"
+            )
+        period_id = match.id
+    vat_return = await VatService.calculate_return(db, uuid.UUID(str(period_id)))
     return vat_return.model_dump()
 
 
 async def _vat_transaction_detail(db: AsyncSession, params: dict) -> Any:
+    """A calculated return, by return id or by its period."""
     from src.services.vat_service import VatService
-    details = await VatService.get_return(db, uuid.UUID(params["vat_period_id"]))
+
+    return_id = params.get("vat_return_id")
+    if return_id:
+        details = await VatService.get_return(db, uuid.UUID(str(return_id)))
+    else:
+        details = await VatService.get_return_for_period(
+            db, uuid.UUID(str(params["vat_period_id"]))
+        )
+    if details is None:
+        raise ToolExecutorError(
+            "No calculated VAT return for that id/period — run "
+            "vat.preview_return first"
+        )
     return details.model_dump()
 
 
 async def _vat_adjustment(db: AsyncSession, params: dict) -> Any:
+    """Adjust one box of a calculated return (the return, not the period)."""
     from src.services.vat_service import VatService
-    result = await VatService.add_adjustment(
-        db, uuid.UUID(params["vat_period_id"]),
+    from src.validators.vat import VatAdjustmentCreate
+
+    return_id = params.get("vat_return_id") or params.get("vat_period_id")
+    if not return_id:
+        raise ToolExecutorError("vat.adjustment needs vat_return_id")
+    data = VatAdjustmentCreate(
+        box_number=int(params.get("box_number", params.get("box", 0))),
         amount=int(params["amount"]),
         reason=str(params["reason"]),
     )
+    result = await VatService.add_adjustment(db, uuid.UUID(str(return_id)), data)
     return result.model_dump()
 
 
 async def _vat_audit_trail(db: AsyncSession, params: dict) -> Any:
     from src.services.vat_service import VatService
-    limit = int(params.get("limit", 100))
-    trail = await VatService.get_audit_trail(db, uuid.UUID(params["vat_period_id"]), limit=limit)
-    return [t.model_dump() for t in trail]
+
+    return_id = params.get("vat_return_id") or params.get("vat_period_id")
+    if not return_id:
+        raise ToolExecutorError("vat.audit_trail needs vat_return_id")
+    trail = await VatService.get_audit_trail(db, uuid.UUID(str(return_id)))
+    return trail.model_dump()
 
 
 # ── Business ───────────────────────────────────────────────────────
@@ -1060,14 +1239,46 @@ async def _report_list(db: AsyncSession, params: dict) -> Any:
 
 
 async def _report_schedule(db: AsyncSession, params: dict) -> Any:
+    """Create a scheduled report.
+
+    ``create_schedule`` takes a ``ScheduleReportCreate``: a TEMPLATE id and a
+    concrete ``next_run``. The old call passed three kwargs that do not exist
+    (review finding 20), so every schedule request raised TypeError.
+    """
     from src.services.report_service import ReportService
-    schedule = await ReportService.create_schedule(
-        db,
-        report_type=str(params["report_type"]),
-        frequency=str(params["frequency"]),
-        email_to=params.get("email_to"),
+    from src.validators.report import ScheduleReportCreate
+
+    report_type = str(params.get("report_type") or params.get("template_name") or "")
+    if not report_type:
+        raise ToolExecutorError("report.schedule needs report_type")
+
+    templates, _ = await ReportService.list_templates(db, limit=200)
+    template = next(
+        (t for t in templates if t.name == report_type),
+        None,
     )
-    return schedule.model_dump()
+    if template is None:
+        names = ", ".join(sorted(t.name for t in templates)) or "none"
+        raise ToolExecutorError(
+            f"No report template named '{report_type}'. Available: {names}"
+        )
+
+    schedule = str(params.get("frequency") or params.get("schedule") or "monthly")
+    if params.get("next_run"):
+        next_run = datetime.fromisoformat(str(params["next_run"]))
+    else:
+        from src.scheduler.mailer import next_run_after  # local: avoids a cycle
+
+        next_run = next_run_after(schedule, datetime.now(timezone.utc))
+    data = ScheduleReportCreate(
+        template_id=template.id,
+        schedule=schedule,
+        next_run=next_run,
+        recipient_email=params.get("email_to") or params.get("recipient_email"),
+        format=str(params.get("format", "json")),
+    )
+    created = await ReportService.create_schedule(db, data)
+    return created.model_dump()
 
 
 # ---------------------------------------------------------------------------

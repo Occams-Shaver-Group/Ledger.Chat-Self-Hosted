@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import uuid
 from contextlib import contextmanager
 from typing import Iterator
 from unittest.mock import AsyncMock, patch
@@ -102,6 +103,20 @@ class TestSkillEndpoints:
 # WebSocket tests (using TestClient WebSocket support)
 # ---------------------------------------------------------------------------
 class TestWebSocketChat:
+    """Pipeline behaviour through the socket. The socket authenticates before
+    it accepts (finding 20); identity is stubbed here because these tests are
+    about routing, and TestWebSocketAuth covers the gate itself."""
+
+    @pytest.fixture(autouse=True)
+    def _ws_identity(self):
+        from types import SimpleNamespace
+
+        with patch(
+            "src.routes.chat._authenticate_websocket",
+            AsyncMock(return_value=SimpleNamespace(id=uuid.uuid4(), role="owner")),
+        ):
+            yield
+
     """Tests for the WebSocket /ws/chat/{session_id} endpoint."""
 
     def test_websocket_connect_and_message(self) -> None:
@@ -294,3 +309,19 @@ class TestSkillRegistryIntegration:
         before = len(reg.load_registry())
         after = len(reg.reload())
         assert before == after
+
+
+class TestWebSocketAuth:
+    """The socket used to accept anyone and run tools for them (finding 20)."""
+
+    def test_websocket_without_a_token_is_refused(self) -> None:
+        with pytest.raises(WebSocketDisconnect) as excinfo:
+            with client.websocket_connect("/api/v1/ws/chat/no-token") as ws:
+                ws.receive_json()
+        assert excinfo.value.code == 4401
+
+    def test_websocket_with_a_bad_token_is_refused(self) -> None:
+        with pytest.raises(WebSocketDisconnect) as excinfo:
+            with client.websocket_connect("/api/v1/ws/chat/bad-token?token=not-a-jwt") as ws:
+                ws.receive_json()
+        assert excinfo.value.code == 4401
