@@ -303,14 +303,19 @@ class TransactionService:
         """
         year = effective_date.year if effective_date else date.today().year
 
-        # Find the highest existing NNNN for this year
+        # Highest NNNN for this year. ORDER BY the numeric suffix, not the
+        # string: "JE-2026-9999" sorts above "JE-2026-10000" lexicographically
+        # and would freeze posting at 9,999 (review finding 24).
         prefix = f"JE-{year}-"
         stmt = (
             select(Transaction.reference)
             .where(
                 Transaction.reference.like(f"{prefix}%"),
             )
-            .order_by(Transaction.reference.desc())
+            .order_by(
+                func.length(Transaction.reference).desc(),
+                Transaction.reference.desc(),
+            )
             .limit(1)
         )
         result = await db.execute(stmt)
@@ -420,6 +425,7 @@ class TransactionService:
             select(Transaction)
             .where(Transaction.id == transaction_id)
             .options(selectinload(Transaction.postings))
+            .with_for_update()
         )
         result = await db.execute(stmt)
         transaction = result.scalar_one_or_none()
@@ -439,7 +445,10 @@ class TransactionService:
         if total_debits != total_credits:
             raise UnbalancedTransactionError(total_debits, total_credits)
 
-        # ---- Assign JE reference ----
+        # ---- Assign JE reference (row is locked above) ----
+        # post_transaction loaded the row with FOR UPDATE, so a concurrent
+        # poster blocks until this commit and then sees status != draft
+        # (review finding 18).
         effective = transaction.effective_date or date.today()
         reference = await TransactionService._generate_je_reference(db, effective)
 

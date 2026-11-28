@@ -108,82 +108,70 @@ def _make_transaction_with_vat_lines(
     txn_id: uuid.UUID,
     effective_date: date,
     reference: str = "JE-2026-0001",
-    description: str = "Test sale",
+    description: str = "Test sale and purchase",
 ) -> Transaction:
-    """Create a posted Transaction with postings and VAT lines."""
-    account = Account(
-        id=uuid.uuid4(),
-        code="4000",
-        name="Sales",
-        category="Income",
-        type="Income",
-        vat_rate="20%",
-        is_active=True,
-    )
-    expense_account = Account(
-        id=uuid.uuid4(),
-        code="5000",
-        name="Purchases",
-        category="Expense",
-        type="Expense",
-        vat_rate="20%",
-        is_active=True,
-    )
+    """A balanced posted journal carrying both a sale and a purchase.
 
-    # Output VAT posting (sale)
-    out_vl = VATLine(
-        id=uuid.uuid4(),
-        posting_id=uuid.uuid4(),
-        vat_rate="20%",
-        vat_amount=2000,
-        net_amount=10000,
-        vat_type="output",
-    )
-    out_posting = Posting(
-        id=out_vl.posting_id,
-        transaction_id=txn_id,
-        account_id=account.id,
-        debit_amount=12000,
-        credit_amount=0,
-        description="Sale revenue",
-        vat_lines=[out_vl],
-    )
+    Debits: AR 12000, Expense 5000, Input VAT 1000
+    Credits: Revenue 10000, Output VAT 2000, Bank 6000
 
-    # Input VAT posting (purchase)
-    in_vl = VATLine(
-        id=uuid.uuid4(),
-        posting_id=uuid.uuid4(),
-        vat_rate="20%",
-        vat_amount=1000,
-        net_amount=5000,
-        vat_type="input",
-    )
-    in_posting = Posting(
-        id=in_vl.posting_id,
-        transaction_id=txn_id,
-        account_id=expense_account.id,
-        debit_amount=0,
-        credit_amount=6000,
-        description="Purchase expense",
-        vat_lines=[in_vl],
-    )
+    One journal keeps the fixture small; the VAT engine now derives its boxes
+    from account categories and the 2210/2220 control accounts, so the fixture
+    must look like a real double-entry posting (review finding 1).
+    """
+    def account(code: str, name: str, category: str) -> Account:
+        return Account(
+            id=uuid.uuid4(),
+            code=code,
+            name=name,
+            category=category,
+            type=category,
+            vat_rate=None,
+            is_active=True,
+        )
 
-    txn = Transaction(
+    ar = account("1100", "Trade Debtors", "Asset")
+    revenue = account("4000", "Sales", "Revenue")
+    output_vat = account("2210", "Output VAT", "Liability")
+    expense = account("5000", "Purchases", "Expense")
+    input_vat = account("2220", "Input VAT", "Liability")
+    bank = account("1200", "Bank", "Asset")
+
+    def posting(acct: Account, debit: int, credit: int, desc: str) -> Posting:
+        return Posting(
+            id=uuid.uuid4(),
+            transaction_id=txn_id,
+            account_id=acct.id,
+            debit_amount=debit,
+            credit_amount=credit,
+            description=desc,
+            account=acct,
+            vat_lines=[],
+        )
+
+    postings = [
+        posting(ar, 12000, 0, "Sale receivable"),
+        posting(revenue, 0, 10000, "Sale revenue"),
+        posting(output_vat, 0, 2000, "Output VAT 20%"),
+        posting(expense, 5000, 0, "Purchase expense"),
+        posting(input_vat, 1000, 0, "Input VAT 20%"),
+        posting(bank, 0, 6000, "Purchase payment"),
+    ]
+    return Transaction(
         id=txn_id,
         reference=reference,
         description=description,
         status="posted",
         effective_date=effective_date,
-        total_amount=6000,
+        total_amount=12000,
         currency="GBP",
         contact_id=None,
         idempotency_key=None,
         recorded_at=None,
         created_at=NOW,
         updated_at=NOW,
-        postings=[out_posting, in_posting],
+        postings=postings,
     )
-    return txn
 
 
 # ======================================================================
@@ -486,9 +474,9 @@ class TestCalculateReturn:
             txn_id=uuid.uuid4(),
             effective_date=date(2026, 5, 15),
         )
-        # Modify vat lines: output=5000, input=1000
-        txn.postings[0].vat_lines[0].vat_amount = 5000
-        txn.postings[1].vat_lines[0].vat_amount = 1000
+        # Modify the LEDGER: output VAT posting index 2, input VAT index 4
+        txn.postings[2].credit_amount = 5000
+        txn.postings[4].debit_amount = 1000
 
         db = AsyncMock()
         db.add = MagicMock()
@@ -519,10 +507,10 @@ class TestCalculateReturn:
             txn_id=uuid.uuid4(),
             effective_date=date(2026, 5, 15),
         )
-        txn.postings[0].vat_lines[0].vat_amount = 1000  # output
-        txn.postings[0].vat_lines[0].net_amount = 5000
-        txn.postings[1].vat_lines[0].vat_amount = 3000  # input
-        txn.postings[1].vat_lines[0].net_amount = 15000
+        txn.postings[2].credit_amount = 1000   # output VAT
+        txn.postings[1].credit_amount = 5000   # revenue (box 6)
+        txn.postings[4].debit_amount = 3000    # input VAT
+        txn.postings[3].debit_amount = 15000   # expense (box 7)
 
         db = AsyncMock()
         db.add = MagicMock()
@@ -803,8 +791,8 @@ class TestBox5Correctness:
             txn_id=uuid.uuid4(),
             effective_date=date(2026, 5, 15),
         )
-        txn.postings[0].vat_lines[0].vat_amount = 10000  # large output
-        txn.postings[1].vat_lines[0].vat_amount = 2000  # small input
+        txn.postings[2].credit_amount = 10000  # large output VAT
+        txn.postings[4].debit_amount = 2000    # small input VAT
 
         db = AsyncMock()
         db.add = MagicMock()
@@ -832,10 +820,10 @@ class TestBox5Correctness:
             txn_id=uuid.uuid4(),
             effective_date=date(2026, 5, 15),
         )
-        txn.postings[0].vat_lines[0].vat_amount = 500  # small output
-        txn.postings[0].vat_lines[0].net_amount = 2500
-        txn.postings[1].vat_lines[0].vat_amount = 3000  # large input
-        txn.postings[1].vat_lines[0].net_amount = 15000
+        txn.postings[2].credit_amount = 500    # small output VAT
+        txn.postings[1].credit_amount = 2500   # revenue (box 6)
+        txn.postings[4].debit_amount = 3000    # large input VAT
+        txn.postings[3].debit_amount = 15000   # expense (box 7)
 
         db = AsyncMock()
         db.add = MagicMock()

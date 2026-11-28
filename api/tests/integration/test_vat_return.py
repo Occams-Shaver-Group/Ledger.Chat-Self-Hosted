@@ -86,42 +86,50 @@ def _make_transaction(
     reference: str = "JE-2026-0001",
     description: str = "Test transaction",
 ) -> Transaction:
-    """Create a posted Transaction with output and input VAT lines."""
-    out_vl = VATLine(
-        id=uuid.uuid4(),
-        posting_id=uuid.uuid4(),
-        vat_rate="20%",
-        vat_amount=output_vat,
-        net_amount=output_net,
-        vat_type="output",
-    )
-    out_posting = Posting(
-        id=out_vl.posting_id,
-        transaction_id=txn_id,
-        account_id=uuid.uuid4(),
-        debit_amount=output_net + output_vat,
-        credit_amount=0,
-        description="Sale",
-        vat_lines=[out_vl],
-    )
+    """A balanced posted journal with a sale and a purchase.
 
-    in_vl = VATLine(
-        id=uuid.uuid4(),
-        posting_id=uuid.uuid4(),
-        vat_rate="20%",
-        vat_amount=input_vat,
-        net_amount=input_net,
-        vat_type="input",
-    )
-    in_posting = Posting(
-        id=in_vl.posting_id,
-        transaction_id=txn_id,
-        account_id=uuid.uuid4(),
-        debit_amount=0,
-        credit_amount=input_net + input_vat,
-        description="Purchase",
-        vat_lines=[in_vl],
-    )
+    The VAT engine derives its boxes from the ledger (2210/2220 control
+    accounts and the Revenue/Expense categories), so the fixture is a real
+    double-entry journal rather than VATLine rows.
+    """
+    def account(code: str, name: str, category: str) -> Account:
+        return Account(
+            id=uuid.uuid4(),
+            code=code,
+            name=name,
+            category=category,
+            type=category,
+            vat_rate=None,
+            is_active=True,
+        )
+
+    ar = account("1100", "Trade Debtors", "Asset")
+    revenue = account("4000", "Sales", "Revenue")
+    output_vat_acct = account("2210", "Output VAT", "Liability")
+    expense = account("5000", "Purchases", "Expense")
+    input_vat_acct = account("2220", "Input VAT", "Liability")
+    bank = account("1200", "Bank", "Asset")
+
+    def posting(acct: Account, debit: int, credit: int, desc: str) -> Posting:
+        return Posting(
+            id=uuid.uuid4(),
+            transaction_id=txn_id,
+            account_id=acct.id,
+            debit_amount=debit,
+            credit_amount=credit,
+            description=desc,
+            account=acct,
+            vat_lines=[],
+        )
+
+    postings = [
+        posting(ar, output_net + output_vat, 0, "Sale receivable"),
+        posting(revenue, 0, output_net, "Sale revenue"),
+        posting(output_vat_acct, 0, output_vat, "Output VAT"),
+        posting(expense, input_net, 0, "Purchase expense"),
+        posting(input_vat_acct, input_vat, 0, "Input VAT"),
+        posting(bank, 0, input_net + input_vat, "Purchase payment"),
+    ]
 
     return Transaction(
         id=txn_id,
@@ -136,13 +144,8 @@ def _make_transaction(
         recorded_at=None,
         created_at=NOW,
         updated_at=NOW,
-        postings=[out_posting, in_posting],
+        postings=postings,
     )
-
-
-# ======================================================================
-# Full VAT Lifecycle: create period → calculate → adjust → audit
-# ======================================================================
 
 
 class TestFullVatLifecycle:
@@ -780,7 +783,6 @@ class TestMultipleTransactions:
             reference="JE-2026-0020",
             description="20% sale",
         )
-        txn1.postings[0].vat_lines[0].vat_rate = "20%"
 
         # 5% output
         txn2 = _make_transaction(
@@ -793,7 +795,6 @@ class TestMultipleTransactions:
             reference="JE-2026-0021",
             description="5% sale",
         )
-        txn2.postings[0].vat_lines[0].vat_rate = "5%"
 
         # 20% input
         txn3 = _make_transaction(
@@ -806,9 +807,8 @@ class TestMultipleTransactions:
             reference="JE-2026-0022",
             description="20% purchase",
         )
-        # Remove output posting, keep only input
-        txn3.postings = [txn3.postings[1]]
-        txn3.postings[0].vat_lines[0].vat_rate = "20%"
+        # Keep only the purchase legs (expense, input VAT, bank)
+        txn3.postings = [txn3.postings[3], txn3.postings[4], txn3.postings[5]]
 
         all_txns = [txn1, txn2, txn3]
 
@@ -838,3 +838,78 @@ class TestMultipleTransactions:
         assert vr.box7 == 10000
         # Box 5: 4500 - 2000 = 2500
         assert vr.box5 == 2500
+
+
+class TestLedgerDerivation:
+    """The boxes must come from the ledger, never from the orphan VATLine table."""
+
+    @staticmethod
+    def _run(period, txns):
+        db = AsyncMock()
+        db.add = MagicMock()
+        db.commit = AsyncMock()
+        db.refresh = _make_refresh()
+
+        async def mock_get(model, pk, **kwargs):
+            if hasattr(model, "__tablename__") and model.__tablename__ == "vat_periods":
+                return period
+            return None
+
+        db.get = mock_get
+        db.execute = AsyncMock(return_value=_mock_result(txns))
+        return VatService.calculate_return(db, period.id)
+
+    @pytest.mark.asyncio
+    async def test_boxes_derive_from_postings_with_no_vat_lines(self) -> None:
+        """A sale posted to Revenue + 2210 produces a real box 1 / box 6."""
+        period = _make_period(scheme="standard")
+        txn = _make_transaction(
+            txn_id=uuid.uuid4(),
+            effective_date=date(2026, 5, 15),
+            output_vat=2000,
+            output_net=10000,
+            input_vat=1000,
+            input_net=5000,
+        )
+        assert all(p.vat_lines == [] for p in txn.postings)
+
+        result = await self._run(period, [txn])
+        vr = result.vat_return
+        assert vr.box1 == 2000
+        assert vr.box4 == 1000
+        assert vr.box5 == 1000
+        assert vr.box6 == 10000
+        assert vr.box7 == 5000
+
+    @pytest.mark.asyncio
+    async def test_reversal_cancels_the_original(self) -> None:
+        """A reversed sale plus its compensating entry nets to zero."""
+        period = _make_period(scheme="standard")
+        sale = _make_transaction(
+            txn_id=uuid.uuid4(),
+            effective_date=date(2026, 5, 15),
+            output_vat=2000,
+            output_net=10000,
+            input_vat=0,
+            input_net=0,
+        )
+        sale.status = "reversed"
+
+        reversal = _make_transaction(
+            txn_id=uuid.uuid4(),
+            effective_date=date(2026, 5, 16),
+            output_vat=2000,
+            output_net=10000,
+            input_vat=0,
+            input_net=0,
+            reference="JE-2026-0002",
+        )
+        for posting in reversal.postings:
+            posting.debit_amount, posting.credit_amount = (
+                posting.credit_amount,
+                posting.debit_amount,
+            )
+
+        result = await self._run(period, [sale, reversal])
+        assert result.vat_return.box1 == 0
+        assert result.vat_return.box6 == 0

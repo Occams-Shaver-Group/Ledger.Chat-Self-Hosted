@@ -562,17 +562,31 @@ class TestFullAP:
             type="Expense",
         )
 
-        # Rent from 45 days ago
+        creditors = _make_account(
+            id=uuid.uuid4(),
+            code="2000",
+            name="Trade Creditors",
+            category="Liability",
+            type="CurrentLiability",
+        )
+
+        # Rent from 45 days ago, unpaid (credited to Trade Creditors)
         txn1 = _make_transaction(
             uuid.uuid4(),
-            [_make_posting(uuid.uuid4(), rent, debit=3_000_00, credit=0)],
+            [
+                _make_posting(uuid.uuid4(), rent, debit=3_000_00, credit=0),
+                _make_posting(uuid.uuid4(), creditors, debit=0, credit=3_000_00),
+            ],
             effective_date=TODAY - timedelta(days=45),
         )
 
-        # Supplies from 10 days ago
+        # Supplies from 10 days ago, unpaid
         txn2 = _make_transaction(
             uuid.uuid4(),
-            [_make_posting(uuid.uuid4(), supplies, debit=1_500_00, credit=0)],
+            [
+                _make_posting(uuid.uuid4(), supplies, debit=1_500_00, credit=0),
+                _make_posting(uuid.uuid4(), creditors, debit=0, credit=1_500_00),
+            ],
             effective_date=TODAY - timedelta(days=10),
         )
 
@@ -680,3 +694,48 @@ class TestParameterValidation:
                     format="xlsx",
                 )
             )
+
+
+class TestReversedTransactionsInReports:
+    """Reversed originals must stay in scope so the pair cancels (finding 3)."""
+
+    @pytest.mark.asyncio
+    async def test_reversed_sale_nets_to_zero_in_pl(self) -> None:
+        db = AsyncMock()
+        revenue = _make_account(
+            id=uuid.uuid4(), code="4000", name="Sales",
+            category="Revenue", type="Revenue",
+        )
+        bank = _make_account(
+            id=uuid.uuid4(), code="1200", name="Bank",
+            category="Asset", type="Bank",
+        )
+        sale = _make_transaction(
+            uuid.uuid4(),
+            [
+                _make_posting(uuid.uuid4(), bank, debit=10_000, credit=0),
+                _make_posting(uuid.uuid4(), revenue, debit=0, credit=10_000),
+            ],
+            effective_date=TODAY - timedelta(days=20),
+        )
+        sale.status = "reversed"
+        reversal = _make_transaction(
+            uuid.uuid4(),
+            [
+                _make_posting(uuid.uuid4(), revenue, debit=10_000, credit=0),
+                _make_posting(uuid.uuid4(), bank, debit=0, credit=10_000),
+            ],
+            effective_date=TODAY - timedelta(days=10),
+        )
+
+        db.execute = AsyncMock(return_value=_mock_result([sale, reversal]))
+        db.commit = AsyncMock()
+        db.refresh = AsyncMock(side_effect=_make_refresh())
+
+        data = ReportRunRequest(
+            template_name="profit_and_loss",
+            start_date=TODAY - timedelta(days=60),
+            end_date=TODAY,
+        )
+        result = await ReportService.run_pl(db, data)
+        assert result.revenue.subtotal == 0

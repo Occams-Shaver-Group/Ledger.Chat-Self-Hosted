@@ -220,25 +220,63 @@ class InvoiceService:
         return _invoice_to_response(invoice)
 
     @staticmethod
+    async def _resolve_invoice_entity(db: AsyncSession) -> Optional[uuid.UUID]:
+        """Entity scope for an invoice posting.
+
+        Invoices are not entity-scoped yet, so the posting uses the only
+        active entity when there is exactly one. With several entities the
+        call fails loudly instead of writing to the shared ``main`` ledger
+        (review finding 2).
+        """
+        from src.models.entity import Entity
+
+        result = await db.execute(select(Entity.id).where(Entity.is_active.is_(True)))
+        ids = list(result.scalars().all())
+        if len(ids) == 1:
+            return ids[0]
+        if not ids:
+            return None  # legacy single-ledger deployment
+        raise InvoiceServiceError(
+            "invoice posting needs an entity scope; "
+            f"{len(ids)} active entities exist and invoices are not entity-scoped yet",
+            status_code=409,
+        )
+
+    @staticmethod
     async def _post_invoice_to_gl(
         db: AsyncSession,
         invoice: Invoice,
     ) -> None:
-        """Create the double-entry journal entries for a sent invoice.
+        """Post the double-entry journal for a sent invoice.
 
         Debits Accounts Receivable (1100) for the gross amount, credits
-        Sales (4000) for the net subtotal, and credits VAT Control (2100)
-        for the VAT portion.  All amounts are in pence.
+        Revenue (4000) for the net subtotal, and credits Output VAT (2210)
+        for the VAT portion. 2210, not 2100: 2100 is a long-term liability in
+        every shipped COA (review finding 2).
         """
         from src.validators.transaction import PostingCreate, TransactionCreate
         from src.services.transaction_service import TransactionService
         from src.services.coa_service import CoaService
 
         gross = invoice.subtotal + invoice.vat_total
+        entity_id = await InvoiceService._resolve_invoice_entity(db)
 
-        ar_acct = await CoaService.get_account_by_code(db, "1100")
-        sales_acct = await CoaService.get_account_by_code(db, "4000")
-        vat_acct = await CoaService.get_account_by_code(db, "2100")
+        ar_acct = await CoaService.get_account_by_code(db, "1100", entity_id=entity_id)
+        sales_acct = await CoaService.get_account_by_code(db, "4000", entity_id=entity_id)
+        vat_acct = await CoaService.get_account_by_code(db, "2210", entity_id=entity_id)
+        missing = [
+            code
+            for code, acct in (("1100", ar_acct), ("4000", sales_acct))
+            if acct is None
+        ]
+        if missing:
+            raise InvoiceServiceError(
+                f"invoice posting: COA is missing {', '.join(missing)}", status_code=422
+            )
+        if invoice.vat_total > 0 and vat_acct is None:
+            raise InvoiceServiceError(
+                "invoice posting: COA has no output VAT account (2210)", status_code=422
+            )
 
         ref = invoice.reference or "INV"
         postings = [
@@ -256,7 +294,7 @@ class InvoiceService:
             postings.append(PostingCreate(
                 account_id=vat_acct.id, debit_amount=0,
                 credit_amount=invoice.vat_total,
-                description=f"{ref} — VAT",
+                description=f"{ref} — Output VAT",
             ))
 
         tx = TransactionCreate(
@@ -265,7 +303,67 @@ class InvoiceService:
             effective_date=invoice.issue_date,
             postings=postings,
         )
-        created = await TransactionService.create_transaction(db, tx)
+        created = await TransactionService.create_transaction(
+            db, tx, entity_id=entity_id
+        )
+        await TransactionService.post_transaction(db, created.id)
+
+    @staticmethod
+    async def _post_credit_note_to_gl(
+        db: AsyncSession,
+        invoice: Invoice,
+        credit_total: int,
+    ) -> None:
+        """Reverse the invoice's ledger entry when it is credited in full.
+
+        Without this the AR, revenue and output VAT stay on the books after a
+        credit note (review finding 28).
+        """
+        from src.validators.transaction import PostingCreate, TransactionCreate
+        from src.services.transaction_service import TransactionService
+        from src.services.coa_service import CoaService
+
+        gross = invoice.subtotal + invoice.vat_total
+        if abs(credit_total) < gross:
+            raise InvoiceServiceError(
+                "partial credit notes are not supported; the credit must cover "
+                "the whole invoice",
+                status_code=422,
+            )
+
+        entity_id = await InvoiceService._resolve_invoice_entity(db)
+        ar_acct = await CoaService.get_account_by_code(db, "1100", entity_id=entity_id)
+        sales_acct = await CoaService.get_account_by_code(db, "4000", entity_id=entity_id)
+        vat_acct = await CoaService.get_account_by_code(db, "2210", entity_id=entity_id)
+
+        ref = invoice.reference or "INV"
+        postings = [
+            PostingCreate(
+                account_id=ar_acct.id, debit_amount=0, credit_amount=gross,
+                description=f"{ref} — Credit note AR reversal",
+            ),
+            PostingCreate(
+                account_id=sales_acct.id, debit_amount=invoice.subtotal,
+                credit_amount=0,
+                description=f"{ref} — Credit note revenue reversal",
+            ),
+        ]
+        if invoice.vat_total > 0:
+            postings.append(PostingCreate(
+                account_id=vat_acct.id, debit_amount=invoice.vat_total,
+                credit_amount=0,
+                description=f"{ref} — Credit note output VAT reversal",
+            ))
+
+        tx = TransactionCreate(
+            idempotency_key=uuid.uuid4(),
+            description=f"Credit note for {ref}",
+            effective_date=datetime.now(timezone.utc).date(),
+            postings=postings,
+        )
+        created = await TransactionService.create_transaction(
+            db, tx, entity_id=entity_id
+        )
         await TransactionService.post_transaction(db, created.id)
 
     # ------------------------------------------------------------------
@@ -586,6 +684,9 @@ class InvoiceService:
         await db.commit()
         await db.refresh(credit_note)
 
+        # Reverse the invoice's ledger entry (review finding 28)
+        await InvoiceService._post_credit_note_to_gl(db, invoice, cn_total)
+
         # Update contact AR balance
         await InvoiceService._update_contact_balance(db, invoice.contact_id)
 
@@ -649,33 +750,56 @@ class InvoiceService:
     async def _update_contact_balance(
         db: AsyncSession, contact_id: uuid.UUID
     ) -> None:
-        """Recalculate and update contact AR/AP balances from invoices."""
+        """Recalculate contact AR/AP balances from invoices and credit notes.
+
+        A credited invoice is counted in ``total_invoiced`` (because its
+        credit note is subtracted) while a cancelled draft is not — counting
+        one and not the other double-subtracted the credit (review finding 28).
+        """
         contact = await db.get(Contact, contact_id)
         if contact is None:
             return
 
-        # Sum total from all non-draft, non-cancelled invoices
-        stmt_invoiced = select(func.coalesce(func.sum(Invoice.total), 0)).where(
-            Invoice.contact_id == contact_id,
-            Invoice.status.notin_(["draft", "cancelled"]),
-        )
-        result = await db.execute(stmt_invoiced)
-        total_invoiced = result.scalar_one()
+        invoices = [
+            inv
+            for inv in (
+                await db.execute(
+                    select(Invoice).where(
+                        Invoice.contact_id == contact_id,
+                        Invoice.status != "draft",
+                    )
+                )
+            ).scalars().all()
+            if inv is not None
+        ]
+        credited_ids = {
+            row
+            for row in (
+                await db.execute(
+                    select(CreditNote.invoice_id).where(
+                        CreditNote.contact_id == contact_id
+                    )
+                )
+            ).scalars().all()
+            if row is not None
+        }
+        cn_rows = [
+            cn
+            for cn in (
+                await db.execute(
+                    select(CreditNote).where(CreditNote.contact_id == contact_id)
+                )
+            ).scalars().all()
+            if cn is not None
+        ]
 
-        # Sum total from all paid invoices
-        stmt_paid = select(func.coalesce(func.sum(Invoice.total), 0)).where(
-            Invoice.contact_id == contact_id,
-            Invoice.status == "paid",
+        total_invoiced = sum(
+            inv.total
+            for inv in invoices
+            if inv.status != "cancelled" or inv.id in credited_ids
         )
-        result = await db.execute(stmt_paid)
-        total_paid = result.scalar_one()
-
-        # Subtract credit notes
-        stmt_cn = select(func.coalesce(func.sum(CreditNote.total), 0)).where(
-            CreditNote.contact_id == contact_id,
-        )
-        result = await db.execute(stmt_cn)
-        cn_total = result.scalar_one()  # negative or 0
+        total_paid = sum(inv.total for inv in invoices if inv.status == "paid")
+        cn_total = sum(cn.total for cn in cn_rows)  # negative or 0
 
         contact.total_invoiced = total_invoiced + cn_total
         contact.total_paid = total_paid

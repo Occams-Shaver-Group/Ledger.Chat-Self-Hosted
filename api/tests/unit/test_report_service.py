@@ -750,7 +750,15 @@ class TestRunBSRetainedEarnings:
         )
 
         assert self._retained_line(result).amount == -25_000
-        assert result.equity.subtotal == -25_000
+        # Contract review finding 4: the current fiscal window's P&L is an
+        # equity line, so the balance sheet balances.
+        current = [
+            line for line in result.equity.accounts
+            if line.account_code == "profit_for_period"
+        ]
+        assert current and current[0].amount == -125_000
+        assert result.equity.subtotal == -150_000
+        assert result.balanced is True
 
     @pytest.mark.asyncio
     async def test_entity_fiscal_year_start_is_honored(self):
@@ -1067,7 +1075,7 @@ class TestRunAP:
 
     @pytest.mark.asyncio
     async def test_ap_aging_buckets(self):
-        """Expense transactions should be grouped into aging buckets."""
+        """A bill credited to Trade Creditors ages into the right bucket."""
         db = AsyncMock()
 
         exp_account = _make_account(
@@ -1077,12 +1085,20 @@ class TestRunAP:
             category="Expense",
             type="Expense",
         )
+        creditors = _make_account(
+            id=uuid.uuid4(),
+            code="2000",
+            name="Trade Creditors",
+            category="Liability",
+            type="CurrentLiability",
+        )
 
-        # Rent bill from 45 days ago, unpaid
-        exp_posting = _make_posting(uuid.uuid4(), exp_account, debit=5_000_00, credit=0)
         txn = _make_transaction(
             uuid.uuid4(),
-            [exp_posting],
+            [
+                _make_posting(uuid.uuid4(), exp_account, debit=5_000_00, credit=0),
+                _make_posting(uuid.uuid4(), creditors, debit=0, credit=5_000_00),
+            ],
             effective_date=TODAY - timedelta(days=45),
         )
 
@@ -1105,6 +1121,50 @@ class TestRunAP:
         assert bucket_map["61-90"].total == 0
         assert bucket_map["90+"].total == 0
 
+    async def test_ap_aging_payment_settles_oldest_first(self):
+        """A payment on 2000 reduces the outstanding bill."""
+        db = AsyncMock()
+        exp_account = _make_account(
+            id=uuid.uuid4(), code="5210", name="Rent",
+            category="Expense", type="Expense",
+        )
+        creditors = _make_account(
+            id=uuid.uuid4(), code="2000", name="Trade Creditors",
+            category="Liability", type="CurrentLiability",
+        )
+        bank = _make_account(
+            id=uuid.uuid4(), code="1200", name="Bank",
+            category="Asset", type="Bank",
+        )
+
+        bill = _make_transaction(
+            uuid.uuid4(),
+            [
+                _make_posting(uuid.uuid4(), exp_account, debit=5_000_00, credit=0),
+                _make_posting(uuid.uuid4(), creditors, debit=0, credit=5_000_00),
+            ],
+            effective_date=TODAY - timedelta(days=40),
+        )
+        payment = _make_transaction(
+            uuid.uuid4(),
+            [
+                _make_posting(uuid.uuid4(), creditors, debit=5_000_00, credit=0),
+                _make_posting(uuid.uuid4(), bank, debit=0, credit=5_000_00),
+            ],
+            effective_date=TODAY - timedelta(days=10),
+        )
+
+        db.execute = AsyncMock(return_value=_mock_result([bill, payment]))
+        db.commit = AsyncMock()
+        db.refresh = AsyncMock(side_effect=_make_refresh())
+
+        data = ReportRunRequest(
+            template_name="aged_ap",
+            start_date=date(2026, 1, 1),
+            end_date=TODAY,
+        )
+        result = await ReportService.run_ap_aging(db, data)
+        assert result.total_outstanding == 0
 
 # ---------------------------------------------------------------------------
 # Run dispatch tests

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import uuid
 from datetime import date, datetime, timezone
+from decimal import ROUND_HALF_UP, Decimal
 from typing import Optional
 
 from sqlalchemy import func, select
@@ -242,7 +243,13 @@ class VatService:
             # standard and flat_rate use effective_date (invoice date)
             date_column = Transaction.effective_date
 
-        # Fetch all posted transactions within the period range
+        # Fetch posted transactions within the period range. Reversed
+        # originals are INCLUDED: their compensating entry is in the ledger
+        # too, so the pair nets to zero. Excluding the original would restate
+        # the period (review finding 3).
+        effective = func.coalesce(
+            Transaction.effective_date, func.date(Transaction.recorded_at)
+        )
         stmt = (
             select(Transaction)
             .options(
@@ -252,7 +259,7 @@ class VatService:
                 .selectinload(Posting.account),
             )
             .where(
-                Transaction.status == "posted",
+                Transaction.status.in_(("posted", "reversed")),
                 date_column >= period.start_date,
                 date_column <= period.end_date,
             )
@@ -265,8 +272,10 @@ class VatService:
                 transactions, period
             )
         else:
-            # standard and cash both use VAT lines from postings
-            boxes, entries = VatService._calculate_from_vat_lines(transactions)
+            # Standard and cash both derive the boxes from the LEDGER. The
+            # VATLine table has no production writer, so a VAT-line-driven
+            # calculation always produced a nil return (review finding 1).
+            boxes, entries = VatService._calculate_from_ledger(transactions)
 
         # Ensure box3 = box1 + box2, box5 = box3 - box4
         boxes["box3"] = boxes["box1"] + boxes["box2"]
@@ -303,52 +312,89 @@ class VatService:
         )
 
     # ------------------------------------------------------------------
-    # Core calculation: from VAT lines (standard & cash)
+    # Core calculation: from the ledger
     # ------------------------------------------------------------------
 
+    OUTPUT_VAT_CODE = "2210"
+    INPUT_VAT_CODE = "2220"
+
     @staticmethod
-    def _calculate_from_vat_lines(
+    def _audit_entry(
+        txn: Transaction,
+        posting: Posting,
+        vat_type: str,
+        vat_amount: int,
+        net_amount: int,
+        box_number: int,
+    ) -> VatAuditEntry:
+        account = posting.account
+        return VatAuditEntry(
+            source_type="ledger",
+            source_id=posting.id,
+            source_reference=txn.reference,
+            description=txn.description,
+            vat_type=vat_type,
+            vat_rate=(account.vat_rate if account and account.vat_rate else "mixed"),
+            amount=vat_amount,
+            net_amount=net_amount,
+            effective_date=txn.effective_date,
+            box_number=box_number,
+        )
+
+    @staticmethod
+    def _calculate_from_ledger(
         transactions: list[Transaction],
     ) -> tuple[dict[str, int], list[VatAuditEntry]]:
-        """Calculate 9-box figures from transactions' VAT lines.
+        """Derive the nine boxes from control-account movements.
 
-        Returns (boxes_dict, audit_entries).
+        * box1 = net credit movement on 2210 (output VAT)
+        * box4 = net debit movement on 2220 (input VAT)
+        * box6 = net credit movement on Revenue accounts (sales excl VAT)
+        * box7 = net debit movement on Expense accounts (purchases excl VAT)
+
+        VAT boxes come from the LEDGER, not the VATLine table: nothing in
+        production writes VATLine, so a table-driven return was always nil
+        (review finding 1). Reversed originals are included — their
+        compensating entry is in the ledger too, so the pair cancels.
         """
-        box1 = 0  # Output VAT
-        box2 = 0  # EU acquisitions VAT (MVP: 0)
-        box4 = 0  # Input VAT
-        box6 = 0  # Total sales excl VAT
-        box7 = 0  # Total purchases excl VAT
-        box8 = 0  # EU sales (MVP: 0)
-        box9 = 0  # EU acquisitions (MVP: 0)
-
+        box1 = box2 = box4 = box6 = box7 = box8 = box9 = 0
         entries: list[VatAuditEntry] = []
 
         for txn in transactions:
+            sales_net = 0
+            purchase_net = 0
             for posting in txn.postings:
-                for vl in posting.vat_lines:
-                    entry = VatAuditEntry(
-                        source_type="vat_line",
-                        source_id=vl.id,
-                        source_reference=txn.reference,
-                        description=txn.description,
-                        vat_type=vl.vat_type,
-                        vat_rate=vl.vat_rate,
-                        amount=vl.vat_amount,
-                        net_amount=vl.net_amount,
-                        effective_date=txn.effective_date,
+                account = posting.account
+                if account is None:
+                    continue
+                if account.category == "Revenue":
+                    sales_net += posting.credit_amount - posting.debit_amount
+                elif account.category == "Expense":
+                    purchase_net += posting.debit_amount - posting.credit_amount
+
+            box6 += sales_net
+            box7 += purchase_net
+
+            for posting in txn.postings:
+                account = posting.account
+                if account is None:
+                    continue
+                if account.code == VatService.OUTPUT_VAT_CODE:
+                    amount = posting.credit_amount - posting.debit_amount
+                    box1 += amount
+                    entries.append(
+                        VatService._audit_entry(
+                            txn, posting, "output", amount, sales_net, 1
+                        )
                     )
-
-                    if vl.vat_type == "output":
-                        box1 += vl.vat_amount
-                        box6 += vl.net_amount
-                        entry.box_number = 1
-                    elif vl.vat_type == "input":
-                        box4 += vl.vat_amount
-                        box7 += vl.net_amount
-                        entry.box_number = 4
-
-                    entries.append(entry)
+                elif account.code == VatService.INPUT_VAT_CODE:
+                    amount = posting.debit_amount - posting.credit_amount
+                    box4 += amount
+                    entries.append(
+                        VatService._audit_entry(
+                            txn, posting, "input", amount, purchase_net, 4
+                        )
+                    )
 
         boxes = {
             "box1": box1,
@@ -383,47 +429,24 @@ class VatService:
         if period.flat_rate_percentage is None:
             raise VatFlatRateMissingError()
 
-        gross_turnover = 0  # Total sales including VAT
-        box7 = 0  # Total purchases excl VAT
-        entries: list[VatAuditEntry] = []
+        ledger_boxes, entries = VatService._calculate_from_ledger(transactions)
 
-        for txn in transactions:
-            for posting in txn.postings:
-                for vl in posting.vat_lines:
-                    if vl.vat_type == "output":
-                        gross_turnover += vl.net_amount + vl.vat_amount
-                    elif vl.vat_type == "input":
-                        box7 += vl.net_amount
-
-                    entries.append(
-                        VatAuditEntry(
-                            source_type="vat_line",
-                            source_id=vl.id,
-                            source_reference=txn.reference,
-                            description=txn.description,
-                            vat_type=vl.vat_type,
-                            vat_rate=vl.vat_rate,
-                            amount=vl.vat_amount,
-                            net_amount=vl.net_amount,
-                            effective_date=txn.effective_date,
-                            box_number=1 if vl.vat_type == "output" else 7,
-                        )
-                    )
-
-        # Flat rate: box1 = % of gross turnover
-        rate = period.flat_rate_percentage / 100.0
-        box1 = round(gross_turnover * rate)
-        box4 = 0  # No input VAT reclaim in flat rate
-        box6 = gross_turnover
-
+        # Gross turnover = net sales (box6) + output VAT (box1).
+        gross_turnover = ledger_boxes["box6"] + ledger_boxes["box1"]
+        pct = Decimal(str(period.flat_rate_percentage))
+        box1 = int(
+            (Decimal(gross_turnover) * pct / Decimal(100)).quantize(
+                Decimal("1"), rounding=ROUND_HALF_UP
+            )
+        )
         boxes = {
             "box1": box1,
             "box2": 0,
             "box3": 0,  # computed after
-            "box4": box4,
+            "box4": 0,  # no input VAT reclaim under the flat rate scheme
             "box5": 0,  # computed after
-            "box6": box6,
-            "box7": box7,
+            "box6": gross_turnover,
+            "box7": ledger_boxes["box7"],
             "box8": 0,
             "box9": 0,
         }

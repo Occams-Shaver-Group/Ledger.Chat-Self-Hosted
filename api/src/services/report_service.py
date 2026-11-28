@@ -113,6 +113,9 @@ def _now() -> datetime:
 # retained earnings (flow-derived; there is no real account behind it).
 _RETAINED_EARNINGS_ACCOUNT_ID = uuid.UUID("00000000-0000-0000-0000-00000000f041")
 _RETAINED_EARNINGS_ACCOUNT_CODE = "retained_earnings_brought_forward"
+_CURRENT_PROFIT_ACCOUNT_ID = uuid.UUID("00000000-0000-0000-0000-0000000000f4")
+_CURRENT_PROFIT_ACCOUNT_CODE = "profit_for_period"
+_CURRENT_PROFIT_ACCOUNT_NAME = "Profit for the period"
 _RETAINED_EARNINGS_ACCOUNT_NAME = "Retained earnings brought forward"
 
 
@@ -194,9 +197,16 @@ class ReportService:
                 .selectinload(Posting.vat_lines),
             )
             .where(
-                Transaction.status == "posted",
-                Transaction.effective_date >= start_date,
-                Transaction.effective_date <= end_date,
+                # Reversed originals stay in scope: their compensating entry
+                # is posted, so the pair cancels. Dropping the original
+                # restates the period (review finding 3).
+                Transaction.status.in_(("posted", "reversed")),
+                func.coalesce(
+                    Transaction.effective_date, func.date(Transaction.recorded_at)
+                ) >= start_date,
+                func.coalesce(
+                    Transaction.effective_date, func.date(Transaction.recorded_at)
+                ) <= end_date,
             )
             .order_by(Transaction.effective_date)
         )
@@ -223,8 +233,10 @@ class ReportService:
                 .selectinload(Posting.account),
             )
             .where(
-                Transaction.status == "posted",
-                Transaction.effective_date <= as_of_date,
+                Transaction.status.in_(("posted", "reversed")),
+                func.coalesce(
+                    Transaction.effective_date, func.date(Transaction.recorded_at)
+                ) <= as_of_date,
             )
         )
         if entity_id is not None:
@@ -296,65 +308,22 @@ class ReportService:
     # ------------------------------------------------------------------
 
     @staticmethod
-    async def _prior_period_pl_net(
-        db: AsyncSession,
-        as_of_date: date,
-        entity_id: Optional[uuid.UUID],
+    def _pl_net_between(
         transactions: list[Transaction],
+        start: Optional[date],
+        end: Optional[date] = None,
     ) -> int:
-        """P&L net of posted transactions STRICTLY BEFORE the entity's
-        current fiscal window (Contract F41).
-
-        The window start is the most recent occurrence of the entity's
-        ``fiscal_year_start`` (MM-DD) on or before ``as_of_date``, with the
-        UK 6-April fallback when the entity has none or the lookup fails —
-        the same rule the Formance route's ``_entity_fiscal_start`` uses.
-        The prior window ends the day BEFORE the fiscal start, so a
-        transaction dated exactly at the fiscal start belongs to the
-        CURRENT year and is excluded.
-
-        ``entity_id=None`` keeps the legacy behaviour: no retained line (0).
-        ``transactions`` is the balance-scoped result ``run_bs`` already
-        loaded (posted, ``effective_date <= as_of_date``, entity-scoped);
-        the prior window is a strict subset of it, so no second query is
-        needed.
-
-        Classification and sign convention are the SAME as ``run_pl``:
-        revenue = credit − debit, direct costs / expenses = debit − credit,
-        net = revenue − direct costs − expenses (credit-positive profit).
-        """
-        if entity_id is None:
-            return 0
-
-        fiscal_year_start = "04-06"
-        try:
-            entity = await db.get(Entity, entity_id)
-        except Exception:  # noqa: BLE001 — resolution is best-effort
-            entity = None
-        if (
-            entity is not None
-            and isinstance(entity.fiscal_year_start, str)
-            and entity.fiscal_year_start
-        ):
-            fiscal_year_start = entity.fiscal_year_start
-
-        try:
-            month, day = (int(part) for part in fiscal_year_start.split("-"))
-            window_start = date(as_of_date.year, month, day)
-            if window_start > as_of_date:
-                window_start = date(as_of_date.year - 1, month, day)
-        except (TypeError, ValueError, AttributeError):
-            window_start = date(as_of_date.year, 4, 6)
-            if window_start > as_of_date:
-                window_start = date(as_of_date.year - 1, 4, 6)
-
-        prior_end = window_start - timedelta(days=1)
-
+        """Revenue - direct costs - expenses for transactions in a window."""
         revenue = 0
         direct_costs = 0
         expenses = 0
         for txn in transactions:
-            if txn.effective_date is None or txn.effective_date > prior_end:
+            txn_date = txn.effective_date
+            if txn_date is None:
+                continue
+            if start is not None and txn_date < start:
+                continue
+            if end is not None and txn_date > end:
                 continue
             for posting in txn.postings:
                 if posting.account is None:
@@ -370,6 +339,72 @@ class ReportService:
                     else:
                         expenses += posting.debit_amount - posting.credit_amount
         return revenue - direct_costs - expenses
+
+    @staticmethod
+    async def _fiscal_window_start(
+        db: AsyncSession,
+        as_of_date: date,
+        entity_id: Optional[uuid.UUID],
+    ) -> date:
+        """Most recent occurrence of the entity's fiscal-year start (UK fallback)."""
+        fiscal_year_start = "04-06"
+        try:
+            entity = await db.get(Entity, entity_id)
+        except Exception:  # noqa: BLE001 — resolution is best-effort
+            entity = None
+        if (
+            entity is not None
+            and isinstance(entity.fiscal_year_start, str)
+            and entity.fiscal_year_start
+        ):
+            fiscal_year_start = entity.fiscal_year_start
+        try:
+            month, day = (int(part) for part in fiscal_year_start.split("-"))
+            window_start = date(as_of_date.year, month, day)
+            if window_start > as_of_date:
+                window_start = date(as_of_date.year - 1, month, day)
+        except (TypeError, ValueError, AttributeError):
+            window_start = date(as_of_date.year, 4, 6)
+            if window_start > as_of_date:
+                window_start = date(as_of_date.year - 1, 4, 6)
+        return window_start
+
+    @staticmethod
+    async def _prior_period_pl_net(
+        db: AsyncSession,
+        as_of_date: date,
+        entity_id: Optional[uuid.UUID],
+        transactions: list[Transaction],
+    ) -> int:
+        """P&L net of postings STRICTLY BEFORE the current fiscal window (F41)."""
+        if entity_id is None:
+            return 0
+        window_start = await ReportService._fiscal_window_start(
+            db, as_of_date, entity_id
+        )
+        prior_end = window_start - timedelta(days=1)
+        return ReportService._pl_net_between(transactions, None, prior_end)
+
+    @staticmethod
+    async def _current_period_pl_net(
+        db: AsyncSession,
+        as_of_date: date,
+        entity_id: Optional[uuid.UUID],
+        transactions: list[Transaction],
+    ) -> int:
+        """P&L net of the current fiscal window (review finding 4).
+
+        Without this line the balance sheet's assets include the period's
+        profit but equity does not, so it can never balance.
+        """
+        if entity_id is None:
+            return 0
+        window_start = await ReportService._fiscal_window_start(
+            db, as_of_date, entity_id
+        )
+        return ReportService._pl_net_between(
+            transactions, window_start, as_of_date
+        )
 
     # ------------------------------------------------------------------
     # run_pl — Profit & Loss
@@ -722,6 +757,17 @@ class ReportService:
             ))
             eq_total += retained_pence
 
+            current_profit_pence = await ReportService._current_period_pl_net(
+                db, as_of_date, entity_id, transactions
+            )
+            eq_lines.append(BSAccountLine(
+                account_id=_CURRENT_PROFIT_ACCOUNT_ID,
+                account_code=_CURRENT_PROFIT_ACCOUNT_CODE,
+                account_name=_CURRENT_PROFIT_ACCOUNT_NAME,
+                amount=current_profit_pence,
+            ))
+            eq_total += current_profit_pence
+
         equity = BSSection(
             section_name="Equity",
             accounts=eq_lines,
@@ -823,6 +869,7 @@ class ReportService:
     async def run_ar_aging(
         db: AsyncSession,
         data: ReportRunRequest,
+        entity_id: Optional[uuid.UUID] = None,
     ) -> AgedARReport:
         """Generate an Aged Accounts Receivable report from unpaid invoices.
 
@@ -913,21 +960,22 @@ class ReportService:
     async def run_ap_aging(
         db: AsyncSession,
         data: ReportRunRequest,
+        entity_id: Optional[uuid.UUID] = None,
     ) -> AgedAPReport:
-        """Generate an Aged Accounts Payable report from unpaid expense transactions.
+        """Aged accounts payable derived from the Trade Creditors account.
 
-        Since there is no dedicated AP/bills table, this report identifies
-        unpaid bills by looking at transactions with postings to Expense
-        or DirectCost accounts that have not been matched to payments.
-
-        Buckets: 0-30, 31-60, 61-90, 90+ days past due.
+        Every credit movement on 2000 is a bill; every debit movement is a
+        payment/offset. Payments are applied FIFO to the oldest bills. This
+        replaces the old "sum every expense posting forever" logic, which
+        never reduced on payment and counted other entities (review
+        findings 2/2b and the AP overstatement finding).
         """
         # Stage 1: validate
         ReportService._validate_params(data)
 
         as_of_date = data.end_date
 
-        # Stage 2: query all posted transactions with Expense/DirectCost postings
+        # Stage 2: open items on the Trade Creditors control account
         stmt = (
             select(Transaction)
             .options(
@@ -935,15 +983,44 @@ class ReportService:
                 .selectinload(Posting.account),
             )
             .where(
-                Transaction.status == "posted",
-                Transaction.effective_date <= as_of_date,
+                Transaction.status.in_(("posted", "reversed")),
+                func.coalesce(
+                    Transaction.effective_date, func.date(Transaction.recorded_at)
+                ) <= as_of_date,
             )
             .order_by(Transaction.effective_date)
         )
+        if entity_id is not None:
+            stmt = stmt.where(Transaction.entity_id == entity_id)
         result = await db.execute(stmt)
         transactions = list(result.scalars().all())
 
-        # Stage 3: identify expense postings and group by age
+        # Stage 3: bills (credits on 2000) and payments (debits on 2000)
+        bills: list[list] = []  # [effective_date, txn, outstanding]
+        payments_total = 0
+        for txn in transactions:
+            credit = 0
+            debit = 0
+            for posting in txn.postings:
+                if posting.account is not None and posting.account.code == "2000":
+                    credit += posting.credit_amount
+                    debit += posting.debit_amount
+            net = credit - debit
+            if net > 0:
+                effective_date = txn.effective_date or txn.recorded_at.date()
+                bills.append([effective_date, txn, net])
+            elif net < 0:
+                payments_total += -net
+
+        # FIFO: payments settle the oldest bills first
+        remaining_payments = payments_total
+        for bill in bills:
+            if remaining_payments <= 0:
+                break
+            applied = min(remaining_payments, bill[2])
+            bill[2] -= applied
+            remaining_payments -= applied
+
         lines: list[AgedAPLine] = []
         buckets_data: dict[str, dict[str, Any]] = {
             "0-30": {"count": 0, "total": 0},
@@ -953,44 +1030,31 @@ class ReportService:
         }
         total_outstanding = 0
 
-        for txn in transactions:
-            for posting in txn.postings:
-                if posting.account is None:
-                    continue
-                cat = posting.account.category
-                if cat != "Expense":
-                    continue
-                # Outstanding amount = debit (purchase) - credit (payment/offset)
-                outstanding = posting.debit_amount - posting.credit_amount
-                if outstanding <= 0:
-                    continue
+        for effective_date, txn, outstanding in bills:
+            if outstanding <= 0:
+                continue
+            days_overdue = (as_of_date - effective_date).days
+            if days_overdue <= 30:
+                bucket = "0-30"
+            elif days_overdue <= 60:
+                bucket = "31-60"
+            elif days_overdue <= 90:
+                bucket = "61-90"
+            else:
+                bucket = "90+"
 
-                effective_date = txn.effective_date or txn.created_at.date()
-                if effective_date > as_of_date:
-                    continue
-
-                days_overdue = (as_of_date - effective_date).days
-                if days_overdue <= 30:
-                    bucket = "0-30"
-                elif days_overdue <= 60:
-                    bucket = "31-60"
-                elif days_overdue <= 90:
-                    bucket = "61-90"
-                else:
-                    bucket = "90+"
-
-                lines.append(AgedAPLine(
-                    transaction_id=txn.id,
-                    transaction_reference=txn.reference,
-                    account_name=posting.account.name,
-                    effective_date=effective_date,
-                    days_overdue=days_overdue,
-                    bucket=bucket,
-                    outstanding=outstanding,
-                ))
-                buckets_data[bucket]["count"] += 1
-                buckets_data[bucket]["total"] += outstanding
-                total_outstanding += outstanding
+            lines.append(AgedAPLine(
+                transaction_id=txn.id,
+                transaction_reference=txn.reference,
+                account_name="Trade Creditors",
+                effective_date=effective_date,
+                days_overdue=days_overdue,
+                bucket=bucket,
+                outstanding=outstanding,
+            ))
+            buckets_data[bucket]["count"] += 1
+            buckets_data[bucket]["total"] += outstanding
+            total_outstanding += outstanding
 
         # Stage 4: buckets summary
         buckets = [
@@ -1033,9 +1097,9 @@ class ReportService:
         elif template_name == "trial_balance":
             report = await ReportService.run_tb(db, data, entity_id=data.entity_id)
         elif template_name == "aged_ar":
-            report = await ReportService.run_ar_aging(db, data)
+            report = await ReportService.run_ar_aging(db, data, entity_id=data.entity_id)
         elif template_name == "aged_ap":
-            report = await ReportService.run_ap_aging(db, data)
+            report = await ReportService.run_ap_aging(db, data, entity_id=data.entity_id)
         else:
             raise ReportTemplateNotFoundError(template_name)
 

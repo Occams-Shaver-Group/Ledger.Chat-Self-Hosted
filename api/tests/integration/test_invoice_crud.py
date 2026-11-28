@@ -345,8 +345,13 @@ class TestCreditNoteScenarios:
     """Test credit note creation and invoice cancellation."""
 
     @pytest.mark.asyncio
-    async def test_credit_note_cancels_sent_invoice(self) -> None:
+    async def test_credit_note_cancels_sent_invoice(self, monkeypatch) -> None:
         """Creating credit note should cancel the original sent invoice."""
+        from unittest.mock import AsyncMock as _AsyncMock
+
+        monkeypatch.setattr(
+            InvoiceService, "_post_credit_note_to_gl", _AsyncMock()
+        )
         invoice = _make_invoice(status="sent", total=102000)
         db = AsyncMock()
         db.add = MagicMock()
@@ -368,8 +373,13 @@ class TestCreditNoteScenarios:
         assert invoice.status == "cancelled"
 
     @pytest.mark.asyncio
-    async def test_credit_note_paid_invoice(self) -> None:
+    async def test_credit_note_paid_invoice(self, monkeypatch) -> None:
         """Should allow credit note on paid invoices."""
+        from unittest.mock import AsyncMock as _AsyncMock
+
+        monkeypatch.setattr(
+            InvoiceService, "_post_credit_note_to_gl", _AsyncMock()
+        )
         invoice = _make_invoice(status="paid", total=50000)
         db = AsyncMock()
         db.add = MagicMock()

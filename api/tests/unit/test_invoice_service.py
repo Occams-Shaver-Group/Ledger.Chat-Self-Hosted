@@ -605,8 +605,15 @@ class TestCreateCreditNote:
     """Unit tests for create_credit_note."""
 
     @pytest.mark.asyncio
-    async def test_create_credit_note_success(self, mock_db: AsyncMock) -> None:
+    async def test_create_credit_note_success(
+        self, mock_db: AsyncMock, monkeypatch
+    ) -> None:
         """Should create credit note and cancel original invoice."""
+        from unittest.mock import AsyncMock as _AsyncMock
+
+        monkeypatch.setattr(
+            InvoiceService, "_post_credit_note_to_gl", _AsyncMock()
+        )
         invoice = _make_invoice(status="sent", total=102000)
         mock_db.get = AsyncMock(return_value=invoice)
         # mock_db.execute for reference count + balance update
@@ -676,3 +683,71 @@ class TestGenerateReference:
 
         ref = await InvoiceService._generate_inv_reference(mock_db, TODAY)
         assert ref == f"INV-{TODAY.year}-0006"
+
+
+class TestInvoiceLedgerPosting:
+    """The send path posts VAT to 2210 and stamps the entity (finding 2)."""
+
+    @pytest.mark.asyncio
+    async def test_posts_output_vat_to_2210_with_entity(self, monkeypatch) -> None:
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock as _AsyncMock
+
+        from src.services import coa_service, transaction_service
+
+        invoice = _make_invoice(status="draft", total=120000)
+        invoice.subtotal = 100000
+        invoice.vat_total = 20000
+        invoice.issue_date = TODAY
+        invoice.reference = "INV-2026-0001"
+
+        entity_id = uuid.uuid4()
+        monkeypatch.setattr(
+            InvoiceService,
+            "_resolve_invoice_entity",
+            _AsyncMock(return_value=entity_id),
+        )
+
+        accounts = {
+            "1100": SimpleNamespace(id=uuid.uuid4(), code="1100"),
+            "4000": SimpleNamespace(id=uuid.uuid4(), code="4000"),
+            "2210": SimpleNamespace(id=uuid.uuid4(), code="2210"),
+        }
+
+        async def fake_get_account(db, code, *, entity_id=None):
+            assert entity_id is not None
+            return accounts.get(code)
+
+        monkeypatch.setattr(
+            coa_service.CoaService, "get_account_by_code", fake_get_account
+        )
+
+        captured = {}
+
+        async def fake_create(db, data, *, entity_id=None):
+            captured["tx"] = data
+            captured["entity_id"] = entity_id
+            return SimpleNamespace(id=uuid.uuid4())
+
+        async def fake_post(db, transaction_id, ledger=None):
+            return None
+
+        monkeypatch.setattr(
+            transaction_service.TransactionService, "create_transaction", fake_create
+        )
+        monkeypatch.setattr(
+            transaction_service.TransactionService, "post_transaction", fake_post
+        )
+
+        db = AsyncMock()
+        await InvoiceService._post_invoice_to_gl(db, invoice)
+
+        tx = captured["tx"]
+        assert captured["entity_id"] == entity_id
+        vat_legs = [
+            p
+            for p in tx.postings
+            if p.account_id == accounts["2210"].id
+        ]
+        assert len(vat_legs) == 1
+        assert vat_legs[0].credit_amount == 20000
