@@ -35,6 +35,7 @@ from src.constructors.facts import (
     QueryFacts,
     parse_facts,
 )
+from src.models.transaction import Transaction
 from src.services.coa_service import CoaService
 from src.services.contact_service import ContactService
 from src.services.entity_service import (
@@ -220,6 +221,9 @@ class OrchestrateResult:
     # Contract F38 — the uploaded document's extracted text (first ~500
     # chars) for the UI's "Extracted text" panel; None for chat messages.
     source_text: str | None = None
+    # Contract F48 — the existing entry that already carries this supplier's
+    # invoice number (status == "error", type == "duplicate_document").
+    duplicate_transaction_id: uuid.UUID | None = None
     error: dict[str, str] | None = None
 
     @classmethod
@@ -254,8 +258,18 @@ class OrchestrateResult:
         return cls(status="answer", query_type=query_type, data=data)
 
     @classmethod
-    def failure(cls, error_type: str, message: str) -> OrchestrateResult:
-        return cls(status="error", error={"type": error_type, "message": message})
+    def failure(
+        cls,
+        error_type: str,
+        message: str,
+        *,
+        transaction_id: uuid.UUID | None = None,
+    ) -> OrchestrateResult:
+        return cls(
+            status="error",
+            error={"type": error_type, "message": message},
+            duplicate_transaction_id=transaction_id,
+        )
 
 
 @dataclass
@@ -382,7 +396,12 @@ def build_system_prompt(
         "(or a code, e.g. from a clicked table row); otherwise use "
         "trial_balance. NEVER compute, estimate or state a number or a "
         "balance yourself — the deterministic layer answers with the real "
-        "ledger data.\n\n"
+        "ledger data.\n"
+        "9. invoice_ref is the supplier's OWN invoice number — the one "
+        "printed on their bill. If no such number appears in the message, "
+        "the conversation or the document, return an empty string (\"\") "
+        "for it: NEVER invent, guess, count or derive one. A made-up "
+        "number looks like a duplicate of a real bill.\n\n"
         "## Conversation history\n\n"
         f"{context}"
     )
@@ -429,6 +448,8 @@ def build_document_system_prompt(
         + f"Filename: {filename}\n\n"
         + "Extracted text:\n"
         + f"{document_text}\n"
+        + "\nIf the supplier's invoice number is not legible, return an "
+        "empty string for invoice_ref (\"\") — NEVER invent or guess one.\n"
     )
 
 
@@ -556,6 +577,50 @@ def _derive_contact_identity(
         return None
 
     return name, _first(CONTACT_EMAIL_FACT_FIELDS), _first(CONTACT_VAT_FACT_FIELDS)
+
+
+#: The facts field carrying the supplier's own invoice number (F48).
+DOCUMENT_REFERENCE_FACT_FIELD = "invoice_ref"
+
+
+def _document_reference(facts: Any) -> str | None:
+    """The extracted supplier invoice number, or None when none was read.
+
+    Extracted values only — never guessed.  A blank/whitespace value means
+    the number could not be read, so it is stored as NULL (F48).
+    """
+    value = getattr(facts, DOCUMENT_REFERENCE_FACT_FIELD, None)
+    if not isinstance(value, str):
+        return None
+    reference = " ".join(value.split())
+    return reference[:64] or None
+
+
+def _format_pounds(pence: int | None) -> str:
+    """Integer pence as pounds for a human message (£1,234.50)."""
+    if pence is None:
+        return "amount unknown"
+    sign = "-" if pence < 0 else ""
+    value = abs(pence)
+    return f"{sign}\u00a3{value // 100:,}.{value % 100:02d}"
+
+
+async def _find_duplicate_document(
+    db: Any, contact_id: uuid.UUID, document_reference: str
+) -> Transaction | None:
+    """The oldest draft/posted entry with this supplier's invoice number."""
+    result = await db.execute(
+        select(Transaction)
+        .where(
+            Transaction.contact_id == contact_id,
+            Transaction.document_reference == document_reference,
+            Transaction.status.in_(("draft", "posted")),
+        )
+        .order_by(Transaction.created_at)
+        .limit(1)
+    )
+    existing = result.scalar_one_or_none()
+    return existing if isinstance(existing, Transaction) else None
 
 
 async def _resolve_contact(
@@ -1028,7 +1093,34 @@ async def _classify_and_preview(
             "created": bool(contact_created),
         }
 
-    # ---- 5b) counterparty still missing? A purchase or a sale names its
+    # ---- 5b) the same bill twice? (F48) A supplier-invoice entry carries
+    #          the supplier's own number; the same number for the same
+    #          supplier in draft or posted IS the same bill, so the second
+    #          capture is refused BEFORE any draft exists.
+    document_reference = (
+        _document_reference(facts) if skill_id == "supplier-invoice" else None
+    )
+    if (
+        skill_id == "supplier-invoice"
+        and contact_id is not None
+        and document_reference is not None
+    ):
+        existing = await _find_duplicate_document(
+            db, contact_id, document_reference
+        )
+        if existing is not None:
+            return OrchestrateResult.failure(
+                "duplicate_document",
+                (
+                    f"Invoice {document_reference} for this supplier is "
+                    f"already recorded as transaction {existing.id} "
+                    f"({_format_pounds(existing.total_amount)}, "
+                    f"{existing.status}); no new draft was created."
+                ),
+                transaction_id=existing.id,
+            )
+
+    # ---- 5c) counterparty still missing? A purchase or a sale names its
     #          other side (F46). The draft is kept, so nothing the user said is
     #          lost, but the preview asks — with the usual answer proposed.
     counterparty_required = bool(
@@ -1051,6 +1143,7 @@ async def _classify_and_preview(
                 idempotency_key=uuid.uuid4(),
                 postings=postings,
                 counterparty_required=counterparty_required,
+                document_reference=document_reference,
             ),
             entity_id=scope_id,
         )

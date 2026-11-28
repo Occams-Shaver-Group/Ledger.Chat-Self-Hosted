@@ -88,6 +88,7 @@ _SQLITE_SCHEMA = [
         description TEXT,
         contact_id CHAR(36),
         entity_id CHAR(36),
+        document_reference VARCHAR(64),
         counterparty_required BOOLEAN NOT NULL DEFAULT 0,
         total_amount INTEGER,
         currency VARCHAR(3) NOT NULL DEFAULT 'GBP',

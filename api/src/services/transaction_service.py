@@ -397,6 +397,7 @@ class TransactionService:
             counterparty_required=bool(
                 getattr(data, "counterparty_required", False)
             ),
+            document_reference=getattr(data, "document_reference", None),
         )
         db.add(transaction)
         await db.flush()  # Get transaction.id for postings

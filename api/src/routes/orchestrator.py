@@ -124,6 +124,44 @@ def _entity_not_found_response(exc: EntityNotFoundError) -> JSONResponse:
     )
 
 
+def _error_response(result: OrchestrateResult) -> JSONResponse:
+    """Map a non-preview/non-answer orchestrator result (F48).
+
+    ``clarification`` is a 200 the UI renders; ``duplicate_document`` is a
+    409 naming the existing entry (F48); every other failure stays a
+    structured 422.
+    """
+    error: dict[str, str] = result.error or {
+        "type": "invalid_response",
+        "message": "Orchestrator returned no result",
+    }
+    if error.get("type") == "clarification":
+        return JSONResponse(
+            status_code=200,
+            content={"status": "clarification", "error": error},
+        )
+    if error.get("type") == "duplicate_document":
+        return JSONResponse(
+            status_code=409,
+            content={
+                "type": "duplicate_document",
+                "message": error.get("message", ""),
+                "transaction_id": (
+                    str(result.duplicate_transaction_id)
+                    if result.duplicate_transaction_id is not None
+                    else None
+                ),
+            },
+        )
+    return JSONResponse(
+        status_code=422,
+        content={
+            "type": error.get("type", "error"),
+            "message": error.get("message", ""),
+        },
+    )
+
+
 def _preview_content(result: OrchestrateResult) -> dict[str, Any]:
     """The preview payload shared by /message and /document (F38)."""
     return {
@@ -158,7 +196,16 @@ def _preview_content(result: OrchestrateResult) -> dict[str, Any]:
     "/message",
     summary="Classify a message and construct a draft preview",
     status_code=200,
-    responses={422: {"description": "Structured orchestrator error: {type, message}"}},
+    responses={
+        409: {
+            "description": (
+                "Ambiguous entity scope: {type: ambiguous_entity}; or the bill "
+                "already entered: {type: duplicate_document, message, "
+                "transaction_id} (F48)"
+            )
+        },
+        422: {"description": "Structured orchestrator error: {type, message}"},
+    },
 )
 async def message(
     data: MessageRequest,
@@ -169,7 +216,9 @@ async def message(
     Returns 200 with status "preview" (draft awaiting approval),
     "clarification" (the LLM needs more detail), or "answer" (a query
     response).  Hard errors map to 422 with {type, message}.  An
-    ambiguous entity scope maps to 409 {type: ambiguous_entity}.
+    ambiguous entity scope maps to 409 {type: ambiguous_entity}; a bill
+    whose supplier invoice number is already on a draft/posted entry maps
+    to 409 {type: duplicate_document} and creates nothing (F48).
     """
     try:
         scope_id = await _resolve_scope(db, data.entity_id)
@@ -202,19 +251,7 @@ async def message(
             },
         )
 
-    error: dict[str, str] = result.error or {
-        "type": "invalid_response",
-        "message": "Orchestrator returned no result",
-    }
-    if error.get("type") == "clarification":
-        return JSONResponse(
-            status_code=200,
-            content={"status": "clarification", "error": error},
-        )
-    return JSONResponse(
-        status_code=422,
-        content={"type": error.get("type", "error"), "message": error.get("message", "")},
-    )
+    return _error_response(result)
 
 
 # ---------------------------------------------------------------------------
@@ -301,6 +338,12 @@ def _parse_history_form(history: str) -> tuple[list[dict[str, Any]] | None, JSON
     responses={
         413: {"description": "Document over 10MB: {type: document_too_large}"},
         415: {"description": "Unsupported type: {type: unsupported_document_type}"},
+        409: {
+            "description": (
+                "The bill already entered: {type: duplicate_document, message, "
+                "transaction_id} (F48)"
+            )
+        },
         422: {"description": "Structured extraction/orchestrator error: {type, message}"},
     },
 )
@@ -454,19 +497,7 @@ async def document(
             },
         )
 
-    error: dict[str, str] = result.error or {
-        "type": "invalid_response",
-        "message": "Orchestrator returned no result",
-    }
-    if error.get("type") == "clarification":
-        return JSONResponse(
-            status_code=200,
-            content={"status": "clarification", "error": error},
-        )
-    return JSONResponse(
-        status_code=422,
-        content={"type": error.get("type", "error"), "message": error.get("message", "")},
-    )
+    return _error_response(result)
 
 
 # ---------------------------------------------------------------------------

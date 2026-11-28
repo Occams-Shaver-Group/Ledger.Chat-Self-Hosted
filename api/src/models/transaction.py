@@ -65,6 +65,15 @@ class Transaction(Base):
         nullable=True,
         comment="Optional FK to contacts (Module 6)",
     )
+    document_reference: Mapped[Optional[str]] = mapped_column(
+        String(64),
+        nullable=True,
+        comment=(
+            "The supplier's own invoice number, as extracted (F48); NULL "
+            "when no number was read. Never the JE reference — that stays "
+            "on 'reference', assigned at posting."
+        ),
+    )
     counterparty_required: Mapped[bool] = mapped_column(
         Boolean,
         nullable=False,
@@ -142,6 +151,11 @@ class Transaction(Base):
         Index("ix_transactions_status", "status"),
         Index("ix_transactions_effective_date", "effective_date"),
         Index("ix_transactions_contact_id", "contact_id"),
+        Index(
+            "ix_transactions_contact_document_reference",
+            "contact_id",
+            "document_reference",
+        ),
     )
 
     def __repr__(self) -> str:

@@ -566,6 +566,7 @@ async def test_transaction_message_still_routes_to_the_constructor(
         _result(scalar=coa["5000"]),  # Dr expense
         _result(scalar=coa["2220"]),  # Dr input VAT
         _result(scalar=coa["2000"]),  # Cr trade creditors
+        _result(scalar=None),  # F48 duplicate-document lookup — none
         _result(scalar=None),  # idempotency check
         _result(scalars=[coa["5000"], coa["2220"], coa["2000"]]),
     ]

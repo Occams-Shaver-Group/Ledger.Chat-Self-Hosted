@@ -255,6 +255,7 @@ async def test_orchestrate_supplier_invoice_vat_preview(
         _result(scalar=coa["5000"]),  # get_account_by_code
         _result(scalar=coa["2220"]),
         _result(scalar=coa["2000"]),
+        _result(scalar=None),  # F48 duplicate-document lookup — none
         _result(scalar=None),  # idempotency check
         _result(scalars=[coa["5000"], coa["2220"], coa["2000"]]),  # validate accounts
     ]
@@ -1148,14 +1149,16 @@ def _supplier_invoice_db_side_effects(
     mock_db: AsyncMock, coa: dict[str, Account]
 ) -> None:
     """The execute() sequence for a supplier-invoice preview: scope, COA,
-    the three account lookups, the idempotency check and account
-    validation (identical to the orchestrate_message happy-path test)."""
+    the three account lookups, the F48 duplicate-document lookup, the
+    idempotency check and account validation (identical to the
+    orchestrate_message happy-path test)."""
     mock_db.execute.side_effect = [
         _result(scalars=[]),  # resolve_entity_scope — no entities (legacy)
         _result(scalars=list(coa.values())),  # list_accounts
         _result(scalar=coa["5000"]),  # get_account_by_code
         _result(scalar=coa["2220"]),
         _result(scalar=coa["2000"]),
+        _result(scalar=None),  # F48 duplicate-document lookup — none
         _result(scalar=None),  # idempotency check
         _result(scalars=[coa["5000"], coa["2220"], coa["2000"]]),
     ]

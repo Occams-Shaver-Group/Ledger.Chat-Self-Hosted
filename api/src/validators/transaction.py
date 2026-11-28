@@ -89,6 +89,14 @@ class TransactionCreate(BaseModel):
             "cannot post until one is recorded (F46)"
         ),
     )
+    document_reference: Optional[str] = Field(
+        default=None,
+        max_length=64,
+        description=(
+            "The supplier's own invoice number as extracted (F48); NULL "
+            "when no number was read. Not the JE reference."
+        ),
+    )
 
     @model_validator(mode="after")
     def balanced_transaction(self) -> "TransactionCreate":
