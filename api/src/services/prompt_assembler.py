@@ -251,8 +251,12 @@ def _section_rules() -> str:
         "8. **Tool-chaining: only respond with text when the ENTIRE request is fulfilled.**\n"
         "   If the task is incomplete, call the NEXT required tool.\n"
         "9. **When creating invoices for new customers: create contact FIRST, then invoice.**\n"
-        "10. **For reports without dates: use current financial year or year-to-date.**\n"
-        "11. **Use `memory.search` for past activity, tools for current state.**"
+        "10. **Every purchase and every sale names a counterparty.** If the user has not\n"
+        "   said who it was, ASK before recording it — do not invent a name and do not\n"
+        "   leave it blank. 'Cash' is a valid answer (a private seller, a market stall,\n"
+        "   a cash purchase) and it is recorded as the Cash counterparty.\n"
+        "11. **For reports without dates: use current financial year or year-to-date.**\n"
+        "12. **Use `memory.search` for past activity, tools for current state.**"
     )
 
 

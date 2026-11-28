@@ -86,9 +86,16 @@
       description: {type: string}
       amount: {type: integer}
       vat_rate: {type: string, enum: ["20%","5%","0%","exempt"]}
-      contact: {type: string}
+      contact:
+        type: string
+        description: >
+          Who the payment went to. REQUIRED: if the user has not named a
+          counterparty, ASK before recording — do not invent one. Use "cash"
+          when it was a private seller, a market stall or a cash purchase; it
+          resolves to the single "Cash" contact.
+
       date: {type: string}
-    required: [description, amount]
+    required: [description, amount, contact]
   example: "Paid £50 for office supplies at Tesco"
 
 - id: "gl.record_income"
@@ -101,9 +108,15 @@
       description: {type: string}
       amount: {type: integer}
       vat_rate: {type: string, enum: ["20%","5%","0%","exempt"]}
-      contact: {type: string}
+      contact:
+        type: string
+        description: >
+          Who paid. REQUIRED: if the user has not named a counterparty, ASK
+          before recording — do not invent one. Use "cash" for a private or
+          cash sale; it resolves to the single "Cash" contact.
+
       date: {type: string}
-    required: [description, amount]
+    required: [description, amount, contact]
   example: "Received £1,200 from Acme Ltd for consulting"
 
 - id: "gl.record_transfer"

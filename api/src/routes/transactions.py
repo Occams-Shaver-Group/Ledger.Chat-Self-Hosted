@@ -9,6 +9,7 @@ from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse
+from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.config.database import get_db
@@ -330,3 +331,92 @@ async def list_account_transactions(
 router = APIRouter()
 router.include_router(transactions_router)
 router.include_router(accounts_router)
+
+
+# ---------------------------------------------------------------------------
+# PATCH /{transaction_id}/counterparty — stamp or repair a counterparty
+# ---------------------------------------------------------------------------
+# A purchase or a sale always has one, but historically the capture path
+# treated it as optional and left it blank. This is the repair: it works on
+# posted as well as draft rows, because the omission is a record-keeping gap,
+# not a posting decision. The old value is logged so the change is traceable.
+
+class CounterpartyUpdate(BaseModel):
+    """The counterparty to stamp on the transaction."""
+
+    contact: str = Field(
+        ...,
+        min_length=1,
+        max_length=255,
+        description=(
+            "Supplier or customer name, or 'cash' for a private seller / "
+            "cash purchase (resolves to the single 'Cash' contact)"
+        ),
+    )
+
+
+@router.patch(
+    "/api/v1/transactions/{transaction_id}/counterparty",
+    summary="Set or correct the counterparty on a transaction",
+    responses={
+        404: {"description": "Transaction not found"},
+        422: {"description": "No counterparty given"},
+    },
+)
+async def set_counterparty(
+    transaction_id: uuid.UUID,
+    data: CounterpartyUpdate,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> JSONResponse:
+    """Attach a counterparty to an existing transaction.
+
+    ``contact`` is a name (resolved, created if new) or ``cash``. Recording
+    it after the fact is deliberate: half the live ledger predates the rule
+    that made it mandatory, and an auditable blank-to-named change beats an
+    unauditable blank.
+    """
+    from src.services.contact_service import ContactServiceError, resolve_counterparty
+    from src.services.instrument import log_event
+
+    transaction = await TransactionService.get_transaction(db, transaction_id)
+    if transaction is None:
+        raise HTTPException(status_code=404, detail="Transaction not found")
+
+    try:
+        contact, created = await resolve_counterparty(
+            db, data.contact, default_type="supplier"
+        )
+    except ContactServiceError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message)
+
+    previous = str(transaction.contact_id) if transaction.contact_id else None
+    transaction.contact_id = contact.id
+    await db.commit()
+    await db.refresh(transaction)
+
+    log_event(
+        module="transactions",
+        function="set_counterparty",
+        event="counterparty_set",
+        state_snapshot={
+            "transaction_id": str(transaction_id),
+            "previous_contact_id": previous,
+            "contact_id": str(contact.id),
+            "contact_name": contact.name,
+            "created": created,
+            "by": str(current_user.id),
+        },
+        contract="F45-counterparty",
+        contract_held=True,
+    )
+
+    return JSONResponse(
+        {
+            "id": str(transaction.id),
+            "contact_id": str(contact.id),
+            "contact_name": contact.name,
+            "created": created,
+            "previous_contact_id": previous,
+        }
+    )

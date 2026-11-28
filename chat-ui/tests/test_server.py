@@ -1383,10 +1383,12 @@ CHATUI_INDEX = Path(__file__).resolve().parents[1] / "index.html"
 def test_f42_counterparty_columns_and_contact_edit_modal() -> None:
     html = CHATUI_INDEX.read_text(encoding="utf-8")
 
-    # Both F37 item tables (account drill-down + aging) name the counterparty.
+    # Both F37 item tables (account drill-down + aging) name the counterparty,
+    # and a missing one is marked as a gap rather than shown as a dash (F45).
     assert html.count("<th>Counterparty</th>") == 2
-    assert "esc(t.contact_name || '—')" in html
-    assert "esc(it.contact_name || '—')" in html
+    assert "t.contact_name ? esc(t.contact_name)" in html
+    assert html.count('class="cp-missing">missing</span>') == 2
+    assert "it.contact_name ? esc(it.contact_name)" in html
     # The edit modal exists with its key fields and PATCHes the proxy path.
     assert 'id="contact-edit-overlay"' in html
     assert 'id="contact-edit-phone"' in html
@@ -1578,3 +1580,18 @@ def test_session_without_a_cookie_is_unauthenticated(monkeypatch) -> None:
 
     assert resp.status_code == 401
     assert resp.json()["type"] == "unauthenticated"
+
+
+def test_setting_a_counterparty_forwards_the_patch(
+    client: TestClient, upstream
+) -> None:
+    """The repair path for a row recorded with no counterparty."""
+    tx = "d85537c6-82cc-48c6-b70c-480bf665798c"
+
+    resp = client.patch(f"/api/transactions/{tx}/counterparty", json={"contact": "cash"})
+
+    assert resp.status_code == 200
+    echo = resp.json()
+    assert echo["method"] == "PATCH"
+    assert echo["path"] == f"/api/v1/transactions/{tx}/counterparty"
+    assert json.loads(echo["body"]) == {"contact": "cash"}

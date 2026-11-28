@@ -467,6 +467,13 @@
   }
   .status-dot.off { background:var(--red); box-shadow:0 0 6px rgba(244,71,71,.4); }
 
+  /* A counterparty is part of the record: an empty cell is a gap, not a dash. */
+  /* A prompt, not an error: journals (opening balances, depreciation, VAT)
+     legitimately have no counterparty, so this must not shout. */
+  .cp-missing { color:#e0a458; font-size:10.5px; letter-spacing:.03em; }
+  .cp-set { background:none; border:1px solid var(--border5); color:var(--text-dim);
+    font-size:10px; padding:1px 6px; border-radius:6px; cursor:pointer; font-family:inherit; }
+  .cp-set:hover { border-color:var(--accent); color:var(--accent); }
   /* ── Admin (F27): add company, company details, contacts, users ── */
   .contacts-panel {
     flex:none; border-top:1px solid var(--border2);
@@ -1497,7 +1504,9 @@ async function openAccount(code) {
       return '<tr><td>' + esc(t.effective_date || '') + '</td>' +
         '<td>' + esc(t.reference || '') + '</td>' +
         '<td>' + esc(t.description || '') + '</td>' +
-        '<td>' + esc(t.contact_name || '—') + '</td>' +
+        '<td>' + (t.contact_name ? esc(t.contact_name) :
+          '<span class="cp-missing">missing</span> ' +
+          '<button class="cp-set" onclick="setCounterparty(\'' + esc(String(t.transaction_id)) + '\', \'' + esc(code) + '\')">set</button>') + '</td>' +
         '<td class="num">' + (t.debit_pence ? fmtMoney(t.debit_pence) : '') + '</td>' +
         '<td class="num">' + (t.credit_pence ? fmtMoney(t.credit_pence) : '') + '</td>' +
         '<td class="num">' + fmtMoney(t.balance_pence) + '</td></tr>';
@@ -1512,6 +1521,33 @@ async function openAccount(code) {
     body.innerHTML = html;
   } catch (e) {
     if (body) body.innerHTML = '<div class="report-error">Account drill-down unavailable: ' + esc(e.message) + '</div>';
+  }
+}
+
+async function setCounterparty(transactionId, code) {
+  var name = window.prompt(
+    'Who was the other side of this transaction?\n\n' +
+    'A supplier or customer name, or "cash" for a private seller / cash purchase.',
+    'cash'
+  );
+  if (name === null) return;
+  name = String(name).trim();
+  if (!name) return;
+  try {
+    var resp = await fetch('/api/transactions/' + encodeURIComponent(transactionId) + '/counterparty', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ contact: name })
+    });
+    var data = await resp.json().catch(function() { return null; });
+    if (!resp.ok) {
+      var msg = (data && (data.detail || data.message)) || ('HTTP ' + resp.status);
+      window.alert('Could not set the counterparty: ' + msg);
+      return;
+    }
+    if (code) openAccount(code);
+  } catch (e) {
+    window.alert('Could not set the counterparty: ' + e.message);
   }
 }
 
@@ -2137,7 +2173,7 @@ function renderFormanceReport(data) {
     var itemRows = (r.items || []).map(function(it) {
       return '<tr><td>' + esc(it.date || '') + '</td>' +
         '<td>' + esc(it.ref || '') + '</td>' +
-        '<td>' + esc(it.contact_name || '—') + '</td>' +
+        '<td>' + (it.contact_name ? esc(it.contact_name) : '<span class="cp-missing">missing</span>') + '</td>' +
         '<td class="num">' + fmtMoney(it.original_pence) + '</td>' +
         '<td class="num">' + fmtMoney(it.paid_pence) + '</td>' +
         '<td class="num">' + fmtMoney(it.outstanding_pence) + '</td>' +

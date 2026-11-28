@@ -318,3 +318,66 @@ class ContactService:
         )
         created = await ContactService.create_contact(db, create_data)
         return created, True
+
+
+# ---------------------------------------------------------------------------
+# Counterparties on ledger entries
+#
+# A purchase or a sale always has one. A private seller, a market stall or a
+# cash purchase is a counterparty too — "Cash" — and a journal that genuinely
+# has none (depreciation, accruals) never reaches this code. The rule exists
+# because a blank `contact_id` is indistinguishable from an omission: it
+# cannot be audited, and the counterparty is the first thing anyone asks for.
+# ---------------------------------------------------------------------------
+
+#: What people say instead of a supplier name when there is no supplier record.
+CASH_ALIASES = frozenset({
+    "cash",
+    "cash purchase",
+    "cash sale",
+    "petty cash",
+    "private seller",
+    "private individual",
+    "second hand",
+    "second-hand",
+})
+
+#: The single contact that stands for all of them.
+CASH_CONTACT_NAME = "Cash"
+
+
+def is_cash_counterparty(name: str) -> bool:
+    """Does this name mean "no supplier record, paid in cash"?"""
+    return (name or "").strip().lower() in CASH_ALIASES
+
+
+async def resolve_counterparty(
+    db: AsyncSession,
+    name: str,
+    *,
+    default_type: str = "supplier",
+) -> tuple[ContactResponse, bool]:
+    """Resolve what the user called the other side of a transaction.
+
+    "cash", "private seller", "petty cash" and friends all resolve to ONE
+    contact named ``Cash`` (type ``other``), so a private purchase is a
+    recorded counterparty rather than a blank. Anything else is found or
+    created with the caller's type — ``supplier`` for money out,
+    ``customer`` for money in.
+
+    Returns ``(contact, created)``.
+    """
+    cleaned = (name or "").strip()
+    if not cleaned:
+        raise ContactServiceError(
+            "a transaction needs a counterparty: a supplier/customer name, "
+            "or 'cash' for a private seller",
+            status_code=422,
+        )
+    if is_cash_counterparty(cleaned):
+        return await ContactService.find_or_create(
+            db, name=CASH_CONTACT_NAME, type="other"
+        )
+    return await ContactService.find_or_create(
+        db, name=cleaned, type=default_type
+    )

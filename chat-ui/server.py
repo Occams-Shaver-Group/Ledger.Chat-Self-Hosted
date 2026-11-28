@@ -152,6 +152,23 @@ async def health():
         return {"status": "ok", "backend": "unreachable"}
 
 
+@app.patch("/api/transactions/{transaction_id}/counterparty")
+async def set_transaction_counterparty(transaction_id: str, data: dict):
+    """PATCH -> /api/v1/transactions/{id}/counterparty.
+
+    The repair path for a ledger row recorded without a counterparty. Forwarded
+    as the signed-in user so the change is attributed to a person.
+    """
+    url = f"{API_BASE_URL}/api/v1/transactions/{transaction_id}/counterparty"
+    headers = await _admin_auth_headers()
+    try:
+        client = _get_upstream_client()
+        resp = await client.patch(url, headers=headers, json=data)
+    except httpx.HTTPError as exc:
+        return _admin_unreachable(exc)
+    return _admin_passthrough(resp)
+
+
 @app.get("/api/session")
 async def session_status():
     """Is the cookie in this browser still a valid session?

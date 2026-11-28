@@ -347,9 +347,21 @@ async def _gl_record_expense(
     db: AsyncSession, params: dict, user_id: uuid.UUID | None = None,
 ) -> Any:
     from src.services.coa_service import CoaService
-    from src.services.contact_service import ContactService
+    from src.services.contact_service import resolve_counterparty
     from src.services.transaction_service import TransactionService
     from src.validators.transaction import PostingCreate, TransactionCreate
+
+    # The counterparty is part of the record, not an optional extra — and it is
+    # checked FIRST, so a refusal costs nothing and the model must go back and
+    # ask the user rather than posting a blank that cannot be audited.
+    contact_name = str(params.get("contact") or "").strip()
+    if not contact_name:
+        raise ToolExecutorError(
+            "No counterparty given. Ask the user who the payment went to "
+            "before recording it — a supplier name, or 'cash' if it was a "
+            "private seller or a cash purchase. Then call gl.record_expense "
+            "again with contact set."
+        )
 
     # Find or resolve accounts
     expense_acct = await CoaService.get_account_by_code(db, "5000")
@@ -365,12 +377,8 @@ async def _gl_record_expense(
     if not bank_acct:
         raise ToolExecutorError("No bank account found — add a bank account first")
 
-    # Handle contact
-    contact_id = None
-    contact_name = params.get("contact")
-    if contact_name:
-        contact, _ = await ContactService.find_or_create(db, name=str(contact_name))
-        contact_id = contact.id
+    contact, _ = await resolve_counterparty(db, contact_name, default_type="supplier")
+    contact_id = contact.id
 
     amount = int(params["amount"])
     description = str(params.get("description", "Expense"))
@@ -402,9 +410,20 @@ async def _gl_record_income(
     db: AsyncSession, params: dict, user_id: uuid.UUID | None = None,
 ) -> Any:
     from src.services.coa_service import CoaService
-    from src.services.contact_service import ContactService
     from src.services.transaction_service import TransactionService
     from src.validators.transaction import PostingCreate, TransactionCreate
+
+    # Same rule as an expense, checked first: money in has a payer. "cash" is a
+    # sale to a private buyer, and the contact is typed `customer`, not
+    # `supplier` — the default that used to be applied to income.
+    contact_name = str(params.get("contact") or "").strip()
+    if not contact_name:
+        raise ToolExecutorError(
+            "No counterparty given. Ask the user who paid before recording "
+            "the income — a customer name, or 'cash' for a private/cash sale. "
+            "Then call gl.record_income again with contact set."
+        )
+    from src.services.contact_service import resolve_counterparty
 
     all_accts = await CoaService.list_accounts(db)
     income_acct = next((a for a in all_accts if a.category == "Revenue"), None)
@@ -414,11 +433,8 @@ async def _gl_record_income(
     if not bank_acct:
         raise ToolExecutorError("No bank account found")
 
-    contact_id = None
-    if params.get("contact"):
-        from src.services.contact_service import ContactService
-        contact, _ = await ContactService.find_or_create(db, name=str(params["contact"]))
-        contact_id = contact.id
+    contact, _ = await resolve_counterparty(db, contact_name, default_type="customer")
+    contact_id = contact.id
 
     amount = int(params["amount"])
     description = str(params.get("description", "Income"))

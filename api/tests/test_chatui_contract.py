@@ -409,14 +409,20 @@ def test_contact_edit_patches_the_proxy_and_reloads(html: str) -> None:
 
 
 def test_counterparty_column_in_account_modal_and_aging(html: str) -> None:
-    """The F37 account-modal items table AND the aging items table each
-    gained exactly one Counterparty column, fed ONLY through esc()."""
+    """The F37 account-modal items table AND the aging items table each carry
+    exactly one Counterparty column, and the name is fed ONLY through esc().
+
+    A missing counterparty is marked "missing", not dashed: an empty cell reads
+    as "nothing to show", when it is a gap in the record (F45).
+    """
     assert html.count("<th>Counterparty</th>") == 2
-    assert "esc(t.contact_name || '—')" in html
-    assert "esc(it.contact_name || '—')" in html
+    assert "t.contact_name ? esc(t.contact_name)" in html
+    assert "it.contact_name ? esc(it.contact_name)" in html
+    assert html.count('class="cp-missing">missing</span>') == 2
     # Never interpolated raw.
-    assert "+ (t.contact_name" not in html
-    assert "+ (it.contact_name" not in html
+    assert "esc(t.contact_name) : " not in html.replace("t.contact_name ? esc(t.contact_name)", "")
+    assert ") + esc(t.contact_name" not in html
+    assert ") + esc(it.contact_name" not in html
 
 
 def test_contacts_rows_show_company_and_phone(html: str) -> None:
