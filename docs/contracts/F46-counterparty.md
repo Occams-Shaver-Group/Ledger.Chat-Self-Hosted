@@ -55,8 +55,14 @@ to type new contacts `supplier`.
 works on posted rows as well as drafts: the omission is a record-keeping gap,
 not a posting decision. The previous value and the caller are logged
 (`instrument.log_event`, event `counterparty_set`). The chat UI exposes it from
-the account drill-down — a red **missing** marker with a **set** button on any
-row that has no counterparty.
+the account drill-down — an amber **missing** marker with a **set** button on
+any row that has no counterparty.
+
+The **type** is inferred when the contact is new: a Revenue posting on the row
+means a customer, anything else a supplier (an invoice's counterparty must not
+land in the supplier list). An explicit `type` overrides it, and an existing
+name keeps the type it already had — stamping the MacBook Pro with `Apple`
+attached it to the existing supplier rather than creating a second one.
 
 A dash read as "nothing to show"; the gap is now visible and one click from
 being closed.

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import uuid
 from datetime import date
-from typing import Optional
+from typing import Any, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fastapi.encoders import jsonable_encoder
@@ -341,6 +341,21 @@ router.include_router(accounts_router)
 # posted as well as draft rows, because the omission is a record-keeping gap,
 # not a posting decision. The old value is logged so the change is traceable.
 
+def infer_counterparty_type(transaction: Any) -> str:
+    """Which side of the business is this? Revenue on the row means a customer.
+
+    The type only matters when the contact is NEW — an existing name keeps the
+    type it was created with — but guessing wrong puts a customer in the
+    supplier list. Revenue is the one unambiguous signal; everything else
+    that reaches this code is money out.
+    """
+    categories = {
+        (posting.account.category if posting.account is not None else None)
+        for posting in (transaction.postings or [])
+    }
+    return "customer" if "Revenue" in categories else "supplier"
+
+
 class CounterpartyUpdate(BaseModel):
     """The counterparty to stamp on the transaction."""
 
@@ -351,6 +366,13 @@ class CounterpartyUpdate(BaseModel):
         description=(
             "Supplier or customer name, or 'cash' for a private seller / "
             "cash purchase (resolves to the single 'Cash' contact)"
+        ),
+    )
+    type: Optional[str] = Field(
+        default=None,
+        description=(
+            "customer|supplier|other. Omit to infer it: a transaction with a "
+            "Revenue posting is a customer, anything else a supplier."
         ),
     )
 
@@ -383,9 +405,18 @@ async def set_counterparty(
     if transaction is None:
         raise HTTPException(status_code=404, detail="Transaction not found")
 
+    contact_type = (data.type or "").strip().lower()
+    if contact_type and contact_type not in ("customer", "supplier", "both", "other"):
+        raise HTTPException(
+            status_code=422,
+            detail="type must be customer, supplier, both or other",
+        )
+    if not contact_type:
+        contact_type = infer_counterparty_type(transaction)
+
     try:
         contact, created = await resolve_counterparty(
-            db, data.contact, default_type="supplier"
+            db, data.contact, default_type=contact_type
         )
     except ContactServiceError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message)

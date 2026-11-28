@@ -162,3 +162,39 @@ def test_both_capture_tools_require_a_counterparty() -> None:
         description = schema["properties"]["contact"]["description"]
         assert "ASK" in description, skill_id
         assert "cash" in description.lower(), skill_id
+
+
+def test_the_type_is_inferred_from_a_revenue_posting() -> None:
+    """Stamping an invoice customer must not file them as a supplier."""
+    from src.routes.transactions import infer_counterparty_type
+
+    def tx(*categories):
+        return MagicMock(postings=[
+            MagicMock(account=MagicMock(category=c)) for c in categories
+        ])
+
+    assert infer_counterparty_type(tx("Expense", "Liability")) == "supplier"
+    assert infer_counterparty_type(tx("Liability", "Asset", "Revenue")) == "customer"
+    assert infer_counterparty_type(tx("Asset", "Asset")) == "supplier"
+    assert infer_counterparty_type(MagicMock(postings=[])) == "supplier"
+
+
+def test_an_existing_contact_keeps_its_own_name_and_type(monkeypatch) -> None:
+    """Finding by name is why "Apple" stays one supplier, not two."""
+    import asyncio
+
+    calls = {}
+
+    async def _find_or_create(db, name, email=None, vat_number=None, type="supplier"):
+        calls["name"] = name
+        calls["type"] = type
+        return MagicMock(id=uuid.uuid4(), name=name), False
+
+    monkeypatch.setattr(
+        "src.services.contact_service.ContactService.find_or_create", _find_or_create
+    )
+    asyncio.get_event_loop_policy().new_event_loop().run_until_complete(
+        resolve_counterparty(MagicMock(), "apple", default_type="supplier")
+    )
+
+    assert calls == {"name": "apple", "type": "supplier"}
