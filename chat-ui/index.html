@@ -374,15 +374,28 @@
   }
   .entity-select:hover { background:#1a1d22; }
 
+  /* A <button> does not inherit `color`: without this the label used the
+     browser's button colour (near-black) on a dark pill — invisible. Text is
+     now a heading-weight light, the surface a step lighter, and hover picks up
+     the accent the section headings use. */
   .topbar-pill {
     display:flex; align-items:center; gap:7px; font-size:12px;
-    background:var(--surface4); border:1px solid var(--border4);
+    color:var(--text2); background:#1c2027; border:1px solid var(--border5);
     border-radius:9px; padding:7px 11px; white-space:nowrap;
+    cursor:pointer; font-family:inherit;
+    transition:background .15s, color .15s, border-color .15s;
+  }
+  .topbar-pill:hover {
+    background:#252a33; color:var(--accent); border-color:var(--accent-border);
   }
 
   /* ── Settings Modal (preserved from v2) ── */
   .settings-divider { height:1px; background:var(--border); margin:16px 0 14px; }
   .settings-hint { font-size:12px; color:var(--text-dim); line-height:1.45; margin-top:-2px; }
+  .settings-session { display:flex; align-items:center; justify-content:space-between;
+    gap:12px; margin-bottom:14px; }
+  .settings-user { font-size:12px; color:var(--text-dim); }
+  .settings-user strong { color:var(--text2); font-weight:600; }
   .modal-overlay {
     display:none; position:fixed; inset:0;
     background:rgba(4,5,6,.72); backdrop-filter:blur(4px);
@@ -808,6 +821,12 @@
       <input type="number" id="settings-approval-threshold" min="0.01" step="0.01"
              placeholder="500.00" />
       <div class="settings-hint" id="settings-approval-hint"></div>
+
+      <div class="settings-divider"></div>
+      <div class="settings-session">
+        <span class="settings-user" id="settings-user">…</span>
+        <button class="modal-btn-secondary" onclick="signOut()" style="flex:none">Sign out</button>
+      </div>
 
       <div class="modal-btn-row" style="justify-content:flex-end">
         <button class="modal-btn-secondary" onclick="closeSettings()" style="flex:none">Cancel</button>
@@ -2587,11 +2606,38 @@ window.openSettings = async function() {
     } catch(e) {
       document.getElementById('settings-approval-hint').textContent = 'Approval policy unavailable.';
     }
+    try {
+      var sResp = await fetch('/api/session');
+      var sData = await sResp.json().catch(function() { return {}; });
+      var userEl = document.getElementById('settings-user');
+      if (userEl) {
+        var u = (sData && sData.user) || {};
+        userEl.innerHTML = sResp.ok
+          ? 'Signed in as <strong>' + esc(u.email || 'this user') + '</strong>'
+          : 'Not signed in';
+      }
+    } catch (e) {
+      var el2 = document.getElementById('settings-user');
+      if (el2) el2.textContent = 'Session unknown';
+    }
     document.getElementById('saved-msg').style.display = 'none';
   } catch (e) {
     document.getElementById('settings-url').textContent = 'error';
     document.getElementById('settings-source').textContent = e.message;
   }
+};
+
+// Sign out: drop the session cookie server-side, then come back to the form.
+window.signOut = async function() {
+  var userEl = document.getElementById('settings-user');
+  if (userEl) userEl.textContent = 'Signing out…';
+  try {
+    await fetch('/api/logout', { method: 'POST' });
+  } catch (e) {
+    // A failed call still reloads: the page will show the sign-in card if the
+    // cookie is gone, and say why if it is not.
+  }
+  window.location.reload();
 };
 
 window.closeSettings = function() {

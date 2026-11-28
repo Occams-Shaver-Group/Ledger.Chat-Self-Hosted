@@ -1608,3 +1608,23 @@ def test_the_contacts_list_has_a_floor_height() -> None:
     """
     assert "min-height:150px" in html       # the list keeps a usable floor
     assert "max-height:52%" in html         # the form scrolls inside its half
+
+
+def test_topbar_pills_set_their_own_colour() -> None:
+    """A <button> does not inherit `color`: unset, the label renders in the
+    browser's button colour (near-black) on a dark pill and disappears."""
+    html = CHATUI_INDEX.read_text(encoding="utf-8")
+    pill = html.split(".topbar-pill {", 1)[1].split("}", 1)[0]
+    assert "color:var(--text2)" in pill
+    assert ".topbar-pill:hover" in html
+
+
+def test_settings_offers_a_sign_out() -> None:
+    """There was no way to end a session from the UI at all."""
+    html = CHATUI_INDEX.read_text(encoding="utf-8")
+    assert 'onclick="signOut()"' in html
+    assert "window.signOut = async function()" in html
+    assert "fetch('/api/logout'" in html
+    # and it says who is signed in, so the button has a subject
+    assert 'id="settings-user"' in html
+    assert "/api/session" in html
