@@ -349,7 +349,9 @@ class ReportService:
         """Most recent occurrence of the entity's fiscal-year start (UK fallback)."""
         fiscal_year_start = "04-06"
         try:
-            entity = await db.get(Entity, entity_id)
+            entity = (
+                await db.get(Entity, entity_id) if entity_id is not None else None
+            )
         except Exception:  # noqa: BLE001 — resolution is best-effort
             entity = None
         if (
@@ -376,9 +378,12 @@ class ReportService:
         entity_id: Optional[uuid.UUID],
         transactions: list[Transaction],
     ) -> int:
-        """P&L net of postings STRICTLY BEFORE the current fiscal window (F41)."""
-        if entity_id is None:
-            return 0
+        """P&L net of postings STRICTLY BEFORE the current fiscal window (F41).
+
+        ``entity_id=None`` is an UNSCOPED report, not "no equity": it uses the
+        default fiscal window (UK 6 April) over every transaction in the list.
+        Returning 0 here left the balance sheet short by the accumulated P&L.
+        """
         window_start = await ReportService._fiscal_window_start(
             db, as_of_date, entity_id
         )
@@ -395,10 +400,9 @@ class ReportService:
         """P&L net of the current fiscal window (review finding 4).
 
         Without this line the balance sheet's assets include the period's
-        profit but equity does not, so it can never balance.
+        profit but equity does not, so it can never balance — whether or not
+        an entity is scoped.
         """
-        if entity_id is None:
-            return 0
         window_start = await ReportService._fiscal_window_start(
             db, as_of_date, entity_id
         )
@@ -743,30 +747,36 @@ class ReportService:
 
         # Contract F41: the pre-fiscal-window P&L net becomes a synthetic
         # retained-earnings equity line so the Postgres equity matches the
-        # engine's ``retained_earnings_brought_forward``. entity_id=None
-        # keeps the legacy shape (no line, retained 0).
+        # engine's ``retained_earnings_brought_forward``, and the current
+        # period's profit is a second synthetic line.
+        #
+        # These are added for EVERY scope, including entity_id=None. The
+        # previous version skipped them when no entity was named, which left
+        # an unscoped balance sheet short by exactly the accumulated P&L — a
+        # sheet that cannot balance, which is what the scheduler mailed
+        # (2026-11-28: assets 18,527.50 against liabilities+equity 12,687.50,
+        # while the trial balance for the same date balanced to the penny).
         retained_pence = await ReportService._prior_period_pl_net(
             db, as_of_date, entity_id, transactions
         )
-        if entity_id is not None:
-            eq_lines.append(BSAccountLine(
-                account_id=_RETAINED_EARNINGS_ACCOUNT_ID,
-                account_code=_RETAINED_EARNINGS_ACCOUNT_CODE,
-                account_name=_RETAINED_EARNINGS_ACCOUNT_NAME,
-                amount=retained_pence,
-            ))
-            eq_total += retained_pence
+        eq_lines.append(BSAccountLine(
+            account_id=_RETAINED_EARNINGS_ACCOUNT_ID,
+            account_code=_RETAINED_EARNINGS_ACCOUNT_CODE,
+            account_name=_RETAINED_EARNINGS_ACCOUNT_NAME,
+            amount=retained_pence,
+        ))
+        eq_total += retained_pence
 
-            current_profit_pence = await ReportService._current_period_pl_net(
-                db, as_of_date, entity_id, transactions
-            )
-            eq_lines.append(BSAccountLine(
-                account_id=_CURRENT_PROFIT_ACCOUNT_ID,
-                account_code=_CURRENT_PROFIT_ACCOUNT_CODE,
-                account_name=_CURRENT_PROFIT_ACCOUNT_NAME,
-                amount=current_profit_pence,
-            ))
-            eq_total += current_profit_pence
+        current_profit_pence = await ReportService._current_period_pl_net(
+            db, as_of_date, entity_id, transactions
+        )
+        eq_lines.append(BSAccountLine(
+            account_id=_CURRENT_PROFIT_ACCOUNT_ID,
+            account_code=_CURRENT_PROFIT_ACCOUNT_CODE,
+            account_name=_CURRENT_PROFIT_ACCOUNT_NAME,
+            amount=current_profit_pence,
+        ))
+        eq_total += current_profit_pence
 
         equity = BSSection(
             section_name="Equity",

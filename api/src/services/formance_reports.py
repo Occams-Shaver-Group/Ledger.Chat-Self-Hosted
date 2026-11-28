@@ -1688,13 +1688,11 @@ async def verify_against_postgres(
         engine_ll = sum(
             line["amount"] for line in sections["long_term_liabilities"]
         )
-        # F24: run_bs has no current-profit line — compare the equity
-        # ACCOUNTS only, excluding profit_for_period from the engine side.
-        engine_eq = sum(
-            line["amount"]
-            for line in sections["equity"]
-            if line["code"] != "profit_for_period"
-        )
+        # Both sides carry a current-profit line now: run_bs adds
+        # ``profit_for_period`` (and the retained earnings brought forward),
+        # so the comparison is equity in full — excluding the line on one side
+        # only made the diff 90,000 out the moment Postgres gained it.
+        engine_eq = sum(line["amount"] for line in sections["equity"])
         diff("current_assets", engine_ca, pg.current_assets.subtotal)
         diff("fixed_assets", engine_fa, pg.fixed_assets.subtotal)
         diff("current_liabilities", engine_cl, pg.current_liabilities.subtotal)

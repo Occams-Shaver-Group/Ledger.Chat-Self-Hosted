@@ -159,9 +159,9 @@ class SchedulerService:
                     template.display_name, start_date, end_date
                 )
                 + "\n"
-                + render_text(payload, title=email_title)
+                + render_text(payload)
             )
-            body_html = render_html(payload, title=email_title)
+            body_html = render_html(payload)
 
             if not schedule.recipient_email:
                 status = STATUS_GENERATED

@@ -802,7 +802,7 @@ class TestRunBSRetainedEarnings:
         assert result.equity.subtotal == -40_000
 
     @pytest.mark.asyncio
-    async def test_entity_none_keeps_legacy_shape(self):
+    async def test_entity_none_still_includes_the_profit_and_balances(self):
         """entity_id=None keeps the legacy behaviour: NO retained line and
         the equity subtotal is the equity accounts only — even when
         pre-window P&L flows exist."""
@@ -850,12 +850,18 @@ class TestRunBSRetainedEarnings:
             db, self._bs_request(date(2026, 10, 11))
         )
 
-        assert all(
-            line.account_code != "retained_earnings_brought_forward"
+        # entity_id=None is an UNSCOPED report, not "no equity": the P&L
+        # before the fiscal window is still real, and leaving it out made the
+        # sheet short by exactly that amount (assets 875,000 vs L+E 1,000,000).
+        retained = next(
+            line
             for line in result.equity.accounts
+            if line.account_code == "retained_earnings_brought_forward"
         )
-        assert result.equity.subtotal == 1_000_000
-        assert result.total_equity == 1_000_000
+        assert retained.amount == -125_000
+        assert result.equity.subtotal == 875_000
+        assert result.total_equity == 875_000
+        assert result.total_liabilities_and_equity == result.total_assets
         db.get.assert_not_called()
 
 

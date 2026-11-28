@@ -1,9 +1,10 @@
-"""Report emails must read like a report, not like JSON.
+"""Report emails must read like financial statements, not like JSON.
 
-The first scheduled email carried the raw JSON payload — the data, and useless
-to a business owner on a phone. These tests pin the properties that make it
-readable: pence become pounds, a list becomes a table, a boolean reads as
-Yes/No, and internal ids stay out of the customer's inbox.
+The first scheduled email carried the raw payload; the second laid it out
+generically and printed `Section Name: Revenue` under a REVENUE heading, an
+ACCOUNTS sub-heading and a column of em-dashes. These tests pin the layout an
+accountant would recognise: section, rows, rule, subtotal, and the totals
+that matter (gross profit, net profit, the balance check).
 """
 
 from __future__ import annotations
@@ -15,109 +16,197 @@ PL = {
     "report": {
         "start_date": "2026-10-01",
         "end_date": "2026-10-31",
-        "total_revenue": 1_234_56,
-        "total_expenses": 234_56,
-        "net_profit": 1_000_00,
-        "balanced": True,
-        "revenue": [
-            {
-                "account_id": "11111111-1111-1111-1111-111111111111",
-                "account_code": "4000",
-                "account_name": "Sales",
-                "amount": 1_234_56,
-            },
-            {
-                "account_id": "22222222-2222-2222-2222-222222222222",
-                "account_code": "4010",
-                "account_name": "Consulting",
-                "amount": 500_00,
-            },
+        "comparison": False,
+        "revenue": {
+            "section_name": "Revenue",
+            "accounts": [
+                {"account_code": "4000", "account_name": "Sales - Standard Rated", "amount": 790_000},
+                {"account_code": "4030", "account_name": "Sales - Exempt", "amount": 100_000},
+            ],
+            "subtotal": 890_000,
+        },
+        "direct_costs": {
+            "section_name": "Direct Costs",
+            "accounts": [
+                {"account_code": "5110", "account_name": "Freight & Delivery", "amount": 4_000},
+            ],
+            "subtotal": 4_000,
+        },
+        "gross_profit": 886_000,
+        "expenses": {
+            "section_name": "Expenses",
+            "accounts": [
+                {"account_code": "6000", "account_name": "Rent & Rates", "amount": 100_000},
+                {"account_code": "6050", "account_name": "Office Supplies", "amount": 53_000},
+            ],
+            "subtotal": 153_000,
+        },
+        "net_profit": 733_000,
+        "generated_at": "2026-11-28T12:55:12.760056+00:00",
+    },
+}
+
+BS = {
+    "report_type": "balance_sheet",
+    "report": {
+        "as_of_date": "2026-10-31",
+        "current_assets": {
+            "section_name": "Current Assets",
+            "accounts": [{"account_code": "1200", "account_name": "Bank", "balance": 500_000}],
+            "subtotal": 500_000,
+        },
+        "fixed_assets": {"section_name": "Fixed Assets", "accounts": [], "subtotal": 0},
+        "total_assets": 500_000,
+        "current_liabilities": {
+            "section_name": "Current Liabilities",
+            "accounts": [{"account_code": "2100", "account_name": "Trade Creditors", "balance": 100_000}],
+            "subtotal": 100_000,
+        },
+        "long_term_liabilities": {"section_name": "Long-term", "accounts": [], "subtotal": 0},
+        "total_liabilities": 100_000,
+        "equity": {
+            "section_name": "Equity",
+            "accounts": [{"account_code": "3000", "account_name": "Retained Earnings", "balance": 400_000}],
+            "subtotal": 400_000,
+        },
+        "total_equity": 400_000,
+        "total_liabilities_and_equity": 500_000,
+    },
+}
+
+TB = {
+    "report_type": "trial_balance",
+    "report": {
+        "start_date": "2026-10-01",
+        "end_date": "2026-10-31",
+        "accounts": [
+            {"account_code": "1200", "account_name": "Bank", "debit_amount": 500_000, "credit_amount": 0},
+            {"account_code": "4000", "account_name": "Sales", "debit_amount": 0, "credit_amount": 500_000},
         ],
+        "total_debits": 500_000,
+        "total_credits": 500_000,
+        "difference": 0,
+        "balanced": True,
     },
 }
 
 
-def test_money_is_rendered_as_pounds_not_pence() -> None:
+def test_the_pl_reads_as_a_statement() -> None:
     text = render_text(PL)
 
-    assert "£1,234.56" in text
-    assert "£1,000.00" in text
-    assert "123456" not in text
+    assert text.startswith("Profit & Loss")
+    assert "1 October 2026 to 31 October 2026" in text
+    assert "Revenue" in text and "Total revenue" in text
+    assert "Gross profit" in text and "8,860.00" in text
+    assert "Net profit" in text and "7,330.00" in text
+    # the dump artefacts are gone
+    assert "Section Name" not in text
+    assert "Previous" not in text
+    assert "{" not in text
 
 
-def test_a_list_becomes_an_aligned_table() -> None:
+def test_the_pl_totals_sit_under_a_rule_not_on_a_row() -> None:
     lines = render_text(PL).splitlines()
-    header = next(line for line in lines if "Account Code" in line)
+    revenue_total = next(i for i, line in enumerate(lines) if line.startswith("Total revenue"))
 
-    assert "Account Name" in header
-    assert "Amount" in header
-    # right-aligned money under a wide column, and no internal ids
-    assert "11111111-1111" not in text_of(PL)
-    assert any("Sales" in line and "£1,234.56" in line for line in lines)
+    assert lines[revenue_total - 1].startswith("─")
 
 
-def text_of(payload: dict) -> str:
-    return render_text(payload)
+def test_a_balance_sheet_shows_the_check() -> None:
+    text = render_text(BS)
+
+    assert text.startswith("Balance Sheet")
+    assert "As at 31 October 2026" in text
+    assert "Total assets" in text and "5,000.00" in text
+    assert "Total equity" in text
+    assert "Total liabilities and equity" in text
+    assert "Balanced: yes" in text
 
 
-def test_booleans_read_as_answers() -> None:
-    assert "Balanced: Yes" in render_text(PL)
+def test_an_out_of_balance_sheet_says_so_loudly() -> None:
+    broken = {**BS, "report": {**BS["report"], "total_liabilities_and_equity": 499_900}}
+
+    assert "OUT OF BALANCE by 1.00" in render_text(broken)
 
 
-def test_the_title_and_period_are_in_the_body() -> None:
-    text = render_text(PL, title="Profit & Loss: 2026-10-01 to 2026-10-31")
+def test_a_trial_balance_has_debit_and_credit_columns() -> None:
+    text = render_text(TB)
 
-    assert text.startswith("Profit & Loss: 2026-10-01 to 2026-10-31")
-    assert "2026-10-01" in text
+    assert "Trial Balance" in text
+    assert "Debit" in text and "Credit" in text
+    assert "Totals" in text
+    assert "Balanced: yes" in text
 
 
-def test_html_escapes_content_and_tabulates() -> None:
+def test_an_aged_receivables_report_summarises_buckets() -> None:
     payload = {
-        "report_type": "profit_and_loss",
-        "report": {
-            "note": "<script>alert(1)</script>",
-            "total_revenue": 100,
-            "lines": [{"account_name": "Sales & marketing", "amount": 100}],
-        },
-    }
-
-    html = render_html(payload, title="P&L")
-
-    assert "<script>" not in html
-    assert "&lt;script&gt;" in html
-    assert "Sales &amp; marketing" in html
-    assert "<table" in html
-    assert "£1.00" in html
-
-
-def test_a_balance_sheet_renders_with_nested_sections() -> None:
-    payload = {
-        "report_type": "balance_sheet",
+        "report_type": "aged_ar",
         "report": {
             "as_of_date": "2026-10-31",
-            "current_assets": {
-                "total": 500_00,
-                "accounts": [{"account_name": "Bank", "balance": 500_00}],
-            },
-            "total_assets": 500_00,
-            "total_liabilities": 100_00,
-            "total_equity": 400_00,
+            "buckets": [
+                {"bucket": "0-30", "count": 1, "total": 120_000},
+                {"bucket": "31-60", "count": 0, "total": 0},
+            ],
+            "lines": [
+                {
+                    "invoice_reference": "INV-0001",
+                    "contact_name": "Acme Ltd",
+                    "due_date": "2026-10-15",
+                    "days_overdue": 16,
+                    "bucket": "0-30",
+                    "outstanding": 120_000,
+                }
+            ],
+            "total_outstanding": 120_000,
         },
     }
 
     text = render_text(payload)
 
-    assert "CURRENT ASSETS" in text
-    assert "Bank" in text
-    assert "£500.00" in text
-    assert "£400.00" in text
+    assert text.startswith("Aged Receivables")
+    assert "0-30" in text and "1,200.00" in text
+    assert "INV-0001" in text and "Acme Ltd" in text
+    assert "Total" in text
 
 
-def test_an_empty_report_does_not_crash_or_print_json() -> None:
-    text = render_text({"report_type": "trial_balance", "report": {}})
+def test_money_is_pounds_and_negatives_are_brackets() -> None:
+    payload = {
+        "report_type": "profit_and_loss",
+        "report": {
+            "start_date": "2026-10-01",
+            "end_date": "2026-10-31",
+            "revenue": {"accounts": [], "subtotal": -12_345},
+            "net_profit": -12_345,
+        },
+    }
 
-    assert "{" not in text
-    assert "Report: Trial Balance" in text
+    text = render_text(payload)
+
+    assert "(123.45)" in text
+    assert "-123.45" not in text
+
+
+def test_html_escapes_and_tabulates() -> None:
+    payload = {
+        "report_type": "profit_and_loss",
+        "report": {
+            "start_date": "2026-10-01",
+            "end_date": "2026-10-31",
+            "revenue": {
+                "accounts": [
+                    {"account_code": "4000", "account_name": "<script>x</script>", "amount": 100}
+                ],
+                "subtotal": 100,
+            },
+        },
+    }
+
+    html = render_html(payload)
+
+    assert "<script>" not in html
+    assert "&lt;script&gt;" in html
+    assert "<table" in html
+    assert "1.00" in html
 
 
 def test_the_mailer_does_not_repeat_the_report_as_json(monkeypatch) -> None:
@@ -143,7 +232,8 @@ def test_the_mailer_does_not_repeat_the_report_as_json(monkeypatch) -> None:
             send_email(
                 "owner@example.com",
                 "P&L",
-                "rendered body",
+                render_text(PL),
+                html=render_html(PL),
                 attachment_name="pl.json",
                 attachment_bytes=b'{"raw": true}',
                 inline_attachment=False,
@@ -151,5 +241,6 @@ def test_the_mailer_does_not_repeat_the_report_as_json(monkeypatch) -> None:
         )
 
     payload = post.await_args.args[1]
-    assert "rendered body" in payload["text"]
+    assert "Profit & Loss" in payload["text"]
     assert '{"raw": true}' not in payload["text"]
+    assert "<table" in payload["html"]
