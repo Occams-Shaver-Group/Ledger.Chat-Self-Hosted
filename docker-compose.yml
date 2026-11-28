@@ -11,6 +11,7 @@ volumes:
   katra_mongo_data:
   katra_redis_data:
   katra_minio_data:
+  chat_ui_data:
 
 services:
   postgres:
@@ -292,7 +293,7 @@ services:
       API_BASE_URL: http://accounting-api:8000
       WS_URL: ws://accounting-api:8000/ws
     volumes:
-      - ./chat-ui/data:/app/data
+      - chat_ui_data:/app/data
     depends_on:
       accounting-api:
         condition: service_started
