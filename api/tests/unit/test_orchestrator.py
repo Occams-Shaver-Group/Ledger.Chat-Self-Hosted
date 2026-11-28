@@ -32,6 +32,7 @@ from src.services.orchestrator import (
     DOCUMENT_USER_MESSAGE,
     EntityScopeError,
     LLMError,
+    _document_description,
     approve_entry,
     build_document_system_prompt,
     build_system_prompt,
@@ -358,7 +359,11 @@ async def test_orchestrate_card_purchase_preview_with_supplier_contact(
     drafts = [o for o in mock_db.added if isinstance(o, Transaction)]
     assert len(drafts) == 1
     assert drafts[0].status == "draft"
-    assert drafts[0].description.startswith("I paid £100")
+    # Contract F49 — a chat message keeps its own description, byte-identical
+    # to the message (not a facts-composed document description).
+    assert drafts[0].description == (
+        "I paid £100 plus VAT for printer paper with the company card"
+    )
     # Contract F29 — the card-purchase supplier contact was created + stamped.
     mock_find_or_create.assert_awaited_once()
     assert mock_find_or_create.call_args.args[1] == "Apple Store UK"
@@ -1230,10 +1235,14 @@ async def test_orchestrate_document_supplier_invoice_preview_with_contact(
     ]
     # F38 — the UI panel sources its text from the result.
     assert result.source_text == DOC_TEXT.strip()
-    # The draft description is the extracted text (first 300 chars).
+    # F49 — the draft description is built from the facts, not the OCR text.
     drafts = [o for o in mock_db.added if isinstance(o, Transaction)]
     assert len(drafts) == 1
-    assert drafts[0].description == DOC_TEXT.strip()[:300]
+    assert drafts[0].description == (
+        "Acme Office Supplies invoice INV-1001, 01 Oct 2026"
+    )
+    assert len(drafts[0].description) <= 120
+    assert "\n" not in drafts[0].description
     assert drafts[0].contact_id == uuid.UUID(result.contact["id"])
     mock_find_or_create.assert_awaited_once()
     assert mock_find_or_create.call_args.args[1] == "Acme Office Supplies"
@@ -1334,3 +1343,130 @@ async def test_orchestrate_document_ambiguous_entity_fails_loud(
     assert result.status == "error"
     assert result.error is not None
     assert result.error["type"] == "ambiguous_entity"
+
+
+# ---------------------------------------------------------------------------
+# Contract F49 — the uploaded document's description is readable, not the blob
+# ---------------------------------------------------------------------------
+
+
+def test_document_description_composes_facts_and_noun_per_skill() -> None:
+    assert _document_description(
+        "supplier-invoice",
+        contact_name="  Jersey\n Telecom ",
+        reference="JT-2026-8841",
+        effective_date=date(2026, 11, 12),
+        text="Jersey Telecom\nInvoice JT-2026-8841\nTotal 120.00",
+    ) == "Jersey Telecom invoice JT-2026-8841, 12 Nov 2026"
+    # A missing reference is omitted cleanly — no stray comma, no double space.
+    assert _document_description(
+        "supplier-invoice",
+        contact_name="Jersey Telecom",
+        effective_date=date(2026, 11, 12),
+        text="blob",
+    ) == "Jersey Telecom invoice, 12 Nov 2026"
+    assert _document_description(
+        "supplier-invoice", contact_name="Jersey Telecom", reference="JT-1"
+    ) == "Jersey Telecom invoice JT-1"
+    # The noun follows the skill.
+    assert _document_description(
+        "customer-receipt", contact_name="Acme Ltd", reference="R-9"
+    ) == "Acme Ltd receipt R-9"
+    assert _document_description(
+        "payroll", contact_name="Acme Ltd"
+    ) == "Acme Ltd bill"
+
+
+def test_document_description_falls_back_to_the_first_line_only() -> None:
+    text = (
+        "\n\n   SCAN  HEADER  LIMITED  \n"
+        "Invoice INV-9\n"
+        "Total due 120.00\n"
+        + ("x" * 500)
+    )
+
+    assert _document_description("supplier-invoice", text=text) == (
+        "SCAN HEADER LIMITED"
+    )
+    # One very long first line is cut at 80 chars — never the whole blob.
+    fallback = _document_description(
+        "supplier-invoice", text=("A" * 200) + "\nB"
+    )
+    assert fallback == "A" * 80
+    assert len(fallback) == 80
+
+
+def test_document_description_is_capped_single_line_and_never_empty() -> None:
+    description = _document_description(
+        "supplier-invoice",
+        contact_name="Very Long Supplier Name " * 20,
+        reference="INV-" + ("9" * 60),
+        effective_date=date(2026, 11, 12),
+        text="blob\nblob2",
+    )
+
+    assert len(description) <= 120
+    assert len(description) >= 100
+    assert "\n" not in description
+    # The name gives way, never the number or the date.
+    assert "INV-" + ("9" * 60) in description
+    assert "12 Nov 2026" in description
+    assert _document_description("supplier-invoice") == "supplier-invoice"
+    assert _document_description("sales-invoice", text="\n \n\t") == "sales-invoice"
+
+
+def test_document_description_keeps_the_number_behind_a_long_name() -> None:
+    """A 200-char supplier name must not cost the row its invoice number."""
+    description = _document_description(
+        "supplier-invoice",
+        contact_name="Peninsula Office Supplies and Stationery Wholesale "
+        "Company (Northern Region) Limited trading as Peninsula Business "
+        "Supplies and Equipment Hire, Registered Office 12 Harbour Street",
+        reference="INV-2026-8841",
+        effective_date=date(2026, 11, 12),
+    )
+
+    assert len(description) <= 120
+    assert "INV-2026-8841" in description
+    assert "12 Nov 2026" in description
+    assert description.startswith("Peninsula")
+    # Cut on a word, not mid-word.
+    assert not description.split(" invoice ")[0].endswith(("Supplie", "Statio"))
+
+
+@pytest.mark.asyncio
+async def test_orchestrate_document_description_never_carries_the_blob(
+    mock_db: AsyncMock, coa: dict[str, Account]
+) -> None:
+    """The end-to-end document path: a messy OCR text and a long supplier
+    name still yield a single readable line naming the supplier and number."""
+    messy_text = DOC_TEXT.replace(
+        "ACME OFFICE SUPPLIES LTD",
+        "ACME OFFICE SUPPLIES (SOUTHERN) HOLDINGS AND TRADING COMPANY LIMITED",
+    )
+
+    async def transport(system_prompt: str, user_message: str) -> str:
+        return SUPPLIER_INVOICE_JSON
+
+    _supplier_invoice_db_side_effects(mock_db, coa)
+    supplier_name = (
+        "Acme Office Supplies (Southern) Holdings and Trading Company Limited"
+    )
+    with patch.object(
+        ContactService,
+        "find_or_create",
+        AsyncMock(return_value=(_contact_response(supplier_name), True)),
+    ):
+        result = await orchestrate_document(
+            mock_db, messy_text, filename="messy.pdf", llm=transport
+        )
+
+    assert result.status == "preview"
+    drafts = [o for o in mock_db.added if isinstance(o, Transaction)]
+    description = drafts[0].description
+    assert "INV-1001" in description
+    assert len(description) <= 120
+    assert "\n" not in description
+    assert "Total due" not in description
+    assert "Printer paper 100.00" not in description
+

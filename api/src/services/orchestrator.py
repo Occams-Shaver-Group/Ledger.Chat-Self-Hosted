@@ -596,6 +596,98 @@ def _document_reference(facts: Any) -> str | None:
     return reference[:64] or None
 
 
+#: The human noun for an uploaded document, per skill (Contract F49).
+#: Anything not listed is a "bill" — still a fact-shaped word, never text.
+DOCUMENT_NOUN_BY_SKILL: dict[str, str] = {
+    "supplier-invoice": "invoice",
+    "sales-invoice": "invoice",
+    "customer-receipt": "receipt",
+    "card-purchase": "receipt",
+}
+
+#: Fallback noun for a document whose skill has no dedicated word (F49).
+DOCUMENT_DEFAULT_NOUN = "bill"
+
+#: Longest a ledger description may be (Contract F49; chat keeps 300).
+DOCUMENT_DESCRIPTION_CHAR_LIMIT = 120
+
+#: Longest the first-line fallback may be (Contract F49).
+DOCUMENT_FIRST_LINE_CHAR_LIMIT = 80
+
+
+def _collapse_whitespace(value: str) -> str:
+    """One line of single-spaced text — no newlines, ever (F49)."""
+    return " ".join(value.split())
+
+
+def _truncate_on_word(value: str, limit: int) -> str:
+    """``value`` cut to ``limit`` chars, on a word boundary when it can (F49).
+
+    A ledger row cut mid-word reads as damage (``..., 01 Oc``); cutting at
+    the last space keeps it legible, but never at the cost of most of the
+    budget — a single very long "word" is cut where it has to be.
+    """
+    if limit <= 0:
+        return ""
+    if len(value) <= limit:
+        return value
+    cut = value[:limit]
+    head = cut.rsplit(" ", 1)[0]
+    return head if len(head) >= limit // 2 else cut
+
+
+def _document_description(
+    skill_id: str,
+    *,
+    contact_name: str | None = None,
+    reference: str | None = None,
+    effective_date: date | None = None,
+    text: str = "",
+) -> str:
+    """A ledger description a human can read (Contract F49).
+
+    Built from the extracted FACTS — ``<contact> <noun> [<reference>],
+    <date>``, e.g. ``Jersey Telecom invoice JT-2026-8841, 12 Nov 2026`` —
+    never from the OCR blob.  With no contact known, the first non-empty
+    line of the extracted text is used instead (80 chars at most).  The
+    result is whitespace-collapsed, capped at
+    :data:`DOCUMENT_DESCRIPTION_CHAR_LIMIT`, and never empty: the skill id
+    is the last resort.
+    """
+    noun = DOCUMENT_NOUN_BY_SKILL.get(skill_id, DOCUMENT_DEFAULT_NOUN)
+    name = _collapse_whitespace(contact_name or "")
+    if name:
+        # The tail is fixed; the NAME is what gives way when the row is
+        # capped. A long (often OCR-mangled) name must not push the
+        # invoice number and the date out of the description — those are
+        # the two things that make the row identifiable (F49).
+        tail_parts = [noun]
+        reference = _collapse_whitespace(reference or "")
+        if reference:
+            tail_parts.append(reference)
+        tail = " ".join(tail_parts)
+        if effective_date is not None:
+            # Same shape the api prints elsewhere (%d %b %Y).
+            tail += f", {effective_date.strftime('%d %b %Y')}"
+        room = DOCUMENT_DESCRIPTION_CHAR_LIMIT - len(tail) - 1
+        name = _truncate_on_word(name, room).rstrip()
+        description = f"{name} {tail}" if name else tail
+    else:
+        first_line = next(
+            (
+                _collapse_whitespace(line)
+                for line in (text or "").splitlines()
+                if line.strip()
+            ),
+            "",
+        )
+        description = first_line[:DOCUMENT_FIRST_LINE_CHAR_LIMIT]
+    description = _collapse_whitespace(description)[
+        :DOCUMENT_DESCRIPTION_CHAR_LIMIT
+    ].strip()
+    return description or skill_id
+
+
 def _format_pounds(pence: int | None) -> str:
     """Integer pence as pounds for a human message (£1,234.50)."""
     if pence is None:
@@ -914,7 +1006,9 @@ async def orchestrate_document(
     EXACTLY those of :func:`orchestrate_message` (shared
     :func:`_classify_and_preview`): same prose-retry, same clarification
     passthrough, same contact auto-creation, same structured errors.  The
-    draft description is the extracted text (first 300 chars).
+    draft description is composed from the extracted FACTS — supplier or
+    customer name, document noun, reference when known and the date
+    (Contract F49) — never the OCR text itself.
 
     On a preview, :attr:`OrchestrateResult.source_text` carries the first
     ~500 chars of the extracted text for the UI's "Extracted text" panel.
@@ -941,7 +1035,7 @@ async def orchestrate_document(
         scope_id=scope_id,
         accounts=accounts,
         transport=transport,
-        description=text,
+        document_text=text,
     )
     if result.status == "preview":
         result.source_text = text.strip()[:DOCUMENT_SOURCE_TEXT_CHARS]
@@ -957,12 +1051,14 @@ async def _classify_and_preview(
     accounts: list[Any],
     transport: LLMTransport,
     description: str | None = None,
+    document_text: str | None = None,
 ) -> OrchestrateResult:
     """The shared classify → construct → contact → preview path (F38).
 
     Used by :func:`orchestrate_message` (``description`` defaults to the
-    message) and :func:`orchestrate_document` (the extracted text).  The
-    LLM only ever classifies/extracts facts here; every amount, account
+    message) and :func:`orchestrate_document` (``document_text`` is the
+    extracted text, used only to build a facts-based description — F49).
+    The LLM only ever classifies/extracts facts here; every amount, account
     code and posting leg is deterministic (F4 constructors, F6 pipeline).
     """
     # ---- 1) LLM classify + extract (never constructs money math) ---------
@@ -1072,9 +1168,15 @@ async def _classify_and_preview(
         )
 
     total_pence = sum(leg.debit_amount for leg in entry.legs)
-    description_text = (
-        description if description is not None else user_message
-    ).strip()[:300] or skill_id
+    # Chat keeps its description (the message, 300 chars).  A document's
+    # description is composed from its facts AFTER the contact is resolved
+    # (Contract F49).
+    if document_text is None:
+        description_text = (
+            description if description is not None else user_message
+        ).strip()[:300] or skill_id
+    else:
+        description_text = ""
 
     # ---- 5) contact auto-creation (Contract F29) — best-effort: the
     #         counterparty is resolved/created and stamped on the draft,
@@ -1130,6 +1232,19 @@ async def _classify_and_preview(
     if counterparty_required:
         suggested_counterparty = await _suggest_counterparty(
             db, nature_account_ids or leg_account_ids, scope_id
+        )
+
+    # ---- 5d) the document's description, from facts only (Contract F49)
+    if document_text is not None:
+        contact_name = (contact_payload or {}).get("name")
+        if not contact_name:
+            contact_name = _derive_contact_identity(skill_id, facts)[0]
+        description_text = _document_description(
+            skill_id,
+            contact_name=contact_name,
+            reference=_document_reference(facts),
+            effective_date=_derive_effective_date(facts),
+            text=document_text,
         )
 
     # ---- 6) draft via TransactionService.create_transaction --------------
