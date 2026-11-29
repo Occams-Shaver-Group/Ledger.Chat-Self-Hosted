@@ -15,7 +15,9 @@ VIES, MTD ITSA, 1099 and i18n.
 | **F64-2b** | **Supplier e-invoice import** (a supplier's UBL/CII → a draft bill) — contract `CONTRACT-F64-2b.md` | Needs the parser and the same semantic model F64-2a builds |
 | **F64-2c** | **Hybrid Factur-X** (CII embedded in a PDF/A-3) | Only worth it once the CII document exists; PDF/A-3 is its own job |
 | **F64-2d** | **Official XSD/Schematron validation** | Turns "we implement EN 16931 rules" into "the artefact validates" — after the documents are right |
-| **F64-3** | **Transaction-level FX** | The largest: rates, foreign-currency invoices/bills, settlement gain/loss, revaluation. Done last so the two smaller compliance changes land without waiting for it |
+| **F64-3a** | **Transaction-level FX — the base ledger** — contract `CONTRACT-F64-3.md` | The largest: a foreign document at an explicit rate, postings translated into the entity's base currency; settlement differences (3b) and revaluation (3c) follow |
+| **F64-3b** | **Settlement differences** | Needs the payment-to-invoice allocation the ledger does not store yet |
+| **F64-3c** | **Period-end revaluation** | Open foreign AR/AP at the closing rate, with reversal |
 
 Each iteration follows the F63 discipline: a contract in `docs/loop/f64/`, one
 atomic change, independent verification (implementer → verifier → fix → re-verify),
