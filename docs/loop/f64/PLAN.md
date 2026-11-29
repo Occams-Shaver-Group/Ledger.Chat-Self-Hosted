@@ -12,7 +12,7 @@ VIES, MTD ITSA, 1099 and i18n.
 |---|---|---|
 | **F64-1** | **Cash-basis recognition** — done (`42bd492`); evidence: [`TESTING-EVIDENCE-F64-1.md`](TESTING-EVIDENCE-F64-1.md) | Smallest of the three, unblocks the US audience, and the setting + refusal already exist — this replaces a 409 with a number |
 | **F64-2a** | **EU e-invoice output** (EN 16931 UBL 2.1 + Factur-X/CII generation) — contract `CONTRACT-F64-2.md` | A legal blocker in mandated EU markets; self-hosted scope is generation/export and import, **not** a Peppol access point (that is a hosted service) |
-| **F64-2b** | **Supplier e-invoice import** (a supplier's UBL → a draft bill) | Needs the parser and the same semantic model F64-2a builds |
+| **F64-2b** | **Supplier e-invoice import** (a supplier's UBL/CII → a draft bill) — contract `CONTRACT-F64-2b.md` | Needs the parser and the same semantic model F64-2a builds |
 | **F64-2c** | **Hybrid Factur-X** (CII embedded in a PDF/A-3) | Only worth it once the CII document exists; PDF/A-3 is its own job |
 | **F64-2d** | **Official XSD/Schematron validation** | Turns "we implement EN 16931 rules" into "the artefact validates" — after the documents are right |
 | **F64-3** | **Transaction-level FX** | The largest: rates, foreign-currency invoices/bills, settlement gain/loss, revaluation. Done last so the two smaller compliance changes land without waiting for it |
