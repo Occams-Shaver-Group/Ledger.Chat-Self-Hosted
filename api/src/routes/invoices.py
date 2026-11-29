@@ -6,7 +6,17 @@ import uuid
 from datetime import date
 from typing import Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
+from fastapi import (
+    APIRouter,
+    Depends,
+    File,
+    Form,
+    HTTPException,
+    Query,
+    Response,
+    UploadFile,
+    status,
+)
 from fastapi.responses import JSONResponse, StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -14,6 +24,11 @@ from src.config.database import get_db
 from src.middleware.auth import get_current_user
 from src.models.user import User
 from src.services.e_invoice import EInvoiceError, EInvoiceService
+from src.services.e_invoice_import import (
+    MAX_BYTES as EINVOICE_IMPORT_MAX_BYTES,
+    EInvoiceImportError,
+    EInvoiceImportService,
+)
 from src.services.invoice_service import (
     ContactNotFoundError,
     InvoiceLifecycleError,
@@ -659,3 +674,64 @@ async def generate_e_invoice(
             "X-EInvoice-Syntax": format,
         },
     )
+
+
+# ---------------------------------------------------------------------------
+# POST /import-e-invoice — a supplier's UBL/CII becomes a DRAFT bill (F64-2b)
+# ---------------------------------------------------------------------------
+
+
+def _import_error(exc: EInvoiceImportError) -> HTTPException:
+    """A refusal that names what the supplier's document got wrong."""
+    detail = {
+        "type": exc.code,
+        "code": exc.code,
+        "message": exc.message,
+        "violations": exc.violations,
+    }
+    candidates = getattr(exc, "candidates", None)
+    if candidates:
+        detail["candidates"] = candidates
+    return HTTPException(status_code=exc.status_code, detail=detail)
+
+
+@router.post(
+    "/import-e-invoice",
+    summary="Import a supplier e-invoice (UBL/CII) as a DRAFT bill",
+    status_code=status.HTTP_201_CREATED,
+    responses={
+        201: {"description": "The draft bill, its supplier and its archived source"},
+        409: {"description": "This supplier's invoice number is already recorded"},
+        422: {"description": "The document is unsupported, unsafe, or does not add up"},
+    },
+)
+async def import_e_invoice(
+    file: UploadFile = File(..., description="The supplier's XML (UBL or CII)"),
+    expense_account_code: str = Form(
+        ...,
+        description=(
+            "The entity COA code every line posts to. The importer never infers "
+            "it: a line description cannot tell us which account it belongs to."
+        ),
+    ),
+    create_supplier: bool = Form(
+        False,
+        description="Create the supplier from the document when no card matches",
+    ),
+    db: AsyncSession = Depends(get_db),
+) -> Response:
+    """Parse, verify and draft. Nothing is posted: approval is the existing gate."""
+    # Read one byte past the cap so an oversized upload is refused without
+    # buffering the whole body first.
+    payload = await file.read(EINVOICE_IMPORT_MAX_BYTES + 1)
+    try:
+        result = await EInvoiceImportService.import_document(
+            db,
+            payload,
+            expense_account_code=expense_account_code.strip(),
+            create_supplier=create_supplier,
+        )
+    except EInvoiceImportError as exc:
+        raise _import_error(exc) from exc
+
+    return JSONResponse(status_code=201, content=result)
