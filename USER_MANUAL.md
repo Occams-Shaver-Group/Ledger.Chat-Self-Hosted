@@ -319,7 +319,7 @@ http://localhost:3002
 ```
 
 You will see the ledger.chat interface: an entity switcher, panes for books,
-contacts, invoices, entry preview and Formance reports, admin forms for the
+contacts, invoices, entry preview and Financial Reports, admin forms for the
 chart of accounts and accounts, and a chat panel.
 There is **no automatic “Set Up My Business” wizard** — create the company
 with the “New company” form (or `POST /api/v1/entities/`), then initialise its
@@ -340,7 +340,7 @@ books with `POST /api/v1/entities/{id}/setup`.
   draft in Entry preview (see §3b)
 
 **The right-hand pane.** The **Invoices** panel sits below the chat and above
-**Entry preview**; **Formance reports** follow, and **Books in plain
+**Entry preview**; **Financial Reports** follow, and **Books in plain
 English** and **Contacts** sit above the chat. The Invoices panel lists
 invoices; `+ New` opens an expandable card that creates a draft with lines in
 pounds and the four VAT rates; clicking an invoice shows its card. The
