@@ -6,10 +6,41 @@ import uuid
 from datetime import date, datetime
 from typing import Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
+from src.models.entity import (
+    VALID_ACCOUNTING_BASES,
+    VALID_FRAMEWORKS,
+    VALID_TAX_SYSTEMS,
+)
 from src.validators.bank import BankAccountResponse
 from src.validators.transaction import TransactionResponse
+
+#: The fields whose value is one of a fixed set (F63 adds the last two).
+_CHOICES: dict[str, tuple[str, ...]] = {
+    "framework": VALID_FRAMEWORKS,
+    "tax_system": VALID_TAX_SYSTEMS,
+    "accounting_basis": VALID_ACCOUNTING_BASES,
+}
+
+
+def _choice(value: str, field_name: str) -> str:
+    """Normalise and check a fixed-set field; a bad value is a 422."""
+    normalized = value.strip().lower()
+    allowed = _CHOICES[field_name]
+    if normalized not in allowed:
+        raise ValueError(f"{field_name} must be one of {', '.join(allowed)}")
+    return normalized
+
+
+def _jurisdiction(value: str) -> str:
+    """Normalise to upper case and require exactly two letters (ISO 3166-1)."""
+    normalized = value.strip().upper()
+    if len(normalized) != 2 or not normalized.isalpha():
+        raise ValueError(
+            "jurisdiction must be a 2-letter ISO 3166-1 alpha-2 code"
+        )
+    return normalized
 
 
 class EntityCreate(BaseModel):
@@ -24,6 +55,11 @@ class EntityCreate(BaseModel):
     vat_scheme: Optional[str] = Field(default=None, max_length=10)
     currency: str = Field(default="GBP", min_length=3, max_length=3)
     ledger_name: Optional[str] = Field(default=None, max_length=64)
+    # F63 — where and how the entity is taxed. UK defaults keep an old
+    # client working unchanged.
+    jurisdiction: str = Field(default="GB")
+    tax_system: str = Field(default="vat")
+    accounting_basis: str = Field(default="accrual")
     # F52 — the seller identity printed on invoices.
     address_line1: Optional[str] = Field(default=None, max_length=255)
     address_line2: Optional[str] = Field(default=None, max_length=255)
@@ -33,6 +69,16 @@ class EntityCreate(BaseModel):
     company_number: Optional[str] = Field(default=None, max_length=20)
     email: Optional[str] = Field(default=None, max_length=255)
     phone: Optional[str] = Field(default=None, max_length=50)
+
+    @field_validator("framework", "tax_system", "accounting_basis", mode="after")
+    @classmethod
+    def _valid_choice(cls, v: str, info) -> str:
+        return _choice(v, info.field_name)
+
+    @field_validator("jurisdiction", mode="after")
+    @classmethod
+    def _valid_jurisdiction(cls, v: str) -> str:
+        return _jurisdiction(v)
 
 
 class EntityUpdate(BaseModel):
@@ -47,6 +93,11 @@ class EntityUpdate(BaseModel):
     vat_scheme: Optional[str] = Field(default=None, max_length=10)
     currency: Optional[str] = Field(default=None, min_length=3, max_length=3)
     is_active: Optional[bool] = None
+    # F63 — NOT NULL columns, so an explicit null is refused here rather
+    # than escaping to the database as a 500.
+    jurisdiction: Optional[str] = None
+    tax_system: Optional[str] = None
+    accounting_basis: Optional[str] = None
     # F52 — the seller identity printed on invoices.
     address_line1: Optional[str] = Field(default=None, max_length=255)
     address_line2: Optional[str] = Field(default=None, max_length=255)
@@ -56,6 +107,24 @@ class EntityUpdate(BaseModel):
     company_number: Optional[str] = Field(default=None, max_length=20)
     email: Optional[str] = Field(default=None, max_length=255)
     phone: Optional[str] = Field(default=None, max_length=50)
+
+    @field_validator("framework", "tax_system", "accounting_basis", mode="after")
+    @classmethod
+    def _valid_choice(cls, v: Optional[str], info) -> Optional[str]:
+        if v is None:
+            # ``framework`` may legitimately be omitted; the F63 fields are
+            # NOT NULL, and null is only reachable by sending it explicitly.
+            if info.field_name != "framework":
+                raise ValueError(f"{info.field_name} cannot be null")
+            return None
+        return _choice(v, info.field_name)
+
+    @field_validator("jurisdiction", mode="after")
+    @classmethod
+    def _valid_jurisdiction(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            raise ValueError("jurisdiction cannot be null")
+        return _jurisdiction(v)
 
 
 class EntityResponse(BaseModel):
@@ -75,6 +144,10 @@ class EntityResponse(BaseModel):
     is_active: bool
     created_at: datetime
     updated_at: datetime
+    # F63 — where and how the entity is taxed.
+    jurisdiction: Optional[str] = None
+    tax_system: Optional[str] = None
+    accounting_basis: Optional[str] = None
     # F52 — the seller identity printed on invoices.
     address_line1: Optional[str] = None
     address_line2: Optional[str] = None
@@ -86,6 +159,16 @@ class EntityResponse(BaseModel):
     phone: Optional[str] = None
 
     model_config = {"from_attributes": True}
+
+    @field_validator("framework", "tax_system", "accounting_basis", mode="after")
+    @classmethod
+    def _valid_choice(cls, v: Optional[str], info) -> Optional[str]:
+        return None if v is None else _choice(v, info.field_name)
+
+    @field_validator("jurisdiction", mode="after")
+    @classmethod
+    def _valid_jurisdiction(cls, v: Optional[str]) -> Optional[str]:
+        return None if v is None else _jurisdiction(v)
 
 
 class SetupBankAccount(BaseModel):

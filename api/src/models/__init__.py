@@ -11,6 +11,7 @@ from src.models.entity import Entity
 from src.models.invoice import CreditNote, Invoice, InvoiceLine
 from src.models.reconciliation import ReconciliationMatch, ReconciliationSession
 from src.models.report import ReportTemplate, ScheduledReport
+from src.models.tax import EntityTaxRegistration, TaxJurisdiction
 from src.models.transaction import Posting, Transaction, VATLine
 from src.models.user import User
 from src.models.recurring import RecurringInvoice as RecurringInvoiceModel, RecurringTemplate, RecurringTransaction
@@ -29,6 +30,7 @@ __all__ = [
     "CreditNote",
     "Document",
     "Entity",
+    "EntityTaxRegistration",
     "Invoice",
     "InvoiceLine",
     "Posting",
@@ -39,6 +41,7 @@ __all__ = [
     "RecurringTransaction",
     "ReportTemplate",
     "ScheduledReport",
+    "TaxJurisdiction",
     "Transaction",
     "User",
     "VatAdjustment",

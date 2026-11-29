@@ -125,6 +125,11 @@ class EntityService:
                 vat_registered=data.vat_registered,
                 vat_number=data.vat_number,
                 vat_scheme=data.vat_scheme,
+                # F63 — where and how the entity is taxed. The validator
+                # defaults these, so an old client still gets GB/vat/accrual.
+                jurisdiction=data.jurisdiction,
+                tax_system=data.tax_system,
+                accounting_basis=data.accounting_basis,
                 # F52 — the seller identity printed on invoices. A field on
                 # the validator that is never assigned here is dropped
                 # silently (pydantic v2 ignores unknown kwargs too).
@@ -198,10 +203,12 @@ class EntityService:
                 raise DuplicateEntityNameError(new_name)
             update_data["name"] = new_name
 
-        # ``country`` is NOT NULL with a default; an explicit null would be a
-        # 500 at the database. Keep the documented default instead.
+        # ``country`` is free text (the printed postal country) and is NOT
+        # NULL. F63: a caller that sets it is obeyed — it is no longer forced
+        # back to "United Kingdom". An explicit null leaves the stored value
+        # alone instead of writing a null into a NOT NULL column.
         if "country" in update_data and not update_data["country"]:
-            update_data["country"] = "United Kingdom"
+            update_data.pop("country")
 
         for field, value in update_data.items():
             setattr(entity, field, value)

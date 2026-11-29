@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 from typing import Optional
 
 from sqlalchemy import (
+    CHAR,
     Boolean,
     CheckConstraint,
     DateTime,
@@ -28,9 +29,13 @@ VALID_LEGAL_TYPES = (
     "property_landlord",
     "other",
 )
-VALID_FRAMEWORKS = ("uk-gaap", "ifrs")
+VALID_FRAMEWORKS = ("uk-gaap", "ifrs", "us-gaap")
 VALID_VAT_SCHEMES = ("standard", "cash", "flat_rate")
 VALID_SETUP_STATES = ("none", "in_progress", "complete")
+# F63 — where and how the entity is taxed. ``country`` stays the free-text
+# postal country printed on documents; these three are the scoping facts.
+VALID_TAX_SYSTEMS = ("vat", "sales_tax", "none")
+VALID_ACCOUNTING_BASES = ("accrual", "cash")
 
 
 class Entity(Base):
@@ -65,7 +70,7 @@ class Entity(Base):
         nullable=False,
         default="uk-gaap",
         server_default=text("'uk-gaap'"),
-        comment="Reporting framework: uk-gaap|ifrs",
+        comment="Reporting framework: uk-gaap|ifrs|us-gaap",
     )
     fiscal_year_start: Mapped[str] = mapped_column(
         String(5),
@@ -143,6 +148,30 @@ class Entity(Base):
         server_default=text("'GBP'"),
         comment="ISO 4217 currency code",
     )
+    # ---- Jurisdiction and tax system (F63) ----------------------------
+    # A UK company that never sets these behaves exactly as before: GB / vat
+    # / accrual are the defaults on both the model and the database.
+    jurisdiction: Mapped[str] = mapped_column(
+        CHAR(2),
+        nullable=False,
+        default="GB",
+        server_default=text("'GB'"),
+        comment="ISO 3166-1 alpha-2 country code",
+    )
+    tax_system: Mapped[str] = mapped_column(
+        String(16),
+        nullable=False,
+        default="vat",
+        server_default=text("'vat'"),
+        comment="Tax system: vat|sales_tax|none",
+    )
+    accounting_basis: Mapped[str] = mapped_column(
+        String(8),
+        nullable=False,
+        default="accrual",
+        server_default=text("'accrual'"),
+        comment="Accounting basis: accrual|cash",
+    )
     ledger_name: Mapped[str] = mapped_column(
         String(64),
         nullable=False,
@@ -196,6 +225,18 @@ class Entity(Base):
         CheckConstraint(
             f"setup_state = ANY(ARRAY[{', '.join(repr(v) for v in VALID_SETUP_STATES)}])",
             name="ck_entities_setup_state",
+        ),
+        CheckConstraint(
+            "jurisdiction ~ '^[A-Z]{2}$'",
+            name="ck_entities_jurisdiction",
+        ),
+        CheckConstraint(
+            f"tax_system = ANY(ARRAY[{', '.join(repr(v) for v in VALID_TAX_SYSTEMS)}])",
+            name="ck_entities_tax_system",
+        ),
+        CheckConstraint(
+            f"accounting_basis = ANY(ARRAY[{', '.join(repr(v) for v in VALID_ACCOUNTING_BASES)}])",
+            name="ck_entities_accounting_basis",
         ),
         Index("ix_entities_name", "name", unique=True),
         Index("ix_entities_ledger_name", "ledger_name", unique=True),
