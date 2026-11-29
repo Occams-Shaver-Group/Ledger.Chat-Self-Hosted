@@ -57,11 +57,16 @@ settings modal — all scoped and wired to the real endpoints.
    (`#contacts-list`: name, type, email from `/api/contacts`) + add form
    (`#contact-name`, `#contact-type` select customer/supplier/both/other,
    `#contact-email`, `#contact-add`) → `POST /api/contacts` → re-list.
-   Contacts are global (not entity-scoped) — label the panel accordingly.
+   ~~Contacts are global (not entity-scoped) — label the panel accordingly.~~
+   **Superseded by issue #6:** contacts belong to the selected company
+   (`contacts.entity_id`, migration 039). The list, add, edit and merge
+   calls all carry the selected entity, and a newly formed company starts
+   with an empty Contacts panel. F27's proxy shapes are unchanged.
 7. Settings modal stays exactly as-is (API URL + LLM config).
 8. Entity switch keeps its F23 fan-out (pending + Formance + books +
    preview clear) and additionally re-renders the company-details modal if
-   open.
+   open. **Issue #6:** it also clears the contact cache and re-fetches the
+   selected company's contacts.
 
 ### D. Tests
 

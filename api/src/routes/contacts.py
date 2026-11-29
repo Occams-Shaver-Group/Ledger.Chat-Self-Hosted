@@ -15,7 +15,7 @@ from src.services.contact_service import (
     ContactMergeError,
     ContactNotFoundError,
     ContactService,
-    DuplicateContactError,
+    ContactServiceError,
 )
 from src.validators.contact import (
     ContactCreate,
@@ -44,10 +44,11 @@ async def create_contact(
     data: ContactCreate,
     db: AsyncSession = Depends(get_db),
 ) -> ContactResponse:
-    """Create a new contact. Name, email, and VAT number must be unique."""
+    """Create a new contact. Name, email, and VAT number must be unique
+    within the contact's company (issue #6 — ``entity_id`` in the body)."""
     try:
         return await ContactService.create_contact(db, data)
-    except DuplicateContactError as exc:
+    except ContactServiceError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message)
 
 
@@ -75,11 +76,19 @@ async def list_contacts(
         None,
         description="Search contacts by name, company, or email",
     ),
+    entity_id: Optional[uuid.UUID] = Query(
+        None,
+        description=(
+            "The company whose contact book is read (issue #6). The Contacts "
+            "panel always sends the selected company, so a newly formed "
+            "company starts empty."
+        ),
+    ),
     limit: int = Query(50, ge=1, le=200),
     offset: int = Query(0, ge=0),
     db: AsyncSession = Depends(get_db),
 ) -> ContactListResponse:
-    """List contacts with optional type, status, and search filters."""
+    """List contacts with optional type, status, search and company filters."""
     items, total = await ContactService.list_contacts(
         db,
         type=type,
@@ -87,6 +96,7 @@ async def list_contacts(
         search=search,
         limit=limit,
         offset=offset,
+        entity_id=entity_id,
     )
     return ContactListResponse(contacts=items, total=total)
 
@@ -104,10 +114,15 @@ async def list_contacts(
 )
 async def get_contact(
     contact_id: uuid.UUID,
+    entity_id: Optional[uuid.UUID] = Query(
+        None, description="Only return the card when it belongs to this company"
+    ),
     db: AsyncSession = Depends(get_db),
 ) -> ContactResponse:
-    """Return a single contact by its UUID."""
-    contact = await ContactService.get_contact(db, contact_id)
+    """Return a single contact by its UUID (scoped to ``entity_id`` when given)."""
+    contact = await ContactService.get_contact(
+        db, contact_id, entity_id=entity_id
+    )
     if contact is None:
         raise HTTPException(
             status_code=404,
@@ -133,14 +148,17 @@ async def get_contact(
 async def update_contact(
     contact_id: uuid.UUID,
     data: ContactUpdate,
+    entity_id: Optional[uuid.UUID] = Query(
+        None, description="Only update the card when it belongs to this company"
+    ),
     db: AsyncSession = Depends(get_db),
 ) -> ContactResponse:
     """Update one or more fields on an existing contact."""
     try:
-        return await ContactService.update_contact(db, contact_id, data)
-    except ContactNotFoundError as exc:
-        raise HTTPException(status_code=exc.status_code, detail=exc.message)
-    except DuplicateContactError as exc:
+        return await ContactService.update_contact(
+            db, contact_id, data, entity_id=entity_id
+        )
+    except ContactServiceError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message)
 
 
@@ -157,11 +175,16 @@ async def update_contact(
 )
 async def archive_contact(
     contact_id: uuid.UUID,
+    entity_id: Optional[uuid.UUID] = Query(
+        None, description="Only archive the card when it belongs to this company"
+    ),
     db: AsyncSession = Depends(get_db),
 ) -> ContactResponse:
     """Archive a contact by setting status='archived'."""
     try:
-        return await ContactService.archive_contact(db, contact_id)
+        return await ContactService.archive_contact(
+            db, contact_id, entity_id=entity_id
+        )
     except ContactNotFoundError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message)
 
@@ -184,14 +207,18 @@ async def archive_contact(
 async def merge_contacts(
     contact_id: uuid.UUID,
     data: ContactMergeRequest,
+    entity_id: Optional[uuid.UUID] = Query(
+        None, description="Only merge cards inside this company's book"
+    ),
     current_user: User = Depends(require_role("owner", "admin")),
     db: AsyncSession = Depends(get_db),
 ) -> ContactMergeResponse:
     """Fold ``source_id`` into ``contact_id``: move its history, sum its
-    balances, and archive the source. Nothing is deleted."""
+    balances, and archive the source. Nothing is deleted, and both cards
+    must belong to the same company."""
     try:
         result = await ContactService.merge(
-            db, contact_id, data.source_id, current_user.id
+            db, contact_id, data.source_id, current_user.id, entity_id=entity_id
         )
     except ContactNotFoundError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message)
@@ -215,14 +242,22 @@ async def find_or_create_contact(
     name: str = Query(..., description="Contact name to find or create"),
     email: Optional[str] = Query(None, description="Email for lookup"),
     vat_number: Optional[str] = Query(None, description="VAT number for lookup"),
+    entity_id: Optional[uuid.UUID] = Query(
+        None, description="The company whose contact book is searched"
+    ),
     db: AsyncSession = Depends(get_db),
 ) -> ContactResponse:
-    """Find a contact by email, VAT number, or name; auto-create if not found."""
+    """Find a contact by email, VAT number, or name; auto-create if not found.
+
+    The search and the new card stay inside ``entity_id``'s company (issue
+    #6), so a capture cannot attach to another company's card.
+    """
     contact, created = await ContactService.find_or_create(
         db,
         name=name,
         email=email,
         vat_number=vat_number,
+        entity_id=entity_id,
     )
     if created:
         response.status_code = status.HTTP_201_CREATED

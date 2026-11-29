@@ -126,7 +126,9 @@ because a plain-HTTP page makes Chrome block the invoice PDF download.
 - Transactions: constructors for the common UK patterns (expense, income,
   transfer, sales/purchase invoice, payments, prepayments), preview → approve
   → post, reversal with a compensating entry, JE numbering, audit trail.
-- Contacts: customers/suppliers/both, find-or-create from a transaction,
+- Contacts: customers/suppliers/both, **one book per company** (a second
+  company starts with zero contacts; dedup, merge and the capture lookup are
+  all entity-scoped), find-or-create from a transaction,
   AR/AP balances, archive, **near-duplicate detection** on capture (asks
   instead of creating "RYMAN STATIONERY" beside "Ryman"), and **merge**
   (`POST /api/v1/contacts/{id}/merge`) which repoints every reference,

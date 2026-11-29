@@ -98,6 +98,7 @@ _SQLITE_SCHEMA = [
     """
     CREATE TABLE IF NOT EXISTS contacts (
         id CHAR(36) PRIMARY KEY NOT NULL DEFAULT (gen_random_uuid()),
+        entity_id CHAR(36),
         type VARCHAR(10) NOT NULL,
         name VARCHAR(255) NOT NULL,
         company VARCHAR(255),
@@ -337,9 +338,10 @@ def _coa(entity_id: uuid.UUID) -> list[Account]:
     ]
 
 
-def _customer() -> Contact:
+def _customer(entity_id: uuid.UUID | None = None) -> Contact:
     return Contact(
         id=uuid.uuid4(),
+        entity_id=entity_id,
         type="customer",
         name="ASYS.co.me",
         company=None,
@@ -394,7 +396,7 @@ async def _make_world(*, entities: int = 1) -> SimpleNamespace:
     if entities == 1:
         second.is_active = False
     accounts = _coa(first.id) + (_coa(second.id) if entities == 2 else [])
-    customer = _customer()
+    customer = _customer(first.id)
 
     db.add_all([owner, first, second, customer, *accounts])
     await db.commit()

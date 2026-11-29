@@ -89,6 +89,7 @@ _SQLITE_SCHEMA = [
     """
     CREATE TABLE IF NOT EXISTS contacts (
         id CHAR(36) PRIMARY KEY NOT NULL DEFAULT (gen_random_uuid()),
+        entity_id CHAR(36),
         type VARCHAR(10) NOT NULL,
         name VARCHAR(255) NOT NULL,
         company VARCHAR(255),

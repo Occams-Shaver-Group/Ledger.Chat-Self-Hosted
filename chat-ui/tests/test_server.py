@@ -588,7 +588,8 @@ def test_books_missing_entity_id_returns_422(client: TestClient) -> None:
 
 # ---------------------------------------------------------------------------
 # Admin forwarding (Contract F27) — owner token injection + proxies for
-# entity creation/update, global contacts and the users list.
+# entity creation/update, contacts (per selected company, issue #6) and the
+# users list.
 #
 # The owner logs in ONCE (lazy, cached); the token rides as the
 # Authorization header on the admin-proxied calls.  Contacts forward
@@ -766,6 +767,40 @@ def test_get_contacts_forwards_without_token(
     assert logins == []
 
 
+def test_get_contacts_forwards_the_selected_company(
+    client: TestClient, admin_upstream
+) -> None:
+    """Issue #6 — the list asks for ONE company's book, so forming a second
+    company starts with an empty Contacts panel."""
+    entity_id = "3f2a1b4c-0000-4a2b-9c3d-0000000000aa"
+
+    resp = client.get("/api/contacts", params={"entity_id": entity_id})
+
+    assert resp.status_code == 200
+    reqs = [r for r in admin_upstream if r.url.path == "/api/v1/contacts/"]
+    assert len(reqs) == 1
+    assert reqs[0].url.params.get("entity_id") == entity_id
+
+
+def test_post_contacts_forwards_the_selected_company(
+    client: TestClient, admin_upstream
+) -> None:
+    """Issue #6 — the card is created in the company selected in the topbar."""
+    entity_id = "3f2a1b4c-0000-4a2b-9c3d-0000000000bb"
+    body = {
+        "name": "Globex",
+        "type": "customer",
+        "entity_id": entity_id,
+    }
+
+    resp = client.post("/api/contacts", json=body)
+
+    assert resp.status_code == 200
+    reqs = [r for r in admin_upstream if r.url.path == "/api/v1/contacts/"]
+    assert len(reqs) == 1
+    assert json.loads(reqs[0].content) == body
+
+
 def test_post_contacts_forwards_body_without_token(
     client: TestClient, admin_upstream
 ) -> None:
@@ -784,7 +819,7 @@ def test_patch_contacts_forwards_body_without_token(
     client: TestClient, admin_upstream
 ) -> None:
     """Contract F42: PATCH /api/contacts/{id} → the API's contact PATCH
-    (same global, unauthenticated resource as the GET/POST proxies)."""
+    (same unauthenticated resource as the GET/POST proxies)."""
     contact_id = "3f2a1b4c-0000-4a2b-9c3d-000000000042"
     body = {"phone": "0131 555 0100", "address_line1": "12 Leith Walk"}
     resp = client.patch(f"/api/contacts/{contact_id}", json=body)
@@ -802,6 +837,29 @@ def test_patch_contacts_forwards_body_without_token(
     # No owner login happens for the unauthenticated contacts proxy.
     logins = [r for r in admin_upstream if r.url.path == "/api/v1/auth/login"]
     assert logins == []
+
+
+def test_patch_contacts_forwards_the_company_scope(
+    client: TestClient, admin_upstream
+) -> None:
+    """Issue #6 — the edit is scoped, so another company's card is a 404."""
+    contact_id = "3f2a1b4c-0000-4a2b-9c3d-000000000043"
+    entity_id = "3f2a1b4c-0000-4a2b-9c3d-0000000000cc"
+
+    resp = client.patch(
+        f"/api/contacts/{contact_id}",
+        params={"entity_id": entity_id},
+        json={"phone": "0131 555 0100"},
+    )
+
+    assert resp.status_code == 200
+    reqs = [
+        r
+        for r in admin_upstream
+        if r.url.path == f"/api/v1/contacts/{contact_id}"
+    ]
+    assert len(reqs) == 1
+    assert reqs[0].url.params.get("entity_id") == entity_id
 
 
 def test_patch_contacts_upstream_error_passthrough(
@@ -864,6 +922,31 @@ def test_contact_merge_forwards_target_path_source_body_and_session(
     assert reqs[0].method == "POST"
     assert json.loads(reqs[0].content) == {"source_id": source_id}
     assert reqs[0].headers.get("authorization") == "Bearer test-token"
+
+
+def test_contact_merge_forwards_the_company_scope(
+    client: TestClient, admin_upstream
+) -> None:
+    """Issue #6 — both cards must belong to the SAME company, so the scope
+    travels with the merge."""
+    target_id = "3f2a1b4c-0000-4a2b-9c3d-000000000053"
+    source_id = "3f2a1b4c-0000-4a2b-9c3d-000000000054"
+    entity_id = "3f2a1b4c-0000-4a2b-9c3d-0000000000dd"
+
+    resp = client.post(
+        f"/api/contacts/{target_id}/merge",
+        params={"entity_id": entity_id},
+        json={"source_id": source_id},
+    )
+
+    assert resp.status_code == 200
+    reqs = [
+        r
+        for r in admin_upstream
+        if r.url.path == f"/api/v1/contacts/{target_id}/merge"
+    ]
+    assert len(reqs) == 1
+    assert reqs[0].url.params.get("entity_id") == entity_id
 
 
 def test_contact_merge_upstream_error_passthrough(
@@ -1493,6 +1576,34 @@ def test_f42_counterparty_columns_and_contact_edit_modal() -> None:
     assert 'id="contact-edit-postcode"' in html
     assert "'/api/contacts/' + encodeURIComponent(editContactId || '')" in html
     assert "method: 'PATCH'" in html
+
+
+def test_issue6_contacts_panel_is_scoped_to_the_selected_company() -> None:
+    """Issue #6 — the Contacts panel is the SELECTED company's own book.
+
+    Forming a US company beside the UK one must show an empty panel, so the
+    list asks the API for the entity scope and every write carries it.
+    """
+    html = CHATUI_INDEX.read_text(encoding="utf-8")
+
+    # The list asks the API for the selected company's book...
+    assert "fetch(entityUrl('/api/contacts'))" in html
+    # ...a new card is stamped with that company...
+    assert "if (AppState.entityId) body.entity_id = AppState.entityId;" in html
+    # ...and edits/merges carry the same scope.
+    assert (
+        "fetch(entityUrl('/api/contacts/' + "
+        "encodeURIComponent(editContactId || ''))" in html
+    )
+    assert (
+        "fetch(entityUrl('/api/contacts/' + encodeURIComponent(targetId) + "
+        "'/merge')" in html
+    )
+    # Switching company clears the previous company's cards and re-fetches.
+    assert "contactCache = {};\n  loadContacts();" in html
+    # The old "one global book" copy is gone: it was the bug in words.
+    assert "shared across all entities" not in html
+    assert "Contacts are global" not in html
 
 
 def test_f51_merge_control_lives_in_the_edit_modal() -> None:

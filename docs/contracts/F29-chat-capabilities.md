@@ -50,7 +50,9 @@ numbers).
      (unknown code → structured error 404-style `account_not_found`)
    - `accounts` → `CoaService.list_accounts(db, entity_id=scope_id)`
      summarized (code, name, category, type)
-   - `contacts` → `ContactService.list_contacts(db)` (global)
+   - `contacts` → `ContactService.list_contacts(db, entity_id=scope_id)`
+     (**issue #6:** scoped to the active company; F29 originally listed the
+     global book)
    - `pending` → `TransactionService.list_transactions(db,
      status="draft", entity_id=scope_id)` summarized
    - unknown query_type → structured `invalid_query` error

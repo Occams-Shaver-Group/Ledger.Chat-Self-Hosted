@@ -31,6 +31,18 @@ class Contact(Base):
         primary_key=True,
         server_default=text("gen_random_uuid()"),
     )
+    # Issue #6 — a contact card is the COMPANY's counterparty book.  Two
+    # entities in one database do not share suppliers/customers: forming a
+    # second company starts from zero.  NULL is the legacy/global scope (a
+    # deployment that never created an entity), exactly like accounts,
+    # bank_accounts, transactions and invoices.
+    entity_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("entities.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+        comment="The company this contact belongs to; NULL = legacy/global scope",
+    )
     type: Mapped[str] = mapped_column(
         String(10),
         nullable=False,
@@ -49,8 +61,7 @@ class Contact(Base):
     email: Mapped[Optional[str]] = mapped_column(
         String(255),
         nullable=True,
-        unique=True,
-        comment="Primary email address (unique)",
+        comment="Primary email address (unique within the company)",
     )
     phone: Mapped[Optional[str]] = mapped_column(
         String(50),
@@ -87,8 +98,7 @@ class Contact(Base):
     vat_number: Mapped[Optional[str]] = mapped_column(
         String(20),
         nullable=True,
-        unique=True,
-        comment="UK/EU VAT registration number (unique)",
+        comment="UK/EU VAT registration number (unique within the company)",
     )
     payment_terms: Mapped[str] = mapped_column(
         String(50),
@@ -167,8 +177,41 @@ class Contact(Base):
             f"status = ANY(ARRAY[{', '.join(repr(s) for s in VALID_STATUSES)}])",
             name="ck_contacts_status",
         ),
-        Index("ix_contacts_email", "email", unique=True),
-        Index("ix_contacts_vat_number", "vat_number", unique=True),
+        # Issue #6 — identity is unique WITHIN a company, not across the
+        # database: the US company may hold its own "Acme" card, and may
+        # reach the same supplier as the UK company without one blocking the
+        # other.  Legacy (NULL-scope) rows stay globally unique, mirroring
+        # accounts' code indexes (F18).
+        Index(
+            "uq_contacts_entity_email",
+            "entity_id",
+            "email",
+            unique=True,
+            postgresql_where=text("entity_id IS NOT NULL"),
+            sqlite_where=text("entity_id IS NOT NULL"),
+        ),
+        Index(
+            "uq_contacts_entity_vat",
+            "entity_id",
+            "vat_number",
+            unique=True,
+            postgresql_where=text("entity_id IS NOT NULL"),
+            sqlite_where=text("entity_id IS NOT NULL"),
+        ),
+        Index(
+            "uq_contacts_legacy_email",
+            "email",
+            unique=True,
+            postgresql_where=text("entity_id IS NULL"),
+            sqlite_where=text("entity_id IS NULL"),
+        ),
+        Index(
+            "uq_contacts_legacy_vat",
+            "vat_number",
+            unique=True,
+            postgresql_where=text("entity_id IS NULL"),
+            sqlite_where=text("entity_id IS NULL"),
+        ),
         Index("ix_contacts_status", "status"),
         Index("ix_contacts_type", "type"),
         Index("ix_contacts_name", "name"),
