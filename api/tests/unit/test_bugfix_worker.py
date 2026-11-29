@@ -252,3 +252,22 @@ def test_the_goal_names_an_interpreter_that_exists_in_the_worker_clone() -> None
     assert f"cd api && {python} -m pytest" in goal
     assert f"cd chat-ui && {python} -m pytest" in goal
     assert "./.venv/bin/python" not in goal
+
+
+def test_an_open_pull_request_stops_further_attempts() -> None:
+    """Attempt 2 exists for a failed attempt, not for a PR awaiting review."""
+    source = (REPO_ROOT / "scripts" / "bugfix_worker.py").read_text()
+    success = source.split("pr = await broker.open_pr(", 1)[1].split("    except WorkerError", 1)[0]
+
+    assert "next_attempt_label(labels)" in success
+    assert "NEEDS_HUMAN" in success
+
+
+def test_a_needs_human_issue_is_not_picked_up_again() -> None:
+    ok, reason = worker.eligibility(
+        issue(labels=[{"name": "auto-fix"}, {"name": "attempt-1"}, {"name": "needs-human"}]),
+        allowed={"Occams-shaver"},
+        max_tries=2,
+    )
+    assert ok is False
+    assert "needs-human" in reason

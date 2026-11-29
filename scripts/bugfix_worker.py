@@ -548,10 +548,11 @@ async def handle(issue: dict, *, dry_run: bool) -> None:
             f"({ahead} commit(s), branch `{branch}`). A human merges — this "
             f"worker never does.",
         )
+        # A pull request IS the stopping point: there is nothing left for a
+        # second attempt to do that a human review cannot. needs-human here
+        # means "waiting on a person", not "the worker gave up".
         await broker.add_label(number, next_attempt_label(labels))
-        if attempt >= max_attempts():
-            # Still opened the PR; the cap only stops FURTHER attempts.
-            await broker.add_label(number, NEEDS_HUMAN)
+        await broker.add_label(number, NEEDS_HUMAN)
     except WorkerError as exc:
         # The worker's own plumbing failed (clone, key, network). That is not
         # evidence about the bug, so it must not consume an attempt: leave the
