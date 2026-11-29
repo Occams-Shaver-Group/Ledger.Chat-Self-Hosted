@@ -186,3 +186,34 @@ def test_the_pull_request_says_a_human_merges_it() -> None:
 
     assert "Fixes #7." in body
     assert "Not merged" in body and "automatically" in body
+
+
+def test_an_infrastructure_failure_is_not_charged_to_the_issue() -> None:
+    """A missing key or a dead network says nothing about the reported bug.
+
+    The first real run failed exactly this way (fetch without the deploy key)
+    and the issue was marked needs-human — a retry budget spent on our own
+    plumbing. The label transition must distinguish the two.
+    """
+    source = (REPO_ROOT / "scripts" / "bugfix_worker.py").read_text()
+
+    handler = source.split("    except WorkerError as exc:", 1)[1].split(
+        "    except Exception as exc:", 1
+    )[0]
+    assert "next_attempt_label" not in handler
+    assert "NEEDS_HUMAN" not in handler
+    assert "No attempt was consumed" in handler
+
+    agent_failure = source.split("    except Exception as exc:", 1)[1].split("\n    finally:", 1)[0]
+    assert "next_attempt_label(labels)" in agent_failure
+    assert "NEEDS_HUMAN" in agent_failure
+
+
+def test_every_git_call_uses_the_deploy_key_not_just_the_push() -> None:
+    source = (REPO_ROOT / "scripts" / "bugfix_worker.py").read_text()
+
+    assert "def git_env()" in source
+    fetch = source.split("def git(*args: str", 1)[1].split("\n\ndef ", 1)[0]
+    assert "env=git_env()" in fetch
+    push = source.split("def push_branch(", 1)[1].split("\n\ndef ", 1)[0]
+    assert "env=git_env()" in push

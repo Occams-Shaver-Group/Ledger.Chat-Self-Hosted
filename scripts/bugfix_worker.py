@@ -47,6 +47,10 @@ META_FENCE = "```json katra-bug-report-meta"
 DEFAULT_REPO = "Occams-Shaver-Group/Ledger.Chat-Self-Hosted"
 DEFAULT_LABEL = "auto-fix"
 IN_PROGRESS = "in-progress"
+
+
+class WorkerError(RuntimeError):
+    """The worker itself could not proceed (checkout, push). Not the issue's fault."""
 NEEDS_HUMAN = "needs-human"
 ATTEMPT_RE = re.compile(r"^attempt-(\d+)$")
 
@@ -374,14 +378,34 @@ class Broker:
 # --------------------------------------------------------------------------
 
 
-def run(cmd: list[str], *, cwd: Optional[Path] = None, timeout: Optional[int] = None) -> subprocess.CompletedProcess:
+def run(
+    cmd: list[str],
+    *,
+    cwd: Optional[Path] = None,
+    timeout: Optional[int] = None,
+    env: Optional[dict[str, str]] = None,
+) -> subprocess.CompletedProcess:
     return subprocess.run(
-        cmd, cwd=str(cwd) if cwd else None, capture_output=True, text=True, timeout=timeout
+        cmd, cwd=str(cwd) if cwd else None, capture_output=True, text=True,
+        timeout=timeout, env=env,
     )
 
 
+def git_env() -> dict[str, str]:
+    """The deploy key for EVERY git call.
+
+    Fetching without it failed with `Permission denied (publickey)` on the very
+    first real run: the push had the key, the fetch did not, and the clone is
+    private-by-URL even though the repository is public.
+    """
+    key = _env("BUGFIX_PUSH_KEY", str(Path.home() / ".ssh" / "id_ed25519_ledger_selfhosted"))
+    env = dict(os.environ)
+    env["GIT_SSH_COMMAND"] = f"ssh -i {key} -o IdentitiesOnly=yes"
+    return env
+
+
 def git(*args: str, cwd: Optional[Path] = None) -> str:
-    result = run(["git", *args], cwd=cwd)
+    result = run(["git", *args], cwd=cwd, env=git_env())
     if result.returncode != 0:
         raise RuntimeError(f"git {' '.join(args)} failed: {result.stderr.strip()[:300]}")
     return result.stdout.strip()
@@ -410,11 +434,9 @@ def commits_ahead(root: Path) -> int:
 def push_branch(root: Path, branch: str) -> None:
     if branch in ("main", "master"):
         raise RuntimeError("refusing to push the default branch")
-    key = _env("BUGFIX_PUSH_KEY", str(Path.home() / ".ssh" / "id_ed25519_ledger_selfhosted"))
-    env = dict(os.environ)
-    env["GIT_SSH_COMMAND"] = f"ssh -i {key} -o IdentitiesOnly=yes"
     result = subprocess.run(
-        ["git", "push", "-u", "origin", branch], cwd=str(root), capture_output=True, text=True, env=env
+        ["git", "push", "-u", "origin", branch],
+        cwd=str(root), capture_output=True, text=True, env=git_env(),
     )
     if result.returncode != 0:
         raise RuntimeError(f"push failed: {result.stderr.strip()[:400]}")
@@ -465,7 +487,10 @@ async def handle(issue: dict, *, dry_run: bool) -> None:
     broker = Broker()
     await broker.add_label(number, IN_PROGRESS)
     try:
-        prepare_checkout(workdir(), branch)
+        try:
+            prepare_checkout(workdir(), branch)
+        except Exception as exc:  # noqa: BLE001 — the clone, not the issue, is broken
+            raise WorkerError(str(exc)) from exc
         code, tail = run_agent(workdir(), build_goal(issue, brief, branch))
         ahead = commits_ahead(workdir())
         if ahead == 0:
@@ -480,7 +505,10 @@ async def handle(issue: dict, *, dry_run: bool) -> None:
                 await broker.add_label(number, NEEDS_HUMAN)
             return
 
-        push_branch(workdir(), branch)
+        try:
+            push_branch(workdir(), branch)
+        except Exception as exc:  # noqa: BLE001 — credentials, not code
+            raise WorkerError(str(exc)) from exc
         pr = await broker.open_pr(branch, issue, report, attempt)
         await broker.comment(
             number,
@@ -492,9 +520,21 @@ async def handle(issue: dict, *, dry_run: bool) -> None:
         if attempt >= max_attempts():
             # Still opened the PR; the cap only stops FURTHER attempts.
             await broker.add_label(number, NEEDS_HUMAN)
+    except WorkerError as exc:
+        # The worker's own plumbing failed (clone, key, network). That is not
+        # evidence about the bug, so it must not consume an attempt: leave the
+        # labels alone and retry on the next pass.
+        await broker.comment(
+            number,
+            "Bug-fix worker: could not prepare or push the branch — this is the "
+            f"worker's infrastructure, not the report. No attempt was consumed.\n\n"
+            f"```text\n{str(exc)[-800:]}\n```",
+        )
     except Exception as exc:  # noqa: BLE001 — one issue must not stop the pass
         await broker.comment(number, f"Bug-fix worker: attempt {attempt} failed before a PR: `{exc}`")
-        await broker.add_label(number, NEEDS_HUMAN)
+        await broker.add_label(number, next_attempt_label(labels))
+        if attempt >= max_attempts():
+            await broker.add_label(number, NEEDS_HUMAN)
     finally:
         await broker.remove_label(number, IN_PROGRESS)
 
