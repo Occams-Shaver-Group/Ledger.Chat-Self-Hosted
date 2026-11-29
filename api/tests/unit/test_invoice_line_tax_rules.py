@@ -167,6 +167,25 @@ class TestSalesTaxSystem:
         assert "register the entity first" in exc_info.value.message
 
     @pytest.mark.asyncio
+    async def test_an_exempt_claim_needs_a_registration(self) -> None:
+        """G3: an exempt claim does not make registration optional.
+
+        The exempt short-circuit used to resolve BEFORE the registrations
+        were read, so with zero registrations any sale could be recorded as
+        exempt and "register the entity first" was advice, not a rule.
+        """
+        for label in ("0%", "exempt"):
+            with pytest.raises(InvoiceServiceError) as exc_info:
+                await InvoiceService._resolve_line_tax(
+                    _db_with([]), "sales_tax", _line(vat_rate=label), uuid.uuid4()
+                )
+            assert exc_info.value.status_code == 422, label
+            assert (
+                _refusal(exc_info) == "invoice_line_tax_jurisdiction_required"
+            ), label
+            assert "register the entity first" in exc_info.value.message, label
+
+    @pytest.mark.asyncio
     async def test_a_single_registration_answers_a_line_that_names_none(self) -> None:
         """One active US registration is a fact, not a guess: use it."""
         db = _db_with([OHIO])
@@ -234,6 +253,25 @@ class TestSalesTaxSystem:
             assert tax.vat_rate_bp == 0, label
             assert tax.vat_rate == label
             assert tax.tax_jurisdiction_id is None, label
+
+    @pytest.mark.asyncio
+    async def test_an_exempt_claim_needs_no_state_even_with_several(self) -> None:
+        """An untaxed sale does not depend on WHERE it would have been taxed.
+
+        Ordering matters: the registration-count refusal must not fire before
+        the exempt claim, or a multi-state company could never record an
+        exempt sale at all.
+        """
+        california = SimpleNamespace(
+            id=uuid.uuid4(), country="US", state="CA", rate_bp=825,
+            label="California (state + local, blended)",
+        )
+        tax = await InvoiceService._resolve_line_tax(
+            _db_with([OHIO, california]), "sales_tax",
+            _line(vat_rate="exempt"), uuid.uuid4(),
+        )
+        assert tax.vat_rate_bp == 0
+        assert tax.tax_jurisdiction_id is None
 
     @pytest.mark.asyncio
     async def test_a_foreign_or_inactive_jurisdiction_is_refused(self) -> None:

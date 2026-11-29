@@ -263,3 +263,10 @@ certificate, exempt goods) — booking tax the seller never charged is the worse
 error. The derived path now honours a zero and refuses nothing; a named
 jurisdiction plus a stated zero remains a 422, because that pair contradicts
 itself. `invoice_line_tax_rules` pins both readings.
+
+
+**G4 addendum (F63-4b verification).** The exempt short-circuit's ORDER is part of
+the rule: zero registrations refuse, then a stated zero is honoured, then several
+registrations refuse a non-zero label. Placed before the registration read, it
+would have made "register the entity first" optional for any entity willing to
+call every sale exempt.

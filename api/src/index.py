@@ -34,6 +34,7 @@ from src.routes.orchestrator import router as orchestrator_router
 from src.routes.reconciliation import router as reconciliation_router
 from src.routes.recurring import router as recurring_router
 from src.routes.reports import router as reports_router
+from src.routes.tax import router as tax_return_router
 from src.routes.transactions import router as transactions_router
 from src.routes.vat import router as vat_router
 from src.services.ledger_outbox import LedgerOutboxService
@@ -125,6 +126,9 @@ app.include_router(orchestrator_router, dependencies=_AUTH)
 app.include_router(reconciliation_router, dependencies=_AUTH)
 app.include_router(recurring_router, dependencies=_AUTH)
 app.include_router(reports_router, dependencies=_AUTH)
+# F63-4b — the tax returns. Nothing here is public: these are a company's
+# sales and its collected tax.
+app.include_router(tax_return_router, dependencies=_AUTH)
 app.include_router(transactions_router, dependencies=_AUTH)
 app.include_router(vat_router, dependencies=_AUTH)
 

@@ -503,8 +503,7 @@ class InvoiceService:
                 # answer; that is a fact, not a guess — the same rule as a
                 # single active entity. Zero registrations stay a refusal
                 # (there is nothing to tax under), and several stay a
-                # refusal (the caller must say WHICH state this customer is
-                # in; picking one would be inventing a nexus fact).
+                # refusal unless the line states a zero (below).
                 rows = await InvoiceService._active_sales_tax_jurisdictions(
                     db, entity_id
                 )
@@ -515,6 +514,21 @@ class InvoiceService:
                         "entity has no active US sales-tax registration — "
                         "register the entity first.",
                         "invoice_line_tax_jurisdiction_required",
+                    )
+                # A stated ZERO is a claim that the sale is exempt (resale
+                # certificate, exempt goods), and an untaxed sale does not
+                # depend on WHERE it would otherwise have been taxed — so it
+                # is honoured across the registration count. It comes AFTER
+                # the zero-registration refusal: "exempt" is a tax position
+                # an entity may take only once it is registered somewhere,
+                # otherwise the guard above is optional. Naming a
+                # jurisdiction AND stating zero stays a 422.
+                if label is not None and parse(label) == 0:
+                    return LineTax(
+                        vat_rate_bp=0,
+                        vat_rate=label,
+                        tax_jurisdiction_id=None,
+                        reverse_charge=False,
                     )
                 if len(rows) > 1:
                     states = ", ".join(
@@ -531,18 +545,6 @@ class InvoiceService:
                 # its rate text is not a claim about WHICH registration
                 # applies, and refusing it would block every US invoice.
                 row = rows[0]
-                # A stated ZERO is different: it is a claim that this sale is
-                # exempt (resale certificate, exempt goods), not a
-                # placeholder. Honouring it is the only reading that does not
-                # book tax the seller never charged. Naming a jurisdiction AND
-                # stating zero stays a 422 — that pair contradicts itself.
-                if label is not None and parse(label) == 0:
-                    return LineTax(
-                        vat_rate_bp=0,
-                        vat_rate=label,
-                        tax_jurisdiction_id=None,
-                        reverse_charge=False,
-                    )
             else:
                 row = await InvoiceService._active_sales_tax_jurisdiction(
                     db, entity_id, jurisdiction_id
