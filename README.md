@@ -1,11 +1,14 @@
-# Agentic Accounting — LLM-native double-entry accounting for UK small businesses
+# Agentic Accounting — LLM-native double-entry accounting for UK, US and EU small businesses
 
-A self-hosted accounting backend for UK sole traders and limited companies.
-Every operation is an HTTP endpoint and (most of them) an MCP tool, so an LLM
+A self-hosted accounting backend for sole traders and companies in the
+**UK, the US and the EU**. A company's country decides its legal types, chart
+of accounts, reporting framework, tax system and currency; the company keeps
+**one currency** (GBP, USD or EUR) and there is **no FX**. Every operation is
+an HTTP endpoint and (most of them) an MCP tool, so an LLM
 agent can run the books; a small chat UI covers the same ground for a human.
 
-Money is **integer pence** everywhere. Double-entry is enforced by validators
-and by the posting service before insert — see
+Money is **integer minor units** (pence/cents) everywhere. Double-entry is
+enforced by validators and by the posting service before insert — see
 [What is actually enforced](#what-is-actually-enforced) for the limits.
 
 **New here?** [`FEATURES.md`](FEATURES.md) is a one-page table of what this
@@ -21,15 +24,18 @@ The short version:
 
 | Area | State |
 |---|---|
+| Multi-jurisdiction (F63) | Implemented and deployed: Add Company is country-driven for **GB, US, DE, FR, IE and NL** — country → legal types → framework → currency → tax registration → accounting basis → fiscal year, with defaults filled from the profile. Migrations **036–038** (`jurisdiction_and_tax`, `legal_types_per_jurisdiction`, `line_jurisdiction`) — the live deployment is at schema 038. 11 charts (8 UK + `us_llc_accrual`, `us_c_corp_accrual`, `eu_generic_ifrs`), resolved **server-side** from country + legal type + registration; a missing chart is a 422 **before** the company row exists |
+| Tax records | Integer **basis points** (8.25% = 825), 14 seeded default rates in `tax_jurisdictions` (GB VAT; US OH/CA/NY/TX/FL/WA blended state+local; DE/FR/IE/NL VAT), and the seed never overwrites an edited row. These are defaults, not tax advice |
+| Sales tax and VAT returns | `GET /api/v1/tax/sales-tax-return` (collected tax by jurisdiction from posted invoices, credit notes netted, zero rows for registered states with no sales, one "no jurisdiction" row for exempt sales), `POST …/remit` drafts DR 2200 / CR bank without posting, `GET /api/v1/tax/vat-summary` (output tax by rate, input VAT from 2220, net payable). Each refuses the wrong tax system with 409 |
 | Double-entry engine, COA, contacts, transactions, invoices, bank import, reconciliation, VAT records, MTD payloads, reports, multi-entity scoping | Implemented; unit- and integration-tested |
 | Formance mirror + parity checker | Implemented; live suite passes against Formance v2.3.21 |
 | Chat UI (`chat-ui/`) | Implemented: entity switcher, COA/contacts/accounts admin, chat, plain-English books, invoices (draft → approve → PDF/send, correctable in place), Financial Reports, collapsible panes, and in-app bug reporting |
 | MCP gateway (`gateway/`) | 44 tools, all mapped; several schemas omit fields the API requires, so the call works only when those are sent |
-| Authentication | **Enforced everywhere.** Every business router requires a JWT; the chat UI has a session login; the MCP gateway requires `MCP_AUTH_TOKEN` and refuses to start without it; the chat socket authenticates its handshake |
-| Posting gate | **Enforced on four paths, not every one** — `POST /api/v1/transactions/{id}/post` (via `ensure_approved`), the orchestrator approve, the chat `gl.*` tools and `POST /invoices/{id}/approve`. At or above £500 a draft needs an approved request. Reconciliation `create_and_match`, invoice credit notes, the invoice cancel reversal and recurring processing post directly and are **not** gated (known gap, pre-existing) |
-| VAT to the ledger | Wired: return boxes derive from the 2210/2220 and Revenue/Expense movements, so a filing reflects the ledger |
-| Reports | Reversed originals are included, so a reversal nets to zero; the Postgres balance sheet carries current-period profit and balances |
-| Invoice generation | The seller's own identity (name, address, company number, VAT number) prints on the PDF, taken from the entity; the invoice is **refused** rather than printed with a wrong company |
+| Authentication | **Enforced everywhere.** Every business router requires a JWT; the chat UI has a session login; the MCP gateway requires `MCP_AUTH_TOKEN` and refuses to start without it; the chat socket authenticates its handshake. The entities router has exactly **one** public route — `GET /api/v1/entities/setup-options`, which the Add Company form loads before any other entity call; `GET /api/v1/entities` and every other entity route still require a JWT |
+| Posting gate | **Enforced on four paths, not every one** — `POST /api/v1/transactions/{id}/post` (via `ensure_approved`), the orchestrator approve, the chat `gl.*` tools and `POST /invoices/{id}/approve`. At or above the 500 threshold (in the company's currency) a draft needs an approved request. Reconciliation `create_and_match`, invoice credit notes, the invoice cancel reversal and recurring processing post directly and are **not** gated (known gap, pre-existing) |
+| VAT to the ledger | Wired: return boxes derive from the 2210/2220 and Revenue/Expense movements, so a filing reflects the ledger. A US invoice credits **2200 Sales Tax Payable** instead (never recoverable); a VAT invoice credits 2210 |
+| Reports | Reversed originals are included, so a reversal nets to zero; the Postgres balance sheet carries current-period profit and balances. Line **wording follows the framework** (uk-gaap Turnover / us-gaap Revenue / IFRS Revenue) with identical numbers; a **cash-basis** company is refused with 409 for the P&L, balance sheet and aging, while the trial balance stays available on both bases |
+| Invoice generation | The seller's own identity prints on the PDF, taken from the entity, under the jurisdiction's labels — Company No/VAT (GB), EIN/Sales tax permit (US), Registration No/VAT ID (EU), each line only when the value exists; the invoice is **refused** rather than printed with a wrong company |
 | Invoice approval | An invoice's DR/CR goes through the approval gate (approve → posted → download/send); its credit note and cancel reversal do not. `send` no longer posts; it archives the copy it issues |
 | In-app bug reporting | A 🐞 button in the topbar captures notes, console lines, failed requests, the commit and a screenshot. Every report is **triaged before it leaves the app** (a deterministic pre-screen plus JEV); a quarantined or held report is published nowhere |
 | Automated bug fixing | A worker on thebrick picks up `auto-fix` issues every 30 minutes, fixes one in its own clone, runs both suites and opens a **pull request a human merges** — there is no code path that pushes to `main` |
@@ -51,7 +57,7 @@ Do not put real books in this without reading the review first.
    (SSE :3200)      │ 44 tools     │        │ accounting-  │      ┌──────────────┐
                     └──────────────┘        │ api          │─────►│ Formance     │
                     ┌──────────────┐        │ FastAPI      │      │ ledger :3068 │
-   Browser ────────►│ chat-ui      │───────►│ 133 ops      │      └──────────────┘
+   Browser ────────►│ chat-ui      │───────►│ 137 ops      │      └──────────────┘
    (:3002)          │ :3000        │        │ :8000        │      ┌──────────────┐
                     └──────────────┘        └──────┬───────┘─────►│ Postgres     │
                                                    │              └──────────────┘
@@ -61,7 +67,7 @@ Do not put real books in this without reading the review first.
 
 | Service | Container port | Host default | Notes |
 |---|---|---|---|
-| `accounting-api` | 8000 | `${API_PORT:-8000}` | FastAPI, 133 operations |
+| `accounting-api` | 8000 | `${API_PORT:-8000}` | FastAPI, 137 operations |
 | `mcp-gateway` | 3200 | `${MCP_PORT:-3200}` | SSE transport, 44 mapped tools |
 | `chat-ui` | 3000 | `${UI_PORT:-3002}` | only with `--profile ui` |
 | `postgres` | 5432 | 5432 | app database |
@@ -82,9 +88,14 @@ because a plain-HTTP page makes Chrome block the invoice PDF download.
 
 ## What is actually enforced
 
-- **Integer pence.** No float is accepted in transaction, invoice or VAT
-  models. (Some invoice/VAT *calculations* still round through floats — see the
+- **Integer minor units.** No float is accepted in transaction, invoice or VAT
+  models — pence for GBP, cents for USD, kept in the same integer columns.
+  (Some invoice/VAT *calculations* still round through floats — see the
   review, findings 22–23.)
+- **One currency per company (no FX).** Every money record inherits the
+  entity's currency, a report email and the UI follow the active company, and
+  a request naming a different currency is a 422. There is no conversion
+  anywhere.
 - **Balanced entries.** `TransactionCreate` validates debits == credits and
   rejects zero/negative totals; `post_transaction` re-checks before insert.
   There is **no database-level sum-to-zero trigger**, so the "three layers"
@@ -100,9 +111,18 @@ because a plain-HTTP page makes Chrome block the invoice PDF download.
 
 **Implemented and tested**
 
-- Chart of accounts: 8 UK templates (sole trader, limited company,
-  partnership, micro-entity, property landlord, …), 4-digit categories, VAT
-  rate metadata, per-account CRUD and drill-down.
+- Chart of accounts: **11 templates** — the 8 UK ones (sole trader, limited
+  company, partnership, micro-entity, property landlord, …) plus
+  `us_llc_accrual`, `us_c_corp_accrual` and `eu_generic_ifrs` — 4-digit
+  categories, VAT rate metadata, per-account CRUD and drill-down. The template
+  is resolved **server-side** from country + legal type + tax registration, so
+  a client cannot pair a US company with a UK chart.
+- Multi-jurisdiction setup (F63): Add Company takes a country
+  (GB/US/DE/FR/IE/NL) and offers only that country's legal types, frameworks,
+  currency and tax registration; the currency, framework and tax system
+  default from the profile (omitting `tax_system` on a US company can no
+  longer put it under UK VAT), the fiscal year is defaulted (GB 04-06,
+  US/EU 01-01), and the accounting basis is a company setting.
 - Transactions: constructors for the common UK patterns (expense, income,
   transfer, sales/purchase invoice, payments, prepayments), preview → approve
   → post, reversal with a compensating entry, JE numbering, audit trail.
@@ -112,7 +132,14 @@ because a plain-HTTP page makes Chrome block the invoice PDF download.
   (`POST /api/v1/contacts/{id}/merge`) which repoints every reference,
   sums the balances and archives the source — nothing is deleted.
 - Invoices: draft → **approved (posted)** → sent → paid/overdue → cancelled;
-  per-line VAT; `INV-YYYY-NNNN` numbering on approval (gaps are normal);
+  per-line tax — a VAT label (`20%`, `5%`, `0%`, `exempt`) on a VAT company, or
+  a **US state** (`tax_state`) on a sales-tax company, with the rate taken from
+  the registration (a single-registration company may omit it); a stated 0% or
+  exempt is honoured as an exempt sale, and naming a state *and* stating zero
+  is refused. The tax leg credits **2210** for VAT and **2200 Sales Tax
+  Payable** for US sales tax (which is never recoverable); `reverse_charge` is
+  a VAT-only flag at 0% and prints the reverse-charge note.
+  `INV-YYYY-NNNN` numbering on approval (gaps are normal);
   credit notes; the DR/CR previewed in the Entry preview and posted through
   the approval gate; a PDF that prints the seller's real identity and is
   **archived** at send (`documents.invoice_id`, `X-Invoice-PDF-Source`); an
@@ -125,10 +152,28 @@ because a plain-HTTP page makes Chrome block the invoice PDF download.
   merchant rules, reconciliation sessions (1:1, 1:many, partial), open-banking
   provider abstraction.
 - VAT: periods, 9-box returns, three schemes, adjustments, audit trail, MTD
-  connection/submission scaffolding.
+  connection/submission scaffolding — **UK only**: MTD answers 409 for a
+  non-GB company before any HMRC call.
+- Tax returns (F63): `GET /api/v1/tax/sales-tax-return` — tax collected per
+  jurisdiction for a period, from **posted** invoices only (a draft or a
+  cancelled invoice without a credit note does not count), credit notes net
+  against it, a registered state with no sales shows a zero row, and exempt
+  sales share one "no jurisdiction" row. `POST …/remit` drafts **DR 2200 /
+  CR bank** and never posts — approving it is the normal transaction flow.
+  `GET /api/v1/tax/vat-summary` — output VAT by rate, input VAT from 2220,
+  net payable (negative means repayable). Both refuse the wrong tax system
+  with 409.
 - Reports: Postgres P&L / balance sheet / trial balance / AR / AP aging, plus
   Formance report types with a cross-check. Formats: JSON, CSV, HTML, PDF.
-- Multi-entity: entities, per-entity COA/ledger, scoping on most read paths.
+  Line wording follows the entity's framework (uk-gaap Turnover / Cost of
+  Sales / Net Profit, us-gaap Revenue / Cost of Revenue / Net Income, IFRS
+  Revenue / Cost of Sales / Profit for the Period) and the **numbers are
+  identical** across frameworks. A **cash-basis** company gets 409 for the
+  P&L, balance sheet and aging (this ledger records accrual entries, and
+  cash-basis recognition needs payment allocation it does not do); the trial
+  balance stays available on both bases.
+- Multi-entity: entities, per-entity COA/ledger, country/currency/framework
+  and scoping on most read paths; one currency per company, no conversion.
 - Documents: PDF/JPG/PNG upload → OCR/text extraction → draft transaction →
   review and confirm; the uploaded file is stored and **linked to the entry it
   justifies**; the ledger description is composed from the facts (supplier +
@@ -156,6 +201,17 @@ because a plain-HTTP page makes Chrome block the invoice PDF download.
 - A customer-facing link for an invoice (the `viewed_at` column is written by
   an endpoint nothing links to yet).
 - Object-store documents: bytes live in Postgres; MinIO is the scale path.
+- **FX and currency conversion**: one currency per company by owner decision;
+  a request naming another currency is refused, not converted.
+- **Per-country EU charts**: one `eu_generic_ifrs` chart covers DE, FR, IE and
+  NL. **OSS and reverse-charge reporting** are not built — only the
+  reverse-charge flag and its invoice note. **US state e-filing** is not
+  built: the sales-tax return is a calculation plus a draft remittance.
+- **Cash-basis report recognition**: a cash-basis company's P&L, balance sheet
+  and aging are refused (409), not restated; only the trial balance is
+  available. `POST /api/v1/bank/accounts` still writes an unscoped GBP account
+  row (decorative for the ledger — the entity's currency decides every
+  posting), because that route takes no entity.
 - RBAC beyond auth: every business router requires a JWT, but only a few
   actions require a *role* (contact merge and approval settings require
   owner/admin). See the review for the per-route state.
@@ -181,8 +237,11 @@ preconditions are:
    and set `KATRA_ENABLED=true` plus `KATRA_MCP_URL` in `.env`. Pointing at
    an external Katra (or another memory service) needs only `KATRA_MCP_URL`.
 2. **Migrations.** The API container runs `alembic upgrade head` in its
-   entrypoint before serving (head `035`). Without Docker,
-   `alembic upgrade head` from `api/` is still the manual step.
+   entrypoint before serving (head `038`). Without Docker,
+   `alembic upgrade head` from `api/` is still the manual step. The 14 seeded
+   tax rates come from a service (`seed_tax_jurisdictions`), not a migration:
+   a deploy that only runs `alembic upgrade` leaves `tax_jurisdictions` empty,
+   so run the seed once (it is idempotent).
 3. **LLM provider.** The default is DeepSeek with an empty key, so chat and
    `/api/books` return 401 until you set one:
    ```bash
@@ -223,12 +282,13 @@ transcripts stay in Postgres and AGMT is for distilled memory.
 
 ## API surface
 
-133 operations over 21 route modules, described by the live OpenAPI schema at
+128 operations over 22 route modules, plus `/health`, described by the live
+OpenAPI schema at
 `/docs` and `/openapi.json`. Groups: auth, entities, coa, contacts,
 transactions, orchestrator, chat, invoices, bank, bank rules, reconciliation,
-vat, mtd, reports, formance reports, documents, approvals, recurring,
-open banking, ledger outbox. (Counted from the routers on 2026-11-29; the
-OpenAPI schema is authoritative.)
+vat, mtd, tax returns, reports, formance reports, documents, approvals,
+recurring, open banking, ledger outbox. (Counted from the routers on
+2026-11-29; the OpenAPI schema is authoritative.)
 
 The chat UI and MCP gateway sit on top of these; they do not have privileged
 access to anything the API does not expose.
@@ -265,7 +325,7 @@ access to anything the API does not expose.
 ## Testing
 
 ```bash
-cd api      && .venv/bin/python -m pytest -q   # 1923 passed, 12 skipped
+cd api      && .venv/bin/python -m pytest -q   # 2484 passed
 cd chat-ui  && .venv/bin/python -m pytest -q   #  141 passed
 python3 -m pytest -q api/tests/unit/test_bugfix_worker.py  # the worker's rules
 ```
@@ -278,7 +338,12 @@ tool contracts, scope-mismatched approvals).
 
 - **Every business router requires a JWT** (RS256, 15-minute tokens). The
   first registration on an empty deployment creates the owner without a
-  token; every later registration needs an owner/admin.
+  token; every later registration needs an owner/admin. The single exception
+  is `GET /api/v1/entities/setup-options`, public because the Add Company
+  form needs its country/legal-type/state list before any other entity call;
+  it exposes the profile table and the seeded state codes, not company data.
+  `GET /api/v1/entities` and every other entity route still require a JWT —
+  the list carries seller identity.
 - **Chat UI:** `/api/*` requires an `aa_session` cookie, set by `POST
   /api/login` after the API authenticates the credentials; the cookie is
   HttpOnly and every forward carries the token. The page at `/` is public
@@ -320,8 +385,10 @@ tool contracts, scope-mismatched approvals).
   LLM keys and [`F62`](docs/contracts/F62-bug-reporting.md) for bug reporting
   and the triage gate.
 - [`docs/loop/`](docs/loop/) — the plan and boundaries for earlier work:
-  attachments F47–F51, invoice generation F52–F54, and the invoice approval
-  flow F55–F56.
+  attachments F47–F51, invoice generation F52–F54, the invoice approval
+  flow F55–F56, and [`docs/loop/f63/`](docs/loop/f63/) for the F63
+  multi-jurisdiction contracts (schema, rates, Add Company, tax engine,
+  returns, currency, reports).
 - [`docs/operations/live-deployment.md`](docs/operations/live-deployment.md) —
   what actually runs on thebrick: units, ports (including the TLS port), the
   credential files, the bug-fix worker and its test venv.
@@ -331,8 +398,9 @@ tool contracts, scope-mismatched approvals).
 - [`docs/reviews/2026-11-28-code-review.md`](docs/reviews/2026-11-28-code-review.md)
   — this review, with evidence.
 - [`docs/reviews/multi-jurisdiction-gap-2026-11-29.md`](docs/reviews/multi-jurisdiction-gap-2026-11-29.md)
-  — why company setup is UK/GBP only, and what a US/UK/EU-scoped build needs
-  (schema, charts, tax engine, currency, accounting basis).
+  — the gap analysis F63 closed: what company setup was UK/GBP only, and what
+  the US/UK/EU-scoped build needed (schema, charts, tax engine, currency,
+  accounting basis).
 
 ## Contributing
 

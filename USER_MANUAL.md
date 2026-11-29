@@ -2,7 +2,7 @@
 # Agentic Accounting — User Manual
 
 **Version 0.2.0**  
-**Last reviewed against code: 2026-11-29 (alembic head 035)**
+**Last reviewed against code: 2026-11-29 (alembic head 038)**
 
 ---
 
@@ -19,6 +19,13 @@
 > document upload (§3a–3b), contacts, near-duplicates and merge (§3d),
 > invoicing (§3e), the invoice tool rows and posting payload (§4b–4c), roles
 > (§5), approvals (§6), and document/PDF storage (§10).
+>
+> **Added for F63 (multi-jurisdiction):** choosing a country at Add Company
+> and what each field means (§2d), tax registrations (§2d, §3e), a US invoice
+> and why one state is used automatically (§3e), the sales-tax return and its
+> remittance draft, the VAT summary and the UK-only MTD gate (§3g), report
+> wording and the cash-basis refusal (§3h), and which currency an invoice
+> prints (§3e).
 >
 > **Not implemented — do not rely on these:**
 > - The chat itself is not the same surface as the tools. It supports 11
@@ -79,14 +86,19 @@
 
 ## 1. Introduction
 
-Agentic Accounting is a **headless, LLM-native double-entry accounting system** designed for UK small businesses. It manages real business finances—chart of accounts, general ledger, contacts, bank imports, reconciliation, invoicing, VAT returns, and financial reports—all stored locally on your machine with zero cloud dependency.
+Agentic Accounting is a **headless, LLM-native double-entry accounting system** for small businesses in the **UK, the US and the EU**. It manages real business finances—chart of accounts, general ledger, contacts, bank imports, reconciliation, invoicing, VAT and sales tax, and financial reports—all stored locally on your machine with zero cloud dependency.
 
 ### Who It's For
 
 - **Sole traders**, **limited companies**, and **partnerships** in the UK
+- **US LLCs, S-corps, C-corps and sole proprietors**, and **EU limited companies and sole traders**
 - Business owners who want conversational bookkeeping without learning accounting software
 - Accountants and bookkeepers managing multiple clients
 - Developers and power users who want to automate accounting via AI agents
+
+Each company is set up in its own country and keeps **one currency** (GBP,
+USD or EUR). There is no FX and no conversion: a company sells, buys and
+reports in its own currency.
 
 ### Two Operating Modes
 
@@ -152,8 +164,12 @@ export LLM_API_KEY=...            # DeepSeek by default
 docker compose up -d postgres redis minio formance-postgres formance-ledger accounting-api
 
 # Step 6: The API container runs `alembic upgrade head` in its entrypoint
-# before serving (head 035). Without Docker, the manual step is:
+# before serving (head 038). Without Docker, the manual step is:
 # docker compose run --rm accounting-api alembic upgrade head
+
+# The 14 seeded tax rates come from a service, not a migration. If
+# `tax_jurisdictions` is empty, run `seed_tax_jurisdictions` once
+# (idempotent); it never overwrites a rate you edited.
 
 # Step 7: Gateway and UI
 docker compose up -d mcp-gateway
@@ -217,12 +233,54 @@ unreachable the accounting flows still run; memory features degrade.
 
 Before you can record anything, the system needs to know about your business. This setup works identically whether you use the Chat UI (Pathway A) or an AI agent (Pathway B).
 
+#### Adding a company (Add Company)
+
+The form is **country-driven**: the country decides which legal types the
+form offers, and the framework, currency, fiscal year and tax registration
+follow from it. The Add Company form loads that table from
+`GET /api/v1/entities/setup-options` — the one public route in the entities
+module, because the form needs it before any other entity call.
+
+| Field | What it means |
+|---|---|
+| **Company name** | The seller name printed on invoices |
+| **Country** | `GB`, `US`, `DE`, `FR`, `IE` or `NL`. Changing it re-fills the legal types, framework, currency and tax-registration block |
+| **Legal type** | Only the country's own list (see below). It selects the chart of accounts together with the tax flag |
+| **Framework** | The reporting framework the company keeps: `uk-gaap` or `ifrs` for GB, `us-gaap` for the US, `ifrs` for the EU. It changes report **wording**, not the numbers |
+| **Currency** | Read-only, the country's own: GBP, USD or EUR. One currency per company — there is no FX |
+| **Fiscal year start** | `MM-DD`, defaulted from the country: `04-06` for GB, `01-01` for the US and EU |
+| **Accounting basis** | `accrual` (default) or `cash`. See §3h for what a cash company can and cannot report |
+| **Tax registration** | GB: a *VAT registered* tick, a VAT number and a scheme; US: one or more **states**; EU: a **VAT ID** |
+
+| Country | Legal types | Framework | Currency | Fiscal default | Tax registration |
+|---|---|---|---|---|---|
+| **GB** | `limited_company`, `sole_trader`, `partnership`, `micro_entity`, `property_landlord`, `other` | `uk-gaap`, `ifrs` | GBP | `04-06` | VAT number + scheme (`standard`, `cash`, `flat_rate`) |
+| **US** | `llc`, `s_corp`, `c_corp`, `sole_prop` | `us-gaap` | USD | `01-01` | State registrations (each at a seeded blended rate) |
+| **DE / FR / IE / NL** | `eu_limited`, `eu_sole_trader` | `ifrs` | EUR | `01-01` | VAT ID |
+
+**Tax registration.** A GB company ticks *VAT registered*, enters its VAT
+number and picks a scheme; the number is what prints on the invoice. A US
+company selects the states it holds a permit in — each becomes an active
+registration at the seeded rate, and an invoice line is taxed under one of
+them. An EU company enters its VAT ID, which is what marks it registered.
+
+**The chart of accounts is chosen on the server**, from country + legal type
++ tax flag — the form names no template, and the old client-side
+`uk_<type>_<vat>` rule is gone. There are 11 charts: the 8 UK ones plus
+`us_llc_accrual`, `us_c_corp_accrual` and `eu_generic_ifrs`. If the resolved
+chart does not exist, the API answers **422 before the company row is
+created**, so a company with no books cannot be left behind.
+
+Country, framework, currency and tax system default from the profile and are
+validated against each other: a USD company cannot be declared in GBP, and
+omitting `tax_system` on a US company can no longer put it under UK VAT.
+
 #### The "Set Up My Business" Conversation
 
 > **Current reality.** The chat UI has no setup wizard. Create the entity in
-> the UI (“New company” form) or via `POST /api/v1/entities/`, then initialise
+> the UI (“Add company” form) or via `POST /api/v1/entities/`, then initialise
 > its books with `POST /api/v1/entities/{entity_id}/setup`, which loads the
-> chosen COA template and opening balances. The conversational wizard
+> server-resolved COA template and opening balances. The conversational wizard
 > described below is the intended flow and is **not implemented** in the
 > current orchestrator.
 
@@ -254,7 +312,8 @@ This choice determines your default Chart of Accounts template (see below).
 
 **Step 3: Chart of Accounts (COA) Template**
 
-Based on your business type and VAT status, the system selects a COA template:
+Based on your business type and VAT status, the system selects a COA template.
+The UK charts:
 
 | Template | Accounts | Use Case |
 |---|---|---|
@@ -267,6 +326,11 @@ Based on your business type and VAT status, the system selects a COA template:
 | `micro_entity_simplified` | 30 | Minimal accounts for micro-entities |
 | `property_landlord_vat` | 45 | Property income with VAT |
 
+and the F63 charts: `us_llc_accrual` (LLC and S-corp), `us_c_corp_accrual`
+(C-corp) and `eu_generic_ifrs` (DE, FR, IE and NL). An unregistered
+`property_landlord` takes `uk_sole_trader_no_vat` and `other` takes the
+sole-trader chart — a real chart beats a missing one.
+
 All templates follow UK-standard 4-digit numbering:
 - **1000–1999**: Assets (bank accounts, debtors, fixed assets)
 - **2000–2999**: Liabilities (creditors, loans, VAT payable)
@@ -278,7 +342,9 @@ You can customise the COA at any time (see Section 3c).
 
 **Step 4: Financial Year End**
 
-Set your financial year end date (e.g., "31 March" or "5 April"). This determines:
+Set your financial year end date (e.g., "31 March" or "5 April"). The Add
+Company form takes the start as `MM-DD` and defaults it from the country
+(`04-06` for GB, `01-01` for the US and EU). This determines:
 - Default reporting periods
 - VAT quarter boundaries (if applicable)
 - Year-end closing procedures
@@ -323,7 +389,7 @@ You will see the ledger.chat interface: an entity switcher, panes for books,
 contacts, invoices, entry preview and Financial Reports, admin forms for the
 chart of accounts and accounts, and a chat panel.
 There is **no automatic “Set Up My Business” wizard** — create the company
-with the “New company” form (or `POST /api/v1/entities/`), then initialise its
+with the “Add company” form (or `POST /api/v1/entities/`), then initialise its
 books with `POST /api/v1/entities/{id}/setup`.
 
 **How the chat works:**
@@ -344,7 +410,8 @@ books with `POST /api/v1/entities/{id}/setup`.
 **Entry preview**; **Financial Reports** follow, and **Books in plain
 English** and **Contacts** sit above the chat. The Invoices panel lists
 invoices; `+ New` opens an expandable card that creates a draft with lines in
-pounds and the four VAT rates; clicking an invoice shows its card. The
+the company's currency and a tax rate per line (the four UK VAT rates on a GB
+company, or a state picker on a US one); clicking an invoice shows its card. The
 draft's DR/CR is rendered into the shared Entry preview, where Approve and
 Reject sit. Once the journal is posted, the card offers Download PDF and
 Send. The seller's address on the printed invoice comes from 🏢 Company →
@@ -368,7 +435,10 @@ and says why.
 
 ### 3b. Daily Bookkeeping
 
-Everyday bookkeeping is conversational. Here are the patterns.
+Everyday bookkeeping is conversational. Here are the patterns. The worked
+examples in this manual are in pounds because the sample company is a UK
+one; a US or EU company's chat shows `$` or `€`, and the amounts are always
+in that company's own currency — nothing is converted.
 
 #### Recording an Expense
 
@@ -553,10 +623,12 @@ duplicate while keeping its row.
 In the chat UI, `+ New` in the **Invoices** panel opens a card with the
 customer, issue date and due date (defaulted from the customer's
 `payment_terms`: “Net 30” → 30 days, “Due on Receipt” → 0, anything else →
-30), plus lines in pounds and the four VAT rates (`20%`, `5%`, `0%`,
-`exempt`). Via the API the draft is
+30), plus lines in the company's currency with a tax rate per line (`20%`,
+`5%`, `0%`, `exempt` on a VAT company; a state on a US one). Via the API the
+draft is
 `POST /api/v1/invoices` with `contact_id`, `issue_date`, `due_date` and at
-least one line; `unit_price` is **pence**.
+least one line; `unit_price` is in **minor units** — pence for a GBP company,
+cents for a USD one.
 
 Creating a draft assigns no invoice number and posts nothing. The number is
 assigned on approval, so `INV-YYYY-NNNN` appears only once the invoice has
@@ -575,20 +647,59 @@ journal, so it is read-only too. **Sent** (immutable; corrections by credit
 note), **Viewed** (set only by `PATCH /api/v1/invoices/{id}/viewed`, which
 nothing links to), **Paid**, **Overdue**, **Cancelled**.
 
+#### A US company's invoice: which state?
+
+A line's rate is any parseable label (`8.25%`, `19%`, `20%`), stored as
+integer **basis points**. On a **VAT** company the label *is* the tax and must
+be stated (`20%`, `5%`, `0%`, `exempt`).
+
+On a **US (sales-tax)** company the line names the **state** instead —
+`tax_state: "OH"` (or the registration's `tax_jurisdiction_id`) — and the
+registration's rate is used; the label is a human note, not the arithmetic.
+When the company is registered in exactly one state you can leave it out:
+one possible answer is a fact, not a guess. When it is registered in several
+and you name none, the API **refuses and lists the states the company is
+registered in**; an unregistered state is refused the same way. In the UI the
+invoice card offers the state; in chat the assistant **asks which state**
+rather than picking one.
+
+A stated `0%` or `exempt` is honoured as an exempt sale and recorded with no
+jurisdiction — but naming a state **and** stating zero is refused.
+
+#### Where the tax posts
+
+The tax leg credits **2200 Sales Tax Payable** for a US company and **2210
+Output VAT** for a VAT one. US sales tax is **never recoverable**: the US
+charts have no input-tax account. `reverse_charge` is a VAT-only flag, legal
+only at a zero rate; a reverse-charged invoice prints “Reverse charge: VAT to
+be accounted for by the recipient.”
+
+#### Which currency the invoice prints
+
+The company's currency, always. The PDF prints its **symbol** (`$1,200.00`,
+`€1,200.00`) and keeps the currency code row; an unknown code prints the code
+itself (`JPY 1,234.56`) rather than a guessed symbol. Every money record
+inherits the company's currency, and a request naming a different one is a
+**422** — this is one set of books, not a conversion. If the symbol is wrong
+the company's currency is wrong: it defaults from the country at Add Company,
+and changing it on an existing company means moving the country, framework
+and tax system with it — a half-move is refused.
+
 #### Approving an Invoice
 
 Approval is the step that creates and posts the journal:
 
 1. `GET /api/v1/invoices/{id}/preview` shows the legs that would post:
    Accounts Receivable **1100** debited with the gross, Revenue **4000**
-   credited with the net, and Output VAT **2210** credited with the VAT
-   (no VAT leg when the invoice has no VAT).
+   credited with the net, and the tax liability credited with the tax —
+   **2210 Output VAT** on a VAT company, **2200 Sales Tax Payable** on a US
+   one (no tax leg when the invoice has no tax).
 2. `POST /api/v1/invoices/{id}/approve` assigns `INV-YYYY-NNNN`, creates the
-   journal and runs the approval gate (`ensure_approved`). Below
-   £500 the journal posts at once. At or above £500, when a decision is
-   still needed, the reply is **200** with `status: "pending_approval"` and
-   an `approval_id`; the journal stays a draft, and calling approve again
-   after the request is granted posts it.
+   journal and runs the approval gate (`ensure_approved`). Below 500 (in the
+   company's currency) the journal posts at once. At or above 500, when a
+   decision is still needed, the reply is **200** with
+   `status: "pending_approval"` and an `approval_id`; the journal stays a
+   draft, and calling approve again after the request is granted posts it.
    Approval is idempotent: a posted journal is returned as `posted` and is
    not posted twice.
 
@@ -627,6 +738,13 @@ VAT-registered. There is no fallback address: if `name`, `address_line1`,
 `city` or `postcode` is missing (or `vat_number` when VAT-registered),
 rendering is refused with **422 `seller_identity_incomplete`** and a
 `missing_fields` list. A refused invoice is better than a false document.
+
+The two registration lines are labelled by jurisdiction: **Company No** /
+**VAT** (GB), **EIN** / **Sales tax permit** (US), **Registration No** /
+**VAT ID** (EU). Each prints only when the value exists, and the tax line
+also requires the company to be marked tax-registered. The fields do not
+change with the label — `company_number` carries the registration number and
+`vat_number` the tax number.
 
 Fill these in 🏢 Company → Edit (the Company modal), or via
 `PATCH /api/v1/entities/{id}`. An invoice stores the entity it books to
@@ -753,6 +871,10 @@ Reconciliation matches your imported bank statement lines against your ledger en
 
 ### 3g. VAT & MTD
 
+This section is the **UK** VAT return and its HMRC path. A US company reads
+its collected tax from the sales-tax return below instead; any VAT company
+(GB or EU) can read the VAT summary.
+
 Agentic Accounting supports three UK VAT schemes:
 
 | Scheme | How VAT Is Calculated | Best For |
@@ -803,6 +925,57 @@ manual adjustment, so a figure can be traced to a ledger entry or an
 adjustment. It does **not** attach the original source document to the
 return.
 
+#### US sales tax: the return
+
+A US company reads what it collected per state for a period:
+
+```
+GET /api/v1/tax/sales-tax-return?period_start=2026-10-01&period_end=2026-12-31
+```
+
+- It counts **posted** invoices only. A draft does not count, and a cancelled
+  invoice does not either — unless it carries a credit note (a credit note
+  cancels its invoice in this system, so excluding both would lose tax that
+  was collected and never refunded).
+- Credit notes net against the period by their own `created_at`.
+- Every **registered** state appears, even with no sales (a zero row): that is
+  a nil return, not a missing one.
+- Exempt sales — a stated `0%`/`exempt` line — share one row with no
+  jurisdiction.
+- The rows carry `rate_bp`, `taxable_net`, `tax_collected`, `invoice_count`
+  and `credit_note_count`; the totals are the sum of the rows.
+
+A VAT company gets **409** from this route; it is not an empty return.
+
+#### The remittance draft
+
+```
+POST /api/v1/tax/sales-tax-return/remit
+{"period_start": "2026-10-01", "period_end": "2026-12-31"}
+```
+
+It recomputes the return server-side (a client total is never trusted) and
+**drafts** the settlement: **DR 2200 Sales Tax Payable / CR bank (1000)**,
+dated the period end. It **never posts**. Approving that draft is the normal
+transaction flow — and the normal approval gate applies.
+
+`bank_account_id` can be omitted only when the company has exactly one bank
+account; with several the call refuses and asks which. Nothing to remit (the
+period's collected tax is zero or negative) is a **422**. There is **no US
+state e-filing**: this is a calculation plus a draft entry.
+
+#### VAT summary (any VAT company)
+
+```
+GET /api/v1/tax/vat-summary?period_start=…&period_end=…
+```
+
+Output VAT by rate (net and tax, net of credits), input VAT read from the
+company's **2220** account, and `net_payable` = output − input. A negative
+`net_payable` is a **repayment position**, stated rather than clamped to zero.
+A sales-tax company gets **409**. This is a summary, not a filing: the UK
+9-box return is still the one above.
+
 #### MTD Submission to HMRC
 
 The submission routes exist: `POST /api/v1/mtd/submit/{vat_return_id}`,
@@ -811,7 +984,8 @@ The submission routes exist: `POST /api/v1/mtd/submit/{vat_return_id}`,
 (`https://test-api.service.hmrc.gov.uk` by default) when `HMRC_CLIENT_ID`,
 `HMRC_CLIENT_SECRET` and `HMRC_VRN` are set; with none configured they fail
 at authentication. A live filing is **not configured or proven** in this
-deployment.
+deployment. MTD is **UK-only**: a company whose jurisdiction is not `GB` gets
+**409** before any HMRC call is made.
 
 When those credentials are present:
 
@@ -824,6 +998,19 @@ You can also:
 - Test HMRC connectivity: `"Test HMRC connection"`
 
 ### 3h. Reports
+
+**What the labels say.** Report wording follows the company's framework:
+`uk-gaap` prints Turnover / Cost of Sales / Net Profit, `us-gaap` prints
+Revenue / Cost of Revenue / Net Income, and `ifrs` prints Revenue / Cost of
+Sales / Profit for the Period. The **numbers are identical** across
+frameworks — a framework changes words, not arithmetic.
+
+**If the company is on a cash basis.** The P&L, balance sheet and aging
+answer **409 `cash_basis_reports_unavailable`**. The reply says why: this
+ledger records accrual entries (an invoice posts when it is approved), and a
+cash-basis statement needs payment allocation it does not do. Nothing is
+restated or approximated. The **trial balance remains available** on both
+bases, and a report states the basis it is on.
 
 #### Profit & Loss (P&L)
 
@@ -995,7 +1182,8 @@ scoped by user id, not by agent.
 ### 4b. MCP Tool Reference
 
 All tools use **SSE transport** on `http://localhost:3200/sse`, authenticated
-with `Authorization: Bearer $MCP_AUTH_TOKEN`. Amounts are in **pence** (integers). IDs are **UUIDs**.
+with `Authorization: Bearer $MCP_AUTH_TOKEN`. Amounts are in **minor units**
+(integer pence/cents). IDs are **UUIDs**.
 
 > **These tables are the advertised tool schemas, not the API contract.**
 > The gateway forwards arguments unvalidated. It loads `./skills/registry.yaml`
@@ -1150,6 +1338,8 @@ missing address is 422 `seller_identity_incomplete`, not a fallback company.
 
 `invoice.create` assigns **no reference** — `INV-YYYY-NNNN` is assigned at
 approval. A response with `"reference": null, "status": "draft"` is normal.
+Its optional `currency` is accepted only when it equals the company's own
+currency; anything else is **422** (one set of books, no FX).
 
 **Line items format:**
 
@@ -1166,7 +1356,12 @@ approval. A response with `"reference": null, "status": "draft"` is normal.
 }
 ```
 
-> £2,500.00 = `250000` pence.
+> £2,500.00 = `250000` minor units (pence for GBP, cents for USD).
+
+On a **US (sales-tax)** company a line carries `tax_state` (e.g. `"OH"`) — or
+`tax_jurisdiction_id` — instead of `vat_rate`; with exactly one registration
+the state may be omitted. `reverse_charge: true` is VAT-only and requires a
+zero rate.
 
 ---
 
@@ -1366,9 +1561,9 @@ writes its own postings and sets the entry `posted`. That is a known,
 pre-existing gap, recorded against the approval-gate finding (19/20) in
 [`docs/reviews/2026-11-28-code-review.md`](docs/reviews/2026-11-28-code-review.md).
 
-1. **Below £500** the gate returns before creating anything. There is no
+1. **Below 500** the gate returns before creating anything. There is no
    approval request for a small entry.
-2. **At or above £500** it creates one request. Its level count is
+2. **At or above 500** it creates one request. Its level count is
    `min(tier, max(independent_approvers, 1))` — the policy never asks for
    more distinct decisions than the account can produce.
 3. A real second approver decides the open level. When the grant is in,
@@ -1386,18 +1581,22 @@ pending, because that role could not approve a level anyway.
 
 ### Threshold Levels
 
+The amounts are in the **company's currency**: the stored default is 50000
+minor units (500 major units), and the UI labels it with the active
+company's symbol — a USD book reads `$500`.
+
 | Transaction Amount | Tier the policy asks for | What happens in practice |
 |---|---|---|
-| **< £500** | 1 (auto) | No request is created; the entry posts |
-| **£500 – £2,000** | 2 levels | Capped by approvers: with one independent approver the request is 1 level; with two it is 2 |
-| **> £2,000** | 3 levels | Capped the same way; three levels need three independent approvers |
+| **< 500** | 1 (auto) | No request is created; the entry posts |
+| **500 – 2,000** | 2 levels | Capped by approvers: with one independent approver the request is 1 level; with two it is 2 |
+| **> 2,000** | 3 levels | Capped the same way; three levels need three independent approvers |
 
 With **dual approval off** — the default — the tier is 1 at every amount.
-At or above £500 that still means one decision, and on a single-user book it
+At or above 500 that still means one decision, and on a single-user book it
 is the self-authorised decision above. The admin threshold in Settings sets
 where dual control starts.
 
-There is no £10,000 tier.
+There is no 10,000 tier.
 
 ### Approving or Rejecting
 
@@ -1576,6 +1775,37 @@ Rules are evaluated top-to-bottom by priority. The first matching rule wins. You
 ## 9. Troubleshooting
 
 ### Common Issues & Solutions
+
+#### A report answers 409 `cash_basis_reports_unavailable`
+
+The company's accounting basis is **cash**. The P&L, balance sheet and aging
+need accrual recognition this ledger does not do; nothing is restated. The
+**trial balance still works**. Change the basis in 🏢 Company → Edit only if
+accrual is what the books actually keep.
+
+#### An invoice is refused because the currency does not match
+
+A request named a currency the company does not keep books in. Every money
+record inherits the company's currency (GBP, USD or EUR) and there is no
+conversion — send the request without `currency`, or with the company's own.
+
+#### The sales-tax return answers 409
+
+The active company is a **VAT** company. Sales-tax returns are for US
+companies; a GB company reads its 9-box return, any VAT company can read
+`GET /api/v1/tax/vat-summary` (and that summary answers 409 for a sales-tax
+company — the mirror image).
+
+#### An invoice line names a state the company is not registered in
+
+The refusal lists the states the company *is* registered in. Register the
+state (Add Company / company settings) or name one of the listed states.
+With exactly one registration you can omit the state and it is used.
+
+#### MTD answers 409
+
+MTD is **UK-only**: a company whose jurisdiction is not `GB` is refused
+before any HMRC call.
 
 #### Docker Compose Won't Start
 
@@ -1881,7 +2111,7 @@ docker compose restart
 docker compose down -v && docker compose up -d
 ```
 
-### VAT Rates Quick Reference
+### UK VAT Rates Quick Reference
 
 | Rate | When to Use |
 |---|---|
@@ -1889,6 +2119,23 @@ docker compose down -v && docker compose up -d
 | **5%** | Reduced rate — domestic fuel, mobility aids, children's car seats |
 | **0%** | Zero-rated — most food, children's clothing, books, new houses |
 | **Exempt** | Exempt — insurance, finance, education, health services |
+
+### Seeded tax rates by country
+
+Seeded **defaults, not tax advice**. Rates are integer **basis points**
+(8.25% = 825); the US figures are a blended state + local rate, so a real
+permit's rate will differ. The seed never overwrites a rate you edited, and
+the US charts have no input-tax account — **US sales tax is never
+recoverable**.
+
+| Country | Seeded rates |
+|---|---|
+| **GB** (VAT) | 20% (2000), 5% (500), 0% (0), exempt (0) |
+| **US** (sales tax) | OH 7.25% (725), CA 8.75% (875), NY 8.5% (850), TX 8.25% (825), FL 7% (700), WA 8.9% (890) |
+| **DE** (VAT) | 19% (1900) |
+| **FR** (VAT) | 20% (2000) |
+| **IE** (VAT) | 23% (2300) |
+| **NL** (VAT) | 21% (2100) |
 
 ### Journal Entry Numbering
 
