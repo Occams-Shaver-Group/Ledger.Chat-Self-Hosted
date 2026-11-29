@@ -15,11 +15,7 @@ from sqlalchemy.orm import selectinload
 
 from src.models.contact import Contact
 from src.models.invoice import CreditNote, Invoice, InvoiceLine
-from src.services.currency import (
-    CurrencyMismatchError,
-    effective_currency,
-    symbol_for,
-)
+from src.services.currency import symbol_for
 from src.services.report_presentation import identity_labels_for
 from src.validators.invoice import (
     CreditNoteResponse,
@@ -767,24 +763,65 @@ class InvoiceService:
         entity_id = await InvoiceService._entity_scope_for(db, data.entity_id)
         tax_system = await InvoiceService._entity_tax_system(db, entity_id)
         # One company, one set of books (owner decision): the invoice carries
-        # the entity's currency, and a client asking for another is refused
-        # rather than silently opening a second book in the same ledger.
+        # F64-3: a document may be in another currency, but only with the
+        # caller's rate. Same currency -> rate NULL (base == document, the
+        # pre-FX behaviour); foreign -> the rate is required and the journal
+        # posts in the entity's base currency.
         from src.models.entity import Entity
+        from src.services import fx
 
         entity = await db.get(Entity, entity_id) if entity_id is not None else None
+        # Only a real string is a currency (the F63-5 rule): a stubbed or
+        # absent entity must not turn the base into a Mock.
+        stored_currency = (
+            getattr(entity, "currency", None) if entity is not None else None
+        )
+        entity_currency = (
+            stored_currency.strip().upper()
+            if isinstance(stored_currency, str) and stored_currency.strip()
+            else None
+        )
+        requested = (data.currency or "").strip().upper() or None
+        if entity_currency is None:
+            invoice_currency = requested or "GBP"
+            foreign = False
+        else:
+            invoice_currency = requested or entity_currency
+            foreign = invoice_currency != entity_currency
         try:
-            invoice_currency = effective_currency(
-                data.currency, getattr(entity, "currency", None) if entity is not None else None
+            invoice_rate = fx.parse_rate_e8(
+                getattr(data, "exchange_rate", None)
             )
-        except CurrencyMismatchError as exc:
+        except fx.FxRateError as exc:
             raise InvoiceServiceError(
-                f"invoice currency {exc.requested} does not match "
-                f"{getattr(entity, 'name', None) or 'the entity'}'s "
-                f"currency {exc.entity_currency} — one company keeps one "
-                "set of books.",
+                f"exchange rate {getattr(data, 'exchange_rate', None)!r} is "
+                f"not usable: {exc.message}",
                 status_code=422,
-                error_type="invoice_currency_mismatch",
+                error_type=fx.FxRateError.code,
             ) from None
+        if foreign:
+            if invoice_rate is None:
+                raise InvoiceServiceError(
+                    f"invoice currency {invoice_currency} differs from "
+                    f"{getattr(entity, 'name', None) or 'the entity'}'s "
+                    f"currency {entity_currency}: supply 'exchange_rate' "
+                    "(base minor units per document minor, e.g. 0.85 for "
+                    "£0.85/€) — a foreign invoice is never translated at a "
+                    "guessed rate.",
+                    status_code=422,
+                    error_type="fx_rate_required",
+                )
+        else:
+            if invoice_rate is not None and invoice_rate != fx.RATE_SCALE:
+                raise InvoiceServiceError(
+                    f"invoice currency {invoice_currency} is already the "
+                    f"entity's currency, so its rate is 1; the supplied rate "
+                    f"{getattr(data, 'exchange_rate', None)!r} would restate "
+                    "a same-currency document.",
+                    status_code=422,
+                    error_type="fx_rate_invalid",
+                )
+            invoice_rate = None  # NULL is the same-currency marker
 
         # Calculate line totals
         lines_orm: list[InvoiceLine] = []
@@ -829,6 +866,7 @@ class InvoiceService:
             vat_total=vat_total,
             total=total,
             currency=invoice_currency,
+            exchange_rate_e8=invoice_rate,
             notes=data.notes,
             buyer_reference=data.buyer_reference,
             payment_means_code=data.payment_means_code,
@@ -978,6 +1016,58 @@ class InvoiceService:
         ):
             if field in data.model_fields_set:
                 setattr(invoice, field, getattr(data, field))
+        # F64-3: the rate is part of what approval will post, so it is
+        # corrected here while the invoice is still a draft with no journal.
+        if "exchange_rate" in data.model_fields_set:
+            from src.models.entity import Entity
+            from src.services import fx
+
+            entity_id = await InvoiceService._invoice_entity_scope(db, invoice)
+            entity = (
+                await db.get(Entity, entity_id)
+                if entity_id is not None
+                else None
+            )
+            entity_currency = getattr(entity, "currency", None)
+            if not (
+                isinstance(entity_currency, str) and entity_currency.strip()
+            ):
+                entity_currency = None
+            else:
+                entity_currency = entity_currency.strip().upper()
+            invoice_currency = (invoice.currency or "").upper()
+            try:
+                parsed = fx.parse_rate_e8(data.exchange_rate)
+            except fx.FxRateError as exc:
+                raise InvoiceServiceError(
+                    f"exchange rate {data.exchange_rate!r} is not usable: "
+                    f"{exc.message}",
+                    status_code=422,
+                    error_type=fx.FxRateError.code,
+                ) from None
+            if entity_currency is None or (
+                invoice_currency == entity_currency.upper()
+            ):
+                if parsed not in (None, fx.RATE_SCALE):
+                    raise InvoiceServiceError(
+                        f"invoice {invoice.id} is in "
+                        f"{invoice_currency or 'the entity currency'}, so its "
+                        "rate is 1; a different rate would restate a "
+                        "same-currency document.",
+                        status_code=422,
+                        error_type="fx_rate_invalid",
+                    )
+                invoice.exchange_rate_e8 = None
+            elif parsed is None:
+                raise InvoiceServiceError(
+                    f"invoice {invoice.id} is in {invoice_currency} and the "
+                    f"entity keeps its books in {entity_currency}: its rate "
+                    "cannot be cleared — a foreign invoice needs one to post.",
+                    status_code=422,
+                    error_type="fx_rate_required",
+                )
+            else:
+                invoice.exchange_rate_e8 = parsed
         invoice.updated_at = datetime.now(timezone.utc)
 
         await db.commit()
@@ -1156,6 +1246,41 @@ class InvoiceService:
         tax_system = await InvoiceService._entity_tax_system(db, entity_id)
         liability_code = tax_liability_code(tax_system)
 
+        # F64-3: the journal is base. A foreign invoice must carry its rate
+        # (the create path refuses one without, but a row written outside
+        # the service — or a currency switched under a draft — must not
+        # post at a guess).
+        from src.models.entity import Entity
+        from src.services import fx
+
+        rate_e8 = getattr(invoice, "exchange_rate_e8", None)
+        entity = await db.get(Entity, entity_id) if entity_id is not None else None
+        stored_currency = (
+            getattr(entity, "currency", None) if entity is not None else None
+        )
+        entity_currency = (
+            stored_currency.strip().upper()
+            if isinstance(stored_currency, str) and stored_currency.strip()
+            else None
+        )
+        invoice_currency = (getattr(invoice, "currency", None) or "").upper() or (
+            entity_currency or "GBP"
+        )
+        foreign = (
+            entity_currency is not None
+            and invoice_currency != entity_currency
+        )
+        if foreign and not rate_e8:
+            raise InvoiceServiceError(
+                f"invoice {invoice.id} posting: it is in {invoice_currency} "
+                f"and the entity keeps its books in {entity_currency}, but "
+                "the invoice stores no exchange rate — supply one when "
+                "creating or correcting it (F64-3); a foreign journal is "
+                "never translated at a guess.",
+                status_code=422,
+                error_type="fx_rate_required",
+            )
+
         if tax_system == TAX_SYSTEM_NONE and invoice.vat_total > 0:
             # C refuses a rated line under 'none', so this is a row written
             # outside the service (or an entity switched to 'none' after the
@@ -1278,13 +1403,43 @@ class InvoiceService:
             )
 
         ref = invoice.reference or "INV"
+
+        # F64-3: translate the journal into base. The AR debit is the
+        # translated gross; the credits are allocated across [line nets...,
+        # VAT] to that SAME total (largest remainder), so the entry balances
+        # exactly. Same-currency invoices keep their amounts untouched.
+        ar_amount = gross
+        revenue_amounts = net_by_code
+        vat_amount = invoice.vat_total
+        if foreign and rate_e8 and rate_e8 != fx.RATE_SCALE:
+            doc_amounts = [*net_by_code.values()]
+            if vat_amount > 0:
+                doc_amounts.append(vat_amount)
+            base_total = fx.translate(gross, rate_e8)
+            bases = fx.allocate(doc_amounts, rate_e8, base_total)
+            if base_total == 0 or any(
+                base == 0 for base, doc in zip(bases, doc_amounts) if doc
+            ):
+                raise InvoiceServiceError(
+                    f"invoice {invoice.id} posting: a line translates to zero "
+                    f"at rate {fx.format_rate_e8(rate_e8)} — the amount is "
+                    "too small for the supplied rate to express.",
+                    status_code=422,
+                    error_type="fx_amount_too_small",
+                )
+            ar_amount = base_total
+            revenue_amounts = dict(
+                zip(net_by_code.keys(), bases[: len(net_by_code)])
+            )
+            vat_amount = bases[-1] if invoice.vat_total > 0 else 0
+
         postings = [
             PostingCreate(
-                account_id=ar_acct.id, debit_amount=gross, credit_amount=0,
+                account_id=ar_acct.id, debit_amount=ar_amount, credit_amount=0,
                 description=f"{ref} — Accounts Receivable",
             ),
         ]
-        for code, net in net_by_code.items():
+        for code, net in revenue_amounts.items():
             postings.append(PostingCreate(
                 account_id=revenue_accounts[code].id,
                 debit_amount=0,
@@ -1299,7 +1454,7 @@ class InvoiceService:
             )
             postings.append(PostingCreate(
                 account_id=vat_acct.id, debit_amount=0,
-                credit_amount=invoice.vat_total,
+                credit_amount=vat_amount,
                 description=f"{ref} — {tax_label}",
             ))
         return postings
@@ -1342,7 +1497,14 @@ class InvoiceService:
         )
         try:
             created = await TransactionService.create_transaction(
-                db, data, entity_id=entity_id
+                db,
+                data,
+                entity_id=entity_id,
+                postings_in_base=getattr(invoice, "exchange_rate_e8", None)
+                is not None,
+                rate_e8=getattr(invoice, "exchange_rate_e8", None),
+                document_total=getattr(invoice, "subtotal", 0)
+                + getattr(invoice, "vat_total", 0),
             )
         except IdempotencyConflictError as exc:
             created = await db.get(Transaction, exc.existing_transaction_id)
@@ -1623,7 +1785,17 @@ class InvoiceService:
         )
         try:
             created = await TransactionService.create_transaction(
-                db, tx, entity_id=entity_id
+                db,
+                tx,
+                entity_id=entity_id,
+                # F64-3: the builder's legs are already base; the reversal
+                # must not be translated a second time (or refused for a
+                # missing rate on a foreign invoice).
+                postings_in_base=getattr(invoice, "exchange_rate_e8", None)
+                is not None,
+                rate_e8=getattr(invoice, "exchange_rate_e8", None),
+                document_total=getattr(invoice, "subtotal", 0)
+                + getattr(invoice, "vat_total", 0),
             )
             await TransactionService.post_transaction(db, created.id)
         except TransactionServiceError as exc:
@@ -1930,7 +2102,15 @@ class InvoiceService:
         )
         try:
             reversal = await TransactionService.create_transaction(
-                db, data, entity_id=entity_id
+                db,
+                data,
+                entity_id=entity_id,
+                # F64-3: base legs from the builder, translated once.
+                postings_in_base=getattr(invoice, "exchange_rate_e8", None)
+                is not None,
+                rate_e8=getattr(invoice, "exchange_rate_e8", None),
+                document_total=getattr(invoice, "subtotal", 0)
+                + getattr(invoice, "vat_total", 0),
             )
         except IdempotencyConflictError as exc:
             reversal = await db.get(Transaction, exc.existing_transaction_id)

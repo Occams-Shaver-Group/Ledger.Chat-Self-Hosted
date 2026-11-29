@@ -7,6 +7,7 @@ from datetime import date, datetime
 from typing import Optional
 
 from sqlalchemy import (
+    BigInteger,
     Boolean,
     CheckConstraint,
     Date,
@@ -114,6 +115,14 @@ class Invoice(Base):
         default="GBP",
         server_default=text("'GBP'"),
         comment="ISO 4217 currency code",
+    )
+    exchange_rate_e8: Mapped[Optional[int]] = mapped_column(
+        BigInteger,
+        nullable=True,
+        comment=(
+            "F64-3: the rate the invoice was approved at, base minor per "
+            "document minor × 1e8; NULL = same-currency invoice"
+        ),
     )
     notes: Mapped[Optional[str]] = mapped_column(
         Text,

@@ -68,8 +68,16 @@ class ImportReverseChargeError(EInvoiceImportError):
     code = "e_invoice_import_reverse_charge_unsupported"
 
 
-class ImportCurrencyError(EInvoiceImportError):
-    code = "e_invoice_import_currency_unsupported"
+class ImportFxRateRequiredError(EInvoiceImportError):
+    """F64-3: a foreign supplier document needs the caller's rate."""
+
+    code = "fx_rate_required"
+
+
+class ImportFxRateInvalidError(EInvoiceImportError):
+    """F64-3: a supplied rate is zero, negative, junk or too fine."""
+
+    code = "fx_rate_invalid"
 
 
 class ImportUnsafeError(EInvoiceImportError):
@@ -646,7 +654,9 @@ class EInvoiceImportService:
         *,
         expense_account_code: str,
         create_supplier: bool = False,
+        exchange_rate: str | None = None,
     ):
+        from src.services import fx
         from src.services.document_service import DocumentService
         from src.services.entity_service import get_active_entity
         from src.services.orchestrator import _find_duplicate_document
@@ -677,11 +687,29 @@ class EInvoiceImportService:
             )
 
         entity_currency = (entity.currency or "GBP").upper()
+        # F64-3: the supplier's document carries amounts, not a rate. A
+        # foreign bill therefore imports only with the caller's rate; the
+        # journal it drafts posts in the entity's base currency.
+        try:
+            rate_e8 = fx.parse_rate_e8(exchange_rate)
+        except fx.FxRateError as exc:
+            raise ImportFxRateInvalidError(
+                f"exchange rate {exchange_rate!r} is not usable: {exc.message}"
+            ) from None
         if document.currency != entity_currency:
-            raise ImportCurrencyError(
-                f"the invoice is in {document.currency or 'no currency'} and this "
-                f"entity keeps its books in {entity_currency}; foreign-currency "
-                "bills need the FX model (F64-3)"
+            if rate_e8 is None:
+                raise ImportFxRateRequiredError(
+                    f"the invoice is in {document.currency or 'no currency'} "
+                    f"and this entity keeps its books in {entity_currency}: "
+                    "supply exchange_rate (base minor units per document "
+                    "minor, e.g. 0.85 for £0.85/€) — a foreign bill is never "
+                    "translated at a guessed rate."
+                )
+        elif rate_e8 is not None and rate_e8 != fx.RATE_SCALE:
+            raise ImportFxRateInvalidError(
+                f"the invoice is already in {entity_currency}, so its rate "
+                f"is 1; the supplied rate {exchange_rate!r} would restate a "
+                "same-currency bill."
             )
 
         contact, created = await cls._resolve_supplier(
@@ -741,6 +769,8 @@ class EInvoiceImportService:
                 idempotency_key=uuid.uuid4(),
             ),
             entity_id=entity.id,
+            rate_e8=rate_e8 if document.currency != entity_currency else None,
+            document_total=document.grand_total,
         )
 
         stored = await DocumentService.store_document(

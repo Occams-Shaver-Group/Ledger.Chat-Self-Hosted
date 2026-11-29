@@ -104,6 +104,8 @@ _SQLITE_SCHEMA = [
         counterparty_required BOOLEAN NOT NULL DEFAULT 0,
         total_amount INTEGER,
         currency VARCHAR(3) NOT NULL DEFAULT 'GBP',
+        exchange_rate_e8 BIGINT,
+        base_currency VARCHAR(3),
         status VARCHAR(10) NOT NULL DEFAULT 'draft',
         effective_date DATE,
         idempotency_key CHAR(36) UNIQUE,
@@ -137,6 +139,7 @@ _SQLITE_SCHEMA = [
         vat_total INTEGER NOT NULL,
         total INTEGER NOT NULL,
         currency VARCHAR(3) NOT NULL DEFAULT 'GBP',
+        exchange_rate_e8 BIGINT,
         notes TEXT,
         sent_at DATETIME,
         viewed_at DATETIME,
@@ -516,6 +519,80 @@ async def test_card_purchase_roundtrip(ctx) -> None:
     assert mirror["reference"] == "JE-2026-0001"
     assert mirror["metadata"]["transaction_id"] == str(preview.transaction_id)
     assert mirror["postings"] == preview.formance_preview
+
+
+async def test_a_foreign_card_purchase_previews_and_stores_base(ctx) -> None:
+    """F64-3: a EUR capture at the caller's rate previews and stores BASE."""
+    from src.models.transaction import Transaction
+
+    db = ctx["db"]
+    entity = Entity(
+        id=uuid.uuid4(),
+        name="FX Books Ltd",
+        legal_type="limited_company",
+        framework="uk-gaap",
+        fiscal_year_start="04-06",
+        vat_registered=False,
+        currency="GBP",
+        ledger_name="entity-fx",
+        setup_state="complete",
+        created_by=uuid.uuid4(),
+        is_active=True,
+    )
+    db.add(entity)
+    await db.commit()
+    await db.execute(update(Account).values(entity_id=entity.id))
+    await db.commit()
+
+    foreign = (
+        '{"skill_id": "card-purchase", "facts": {'
+        '"purchase_date": "2026-10-04", "bank_account_code": "1000", '
+        '"account_code": "5000", "net_pence": 10000, "vat_rate": "20%", '
+        '"description": "Printer paper", "supplier_name": "Card Supplies Ltd", '
+        '"currency": "EUR", "exchange_rate": "0.85"}}'
+    )
+    preview = await orchestrate_message(
+        db,
+        "Card purchase in euros for printer paper, paid from the current account",
+        llm=make_fake_llm({"card purchase": foreign}),
+        entity_id=entity.id,
+    )
+
+    assert preview.status == "preview", preview.error
+    assert preview.total_pence == 10200  # €120.00 × 0.85
+    assert [(l.code, l.debit_pence, l.credit_pence) for l in preview.legs] == [
+        ("5000", 8500, 0),
+        ("2220", 1700, 0),
+        ("1000", 0, 10200),
+    ]
+    # The preview's Formance mirror is base too, never the document amounts.
+    assert preview.formance_preview == [
+        {"source": "1000", "destination": "5000", "amount": "85.00", "asset": GBP},
+        {"source": "1000", "destination": "2220", "amount": "17.00", "asset": GBP},
+    ]
+
+    txn = await db.get(Transaction, preview.transaction_id)
+    assert txn.currency == "EUR"
+    assert txn.exchange_rate_e8 == 85_000_000
+    assert txn.base_currency == "GBP"
+    assert sum(p.debit_amount for p in txn.postings) == 10200
+
+    # Without the rate the capture is refused by name, not guessed.
+    no_rate = (
+        '{"skill_id": "card-purchase", "facts": {'
+        '"purchase_date": "2026-10-04", "bank_account_code": "1000", '
+        '"account_code": "5000", "net_pence": 10000, "vat_rate": "20%", '
+        '"description": "Printer paper", "supplier_name": "Card Supplies Ltd", '
+        '"currency": "EUR"}}'
+    )
+    refused = await orchestrate_message(
+        db,
+        "Another card purchase in euros for printer paper",
+        llm=make_fake_llm({"card purchase": no_rate}),
+        entity_id=entity.id,
+    )
+    assert refused.status == "error"
+    assert refused.error["type"] == "fx_rate_required"
 
 
 # ---------------------------------------------------------------------------

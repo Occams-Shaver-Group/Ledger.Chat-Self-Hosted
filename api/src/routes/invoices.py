@@ -727,6 +727,14 @@ async def import_e_invoice(
         False,
         description="Create the supplier from the document when no card matches",
     ),
+    exchange_rate: str | None = Form(
+        None,
+        description=(
+            "F64-3: base minor units per document minor as a decimal (GBP "
+            "base, EUR bill at £0.85/€ -> 0.85). Required when the document "
+            "is not in the entity's currency; the bill posts in base"
+        ),
+    ),
     db: AsyncSession = Depends(get_db),
 ) -> Response:
     """Parse, verify and draft. Nothing is posted: approval is the existing gate."""
@@ -739,6 +747,7 @@ async def import_e_invoice(
             payload,
             expense_account_code=expense_account_code.strip(),
             create_supplier=create_supplier,
+            exchange_rate=exchange_rate,
         )
     except EInvoiceImportError as exc:
         raise _import_error(exc) from exc

@@ -85,6 +85,8 @@ _SQLITE_SCHEMA = [
         counterparty_required BOOLEAN NOT NULL DEFAULT 0,
         total_amount INTEGER,
         currency VARCHAR(3) NOT NULL DEFAULT 'GBP',
+        exchange_rate_e8 BIGINT,
+        base_currency VARCHAR(3),
         status VARCHAR(10) NOT NULL DEFAULT 'draft',
         effective_date DATE,
         idempotency_key CHAR(36) UNIQUE,

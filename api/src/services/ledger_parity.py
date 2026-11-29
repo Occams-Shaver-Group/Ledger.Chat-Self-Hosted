@@ -449,7 +449,11 @@ async def verify_parity(
             )
 
         expected_postings = build_formance_postings(
-            tx.postings, currency=tx.currency or "GBP", codes=codes
+            tx.postings,
+            # F64-3: a foreign document's postings are base; compare the
+            # mirror in the same currency the posting path used.
+            currency=tx.base_currency or tx.currency or "GBP",
+            codes=codes,
         )
         expected_ref = tx.reference or tid
         expected_multiset = _postings_multiset(expected_postings)

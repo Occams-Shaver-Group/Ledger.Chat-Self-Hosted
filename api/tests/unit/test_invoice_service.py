@@ -811,7 +811,7 @@ class TestInvoiceLedgerPosting:
         captured = {}
         created_id = uuid.uuid4()
 
-        async def fake_create(db, data, *, entity_id=None):
+        async def fake_create(db, data, *, entity_id=None, **kwargs):
             captured["tx"] = data
             captured["entity_id"] = entity_id
             return SimpleNamespace(id=created_id)

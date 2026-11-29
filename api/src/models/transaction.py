@@ -7,6 +7,7 @@ from datetime import datetime, date
 from typing import Optional
 
 from sqlalchemy import (
+    BigInteger,
     Boolean,
     CheckConstraint,
     Date,
@@ -96,6 +97,22 @@ class Transaction(Base):
         default="GBP",
         server_default=text("'GBP'"),
         comment="ISO 4217 currency code",
+    )
+    exchange_rate_e8: Mapped[Optional[int]] = mapped_column(
+        BigInteger,
+        nullable=True,
+        comment=(
+            "F64-3: base minor per document minor × 1e8; NULL = the journal "
+            "is in the entity's own currency (postings are base either way)"
+        ),
+    )
+    base_currency: Mapped[Optional[str]] = mapped_column(
+        String(3),
+        nullable=True,
+        comment=(
+            "F64-3: the entity's currency when the journal was created "
+            "(snapshot; NULL = legacy pre-FX row)"
+        ),
     )
     status: Mapped[str] = mapped_column(
         String(10),

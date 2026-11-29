@@ -1271,6 +1271,10 @@ async def _preview_chat_sale(
         entity_id=scope_id,
         issue_date=issue_date,
         due_date=due_date,
+        # F64-3: a sale captured in another currency carries the caller's
+        # rate; without one the invoice is refused by name.
+        currency=getattr(facts, "currency", None),
+        exchange_rate=getattr(facts, "exchange_rate", None),
         lines=[
             InvoiceLineCreate(
                 description=line.description,
@@ -1441,7 +1445,9 @@ async def _classify_and_preview(
                 entity = await db.get(Entity, scope_id)
                 stored = getattr(entity, "currency", None)
                 if isinstance(stored, str) and stored.strip():
-                    currency = stored
+                    # The posting path uppercases the base currency; the
+                    # preview must name the same Formance asset.
+                    currency = stored.strip().upper()
             entry = construct(skill_id, facts, codes, currency=currency)
         except ConstructorError as exc:
             return OrchestrateResult.failure("constructor_error", str(exc))
@@ -1579,7 +1585,7 @@ async def _classify_and_preview(
                 (
                     f"Invoice {document_reference} for this supplier is "
                     f"already recorded as transaction {existing.id} "
-                    f"({_format_money(existing.total_amount, existing_currency)}, "
+                    f"({_format_money(existing.total_amount, existing.currency or existing_currency)}, "
                     f"{existing.status}); no new draft was created."
                 ),
                 transaction_id=existing.id,
@@ -1649,6 +1655,10 @@ async def _classify_and_preview(
             TransactionCreate(
                 description=description_text,
                 contact_id=contact_id,
+                # F64-3: a captured document may be foreign; the service
+                # refuses one without the caller's rate (fx_rate_required).
+                currency=getattr(facts, "currency", None),
+                exchange_rate=getattr(facts, "exchange_rate", None),
                 effective_date=_derive_effective_date(facts),
                 idempotency_key=uuid.uuid4(),
                 postings=postings,
@@ -1658,9 +1668,61 @@ async def _classify_and_preview(
             entity_id=scope_id,
         )
     except TransactionServiceError as exc:
-        return OrchestrateResult.failure("transaction_error", exc.message)
+        return OrchestrateResult.failure(
+            getattr(exc, "error_type", None) or "transaction_error", exc.message
+        )
     except ValueError as exc:  # pydantic validation of TransactionCreate
         return OrchestrateResult.failure("transaction_error", str(exc))
+
+    # F64-3: a foreign capture previews the BASE legs — exactly what the
+    # journal stores — so what the user is shown cannot drift from what
+    # posts. Same-currency captures keep the constructor's legs untouched.
+    formance_preview = entry.formance_postings if entry is not None else []
+    if getattr(transaction, "exchange_rate_e8", None):
+        from src.services import fx
+        from src.services.transaction_service import build_formance_postings
+
+        rate = transaction.exchange_rate_e8
+        debit_indexes = [
+            i for i, p in enumerate(postings) if p.debit_amount
+        ]
+        credit_indexes = [
+            i for i, p in enumerate(postings) if p.credit_amount
+        ]
+        base_debits, base_credits = fx.translate_entry(
+            [postings[i].debit_amount for i in debit_indexes],
+            [postings[i].credit_amount for i in credit_indexes],
+            rate,
+        )
+        base_by_index: dict[int, int] = dict(
+            zip(debit_indexes, base_debits)
+        ) | dict(zip(credit_indexes, base_credits))
+        base_postings: list[PostingCreate] = [
+            PostingCreate(
+                account_id=p.account_id,
+                debit_amount=base_by_index[i] if p.debit_amount else 0,
+                credit_amount=base_by_index[i] if p.credit_amount else 0,
+                description=p.description,
+            )
+            for i, p in enumerate(postings)
+        ]
+        legs = [
+            PreviewLeg(
+                code=leg.code,
+                name=leg.name,
+                account_class=leg.account_class,
+                debit_pence=base_postings[i].debit_amount,
+                credit_pence=base_postings[i].credit_amount,
+                description=leg.description,
+            )
+            for i, leg in enumerate(legs)
+        ]
+        total_pence = sum(base_debits)
+        formance_preview = build_formance_postings(
+            base_postings,
+            currency=currency,
+            codes={a.id: a.code for a in accounts},
+        )
 
     # ---- 7) PREVIEW (nothing posted) --------------------------------------
     similar_payload: list[dict[str, Any]] | None = None
@@ -1676,7 +1738,7 @@ async def _classify_and_preview(
         skill_id=skill_id,
         legs=legs,
         total_pence=total_pence,
-        formance_preview=entry.formance_postings,
+        formance_preview=formance_preview,
         contact=contact_payload,
         counterparty_required=counterparty_required,
         suggested_counterparty=suggested_counterparty,
@@ -1856,7 +1918,16 @@ async def _enforce_approval(
                 transaction.id, existing.id, document_reference
             )
 
-    amount = transaction.total_amount or 0
+    # F64-3: thresholds are base money, but a foreign row's total_amount is
+    # the document total; translate it at the stored rate. Only a real int
+    # is a rate (a stubbed transaction must not become a Mock arithmetic).
+    from src.services import fx
+
+    stored_rate = getattr(transaction, "exchange_rate_e8", None)
+    amount = fx.translate(
+        transaction.total_amount or 0,
+        stored_rate if isinstance(stored_rate, int) else None,
+    )
     if amount < AUTO_APPROVE_THRESHOLD:
         return
 

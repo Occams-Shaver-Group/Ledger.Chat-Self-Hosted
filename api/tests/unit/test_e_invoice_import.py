@@ -18,7 +18,7 @@ from src.services.e_invoice import EInvoice, EInvoiceService, Line, Party, TaxSu
 from src.services.e_invoice_import import (
     EInvoiceImportService,
     ImportArithmeticError,
-    ImportCurrencyError,
+    ImportFxRateRequiredError,
     ImportNotAnInvoiceError,
     ImportReverseChargeError,
     ImportSupplierUnknownError,
@@ -201,7 +201,7 @@ def _db(*, contacts=None) -> MagicMock:
 
 
 @pytest.mark.asyncio
-async def test_a_foreign_currency_document_is_refused_before_any_write() -> None:
+async def test_a_foreign_currency_document_needs_a_rate_before_any_write() -> None:
     entity = SimpleNamespace(id=uuid.uuid4(), currency="GBP", name="Blue Harbour Ltd")
     db = _db()
     with patch(
@@ -209,14 +209,14 @@ async def test_a_foreign_currency_document_is_refused_before_any_write() -> None
         new_callable=AsyncMock,
         return_value=entity,
     ):
-        with pytest.raises(ImportCurrencyError) as raised:
+        with pytest.raises(ImportFxRateRequiredError) as raised:
             await EInvoiceImportService.import_document(
                 db,
                 _ubl(currency="EUR"),
                 expense_account_code="5000",
             )
 
-    assert raised.value.code == "e_invoice_import_currency_unsupported"
+    assert raised.value.code == "fx_rate_required"
     db.execute.assert_not_called()
 
 

@@ -76,8 +76,10 @@ LIMITS = [
     "Items routed through other balance-sheet accounts (prepayments, accruals, "
     "payroll liabilities) are recognised when their P&L leg posts, not when cash "
     "moves, because this ledger does not model their settlement.",
-    "Foreign-currency rows are excluded, never converted (FX is a later "
-    "iteration); when any are present the report says it is incomplete.",
+    "Foreign-currency rows posted before FX (no stored rate) are excluded, "
+    "never converted; when any are present the report says it is incomplete. "
+    "A row with a stored rate is posted in the entity's base currency and is "
+    "recognised here like any other (F64-3).",
     "This is a timing view, not statutory accounts: capital purchases stay "
     "capitalised (FRS 105 would deduct them when paid) and depreciation is "
     "excluded (the US cash method allows it). EU statutory accounts are accrual.",
@@ -598,7 +600,13 @@ class CashBasisService:
         unclassified: list[Unclassified] = []
 
         for txn in transactions:
-            if (txn.currency or entity_currency).upper() != entity_currency:
+            # F64-3: a foreign row is recognised when it carries a rate —
+            # its postings are base, so the settlement view can read them.
+            # Only a foreign row with NO rate (pre-FX legacy, or a document
+            # that bypassed the gate) is excluded and disclosed.
+            if (txn.currency or entity_currency).upper() != entity_currency and not getattr(
+                txn, "exchange_rate_e8", None
+            ):
                 fx_excluded.append(
                     CashBasisFxExcluded(
                         kind="transaction",

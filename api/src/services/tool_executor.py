@@ -1000,6 +1000,10 @@ async def _invoice_create(db: AsyncSession, params: dict) -> Any:
             )
         ],
         notes=params.get("notes"),
+        # F64-3 — a foreign invoice is expressed with its currency and the
+        # caller's rate; omitted, the invoice is the entity's currency.
+        currency=params.get("currency"),
+        exchange_rate=params.get("exchange_rate"),
         # F57 — a forwarded scope is honoured; omitted, the single active
         # entity applies (and several active entities are the usual 409).
         entity_id=(

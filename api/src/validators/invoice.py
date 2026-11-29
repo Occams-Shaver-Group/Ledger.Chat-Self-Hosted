@@ -152,8 +152,19 @@ class InvoiceCreate(BaseModel):
         min_length=3,
         max_length=3,
         description=(
-            "ISO 4217 code; omitted inherits the entity's currency, and a "
-            "code that differs from it is refused (one company, one book)"
+            "ISO 4217 code; omitted inherits the entity's currency. A code "
+            "that differs from the entity's is a foreign invoice: it needs "
+            "'exchange_rate' and its journal posts in the entity's base "
+            "currency (F64-3)"
+        ),
+    )
+    exchange_rate: Optional[str] = Field(
+        default=None,
+        max_length=40,
+        description=(
+            "F64-3: base minor units per document minor unit as a decimal "
+            "(GBP base, EUR invoice at £0.85/€ -> '0.85'). Required when "
+            "'currency' differs from the entity's; never defaulted"
         ),
     )
     entity_id: Optional[uuid.UUID] = Field(
@@ -227,6 +238,16 @@ class InvoiceUpdate(BaseModel):
         max_length=500,
         description="BT-120 exemption reason",
     )
+    exchange_rate: Optional[str] = Field(
+        default=None,
+        max_length=40,
+        description=(
+            "F64-3: correct a foreign invoice's rate (base minor per "
+            "document minor). Only meaningful while the invoice is a draft "
+            "with no journal; a same-currency invoice refuses a rate "
+            "other than 1"
+        ),
+    )
 
     @model_validator(mode="after")
     def _at_least_one_field(self) -> "InvoiceUpdate":
@@ -254,6 +275,9 @@ class InvoiceResponse(BaseModel):
     vat_total: int
     total: int
     currency: str
+    # F64-3 — the stored rate (base minor per document minor × 1e8); None on
+    # a same-currency invoice.
+    exchange_rate_e8: Optional[int] = None
     notes: Optional[str] = None
     # F64-2a — the e-invoice fields, so a client can complete them.
     buyer_reference: Optional[str] = None

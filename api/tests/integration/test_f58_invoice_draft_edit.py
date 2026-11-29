@@ -373,3 +373,68 @@ def test_an_empty_patch_is_refused_by_the_validator() -> None:
     """At least one field: an empty PATCH is a client bug, not a no-op."""
     with pytest.raises(ValidationError):
         InvoiceUpdate()
+
+
+# ---------------------------------------------------------------------------
+# F64-3 — a draft foreign invoice stores its rate and can have it corrected
+# ---------------------------------------------------------------------------
+
+
+async def test_a_foreign_draft_stores_the_rate_and_previews_base(world) -> None:
+    created = await InvoiceService.create_invoice(
+        world.db,
+        InvoiceCreate(
+            contact_id=world.customer.id,
+            issue_date=TODAY,
+            due_date=TODAY + timedelta(days=30),
+            currency="EUR",
+            exchange_rate="0.85",
+            lines=[WEB_DEV],
+        ),
+    )
+    assert created.currency == "EUR"
+    assert created.exchange_rate_e8 == 85_000_000
+    # The document keeps its own amounts.
+    assert created.subtotal == 100000
+    assert created.vat_total == 20000
+    assert created.total == 120000
+
+    preview = await InvoiceService.preview_invoice(world.db, created.id)
+    legs = _leg_map(preview)
+    assert legs["1100"] == (102000, 0)   # €1,200.00 × 0.85
+    assert legs["4010"] == (0, 85000)
+    assert legs["2210"] == (0, 17000)
+    assert sum(d for d, _ in legs.values()) == sum(c for _, c in legs.values())
+
+
+async def test_a_foreign_drafts_rate_can_be_corrected_but_not_cleared(world) -> None:
+    created = await InvoiceService.create_invoice(
+        world.db,
+        InvoiceCreate(
+            contact_id=world.customer.id,
+            issue_date=TODAY,
+            due_date=TODAY + timedelta(days=30),
+            currency="EUR",
+            exchange_rate="0.85",
+            lines=[WEB_DEV],
+        ),
+    )
+    updated = await InvoiceService.update_invoice(
+        world.db, created.id, InvoiceUpdate(exchange_rate="0.9")
+    )
+    assert updated.exchange_rate_e8 == 90_000_000
+
+    with pytest.raises(InvoiceServiceError) as cleared:
+        await InvoiceService.update_invoice(
+            world.db, created.id, InvoiceUpdate(exchange_rate=None)
+        )
+    assert cleared.value.error_type == "fx_rate_required"
+
+
+async def test_a_same_currency_draft_refuses_a_rate_other_than_one(world) -> None:
+    created = await _create(world)
+    with pytest.raises(InvoiceServiceError) as refused:
+        await InvoiceService.update_invoice(
+            world.db, created.id, InvoiceUpdate(exchange_rate="0.85")
+        )
+    assert refused.value.error_type == "fx_rate_invalid"

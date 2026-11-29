@@ -650,6 +650,8 @@ _SQLITE_LEDGER_SCHEMA = [
         entity_id CHAR(36),
         total_amount INTEGER,
         currency VARCHAR(3) NOT NULL DEFAULT 'GBP',
+        exchange_rate_e8 BIGINT,
+        base_currency VARCHAR(3),
         status VARCHAR(10) NOT NULL DEFAULT 'draft',
         effective_date DATE,
         recorded_at DATETIME,

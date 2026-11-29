@@ -68,8 +68,19 @@ class TransactionCreate(BaseModel):
         min_length=3,
         max_length=3,
         description=(
-            "ISO 4217 code; omitted inherits the entity's currency, and a "
-            "code that differs from it is refused (one company, one book)"
+            "ISO 4217 code; omitted inherits the entity's currency. A code "
+            "that differs from the entity's is a foreign document: it needs "
+            "''exchange_rate'' and posts in the entity's base currency "
+            "(F64-3)"
+        ),
+    )
+    exchange_rate: Optional[str] = Field(
+        default=None,
+        max_length=40,
+        description=(
+            "F64-3: base minor units per document minor unit as a decimal "
+            "(GBP base, EUR document at £0.85/€ -> ''0.85''). Required when "
+            "''currency'' differs from the entity's; never defaulted"
         ),
     )
     effective_date: Optional[date] = Field(

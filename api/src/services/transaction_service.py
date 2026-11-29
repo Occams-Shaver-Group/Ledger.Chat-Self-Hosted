@@ -36,11 +36,22 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 
 class TransactionServiceError(Exception):
-    """Base exception for transaction service errors."""
+    """Base exception for transaction service errors.
 
-    def __init__(self, message: str, status_code: int = 400) -> None:
+    ``error_type`` is the stable refusal name the API/chat surfaces where a
+    caller needs to act on it (``fx_rate_required``, say); it stays ``None``
+    for errors that are only a message.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        status_code: int = 400,
+        error_type: str | None = None,
+    ) -> None:
         self.message = message
         self.status_code = status_code
+        self.error_type = error_type
         super().__init__(message)
 
 
@@ -376,6 +387,9 @@ class TransactionService:
         data: TransactionCreate,
         *,
         entity_id: Optional[uuid.UUID] = None,
+        postings_in_base: bool = False,
+        rate_e8: Optional[int] = None,
+        document_total: Optional[int] = None,
     ) -> Transaction:
         """Create a new transaction in Draft status.
 
@@ -383,6 +397,15 @@ class TransactionService:
         legacy/global scope).  Checks idempotency — if the idempotency_key
         already exists, returns the existing transaction (or raises if the
         caller prefers to handle it differently).
+
+        F64-3: a document in another currency is accepted only with an
+        explicit ``exchange_rate`` (never defaulted, cached or guessed) and
+        its postings are stored in the entity's BASE currency. The given
+        postings are then the document's amounts and are translated here —
+        one arithmetic for every path — so the journal balances to the
+        penny. ``postings_in_base`` is the invoice path's flag: its builder
+        already translated (the preview shows exactly those legs), so only
+        the row's rate/currency metadata is set.
         """
         # ---- Idempotency check ----
         existing = await db.execute(
@@ -403,35 +426,144 @@ class TransactionService:
             db, account_ids, entity_id=entity_id
         )
 
-        # ---- Create transaction ----
-        total_amount = sum(
-            p.debit_amount for p in data.postings
-        )  # debits == credits at this point
-
+        # ---- Resolve the document currency against the entity's base ----
         from src.models.entity import Entity
-        from src.services.currency import (
-            CurrencyMismatchError,
-            effective_currency,
-        )
+        from src.services import fx
 
         entity = await db.get(Entity, entity_id) if entity_id is not None else None
-        try:
-            tx_currency = effective_currency(
-                data.currency, getattr(entity, "currency", None) if entity is not None else None
-            )
-        except CurrencyMismatchError as exc:
+        # Only a real string is a currency: a stubbed/absent entity must not
+        # turn the base into a Mock (the F63-5 rule).
+        stored_currency = (
+            getattr(entity, "currency", None) if entity is not None else None
+        )
+        entity_currency = (
+            stored_currency.strip().upper()
+            if isinstance(stored_currency, str) and stored_currency.strip()
+            else None
+        )
+        requested = (data.currency or "").strip().upper() or None
+        if entity_currency is None:
+            # Legacy/global scope: the request stands and is the base.
+            base_currency = requested or "GBP"
+            tx_currency = base_currency
+        else:
+            base_currency = entity_currency
+            tx_currency = requested or base_currency
+        foreign = tx_currency != base_currency
+
+        if rate_e8 is None:
+            try:
+                rate_e8 = fx.parse_rate_e8(getattr(data, "exchange_rate", None))
+            except fx.FxRateError as exc:
+                raise TransactionServiceError(
+                    f"exchange rate {getattr(data, 'exchange_rate', None)!r} "
+                    f"is not usable: {exc.message}",
+                    status_code=422,
+                    error_type=fx.FxRateError.code,
+                ) from None
+        if rate_e8 is not None and rate_e8 <= 0:
+            # A private caller may pass a stored rate; a non-positive one is
+            # a corrupted row, never a usable translation.
             raise TransactionServiceError(
-                f"transaction currency {exc.requested} does not match "
-                f"{getattr(entity, 'name', None) or 'the entity'}'s "
-                f"currency {exc.entity_currency} — one company keeps one "
-                "set of books.",
+                f"stored exchange rate {rate_e8} is not usable: it must be "
+                "greater than zero",
                 status_code=422,
-            ) from None
+                error_type="fx_rate_invalid",
+            )
+        if foreign:
+            if rate_e8 is None:
+                entity_name = (
+                    getattr(entity, "name", None) or "the entity"
+                )
+                raise TransactionServiceError(
+                    f"transaction currency {tx_currency} differs from "
+                    f"{entity_name}'s currency {base_currency}: supply "
+                    "'exchange_rate' (base minor units per document minor, "
+                    "e.g. 0.85 for £0.85/€) — a foreign document is never "
+                    "translated at a guessed rate.",
+                    status_code=422,
+                    error_type="fx_rate_required",
+                )
+        else:
+            if rate_e8 is not None and rate_e8 != fx.RATE_SCALE:
+                raise TransactionServiceError(
+                    f"transaction currency {tx_currency} is already the "
+                    f"entity's currency, so its rate is 1; the supplied rate "
+                    f"{getattr(data, 'exchange_rate', None)!r} would restate "
+                    "a same-currency entry.",
+                    status_code=422,
+                    error_type="fx_rate_invalid",
+                )
+            rate_e8 = fx.RATE_SCALE
+
+        # ---- Translate the document postings into base when needed ----
+        postings = list(data.postings)
+        # The document's own total, captured BEFORE translation: the row's
+        # ``total_amount`` stays in the document currency (F64-3), while the
+        # postings are base. A base-posting caller (the invoice builder)
+        # passes it explicitly.
+        doc_total = (
+            document_total
+            if document_total is not None
+            else sum(p.debit_amount for p in data.postings)
+        )
+        if not postings_in_base and rate_e8 != fx.RATE_SCALE:
+            debit_indexes = [
+                i for i, p in enumerate(postings) if p.debit_amount
+            ]
+            credit_indexes = [
+                i for i, p in enumerate(postings) if p.credit_amount
+            ]
+            try:
+                base_debits, base_credits = fx.translate_entry(
+                    [postings[i].debit_amount for i in debit_indexes],
+                    [postings[i].credit_amount for i in credit_indexes],
+                    rate_e8,
+                )
+            except ValueError as exc:
+                raise TransactionServiceError(
+                    f"transaction postings cannot be translated: {exc}",
+                    status_code=422,
+                    error_type="transaction_unbalanced",
+                ) from None
+            base_amounts: dict[int, int] = {}
+            for index, amount in zip(debit_indexes, base_debits):
+                base_amounts[index] = amount
+            for index, amount in zip(credit_indexes, base_credits):
+                base_amounts[index] = amount
+            # A leg whose base amount rounds to zero cannot be a posting
+            # (the schema requires one positive side); refusing by name
+            # beats a ValidationError 500 or a silently dropped account.
+            for index in debit_indexes + credit_indexes:
+                if base_amounts[index] == 0:
+                    raise TransactionServiceError(
+                        "transaction postings: line "
+                        f"{postings[index].description or postings[index].account_id!r} "
+                        "translates to zero at this rate — the amount is too "
+                        "small for the supplied rate to express.",
+                        status_code=422,
+                        error_type="fx_amount_too_small",
+                    )
+            postings = [
+                PostingCreate(
+                    account_id=p.account_id,
+                    debit_amount=base_amounts[i] if p.debit_amount else 0,
+                    credit_amount=base_amounts[i] if p.credit_amount else 0,
+                    description=p.description,
+                )
+                for i, p in enumerate(postings)
+            ]
+
+        # ---- Create transaction ----
+        total_amount = doc_total
+
         transaction = Transaction(
             entity_id=entity_id,
             description=data.description,
             contact_id=data.contact_id,
             currency=tx_currency,
+            exchange_rate_e8=rate_e8 if foreign else None,
+            base_currency=base_currency,
             status="draft",
             effective_date=data.effective_date,
             idempotency_key=data.idempotency_key,
@@ -445,7 +577,7 @@ class TransactionService:
         await db.flush()  # Get transaction.id for postings
 
         # ---- Create postings ----
-        for p_data in data.postings:
+        for p_data in postings:
             posting = Posting(
                 transaction_id=transaction.id,
                 account_id=p_data.account_id,
@@ -519,7 +651,11 @@ class TransactionService:
         transaction.reference = reference
         transaction.status = "posted"
         transaction.recorded_at = datetime.now(timezone.utc)
-        transaction.total_amount = total_debits
+        if transaction.exchange_rate_e8 is None:
+            # Same-currency: the posting total IS the document total. A
+            # foreign row keeps the document-currency total it was created
+            # with (F64-3), never the base sum of its postings.
+            transaction.total_amount = total_debits
 
         await db.commit()
         await db.refresh(transaction, attribute_names=["postings"])
@@ -847,9 +983,19 @@ class TransactionService:
             description=f"Reversal of {original.reference or original.id}",
             contact_id=original.contact_id,
             currency=original.currency,
+            # F64-3: the reversal carries the original's rate and base so
+            # the cash-basis view treats both rows alike (otherwise the
+            # reversal is a "foreign row with no rate" and is excluded
+            # while the entry it cancels still counts).
+            exchange_rate_e8=getattr(original, "exchange_rate_e8", None),
+            base_currency=getattr(original, "base_currency", None),
             status="posted",
             effective_date=date.today(),
-            total_amount=total,
+            total_amount=(
+                original.total_amount
+                if getattr(original, "exchange_rate_e8", None)
+                else total
+            ),
             reference=None,
         )
         db.add(reversing_tx)
@@ -918,7 +1064,11 @@ class TransactionService:
 
             formance_postings = build_formance_postings(
                 transaction.postings,
-                currency=transaction.currency or "GBP",
+                # F64-3: the postings are base, so the mirror is base too —
+                # never the document's currency label on base amounts.
+                currency=transaction.base_currency
+                or transaction.currency
+                or "GBP",
                 codes=codes,
             )
             if not formance_postings:

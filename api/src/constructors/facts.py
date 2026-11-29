@@ -46,6 +46,20 @@ class VatRate(str, Enum):
     EXEMPT = "exempt"
 
 
+class ForeignCurrencyFacts(BaseModel):
+    """F64-3 — a captured document may be in another currency.
+
+    ``currency`` names the document's own currency (omitted = the entity's)
+    and ``exchange_rate`` is the caller's tax-point rate as a decimal, base
+    minor units per document minor (GBP base, EUR document at £0.85/€ ->
+    ``"0.85"``). Without a rate a foreign document is refused by the create
+    path — the assistant asks for it, it is never invented.
+    """
+
+    currency: str | None = Field(default=None, min_length=3, max_length=3)
+    exchange_rate: str | None = Field(default=None, max_length=40)
+
+
 class BankTransferFacts(BaseModel):
     source_account_code: str
     destination_account_code: str
@@ -54,7 +68,7 @@ class BankTransferFacts(BaseModel):
     reference: str | None = None
 
 
-class CardPurchaseFacts(BaseModel):
+class CardPurchaseFacts(ForeignCurrencyFacts):
     """Contract F36b — a purchase paid immediately by card / bank transfer.
 
     Cash (debit) basis: the expense or asset is recognised AND paid in the
@@ -158,7 +172,7 @@ class SalesInvoiceLineFacts(BaseModel):
     tax_state: str | None = Field(default=None, pattern=r"^[A-Za-z]{2}$")
 
 
-class SalesInvoiceFacts(BaseModel):
+class SalesInvoiceFacts(ForeignCurrencyFacts):
     """F57 — a chat-captured sale is exactly ONE invoice line.
 
     One description, one revenue account, one net value, one VAT rate. A
@@ -180,7 +194,7 @@ class SalesInvoiceFacts(BaseModel):
     tax_state: str | None = Field(default=None, pattern=r"^[A-Za-z]{2}$")
 
 
-class SalesInvoiceLinesFacts(BaseModel):
+class SalesInvoiceLinesFacts(ForeignCurrencyFacts):
     """The pre-F57 multi-line sales-invoice facts — kept for compatibility.
 
     Still parsed by :func:`parse_facts` when the payload carries ``lines``
@@ -203,7 +217,7 @@ class SupplierInvoiceLineFacts(BaseModel):
     expense_account_code: str
 
 
-class SupplierInvoiceFacts(BaseModel):
+class SupplierInvoiceFacts(ForeignCurrencyFacts):
     supplier_name: str
     invoice_ref: str
     invoice_date: date
