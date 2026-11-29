@@ -20,6 +20,7 @@ from src.services.currency import (
     effective_currency,
     symbol_for,
 )
+from src.services.report_presentation import identity_labels_for
 from src.validators.invoice import (
     CreditNoteResponse,
     InvoiceCreate,
@@ -2133,6 +2134,12 @@ class InvoiceService:
         without WeasyPrint. The seller block is resolved from the entity —
         the same entity the GL posting uses. There is no fallback: a missing
         seller identity raises :class:`SellerIdentityError` (422).
+
+        The seller's registration lines print in the SELLER's jurisdiction's
+        words (F63-6): ``Company No`` / ``VAT``, ``EIN`` / ``Sales tax
+        permit``, or ``Registration No`` / ``VAT ID``. Only the labels vary —
+        the numbers stay in ``company_number`` and ``vat_number``, and a line
+        still prints only when its value exists.
         """
         from pathlib import Path
 
@@ -2176,6 +2183,13 @@ class InvoiceService:
             # in the currency row: presentation follows the entity, the fact
             # does not.
             currency_symbol=symbol_for(invoice.currency),
+            # F63-6 C — what this jurisdiction calls the seller's registration
+            # numbers. A US invoice says EIN, not Company No; the fields the
+            # numbers live in do not change.
+            identity_labels=identity_labels_for(
+                getattr(seller, "jurisdiction", None),
+                getattr(seller, "tax_system", None),
+            ),
             now=datetime.now(timezone.utc),
             # F63-4 E: a reverse-charged invoice must SAY so — the note is
             # the legal reason the flag exists.

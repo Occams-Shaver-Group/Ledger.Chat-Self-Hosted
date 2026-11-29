@@ -270,6 +270,13 @@ class ToolExecutor:
                 payload["approval_required"] = approval_required
             return payload
         except Exception as exc:
+            # F63-6 H2: a cash book has no honest P&L — an expected refusal,
+            # not a crash — so it takes the ordinary failure shape and no
+            # traceback is logged for it.
+            from src.services.report_service import CashBasisReportUnavailableError
+
+            if isinstance(exc, CashBasisReportUnavailableError):
+                return {"success": False, "error": exc.message}
             logger.exception("Tool %s failed: %s", skill_id, exc)
             return {"success": False, "error": str(exc)}
         finally:
@@ -1275,123 +1282,193 @@ async def _report_trial_balance(db: AsyncSession, params: dict) -> Any:
     )
 
 
-async def _direct_pl(db: AsyncSession, start_date: date, end_date: date) -> dict:
-    """Direct Profit & Loss with proper section headers and subtotals."""
-    from src.services.coa_service import CoaService
+def _report_request(
+    template: str, start_date: date, end_date: date, entity_id
+):
+    """The ReportRunRequest the REST endpoint would receive (F63-6)."""
+    from src.validators.report import ReportRunRequest
+
+    return ReportRunRequest(
+        template_name=template,
+        start_date=start_date,
+        end_date=end_date,
+        entity_id=entity_id,
+    )
+
+
+def _format_pl(report) -> dict:
+    """A P&L table built from ``ProfitAndLossReport`` — the rest endpoint's numbers.
+
+    F63-6 H2: the chat tool used to sum postings itself — no entity scope, no
+    basis gate, no framework labels — so a cash entity's chat user got accrual
+    figures pooled across the whole database. It now formats the report the
+    service returned, so a chat P&L and a REST P&L cannot disagree.
+    """
     from src.services.formatting import render_table
-    from sqlalchemy import select, func
-    from src.models.transaction import Posting, Transaction
-    accounts = await CoaService.list_accounts(db)
-    income_rows = [{"section": "", "account": "**REVENUE**", "amount": ""}]
-    expense_rows = [{"section": "", "account": "**EXPENSES**", "amount": ""}]
-    revenue_total = 0
-    expense_total = 0
-    for acct in accounts:
-        if acct.category not in ("Revenue", "Expense"):
-            continue
-        debit_q = select(func.coalesce(func.sum(Posting.debit_amount), 0)).where(
-            Posting.account_id == acct.id,
-            Posting.transaction_id.in_(
-                select(Transaction.id).where(Transaction.status.in_(("posted","reversed")), Transaction.effective_date.between(start_date, end_date))
-            )
-        )
-        credit_q = select(func.coalesce(func.sum(Posting.credit_amount), 0)).where(
-            Posting.account_id == acct.id,
-            Posting.transaction_id.in_(
-                select(Transaction.id).where(Transaction.status.in_(("posted","reversed")), Transaction.effective_date.between(start_date, end_date))
-            )
-        )
-        debits = (await db.execute(debit_q)).scalar() or 0
-        credits = (await db.execute(credit_q)).scalar() or 0
-        if acct.category == "Revenue":
-            net = credits - debits
-            revenue_total += net
-            income_rows.append({"section": "", "account": "  " + acct.name, "amount": _money(net)})
-        elif acct.category == "Expense":
-            net = debits - credits
-            expense_total += net
-            expense_rows.append({"section": "", "account": "  " + acct.name, "amount": _money(net)})
-    income_rows.append({"section": "", "account": "**Total Revenue**", "amount": _money(revenue_total)})
-    expense_rows.append({"section": "", "account": "**Total Expenses**", "amount": _money(expense_total)})
-    net_profit = revenue_total - expense_total
-    rows = income_rows + expense_rows + [
-        {"section": "", "account": "", "amount": ""},
-        {"section": "", "account": "**NET PROFIT / (LOSS)**", "amount": _money(net_profit)},
+
+    rows = [{"account": f"**{report.revenue.section_name.upper()}**", "amount": ""}]
+    for line in report.revenue.accounts:
+        rows.append({"account": "  " + line.account_name, "amount": _money(line.amount)})
+    rows.append(
+        {"account": f"**Total {report.revenue.section_name}**", "amount": _money(report.revenue.subtotal)}
+    )
+    rows.append({"account": f"**{report.direct_costs.section_name.upper()}**", "amount": ""})
+    for line in report.direct_costs.accounts:
+        rows.append({"account": "  " + line.account_name, "amount": _money(line.amount)})
+    rows.append(
+        {"account": f"**Total {report.direct_costs.section_name}**", "amount": _money(report.direct_costs.subtotal)}
+    )
+    rows.append({"account": f"**{report.gross_profit_label}**", "amount": _money(report.gross_profit)})
+    rows.append({"account": f"**{report.expenses.section_name.upper()}**", "amount": ""})
+    for line in report.expenses.accounts:
+        rows.append({"account": "  " + line.account_name, "amount": _money(line.amount)})
+    rows.append(
+        {"account": f"**Total {report.expenses.section_name}**", "amount": _money(report.expenses.subtotal)}
+    )
+    rows.append({"account": "", "amount": ""})
+    rows.append({"account": f"**{report.net_profit_label.upper()}**", "amount": _money(report.net_profit)})
+    return render_table(rows, [("account", "Account"), ("amount", f"Amount ({_symbol()})")])
+
+
+def _format_tb(report) -> dict:
+    """A trial-balance table built from ``TrialBalanceReport`` (F63-6)."""
+    from src.services.formatting import render_table
+
+    rows = [
+        {
+            "account": f"{line.account_code} {line.account_name}",
+            "debit": _money(line.debit_amount),
+            "credit": _money(line.credit_amount),
+            "balance": _money(line.net_amount),
+        }
+        for line in report.accounts
     ]
-    return render_table(rows, [("account", "Account"), ("amount", f"Amount ({_symbol()})")])
+    rows.append({"account": "**Totals**", "debit": _money(report.total_debits),
+                 "credit": _money(report.total_credits), "balance": ""})
+    return render_table(
+        rows,
+        [("account", "Account"), ("debit", "Debit"), ("credit", "Credit"),
+         ("balance", f"Balance ({_symbol()})")],
+    )
 
 
-async def _direct_bs(db: AsyncSession, as_at: date) -> dict:
-    """Direct Balance Sheet with proper section headers and subtotals."""
-    from src.services.coa_service import CoaService
+def _format_bs(report) -> dict:
+    """A balance-sheet table built from ``BalanceSheetReport`` (F63-6 H2)."""
     from src.services.formatting import render_table
-    from sqlalchemy import select, func
-    from src.models.transaction import Posting, Transaction
-    accounts = await CoaService.list_accounts(db)
-    rows = []
-    for cat, label in [("Asset", "ASSETS"), ("Liability", "LIABILITIES"), ("Equity", "EQUITY")]:
-        rows.append({"account": f"**{label}**", "amount": ""})
-        cat_total = 0
-        for acct in accounts:
-            if acct.category != cat:
-                continue
-            debit_q = select(func.coalesce(func.sum(Posting.debit_amount), 0)).where(
-                Posting.account_id == acct.id,
-                Posting.transaction_id.in_(
-                    select(Transaction.id).where(Transaction.status.in_(("posted","reversed")), Transaction.effective_date <= as_at)
-                )
-            )
-            credit_q = select(func.coalesce(func.sum(Posting.credit_amount), 0)).where(
-                Posting.account_id == acct.id,
-                Posting.transaction_id.in_(
-                    select(Transaction.id).where(Transaction.status.in_(("posted","reversed")), Transaction.effective_date <= as_at)
-                )
-            )
-            debits = (await db.execute(debit_q)).scalar() or 0
-            credits = (await db.execute(credit_q)).scalar() or 0
-            if cat == "Asset":
-                balance = debits - credits
-            else:
-                balance = credits - debits
-            cat_total += balance
-            rows.append({"account": "  " + acct.name, "amount": _money(balance)})
-        rows.append({"account": f"**Total {label.title()}**", "amount": _money(cat_total)})
+
+    rows: list[dict] = []
+    for section in (
+        report.current_assets,
+        report.fixed_assets,
+        report.current_liabilities,
+        report.long_term_liabilities,
+        report.equity,
+    ):
+        rows.append({"account": f"**{section.section_name.upper()}**", "amount": ""})
+        for line in section.accounts:
+            rows.append({"account": "  " + line.account_name, "amount": _money(line.amount)})
+        rows.append(
+            {"account": f"**Total {section.section_name}**", "amount": _money(section.subtotal)}
+        )
         rows.append({"account": "", "amount": ""})
+    rows.append({"account": "**Total assets**", "amount": _money(report.total_assets)})
+    rows.append({"account": "**Total liabilities**", "amount": _money(report.total_liabilities)})
+    rows.append(
+        {
+            "account": "**Total liabilities and equity**",
+            "amount": _money(report.total_liabilities_and_equity),
+        }
+    )
     return render_table(rows, [("account", "Account"), ("amount", f"Amount ({_symbol()})")])
 
 
-async def _direct_aging(db: AsyncSession, report_type: str, as_at: date) -> dict:
-    """Direct Aged Receivables or Payables report."""
+def _format_aging(report, report_type: str) -> dict:
+    """An aging table built from ``AgedARReport`` / ``AgedAPReport`` (F63-6 H2)."""
     from src.services.formatting import render_table
-    from src.services.contact_service import ContactService
-    contacts, _ = await ContactService.list_contacts(db)
+
     rows = []
-    for c in contacts:
-        owing = c.total_invoiced - c.total_paid
-        if report_type == "aged_receivables" and owing > 0 and c.type in ("customer", "both", "other"):
-            rows.append({"name": c.name, "type": c.type, "owing": _money(owing)})
-        elif report_type == "aged_payables" and owing < 0 and c.type in ("supplier", "both", "other"):
-            rows.append({"name": c.name, "type": c.type, "owing": _money(abs(owing))})
-    return render_table(rows, [("name", "Contact"), ("type", "Type"), ("owing", f"Outstanding ({_symbol()})")])
+    for line in report.lines:
+        name = getattr(line, "contact_name", None) or getattr(
+            line, "account_name", ""
+        )
+        rows.append(
+            {
+                "name": name,
+                "bucket": line.bucket,
+                "days": str(line.days_overdue),
+                "outstanding": _money(line.outstanding),
+            }
+        )
+    rows.append(
+        {
+            "name": "**TOTAL**",
+            "bucket": "",
+            "days": "",
+            "outstanding": f"**{_money(report.total_outstanding)}**",
+        }
+    )
+    return render_table(
+        rows,
+        [
+            ("name", "Contact"),
+            ("bucket", "Bucket (days)"),
+            ("days", "Days overdue"),
+            ("outstanding", f"Outstanding ({_symbol()})"),
+        ],
+    )
 
 
 async def _report_run(db: AsyncSession, params: dict) -> Any:
-    """Route to the correct report handler based on report_type."""
+    """Route to the correct report handler based on report_type.
+
+    F63-6 H2: the statements run through :class:`ReportService` with the
+    ACTIVE entity's id — the same call the REST endpoint makes — so the chat
+    and MCP paths inherit the entity scope, the basis gate and the framework
+    labels instead of summing postings across every entity.
+    """
+    from src.services.report_service import ReportService
+
     report_type = str(params.get("report_type", "profit_and_loss"))
     start_date = date.fromisoformat(params["start_date"]) if params.get("start_date") else date.today().replace(month=1, day=1)
     end_date = date.fromisoformat(params["end_date"]) if params.get("end_date") else date.today()
     as_at = date.fromisoformat(params["as_at_date"]) if params.get("as_at_date") else end_date
 
+    # One lookup per request; no entity (legacy) or an ambiguous deployment
+    # keeps today's unscoped behaviour.
+    entity_id, _ = await _active_entity_scope(db)
+
     if report_type == "profit_and_loss":
-        return await _direct_pl(db, start_date, end_date)
-    elif report_type == "balance_sheet":
-        return await _direct_bs(db, as_at)
-    elif report_type == "trial_balance":
-        return await _report_trial_balance(db, {})
-    elif report_type in ("aged_receivables", "aged_payables"):
-        return await _direct_aging(db, report_type, as_at)
-    else:
-        return {"error": f"Unknown report type: {report_type}"}
+        report = await ReportService.run_pl(
+            db, _report_request("profit_and_loss", start_date, end_date, entity_id), entity_id=entity_id
+        )
+        return _format_pl(report)
+    if report_type == "balance_sheet":
+        report = await ReportService.run_bs(
+            db, _report_request("balance_sheet", start_date, as_at, entity_id), entity_id=entity_id
+        )
+        return _format_bs(report)
+    if report_type == "trial_balance":
+        # A trial balance is basis-independent, so it stays available to a
+        # cash entity — but it must still be the ENTITY's, not every entity's
+        # postings summed together (the direct path here was also dead code:
+        # it referenced an unimported Transaction and raised NameError).
+        report = await ReportService.run_tb(
+            db, _report_request("trial_balance", start_date, as_at, entity_id),
+            entity_id=entity_id,
+        )
+        return _format_tb(report)
+    if report_type in ("aged_receivables", "aged_payables"):
+        template = "aged_ar" if report_type == "aged_receivables" else "aged_ap"
+        builder = (
+            ReportService.run_ar_aging
+            if report_type == "aged_receivables"
+            else ReportService.run_ap_aging
+        )
+        report = await builder(
+            db, _report_request(template, start_date, as_at, entity_id), entity_id=entity_id
+        )
+        return _format_aging(report, report_type)
+    return {"error": f"Unknown report type: {report_type}"}
 
 
 async def _report_list(db: AsyncSession, params: dict) -> Any:

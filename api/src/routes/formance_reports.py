@@ -441,9 +441,24 @@ async def formance_report(
         )
 
     if report_type == "pl" or report_type in BALANCE_TYPES:
-        diffs = await verify_against_postgres(
-            db, report, report_type, entity_id=scope_id
-        )
+        # The cross-check compares against ReportService, which refuses a
+        # cash-basis entity (F63-6: one book, one truth — a cash P&L is not
+        # derivable from accrual entries). Map that refusal instead of letting
+        # it escape as a 500.
+        from src.services.report_service import ReportServiceError
+
+        try:
+            diffs = await verify_against_postgres(
+                db, report, report_type, entity_id=scope_id
+            )
+        except ReportServiceError as exc:
+            return JSONResponse(
+                status_code=exc.status_code,
+                content={
+                    "type": getattr(exc, "code", "report_service_error"),
+                    "message": exc.message,
+                },
+            )
         cross_check = {"diffs": diffs, "ok": not bool(diffs)}
     else:
         cross_check = {

@@ -270,20 +270,23 @@ class SchedulerService:
 
         ``ScheduledReport`` has no entity column, so an unscoped request
         (``entity_id is None``) is resolved ONCE here through
-        :func:`get_active_entity`, not per row: a deployment with exactly one
-        active entity reports in that entity's currency. No active entity
-        (the legacy global book) or several (ambiguous — an explicit entity
-        scope is then required) falls back to GBP, exactly as before, and a
-        stored code that cannot be read does too.
+        :func:`get_active_entity`, not per row, and the report is then RUN as
+        that entity (F63-6 H3): its framework names the lines and its
+        accounting basis decides whether the statement can exist at all. A
+        single cash entity therefore fails the run visibly (the schedule
+        records an error, not "generated") instead of emailing an unscoped
+        accrual P&L. No active entity (the legacy global book) or several
+        (ambiguous — an explicit entity scope is then required) keeps the
+        unscoped behaviour, exactly as before.
+
+        The resolution happens BEFORE the run and its result is reused for
+        the currency, so one lookup answers both questions.
         """
         from src.services.entity_service import (
             AmbiguousEntityError,
             get_active_entity,
         )
         from src.services.report_service import ReportService
-
-        result = await ReportService.run(db, request)
-        payload = result.model_dump()
 
         entity = None
         if request.entity_id is not None:
@@ -293,6 +296,12 @@ class SchedulerService:
                 entity = await get_active_entity(db)
             except AmbiguousEntityError:
                 entity = None
+            entity_id = getattr(entity, "id", None)
+            if entity_id is not None:
+                request = request.model_copy(update={"entity_id": entity_id})
+
+        result = await ReportService.run(db, request)
+        payload = result.model_dump()
 
         currency = "GBP"
         stored = getattr(entity, "currency", None)

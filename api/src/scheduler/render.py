@@ -174,6 +174,24 @@ def _section(title: str, section: dict[str, Any], *, balance_key: str = "amount"
     return out
 
 
+def _label(section: Any, fallback: str) -> str:
+    """The payload's own name for a statement line, else the legacy wording.
+
+    The service writes ``section_name`` on every section and
+    ``gross_profit_label`` / ``net_profit_label`` on the totals (F63-6 A), so
+    a uk-gaap email says Turnover and Net Profit, an IFRS one says Profit for
+    the Period, and a us-gaap one says Net Income. A payload that predates
+    the labels still renders words, never a blank.
+    """
+    if isinstance(section, dict):
+        name = section.get("section_name")
+        if isinstance(name, str) and name.strip():
+            return name.strip()
+    if isinstance(section, str) and section.strip():
+        return section.strip()
+    return fallback
+
+
 def _comparison_on(payload: dict[str, Any]) -> bool:
     report = payload.get("report") or {}
     return bool(report.get("comparison"))
@@ -189,16 +207,29 @@ def _pl_text(payload: dict[str, Any]) -> list[str]:
     end = _long_date(report.get("end_date", ""))
     lines = ["Profit & Loss", f"{start} to {end}", _rule()]
 
-    lines.extend(_section("Revenue", report.get("revenue")))
-    lines.extend(_section("Cost of sales", report.get("direct_costs")))
+    revenue = report.get("revenue")
+    direct_costs = report.get("direct_costs")
+    expenses = report.get("expenses")
+    lines.extend(_section(_label(revenue, "Revenue"), revenue))
+    lines.extend(_section(_label(direct_costs, "Cost of sales"), direct_costs))
     if report.get("gross_profit") is not None:
         lines.append(_rule())
-        lines.append(_row("Gross profit", report.get("gross_profit")))
+        lines.append(
+            _row(
+                _label(report.get("gross_profit_label"), "Gross profit"),
+                report.get("gross_profit"),
+            )
+        )
 
-    lines.extend(_section("Expenses", report.get("expenses")))
+    lines.extend(_section(_label(expenses, "Expenses"), expenses))
     if report.get("net_profit") is not None:
         lines.append(_rule())
-        lines.append(_row("Net profit", report.get("net_profit")))
+        lines.append(
+            _row(
+                _label(report.get("net_profit_label"), "Net profit"),
+                report.get("net_profit"),
+            )
+        )
 
     if _comparison_on(payload):
         lines.append("")
@@ -473,17 +504,22 @@ def _html_pl(payload: dict[str, Any]) -> str:
             f"<td class='num'>{_html_money(subtotal)}</td></tr>"
         )
 
-    section("Revenue", report.get("revenue"))
-    section("Cost of sales", report.get("direct_costs"))
+    revenue = report.get("revenue")
+    direct_costs = report.get("direct_costs")
+    expenses = report.get("expenses")
+    section(_label(revenue, "Revenue"), revenue)
+    section(_label(direct_costs, "Cost of sales"), direct_costs)
     if report.get("gross_profit") is not None:
         rows.append(
-            "<tr class='grand'><td></td><td>Gross profit</td>"
+            "<tr class='grand'><td></td>"
+            f"<td>{_h(_label(report.get('gross_profit_label'), 'Gross profit'))}</td>"
             f"<td class='num'>{_html_money(report.get('gross_profit'))}</td></tr>"
         )
-    section("Expenses", report.get("expenses"))
+    section(_label(expenses, "Expenses"), expenses)
     if report.get("net_profit") is not None:
         rows.append(
-            "<tr class='grand'><td></td><td>Net profit</td>"
+            "<tr class='grand'><td></td>"
+            f"<td>{_h(_label(report.get('net_profit_label'), 'Net profit'))}</td>"
             f"<td class='num'>{_html_money(report.get('net_profit'))}</td></tr>"
         )
 

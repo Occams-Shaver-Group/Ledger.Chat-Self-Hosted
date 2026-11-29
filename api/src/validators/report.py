@@ -175,10 +175,26 @@ class ProfitAndLossReport(BaseModel):
     revenue: PnLSection
     direct_costs: PnLSection
     gross_profit: int = Field(description="Revenue - Direct Costs in pence")
+    gross_profit_label: str = Field(
+        "Gross Profit",
+        description="The framework's name for the gross-profit total (F63-6)",
+    )
     previous_gross_profit: Optional[int] = None
     expenses: PnLSection
     net_profit: int = Field(description="Gross Profit - Expenses in pence")
+    net_profit_label: str = Field(
+        "Net Profit",
+        description="The framework's name for the bottom-line total (F63-6)",
+    )
     previous_net_profit: Optional[int] = None
+    basis: str = Field(
+        "accrual",
+        description="Accounting basis the entity keeps: accrual|cash (F63-6)",
+    )
+    framework: str = Field(
+        "uk-gaap",
+        description="Reporting framework whose wording this report uses (F63-6)",
+    )
     generated_at: datetime
 
 
@@ -219,6 +235,14 @@ class BalanceSheetReport(BaseModel):
         description="Total Liabilities + Total Equity. Must equal Total Assets.",
     )
     balanced: bool = Field(description="True if Total Assets == Total Liabilities + Equity")
+    basis: str = Field(
+        "accrual",
+        description="Accounting basis the entity keeps: accrual|cash (F63-6)",
+    )
+    framework: str = Field(
+        "uk-gaap",
+        description="Reporting framework whose wording this report uses (F63-6)",
+    )
     generated_at: datetime
 
 
@@ -248,6 +272,15 @@ class TrialBalanceReport(BaseModel):
     total_credits: int = Field(description="Sum of all credit amounts in pence")
     difference: int = Field(description="Total Debits - Total Credits. Must be 0.", default=0)
     balanced: bool = Field(description="True if difference is 0")
+    basis: str = Field(
+        "accrual",
+        description="Accounting basis the entity keeps: accrual|cash (F63-6). "
+        "A trial balance is basis-independent and is available on both.",
+    )
+    framework: str = Field(
+        "uk-gaap",
+        description="Reporting framework whose wording this report uses (F63-6)",
+    )
     generated_at: datetime
 
 
@@ -284,6 +317,14 @@ class AgedARReport(BaseModel):
         description="Summary by aging bucket: 0-30, 31-60, 61-90, 90+"
     )
     total_outstanding: int = Field(description="Total outstanding AR in pence")
+    basis: str = Field(
+        "accrual",
+        description="Accounting basis the entity keeps: accrual|cash (F63-6)",
+    )
+    framework: str = Field(
+        "uk-gaap",
+        description="Reporting framework whose wording this report uses (F63-6)",
+    )
     generated_at: datetime
 
 
@@ -312,6 +353,14 @@ class AgedAPReport(BaseModel):
         description="Summary by aging bucket: 0-30, 31-60, 61-90, 90+"
     )
     total_outstanding: int = Field(description="Total outstanding AP in pence")
+    basis: str = Field(
+        "accrual",
+        description="Accounting basis the entity keeps: accrual|cash (F63-6)",
+    )
+    framework: str = Field(
+        "uk-gaap",
+        description="Reporting framework whose wording this report uses (F63-6)",
+    )
     generated_at: datetime
 
 

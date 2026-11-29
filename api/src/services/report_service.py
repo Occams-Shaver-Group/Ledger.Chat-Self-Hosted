@@ -26,10 +26,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from src.models.account import Account
-from src.models.entity import Entity
+from src.models.entity import Entity, VALID_ACCOUNTING_BASES, VALID_FRAMEWORKS
 from src.models.invoice import Invoice
 from src.models.report import ReportTemplate, ScheduledReport
 from src.models.transaction import Posting, Transaction
+from src.services.report_presentation import labels_for
 from src.validators.report import (
     AgedAPLine,
     AgedAPReport,
@@ -89,6 +90,30 @@ class InvalidReportParameterError(ReportServiceError):
         super().__init__(f"Invalid report parameter: {detail}", status_code=422)
 
 
+class CashBasisReportUnavailableError(ReportServiceError):
+    """The entity keeps its books on a cash basis — refuse, do not fake (F63-6).
+
+    ``code`` is the machine-readable name the API contract gives this refusal.
+    The message is the contract's own: it names the entity, says why a
+    cash-basis statement is not derivable from this ledger, and says what the
+    reader CAN have. No cash-basis adjustment is invented — the receivables
+    movement would drag VAT into revenue, and without payment allocation there
+    is no honest cash revenue figure.
+    """
+
+    code = "cash_basis_reports_unavailable"
+
+    def __init__(self, entity_name: str) -> None:
+        super().__init__(
+            "Cash-basis reports are not available: this ledger records accrual "
+            "entries (an invoice posts at approval), and a cash-basis statement "
+            "needs payment allocation, which the system does not do. "
+            f"The entity '{entity_name}' is set to 'cash'; the trial balance "
+            "remains available because it is basis-independent.",
+            status_code=409,
+        )
+
+
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
@@ -107,6 +132,47 @@ def _schedule_to_response(sched: ScheduledReport) -> ScheduledReportResponse:
 def _now() -> datetime:
     """Return current UTC datetime."""
     return datetime.now(timezone.utc)
+
+
+async def _resolve_entity(
+    db: AsyncSession,
+    entity_id: Optional[uuid.UUID],
+) -> Optional[Entity]:
+    """Resolve the report's entity ONCE per run (F63-6).
+
+    ``None`` for an unscoped report (no entity is named). Resolution is
+    best-effort, exactly like the fiscal-year lookup: a store that cannot
+    answer leaves the legacy presentation (uk-gaap / accrual) instead of
+    failing the report. A real row always carries both values (the columns
+    are NOT NULL with server defaults).
+    """
+    if entity_id is None:
+        return None
+    try:
+        return await db.get(Entity, entity_id)
+    except Exception:  # noqa: BLE001 — presentation must not break a report
+        return None
+
+
+def _presentation_facts(entity: Optional[Entity]) -> tuple[str, str]:
+    """Return ``(framework, basis)`` the report states, with legacy defaults."""
+    framework = getattr(entity, "framework", None)
+    if not isinstance(framework, str) or framework not in VALID_FRAMEWORKS:
+        framework = "uk-gaap"
+    basis = getattr(entity, "accounting_basis", None)
+    if not isinstance(basis, str) or basis not in VALID_ACCOUNTING_BASES:
+        basis = "accrual"
+    return framework, basis
+
+
+def _refuse_cash(entity: Optional[Entity], basis: str) -> None:
+    """Raise the 409 when the entity keeps a cash basis (F63-6 B)."""
+    if basis != "cash":
+        return
+    name = getattr(entity, "name", None)
+    raise CashBasisReportUnavailableError(
+        name if isinstance(name, str) and name.strip() else "this entity"
+    )
 
 
 # Contract F41 — synthetic equity line carrying the pre-fiscal-year
@@ -345,21 +411,28 @@ class ReportService:
         db: AsyncSession,
         as_of_date: date,
         entity_id: Optional[uuid.UUID],
+        entity: Optional[Entity] = None,
     ) -> date:
-        """Most recent occurrence of the entity's fiscal-year start (UK fallback)."""
+        """Most recent occurrence of the entity's fiscal-year start (UK fallback).
+
+        ``entity`` is the already-resolved row when the caller resolved it once
+        (F63-6); otherwise the row is fetched here, best-effort.
+        """
         fiscal_year_start = "04-06"
-        try:
-            entity = (
-                await db.get(Entity, entity_id) if entity_id is not None else None
-            )
-        except Exception:  # noqa: BLE001 — resolution is best-effort
-            entity = None
+        resolved = entity
+        if resolved is None:
+            try:
+                resolved = (
+                    await db.get(Entity, entity_id) if entity_id is not None else None
+                )
+            except Exception:  # noqa: BLE001 — resolution is best-effort
+                resolved = None
         if (
-            entity is not None
-            and isinstance(entity.fiscal_year_start, str)
-            and entity.fiscal_year_start
+            resolved is not None
+            and isinstance(resolved.fiscal_year_start, str)
+            and resolved.fiscal_year_start
         ):
-            fiscal_year_start = entity.fiscal_year_start
+            fiscal_year_start = resolved.fiscal_year_start
         try:
             month, day = (int(part) for part in fiscal_year_start.split("-"))
             window_start = date(as_of_date.year, month, day)
@@ -377,15 +450,19 @@ class ReportService:
         as_of_date: date,
         entity_id: Optional[uuid.UUID],
         transactions: list[Transaction],
+        entity: Optional[Entity] = None,
     ) -> int:
         """P&L net of postings STRICTLY BEFORE the current fiscal window (F41).
 
         ``entity_id=None`` is an UNSCOPED report, not "no equity": it uses the
         default fiscal window (UK 6 April) over every transaction in the list.
         Returning 0 here left the balance sheet short by the accumulated P&L.
+
+        ``entity`` is the row the caller already resolved (F63-6): one
+        resolution per run, not one per helper.
         """
         window_start = await ReportService._fiscal_window_start(
-            db, as_of_date, entity_id
+            db, as_of_date, entity_id, entity=entity
         )
         prior_end = window_start - timedelta(days=1)
         return ReportService._pl_net_between(transactions, None, prior_end)
@@ -396,15 +473,17 @@ class ReportService:
         as_of_date: date,
         entity_id: Optional[uuid.UUID],
         transactions: list[Transaction],
+        entity: Optional[Entity] = None,
     ) -> int:
         """P&L net of the current fiscal window (review finding 4).
 
         Without this line the balance sheet's assets include the period's
         profit but equity does not, so it can never balance — whether or not
-        an entity is scoped.
+        an entity is scoped. ``entity`` is the caller's single resolution
+        (F63-6).
         """
         window_start = await ReportService._fiscal_window_start(
-            db, as_of_date, entity_id
+            db, as_of_date, entity_id, entity=entity
         )
         return ReportService._pl_net_between(
             transactions, window_start, as_of_date
@@ -428,9 +507,20 @@ class ReportService:
 
         ``entity_id`` (Contract F20) scopes the underlying queries to one
         entity's rows; ``None`` = legacy unfiltered.
+
+        F63-6: the entity is resolved ONCE here. Its ``framework`` chooses the
+        words (Turnover vs Revenue vs …) and its ``accounting_basis`` decides
+        whether the report can exist at all — a cash entity is refused with
+        409 rather than faked, because this ledger records accrual entries and
+        has no payment allocation. The numbers never depend on the framework.
         """
         # Stage 1: validate
         ReportService._validate_params(data)
+
+        entity = await _resolve_entity(db, entity_id)
+        framework, basis = _presentation_facts(entity)
+        _refuse_cash(entity, basis)
+        labels = labels_for(framework)
 
         # Stage 2: query
         transactions = await ReportService._query_transactions(
@@ -477,7 +567,7 @@ class ReportService:
         prev_revenue_total = sum(l.previous_amount for l in revenue_lines if l.previous_amount is not None) if data.comparison else None
 
         revenue_section = PnLSection(
-            section_name="Revenue",
+            section_name=labels["revenue"],
             accounts=revenue_lines,
             subtotal=revenue_total,
             previous_subtotal=prev_revenue_total,
@@ -515,7 +605,7 @@ class ReportService:
         prev_dc_total = sum(l.previous_amount for l in dc_lines if l.previous_amount is not None) if data.comparison else None
 
         direct_costs_section = PnLSection(
-            section_name="Direct Costs",
+            section_name=labels["direct_costs"],
             accounts=dc_lines,
             subtotal=dc_total,
             previous_subtotal=prev_dc_total,
@@ -561,7 +651,7 @@ class ReportService:
         prev_exp_total = sum(l.previous_amount for l in exp_lines if l.previous_amount is not None) if data.comparison else None
 
         expenses_section = PnLSection(
-            section_name="Expenses",
+            section_name=labels["expenses"],
             accounts=exp_lines,
             subtotal=exp_total,
             previous_subtotal=prev_exp_total,
@@ -584,10 +674,14 @@ class ReportService:
             revenue=revenue_section,
             direct_costs=direct_costs_section,
             gross_profit=gross_profit,
+            gross_profit_label=labels["gross_profit"],
             previous_gross_profit=prev_gross_profit,
             expenses=expenses_section,
             net_profit=net_profit,
+            net_profit_label=labels["net_profit"],
             previous_net_profit=prev_net_profit,
+            basis=basis,
+            framework=framework,
             generated_at=_now(),
         )
 
@@ -610,9 +704,18 @@ class ReportService:
 
         ``entity_id`` (Contract F20) scopes the underlying queries to one
         entity's rows; ``None`` = legacy unfiltered.
+
+        F63-6: one entity resolution per run — its ``framework`` names the
+        equity section, its ``accounting_basis`` decides whether the statement
+        can exist (a cash entity is a 409, not an invented figure).
         """
         # Stage 1: validate
         ReportService._validate_params(data)
+
+        entity = await _resolve_entity(db, entity_id)
+        framework, basis = _presentation_facts(entity)
+        _refuse_cash(entity, basis)
+        labels = labels_for(framework)
 
         # Use end_date as the as_of_date for balance sheet
         as_of_date = data.end_date
@@ -757,7 +860,7 @@ class ReportService:
         # (2026-11-28: assets 18,527.50 against liabilities+equity 12,687.50,
         # while the trial balance for the same date balanced to the penny).
         retained_pence = await ReportService._prior_period_pl_net(
-            db, as_of_date, entity_id, transactions
+            db, as_of_date, entity_id, transactions, entity=entity
         )
         eq_lines.append(BSAccountLine(
             account_id=_RETAINED_EARNINGS_ACCOUNT_ID,
@@ -768,7 +871,7 @@ class ReportService:
         eq_total += retained_pence
 
         current_profit_pence = await ReportService._current_period_pl_net(
-            db, as_of_date, entity_id, transactions
+            db, as_of_date, entity_id, transactions, entity=entity
         )
         eq_lines.append(BSAccountLine(
             account_id=_CURRENT_PROFIT_ACCOUNT_ID,
@@ -779,7 +882,7 @@ class ReportService:
         eq_total += current_profit_pence
 
         equity = BSSection(
-            section_name="Equity",
+            section_name=labels["equity"],
             accounts=eq_lines,
             subtotal=eq_total,
         )
@@ -801,6 +904,8 @@ class ReportService:
             total_equity=eq_total,
             total_liabilities_and_equity=total_liabilities_and_equity,
             balanced=balanced,
+            basis=basis,
+            framework=framework,
             generated_at=_now(),
         )
 
@@ -821,9 +926,16 @@ class ReportService:
 
         ``entity_id`` (Contract F20) scopes the underlying queries to one
         entity's rows; ``None`` = legacy unfiltered.
+
+        F63-6: a trial balance lists balances, so it is basis-independent and
+        stays available for a CASH entity too — it only carries the labels so
+        the reader knows which book they are looking at.
         """
         # Stage 1: validate
         ReportService._validate_params(data)
+
+        entity = await _resolve_entity(db, entity_id)
+        framework, basis = _presentation_facts(entity)
 
         # Stage 2: query
         transactions = await ReportService._query_transactions(
@@ -868,6 +980,8 @@ class ReportService:
             total_credits=total_credits,
             difference=difference,
             balanced=balanced,
+            basis=basis,
+            framework=framework,
             generated_at=_now(),
         )
 
@@ -884,9 +998,17 @@ class ReportService:
         """Generate an Aged Accounts Receivable report from unpaid invoices.
 
         Buckets: 0-30, 31-60, 61-90, 90+ days past due.
+
+        F63-6: an AR aging is an accrual view (unpaid invoices), so a cash
+        entity is refused with 409 — the same refusal as P&L and the balance
+        sheet, and for the same reason.
         """
         # Stage 1: validate
         ReportService._validate_params(data)
+
+        entity = await _resolve_entity(db, entity_id)
+        framework, basis = _presentation_facts(entity)
+        _refuse_cash(entity, basis)
 
         as_of_date = data.end_date
 
@@ -973,6 +1095,8 @@ class ReportService:
             lines=lines,
             buckets=buckets,
             total_outstanding=total_outstanding,
+            basis=basis,
+            framework=framework,
             generated_at=_now(),
         )
 
@@ -996,6 +1120,10 @@ class ReportService:
         """
         # Stage 1: validate
         ReportService._validate_params(data)
+
+        entity = await _resolve_entity(db, entity_id)
+        framework, basis = _presentation_facts(entity)
+        _refuse_cash(entity, basis)
 
         as_of_date = data.end_date
 
@@ -1093,6 +1221,8 @@ class ReportService:
             lines=lines,
             buckets=buckets,
             total_outstanding=total_outstanding,
+            basis=basis,
+            framework=framework,
             generated_at=_now(),
         )
 

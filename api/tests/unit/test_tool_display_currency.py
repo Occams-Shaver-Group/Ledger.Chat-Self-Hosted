@@ -15,7 +15,6 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from src.models.account import Account
 from src.models.transaction import Transaction
 from src.services.tool_executor import ToolExecutor
 
@@ -82,23 +81,19 @@ async def test_gl_list_transactions_without_an_entity_is_unchanged_gbp() -> None
 
 @pytest.mark.asyncio
 async def test_a_zero_report_line_is_the_active_currency_not_a_literal_pound() -> None:
-    account = Account(
-        id=uuid.uuid4(),
-        code="4000",
-        name="Sales",
-        category="Revenue",
-        type="Revenue",
-        is_active=True,
-    )
     db = MagicMock()
-    db.execute = AsyncMock(return_value=SimpleNamespace(scalar=lambda: 0))
+    empty = MagicMock()
+    empty.scalars.return_value.all.return_value = []
+    db.execute = AsyncMock(return_value=empty)
+    # F63-6 H2: report.run goes through ReportService, which resolves the
+    # entity by id; a session without one is the unscoped legacy book.
+    db.get = AsyncMock(
+        return_value=SimpleNamespace(framework="uk-gaap", accounting_basis="accrual")
+    )
 
     with patch(
         "src.services.entity_service.get_active_entity",
         AsyncMock(return_value=_entity("USD")),
-    ), patch(
-        "src.services.coa_service.CoaService.list_accounts",
-        AsyncMock(return_value=[account]),
     ):
         result = await ToolExecutor.execute(
             db,

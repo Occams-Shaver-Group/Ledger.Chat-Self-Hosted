@@ -136,7 +136,17 @@ async def run_report(
     except InvalidReportParameterError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message)
     except ReportServiceError as exc:
-        raise HTTPException(status_code=exc.status_code, detail=exc.message)
+        # F63-6 H4: a refusal carries its machine-readable code, the way the
+        # Formance route already answers an ambiguous/refused request —
+        # {"type": <code>, "message": ...} — so a caller can branch on
+        # cash_basis_reports_unavailable without reading prose.
+        raise HTTPException(
+            status_code=exc.status_code,
+            detail={
+                "type": getattr(exc, "code", None) or "report_service_error",
+                "message": exc.message,
+            },
+        )
 
 
 # ---------------------------------------------------------------------------

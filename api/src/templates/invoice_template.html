@@ -210,8 +210,11 @@
             {% if seller.address_line2 %}<p>{{ seller.address_line2 }}</p>{% endif %}
             <p>{{ seller.city }}{% if seller.postcode %}, {{ seller.postcode }}{% endif %}</p>
             <p>{{ seller.country }}</p>
-            {% if seller.company_number %}<p>Company No: {{ seller.company_number }}</p>{% endif %}
-            {% if seller.vat_registered and seller.vat_number %}<p>VAT: {{ seller.vat_number }}</p>{% endif %}
+            {# F63-6 — the labels are the jurisdiction's words (Company No /
+               EIN; VAT / Sales tax permit). A line still prints only when the
+               value exists: no empty "EIN:" on a company without one. #}
+            {% if seller.company_number %}<p>{{ identity_labels.number }}: {{ seller.company_number }}</p>{% endif %}
+            {% if seller.vat_registered and seller.vat_number %}<p>{{ identity_labels.tax }}: {{ seller.vat_number }}</p>{% endif %}
             {% if seller.email %}<p>{{ seller.email }}</p>{% endif %}
             {% if seller.phone %}<p>{{ seller.phone }}</p>{% endif %}
         </div>
@@ -329,8 +332,8 @@
         {{ seller.address_line1 }}, {{ seller.city }}
         {% if seller.postcode %}, {{ seller.postcode }}{% endif %} &mdash;
         {{ seller.country }}
-        {% if seller.company_number %} &mdash; Company No: {{ seller.company_number }}{% endif %}
-        {% if seller.vat_registered and seller.vat_number %} &mdash; VAT: {{ seller.vat_number }}{% endif %}
+        {% if seller.company_number %} &mdash; {{ identity_labels.number }}: {{ seller.company_number }}{% endif %}
+        {% if seller.vat_registered and seller.vat_number %} &mdash; {{ identity_labels.tax }}: {{ seller.vat_number }}{% endif %}
     </div>
 
 </body>
