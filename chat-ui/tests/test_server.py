@@ -2711,3 +2711,66 @@ def test_f58_a_card_with_a_journal_or_a_sent_status_is_read_only() -> None:
     )[0]
     assert "setInvoiceFormEnabled(false);" in approve
     assert "setInvoiceEditState(inv);" in approve
+
+
+# ---------------------------------------------------------------------------
+# Contract F59 — an editable draft opens in edit mode, the page must
+# revalidate, and a draft shows the number approval WOULD issue.
+# ---------------------------------------------------------------------------
+
+
+def test_f59_an_editable_draft_opens_the_card_in_edit_mode() -> None:
+    """Clicking an editable draft lands with the form already live.
+
+    The owner opened a draft and found the customer and account dropdowns
+    disabled. ``openInvoiceCard`` still paints the edit/read-only state, and
+    then enters edit mode when — and only when — the invoice is editable.
+    """
+    html = CHATUI_INDEX.read_text(encoding="utf-8")
+
+    card = html.split("async function openInvoiceCard(invoiceId) {", 1)[1].split(
+        "\n}", 1
+    )[0]
+    assert "fillInvoiceForm(inv);" in card
+    assert "setInvoiceFormEnabled(false);" in card
+    assert "setInvoiceEditState(inv);" in card
+    assert "if (invoiceIsEditable(inv)) startInvoiceEdit();" in card
+    # Populated first, switched on after: the editor runs on the stored values.
+    assert card.index("fillInvoiceForm(inv);") < card.index(
+        "if (invoiceIsEditable(inv)) startInvoiceEdit();"
+    )
+    # Leaving/returning to edit mode keeps the same guard.
+    start = html.split("function startInvoiceEdit() {", 1)[1].split("\n}", 1)[0]
+    assert "if (!invoiceIsEditable(inv)) return;" in start
+
+
+def test_f59_the_page_must_revalidate_so_a_deploy_is_never_stale(
+    client: TestClient,
+) -> None:
+    """index.html is the app: no-cache means a cached copy is revalidated."""
+    resp = client.get("/")
+
+    assert resp.status_code == 200
+    assert resp.headers["cache-control"] == "no-cache"
+
+
+def test_f59_a_draft_preview_names_the_number_approval_would_issue() -> None:
+    """The proposed number is shown, labelled as taken AT approval."""
+    html = CHATUI_INDEX.read_text(encoding="utf-8")
+
+    assert 'id="invoice-proposed-ref"' in html
+    assert "function setProposedReference(text)" in html
+
+    render = html.split("function renderInvoicePreview(inv, p) {", 1)[1].split(
+        "\n}", 1
+    )[0]
+    assert "p.proposed_reference" in render
+    assert "Will be issued as " in render
+    assert " on approval" in render
+    assert "the number is taken " in render
+    assert "at approval, so another draft approved first would take it." in render
+    # A stored reference always wins over the proposal.
+    assert "var ref = (p && p.reference) || inv.reference || proposed || 'draft';" in render
+    # And the chat taking the shared preview area clears the line.
+    owner = html.split("function previewOwnerChat() {", 1)[1].split("\n}", 1)[0]
+    assert "setProposedReference('');" in owner

@@ -200,6 +200,12 @@ class InvoicePreviewResponse(BaseModel):
     """What approving this invoice would post, before it posts (F55)."""
 
     reference: Optional[str] = None
+    proposed_reference: Optional[str] = Field(
+        default=None,
+        description="For a draft with no reference yet: the number approval "
+        "would take (MAX+1 for the issue year). Computed, never reserved — "
+        "another draft's approval can take it first.",
+    )
     legs: list[InvoicePreviewLeg] = Field(default_factory=list)
     subtotal: int
     vat_total: int

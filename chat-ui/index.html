@@ -578,6 +578,12 @@
   .invoice-edit-hint {
     font-size:10.5px; color:var(--text-dim3); line-height:1.4;
   }
+  /* A draft's number is a PROPOSAL: taken at approval, never reserved. */
+  .invoice-proposed-ref {
+    font-size:11px; color:var(--amber); line-height:1.4;
+    background:var(--surface2); border:1px solid var(--border4);
+    border-radius:var(--radius); padding:6px 8px;
+  }
   .invoice-card-actions { display:flex; gap:6px; }
   .invoice-card-actions button { padding:7px; font-size:11.5px; }
   .invoice-line {
@@ -851,6 +857,8 @@
 
       <div class="orch-body" id="preview-body" style="display:none">
         <div id="preview-skill"></div>
+        <!-- A draft with no number yet: what approval WOULD issue it as. -->
+        <div class="invoice-proposed-ref" id="invoice-proposed-ref" style="display:none"></div>
         <div class="cp-ask" id="preview-counterparty-wrap" style="display:none">
           <label for="preview-counterparty">Who was this paid to?</label>
           <input type="text" id="preview-counterparty" placeholder="Supplier name, or cash"
@@ -3666,6 +3674,16 @@ function invoiceCardStillShows(invoiceId) {
     String(InvoiceState.cardInvoiceId) === String(invoiceId);
 }
 
+// The "will be issued as" line belongs to an invoice preview only: the chat
+// taking the shared area, a cleared area, or a failed fetch must not leave a
+// stale number beside a different draft.
+function setProposedReference(text) {
+  var el = document.getElementById('invoice-proposed-ref');
+  if (!el) return;
+  el.textContent = text || '';
+  el.style.display = text ? '' : 'none';
+}
+
 function previewOwnerChat() {
   previewGen++;
   InvoiceState.previewInvoiceId = null;
@@ -3674,6 +3692,8 @@ function previewOwnerChat() {
   if (chatBar) chatBar.style.display = '';
   var invBar = document.getElementById('invoice-preview-actions');
   if (invBar) invBar.style.display = 'none';
+  // The proposal belongs to the invoice preview, not to the chat's draft.
+  setProposedReference('');
   // Replaced: the invoice's own buttons are cleared as well as hidden, so a
   // stale click target cannot outlive the preview it belonged to.
   var invApprove = document.getElementById('invoice-approve');
@@ -3712,6 +3732,7 @@ function clearEntryPreview(text, tone) {
   if (body) body.style.display = 'none';
   var skillEl = document.getElementById('preview-skill');
   if (skillEl) skillEl.innerHTML = '';
+  setProposedReference('');
   var legsEl = document.getElementById('preview-legs');
   if (legsEl) legsEl.innerHTML = '';
   var totalEl = document.getElementById('preview-total');
@@ -3889,6 +3910,10 @@ async function openInvoiceCard(invoiceId) {
   setInvoiceEditState(inv);
   document.getElementById('invoice-card').style.display = 'flex';
   markInvoiceListSelection();
+  // An editable draft OPENS in edit mode: the owner came here to correct it,
+  // so the customer, dates, lines (with the revenue account) and notes are
+  // live at once. A card that is not editable stays read-only (F58).
+  if (invoiceIsEditable(inv)) startInvoiceEdit();
   await refreshInvoicePreview(inv);
 }
 
@@ -4182,6 +4207,7 @@ async function refreshInvoicePreview(inv) {
   if (body) body.style.display = 'none';
   var skillEl = document.getElementById('preview-skill');
   if (skillEl) skillEl.innerHTML = '';
+  setProposedReference('');
   var legsEl = document.getElementById('preview-legs');
   if (legsEl) legsEl.innerHTML = '';
   var totalEl = document.getElementById('preview-total');
@@ -4220,7 +4246,8 @@ function renderInvoicePreview(inv, p) {
   previewOwnerInvoice();
   InvoiceState.previewInvoiceId = String(inv.id);
   InvoiceState.preview = p || null;
-  var ref = (p && p.reference) || inv.reference || 'draft';
+  var proposed = (p && p.proposed_reference) || '';
+  var ref = (p && p.reference) || inv.reference || proposed || 'draft';
   var stateText = inv.status === 'sent' ? 'issued · posted'
     : inv.transaction_status === 'posted' ? 'approved · posted'
     : inv.transaction_status === 'draft' ? 'journal draft · awaiting approval'
@@ -4232,6 +4259,13 @@ function renderInvoicePreview(inv, p) {
       '<span class="orch-skill-label">' + esc(invoiceCustomerName(inv)) +
       ' · ' + esc(stateText) + '</span>';
   }
+  // A draft with no number yet: say which one approval WOULD take, and that
+  // it is not reserved — a stored reference always wins over the proposal.
+  var showProposed = !!proposed && !((p && p.reference) || inv.reference);
+  setProposedReference(showProposed
+    ? 'Will be issued as ' + proposed + ' on approval — the number is taken ' +
+      'at approval, so another draft approved first would take it.'
+    : '');
   var legs = (p && p.legs) || [];
   var legsEl = document.getElementById('preview-legs');
   if (legsEl) {

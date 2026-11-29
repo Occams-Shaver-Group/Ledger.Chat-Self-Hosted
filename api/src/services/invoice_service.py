@@ -282,6 +282,18 @@ class InvoiceService:
         return f"{prefix}{int(highest) + 1:04d}"
 
     @staticmethod
+    async def peek_invoice_reference(db: AsyncSession, issue_date: date) -> str:
+        """The number approval WOULD take, without taking it.
+
+        Computed only: it delegates to ``_generate_inv_reference`` so the
+        proposal is the same MAX+1 the approval path will run, never a
+        parallel rule that could drift from it. Nothing is written and no
+        number is reserved, so two drafts can be shown the same one and the
+        first approved takes it.
+        """
+        return await InvoiceService._generate_inv_reference(db, issue_date)
+
+    @staticmethod
     async def _generate_cn_reference(db: AsyncSession) -> str:
         """Generate the next CN-YYYY-NNNN reference for the current year."""
         year = datetime.now(timezone.utc).year
@@ -839,8 +851,16 @@ class InvoiceService:
 
         total_debits = sum(leg["debit_pence"] for leg in legs)
         total_credits = sum(leg["credit_pence"] for leg in legs)
+        # A draft with no reference yet is shown the number approval would
+        # take. Computed, never stored — the number is not reserved.
+        proposed_reference = None
+        if invoice.reference is None and invoice.status == "draft":
+            proposed_reference = await InvoiceService.peek_invoice_reference(
+                db, invoice.issue_date
+            )
         return {
             "reference": invoice.reference,
+            "proposed_reference": proposed_reference,
             "legs": legs,
             "subtotal": invoice.subtotal,
             "vat_total": invoice.vat_total,

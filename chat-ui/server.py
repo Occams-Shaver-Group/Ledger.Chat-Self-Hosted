@@ -130,8 +130,11 @@ async def root():
             },
         )
     content = index_path.read_text()
+    # The page IS the app, so it must revalidate on every load: no-cache
+    # (not no-store) still permits a cached copy, but never one shown
+    # without asking the server — so a deploy is picked up on the next load.
     headers = {
-        "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+        "Cache-Control": "no-cache",
         "Pragma": "no-cache",
         "Expires": "0",
     }

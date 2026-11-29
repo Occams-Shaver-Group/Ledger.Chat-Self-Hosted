@@ -287,6 +287,7 @@ async def test_preview_invoice_returns_legs_and_balances(client: TestClient) -> 
     """The preview route returns the DR/CR legs and ``balanced`` as given."""
     preview = {
         "reference": None,
+        "proposed_reference": "INV-2026-0007",
         "legs": [
             {
                 "account_code": "1100",
@@ -328,6 +329,8 @@ async def test_preview_invoice_returns_legs_and_balances(client: TestClient) -> 
     assert [leg["account_code"] for leg in body["legs"]] == ["1100", "4000", "2210"]
     assert body["legs"][0]["debit_pence"] == 102000
     assert body["total"] == 102000
+    # F59 — a draft with no reference carries the number approval would take.
+    assert body["proposed_reference"] == "INV-2026-0007"
 
 
 @pytest.mark.asyncio
