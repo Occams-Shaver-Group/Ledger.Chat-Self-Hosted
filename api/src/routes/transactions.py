@@ -28,6 +28,7 @@ from src.services.transaction_service import (
     TransactionNotFoundError,
     TransactionNotDraftError,
     TransactionService,
+    TransactionServiceError,
     UnbalancedTransactionError,
 )
 from src.validators.transaction import (
@@ -78,6 +79,11 @@ async def create_transaction(
     except AccountNotFoundError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message)
     except UnbalancedTransactionError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message)
+    # The base class last: a refusal like a currency mismatch against the
+    # entity raises ``TransactionServiceError(422)`` itself, not a subclass,
+    # and without this catch it escapes the route as a 500.
+    except TransactionServiceError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message)
 
 
@@ -151,6 +157,8 @@ async def post_transaction(
     except UnbalancedTransactionError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message)
     except EntityScopeMismatchError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message)
+    except TransactionServiceError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message)
 
 
@@ -244,6 +252,8 @@ async def reverse_transaction(
     except TransactionNotFoundError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message)
     except TransactionNotDraftError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message)
+    except TransactionServiceError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message)
 
 

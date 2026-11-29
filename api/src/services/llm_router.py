@@ -109,7 +109,7 @@ If the user is just chatting or asking a general question, respond with:
    ```
    For financial reports (P&L, Trial Balance, Balance Sheet), use debits
    on the left and credits on the right.  Convert all amounts from pence
-   to £X,XXX.XX.
+   and format amounts with the active company's currency symbol.
 
 7. **Keep responses concise.**  The user doesn't need a wall of text —
    a short, helpful reply is better.  Let tool results speak for themselves.

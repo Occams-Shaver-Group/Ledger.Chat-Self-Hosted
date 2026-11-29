@@ -15,6 +15,11 @@ from sqlalchemy.orm import selectinload
 
 from src.models.contact import Contact
 from src.models.invoice import CreditNote, Invoice, InvoiceLine
+from src.services.currency import (
+    CurrencyMismatchError,
+    effective_currency,
+    symbol_for,
+)
 from src.validators.invoice import (
     CreditNoteResponse,
     InvoiceCreate,
@@ -760,6 +765,25 @@ class InvoiceService:
 
         entity_id = await InvoiceService._entity_scope_for(db, data.entity_id)
         tax_system = await InvoiceService._entity_tax_system(db, entity_id)
+        # One company, one set of books (owner decision): the invoice carries
+        # the entity's currency, and a client asking for another is refused
+        # rather than silently opening a second book in the same ledger.
+        from src.models.entity import Entity
+
+        entity = await db.get(Entity, entity_id) if entity_id is not None else None
+        try:
+            invoice_currency = effective_currency(
+                data.currency, getattr(entity, "currency", None) if entity is not None else None
+            )
+        except CurrencyMismatchError as exc:
+            raise InvoiceServiceError(
+                f"invoice currency {exc.requested} does not match "
+                f"{getattr(entity, 'name', None) or 'the entity'}'s "
+                f"currency {exc.entity_currency} — one company keeps one "
+                "set of books.",
+                status_code=422,
+                error_type="invoice_currency_mismatch",
+            ) from None
 
         # Calculate line totals
         lines_orm: list[InvoiceLine] = []
@@ -803,7 +827,7 @@ class InvoiceService:
             subtotal=subtotal,
             vat_total=vat_total,
             total=total,
-            currency=data.currency,
+            currency=invoice_currency,
             notes=data.notes,
             lines=lines_orm,
         )
@@ -1286,6 +1310,7 @@ class InvoiceService:
         from src.services.transaction_service import (
             IdempotencyConflictError,
             TransactionService,
+            TransactionServiceError,
         )
 
         entity_id = await InvoiceService._invoice_entity_scope(db, invoice)
@@ -1301,6 +1326,7 @@ class InvoiceService:
             description=f"Invoice {invoice.reference or 'INV'}",
             effective_date=invoice.issue_date,
             contact_id=invoice.contact_id,
+            currency=invoice.currency,
             postings=postings,
         )
         try:
@@ -1311,6 +1337,16 @@ class InvoiceService:
             created = await db.get(Transaction, exc.existing_transaction_id)
             if created is None:
                 raise
+        except TransactionServiceError as exc:
+            # The journal is refused by the transaction service (a currency
+            # mismatch against the invoice's entity, say). That is a refusal
+            # of the invoice, not an unhandled server error: the invoice
+            # routes map InvoiceServiceError and nothing else.
+            raise InvoiceServiceError(
+                exc.message,
+                status_code=exc.status_code,
+                error_type="invoice_journal_refused",
+            ) from exc
 
         invoice.transaction_id = created.id
         invoice.updated_at = datetime.now(timezone.utc)
@@ -1397,7 +1433,10 @@ class InvoiceService:
         """
         from src.models.transaction import Transaction
         from src.services.orchestrator import ApprovalRequiredError, ensure_approved
-        from src.services.transaction_service import TransactionService
+        from src.services.transaction_service import (
+            TransactionService,
+            TransactionServiceError,
+        )
 
         invoice = await db.get(
             Invoice,
@@ -1465,7 +1504,14 @@ class InvoiceService:
             }
 
         # ── 5. Post, once ──────────────────────────────────────────
-        posted = await TransactionService.post_transaction(db, tx.id)
+        try:
+            posted = await TransactionService.post_transaction(db, tx.id)
+        except TransactionServiceError as exc:
+            raise InvoiceServiceError(
+                exc.message,
+                status_code=exc.status_code,
+                error_type="invoice_journal_refused",
+            ) from exc
         await db.refresh(invoice)
         return {
             "status": "posted",
@@ -1527,7 +1573,10 @@ class InvoiceService:
         those accounts — never all on 4000.
         """
         from src.validators.transaction import PostingCreate, TransactionCreate
-        from src.services.transaction_service import TransactionService
+        from src.services.transaction_service import (
+            TransactionService,
+            TransactionServiceError,
+        )
 
         gross = invoice.subtotal + invoice.vat_total
         if abs(credit_total) < gross:
@@ -1553,12 +1602,27 @@ class InvoiceService:
             idempotency_key=uuid.uuid4(),
             description=f"Credit note for {ref}",
             effective_date=datetime.now(timezone.utc).date(),
+            currency=invoice.currency,
             postings=postings,
         )
-        created = await TransactionService.create_transaction(
-            db, tx, entity_id=entity_id
-        )
-        await TransactionService.post_transaction(db, created.id)
+        try:
+            created = await TransactionService.create_transaction(
+                db, tx, entity_id=entity_id
+            )
+            await TransactionService.post_transaction(db, created.id)
+        except TransactionServiceError as exc:
+            # A journal the transaction service refuses (a pre-fix GBP
+            # invoice on a USD entity, for instance) is a refusal of the
+            # credit note, not an unhandled 500: the routes map
+            # InvoiceServiceError and nothing else, exactly as
+            # approve_invoice does. Roll back first so a refused credit
+            # note leaves no row behind.
+            await db.rollback()
+            raise InvoiceServiceError(
+                exc.message,
+                status_code=exc.status_code,
+                error_type="invoice_journal_refused",
+            ) from exc
 
     # ------------------------------------------------------------------
     # Send invoice (Draft → Sent)
@@ -1809,6 +1873,7 @@ class InvoiceService:
         from src.services.transaction_service import (
             IdempotencyConflictError,
             TransactionService,
+            TransactionServiceError,
         )
         from src.validators.transaction import PostingCreate, TransactionCreate
 
@@ -1832,6 +1897,7 @@ class InvoiceService:
             description=f"Reversal of {reference} (invoice cancelled)",
             effective_date=date.today(),
             contact_id=invoice.contact_id,
+            currency=invoice.currency,
             postings=reversed_postings,
         )
         try:
@@ -1841,12 +1907,34 @@ class InvoiceService:
         except IdempotencyConflictError as exc:
             reversal = await db.get(Transaction, exc.existing_transaction_id)
             if reversal is None:
-                raise
+                raise InvoiceServiceError(
+                    exc.message,
+                    status_code=exc.status_code,
+                    error_type="invoice_journal_refused",
+                ) from exc
+        except TransactionServiceError as exc:
+            # Same translation as the credit note and approve_invoice: a
+            # refused reversal journal (a pre-fix GBP invoice on a USD
+            # entity) is a typed 422 on the cancel route, not a 500.
+            await db.rollback()
+            raise InvoiceServiceError(
+                exc.message,
+                status_code=exc.status_code,
+                error_type="invoice_journal_refused",
+            ) from exc
         # A previous attempt may have posted the mirror and then failed
         # before the invoice was marked cancelled; posting again would double
         # it, so only a still-draft reversal is posted.
         if reversal.status == "draft":
-            await TransactionService.post_transaction(db, reversal.id)
+            try:
+                await TransactionService.post_transaction(db, reversal.id)
+            except TransactionServiceError as exc:
+                await db.rollback()
+                raise InvoiceServiceError(
+                    exc.message,
+                    status_code=exc.status_code,
+                    error_type="invoice_journal_refused",
+                ) from exc
 
     @staticmethod
     async def cancel_invoice(
@@ -2015,11 +2103,18 @@ class InvoiceService:
         invoice.status = "cancelled"
         invoice.updated_at = datetime.now(timezone.utc)
 
-        await db.commit()
-        await db.refresh(credit_note)
+        # The row and the reversing journal commit together. ``flush`` gives
+        # the credit note its id without committing it, so a journal the
+        # transaction service refuses leaves NO credit note behind (it used
+        # to be committed first, then the refused posting escaped as a 500
+        # on an already-credited invoice).
+        await db.flush()
 
         # Reverse the invoice's ledger entry (review finding 28)
         await InvoiceService._post_credit_note_to_gl(db, invoice, cn_total)
+
+        await db.commit()
+        await db.refresh(credit_note)
 
         # Update contact AR balance
         await InvoiceService._update_contact_balance(db, invoice.contact_id)
@@ -2052,7 +2147,8 @@ class InvoiceService:
         # Convert monetary amounts for display. The thousands separator is
         # not decoration: an invoice that reads "£12500.00" is the kind of
         # thing a customer misreads, and every accounting system prints the
-        # comma.
+        # comma. The SYMBOL is the invoice's own currency (F63-5): the code
+        # row stays a fact, the symbol is presentation.
         def pence_to_pounds(pence: int) -> str:
             return f"{pence / 100:,.2f}"
 
@@ -2076,6 +2172,10 @@ class InvoiceService:
             invoice=invoice,
             seller=seller_view,
             pence_to_pounds=pence_to_pounds,
+            # F63-5 — the symbol the amounts print with. The CODE still prints
+            # in the currency row: presentation follows the entity, the fact
+            # does not.
+            currency_symbol=symbol_for(invoice.currency),
             now=datetime.now(timezone.utc),
             # F63-4 E: a reverse-charged invoice must SAY so — the note is
             # the legal reason the flag exists.

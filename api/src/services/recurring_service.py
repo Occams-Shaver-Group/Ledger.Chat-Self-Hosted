@@ -659,12 +659,32 @@ class RecurringService:
         template: RecurringTemplate,
         rt: RecurringTransaction,
     ) -> None:
-        """Create a posted transaction from a recurring template."""
+        """Create a posted transaction from a recurring template.
+
+        The entry belongs to the single active entity, in that entity's
+        currency — the same resolution the invoice branch below makes. No
+        active entity keeps the legacy GBP, unscoped row exactly as before,
+        and several (ambiguous) is refused rather than guessed.
+        """
+        from src.services.entity_service import (
+            AmbiguousEntityError,
+            get_active_entity,
+        )
+
+        try:
+            entity = await get_active_entity(db)
+        except AmbiguousEntityError as exc:
+            raise RecurringServiceError(exc.message, status_code=409) from exc
+
+        entity_id = entity.id if entity is not None else None
+        currency = (entity.currency if entity is not None else None) or "GBP"
+
         # Create transaction
         transaction = Transaction(
             description=rt.description,
             contact_id=rt.contact_id,
-            currency="GBP",
+            entity_id=entity_id,
+            currency=currency,
             status="draft",
             effective_date=template.next_run_date,
             total_amount=rt.amount_pence,

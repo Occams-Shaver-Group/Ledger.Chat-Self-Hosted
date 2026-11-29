@@ -5,6 +5,7 @@ infrastructure.  No simulation — every call hits the database.
 
 from __future__ import annotations
 
+import contextvars
 import logging
 import uuid
 from datetime import date, datetime, timezone
@@ -15,6 +16,79 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from src.services.instrument import log_event
 
 logger = logging.getLogger(__name__)
+
+
+# ---------------------------------------------------------------------------
+# Display currency for one request (F63-5)
+# ---------------------------------------------------------------------------
+# Chat and MCP answers are the company's books on screen, so their money must
+# print in the company's currency.  ``ToolExecutor.execute`` resolves the single
+# active entity ONCE per request (the same lookup the invoice path makes) and
+# points this context at its currency; every money cell below goes through
+# ``_money`` so a USD deployment never reads "£".  No entity, an ambiguous
+# deployment, or a code that cannot be read is GBP, exactly as before.
+_DISPLAY_CURRENCY: contextvars.ContextVar[str] = contextvars.ContextVar(
+    "tool_display_currency", default="GBP"
+)
+
+
+async def _request_currency(db: AsyncSession) -> str:
+    """The active entity's currency, or GBP (legacy / ambiguous / unreadable).
+
+    Display only: a lookup that cannot answer must never turn a working tool
+    call into an error, so anything unexpected lands on the legacy GBP.
+    """
+    from src.services.entity_service import get_active_entity
+
+    try:
+        entity = await get_active_entity(db)
+    except Exception:  # noqa: BLE001 — ambiguous or unreadable: legacy GBP
+        return "GBP"
+    stored = getattr(entity, "currency", None)
+    if isinstance(stored, str) and stored.strip():
+        return stored
+    return "GBP"
+
+
+async def _active_entity_scope(
+    db: AsyncSession,
+) -> tuple[uuid.UUID | None, str]:
+    """(entity_id, currency) for a money tool's entry.
+
+    The single active entity's book is the one these tools write to, so the
+    row it creates is stamped with that entity and its currency instead of
+    an unscoped GBP row. None (legacy mode), an ambiguous deployment, or an
+    unreadable lookup keeps the old unscoped GBP entry: a failed look-up
+    must never turn a working tool call into an error.
+    """
+    from src.services.entity_service import get_active_entity
+
+    try:
+        entity = await get_active_entity(db)
+    except Exception:  # noqa: BLE001 — ambiguous or unreadable: legacy
+        return None, "GBP"
+    if entity is None:
+        return None, "GBP"
+    raw_id = getattr(entity, "id", None)
+    stored = getattr(entity, "currency", None)
+    return (
+        raw_id if isinstance(raw_id, uuid.UUID) else None,
+        stored if isinstance(stored, str) and stored.strip() else "GBP",
+    )
+
+
+def _money(pence: Any) -> str:
+    """Format pence in the request's display currency."""
+    from src.services.formatting import format_pence
+
+    return format_pence(pence, currency=_DISPLAY_CURRENCY.get())
+
+
+def _symbol() -> str:
+    """The request's display symbol (for column headers)."""
+    from src.services.currency import symbol_for
+
+    return symbol_for(_DISPLAY_CURRENCY.get())
 
 
 class ToolExecutorError(Exception):
@@ -147,6 +221,7 @@ class ToolExecutor:
             return {"success": False, "error": f"Unknown tool: {skill_id}"}
 
         approval_required: dict[str, Any] | None = None
+        token: contextvars.Token | None = None
         try:
             handler = _HANDLERS.get(skill_id)
             if handler is None:
@@ -162,6 +237,9 @@ class ToolExecutor:
                         "user; the chat path cannot post anonymously"
                     ),
                 }
+            # One lookup per request: every money cell below formats in
+            # the active entity's currency (F63-5).
+            token = _DISPLAY_CURRENCY.set(await _request_currency(db))
             # ── I6: tool execution path ──────────────────────────────
             log_event(
                 module="tool_executor", function="execute", event="entry",
@@ -194,6 +272,9 @@ class ToolExecutor:
         except Exception as exc:
             logger.exception("Tool %s failed: %s", skill_id, exc)
             return {"success": False, "error": str(exc)}
+        finally:
+            if token is not None:
+                _DISPLAY_CURRENCY.reset(token)
 
 
 # ---------------------------------------------------------------------------
@@ -389,16 +470,20 @@ async def _gl_record_expense(
         PostingCreate(account_id=bank_acct.id, debit_amount=0, credit_amount=amount, description=description),
     ]
 
+    entity_id, currency = await _active_entity_scope(db)
     tx_data = TransactionCreate(
         idempotency_key=uuid.uuid4(),
         description=description,
         contact_id=contact_id,
         effective_date=date.fromisoformat(params["date"]) if params.get("date") else date.today(),
+        currency=currency,
         postings=postings,
     )
     from src.services.orchestrator import ApprovalRequiredError
 
-    tx = await TransactionService.create_transaction(db, tx_data)
+    tx = await TransactionService.create_transaction(
+        db, tx_data, entity_id=entity_id
+    )
     try:
         posted = await _post_with_approval(db, tx.id, user_id, "gl.record_expense")
     except ApprovalRequiredError as exc:
@@ -443,16 +528,20 @@ async def _gl_record_income(
         PostingCreate(account_id=bank_acct.id, debit_amount=amount, credit_amount=0, description=description),
         PostingCreate(account_id=income_acct.id, debit_amount=0, credit_amount=amount, description=description),
     ]
+    entity_id, currency = await _active_entity_scope(db)
     tx_data = TransactionCreate(
         idempotency_key=uuid.uuid4(),
         description=description,
         contact_id=contact_id,
         effective_date=date.fromisoformat(params["date"]) if params.get("date") else date.today(),
+        currency=currency,
         postings=postings,
     )
     from src.services.orchestrator import ApprovalRequiredError
 
-    tx = await TransactionService.create_transaction(db, tx_data)
+    tx = await TransactionService.create_transaction(
+        db, tx_data, entity_id=entity_id
+    )
     try:
         posted = await _post_with_approval(db, tx.id, user_id, "gl.record_income")
     except ApprovalRequiredError as exc:
@@ -477,15 +566,19 @@ async def _gl_record_transfer(
         PostingCreate(account_id=to_acct.id, debit_amount=amount, credit_amount=0, description="Transfer in"),
         PostingCreate(account_id=from_acct.id, debit_amount=0, credit_amount=amount, description="Transfer out"),
     ]
+    entity_id, currency = await _active_entity_scope(db)
     tx_data = TransactionCreate(
         idempotency_key=uuid.uuid4(),
         description=params.get("description", "Bank transfer"),
         effective_date=date.fromisoformat(params["date"]) if params.get("date") else date.today(),
+        currency=currency,
         postings=postings,
     )
     from src.services.orchestrator import ApprovalRequiredError
 
-    tx = await TransactionService.create_transaction(db, tx_data)
+    tx = await TransactionService.create_transaction(
+        db, tx_data, entity_id=entity_id
+    )
     try:
         posted = await _post_with_approval(db, tx.id, user_id, "gl.record_transfer")
     except ApprovalRequiredError as exc:
@@ -533,16 +626,20 @@ async def _gl_journal_entry(
             credit_amount=credit_amt,
             description=p.get("description", ""),
         ))
+    entity_id, currency = await _active_entity_scope(db)
     tx_data = TransactionCreate(
         idempotency_key=uuid.uuid4(),
         description=params.get("description", "Journal entry"),
         reference=params.get("reference"),
         effective_date=date.fromisoformat(params["date"]) if params.get("date") else date.today(),
+        currency=currency,
         postings=postings,
     )
     from src.services.orchestrator import ApprovalRequiredError
 
-    tx = await TransactionService.create_transaction(db, tx_data)
+    tx = await TransactionService.create_transaction(
+        db, tx_data, entity_id=entity_id
+    )
     try:
         posted = await _post_with_approval(db, tx.id, user_id, "gl.journal_entry")
     except ApprovalRequiredError as exc:
@@ -559,14 +656,14 @@ async def _gl_list_transactions(db: AsyncSession, params: dict) -> Any:
     contact_id = uuid.UUID(params["contact_id"]) if params.get("contact_id") else None
     limit = int(params.get("limit", 50))
 
-    from src.services.formatting import render_table, format_pence
+    from src.services.formatting import render_table
     items, total = await TransactionService.list_transactions(
         db, date_from=date_from, date_to=date_to, contact_id=contact_id, limit=limit,
     )
     rows = []
     for t in items:
         d = TransactionService._transaction_to_response(t).model_dump()
-        d["amount"] = format_pence(d.get("total_amount"))
+        d["amount"] = _money(d.get("total_amount"))
         rows.append(d)
     return render_table(
         rows,
@@ -582,7 +679,7 @@ async def _gl_list_transactions(db: AsyncSession, params: dict) -> Any:
 
 async def _gl_transaction_detail(db: AsyncSession, params: dict) -> Any:
     from src.services.transaction_service import TransactionService, TransactionNotFoundError
-    from src.services.formatting import render_table, format_pence
+    from src.services.formatting import render_table
 
     tx_id = params.get("transaction_id") or params.get("ref")
     tx = None
@@ -610,8 +707,8 @@ async def _gl_transaction_detail(db: AsyncSession, params: dict) -> Any:
     rows = []
     for p in postings:
         pd = dict(p)
-        pd["debit_fmt"] = format_pence(pd.get("debit_amount", 0)) if pd.get("debit_amount") else ""
-        pd["credit_fmt"] = format_pence(pd.get("credit_amount", 0)) if pd.get("credit_amount") else ""
+        pd["debit_fmt"] = _money(pd.get("debit_amount", 0)) if pd.get("debit_amount") else ""
+        pd["credit_fmt"] = _money(pd.get("credit_amount", 0)) if pd.get("credit_amount") else ""
         rows.append(pd)
 
     return render_table(
@@ -619,8 +716,8 @@ async def _gl_transaction_detail(db: AsyncSession, params: dict) -> Any:
         columns=[
             ("account_code", "Code"),
             ("account_name", "Account"),
-            ("debit_fmt", "Debit (£)"),
-            ("credit_fmt", "Credit (£)"),
+            ("debit_fmt", f"Debit ({_symbol()})"),
+            ("credit_fmt", f"Credit ({_symbol()})"),
             ("description", "Description"),
         ],
     )
@@ -716,15 +813,35 @@ async def _bank_list_accounts(db: AsyncSession, params: dict) -> Any:
 
 async def _bank_add_account(db: AsyncSession, params: dict) -> Any:
     from src.services.bank_service import BankService
-    from src.validators.bank_account import BankAccountCreate
+    from src.services.entity_service import get_active_entity
+    from src.validators.bank import BankAccountCreate
+
+    # A bank account belongs to the active entity and keeps that entity's
+    # currency. The old default was a bare GBP (and an unscoped row), so a
+    # USD deployment got a GBP account that every reconciliation refused.
+    # An ambiguous deployment keeps the legacy unscoped fallback rather than
+    # failing the tool.
+    entity = None
+    try:
+        entity = await get_active_entity(db)
+    except Exception:  # noqa: BLE001 — ambiguous/unreadable: legacy fallback
+        entity = None
+    entity_id = getattr(entity, "id", None)
+    if not isinstance(entity_id, uuid.UUID):
+        entity_id = None
+    stored = getattr(entity, "currency", None)
+    default_currency = (
+        stored if isinstance(stored, str) and stored.strip() else "GBP"
+    )
+    requested = str(params.get("currency") or "").strip().upper()
     data = BankAccountCreate(
         name=str(params["name"]),
         account_number=params.get("account_number", ""),
         sort_code=params.get("sort_code", ""),
-        currency=params.get("currency", "GBP"),
+        currency=requested or default_currency,
         opening_balance=int(params.get("opening_balance", 0)),
     )
-    account = await BankService.create_account(db, data)
+    account = await BankService.create_account(db, data, entity_id=entity_id)
     return account.model_dump()
 
 
@@ -865,7 +982,7 @@ async def _invoice_send(db: AsyncSession, params: dict) -> Any:
 
 async def _invoice_list(db: AsyncSession, params: dict) -> Any:
     from src.services.invoice_service import InvoiceService
-    from src.services.formatting import render_table, format_pence
+    from src.services.formatting import render_table
     items, total = await InvoiceService.list_invoices(
         db,
         status=params.get("status", "all"),
@@ -874,7 +991,7 @@ async def _invoice_list(db: AsyncSession, params: dict) -> Any:
     rows = []
     for inv in items:
         d = inv.model_dump()
-        d["amount"] = format_pence(d.get("total_amount"))
+        d["amount"] = _money(d.get("total_amount"))
         rows.append(d)
     return render_table(
         rows,
@@ -1103,7 +1220,7 @@ async def _memory_search(db: AsyncSession, params: dict) -> Any:
 
 async def _report_trial_balance(db: AsyncSession, params: dict) -> Any:
     from src.services.coa_service import CoaService
-    from src.services.formatting import render_table, format_pence
+    from src.services.formatting import render_table
     from sqlalchemy import select, func
     from src.models.transaction import Posting
     accounts = await CoaService.list_accounts(db)
@@ -1138,13 +1255,13 @@ async def _report_trial_balance(db: AsyncSession, params: dict) -> Any:
             "code": acct.code,
             "name": acct.name,
             "category": acct.category,
-            "debit": format_pence(net) if net > 0 else "",
-            "credit": format_pence(abs(net)) if net < 0 else "",
+            "debit": _money(net) if net > 0 else "",
+            "credit": _money(abs(net)) if net < 0 else "",
         })
     # Add totals row
     rows.append({
         "code": "", "name": "**TOTALS**", "category": "",
-        "debit": format_pence(total_debits), "credit": format_pence(total_credits),
+        "debit": _money(total_debits), "credit": _money(total_credits),
     })
     return render_table(
         rows,
@@ -1152,8 +1269,8 @@ async def _report_trial_balance(db: AsyncSession, params: dict) -> Any:
             ("code", "Code"),
             ("name", "Account"),
             ("category", "Category"),
-            ("debit", "Debit (£)"),
-            ("credit", "Credit (£)"),
+            ("debit", f"Debit ({_symbol()})"),
+            ("credit", f"Credit ({_symbol()})"),
         ],
     )
 
@@ -1161,7 +1278,7 @@ async def _report_trial_balance(db: AsyncSession, params: dict) -> Any:
 async def _direct_pl(db: AsyncSession, start_date: date, end_date: date) -> dict:
     """Direct Profit & Loss with proper section headers and subtotals."""
     from src.services.coa_service import CoaService
-    from src.services.formatting import render_table, format_pence
+    from src.services.formatting import render_table
     from sqlalchemy import select, func
     from src.models.transaction import Posting, Transaction
     accounts = await CoaService.list_accounts(db)
@@ -1189,25 +1306,25 @@ async def _direct_pl(db: AsyncSession, start_date: date, end_date: date) -> dict
         if acct.category == "Revenue":
             net = credits - debits
             revenue_total += net
-            income_rows.append({"section": "", "account": "  " + acct.name, "amount": format_pence(net) if net else "£0.00"})
+            income_rows.append({"section": "", "account": "  " + acct.name, "amount": _money(net)})
         elif acct.category == "Expense":
             net = debits - credits
             expense_total += net
-            expense_rows.append({"section": "", "account": "  " + acct.name, "amount": format_pence(net) if net else "£0.00"})
-    income_rows.append({"section": "", "account": "**Total Revenue**", "amount": format_pence(revenue_total)})
-    expense_rows.append({"section": "", "account": "**Total Expenses**", "amount": format_pence(expense_total)})
+            expense_rows.append({"section": "", "account": "  " + acct.name, "amount": _money(net)})
+    income_rows.append({"section": "", "account": "**Total Revenue**", "amount": _money(revenue_total)})
+    expense_rows.append({"section": "", "account": "**Total Expenses**", "amount": _money(expense_total)})
     net_profit = revenue_total - expense_total
     rows = income_rows + expense_rows + [
         {"section": "", "account": "", "amount": ""},
-        {"section": "", "account": "**NET PROFIT / (LOSS)**", "amount": format_pence(net_profit)},
+        {"section": "", "account": "**NET PROFIT / (LOSS)**", "amount": _money(net_profit)},
     ]
-    return render_table(rows, [("account", "Account"), ("amount", "Amount (£)")])
+    return render_table(rows, [("account", "Account"), ("amount", f"Amount ({_symbol()})")])
 
 
 async def _direct_bs(db: AsyncSession, as_at: date) -> dict:
     """Direct Balance Sheet with proper section headers and subtotals."""
     from src.services.coa_service import CoaService
-    from src.services.formatting import render_table, format_pence
+    from src.services.formatting import render_table
     from sqlalchemy import select, func
     from src.models.transaction import Posting, Transaction
     accounts = await CoaService.list_accounts(db)
@@ -1237,25 +1354,25 @@ async def _direct_bs(db: AsyncSession, as_at: date) -> dict:
             else:
                 balance = credits - debits
             cat_total += balance
-            rows.append({"account": "  " + acct.name, "amount": format_pence(balance)})
-        rows.append({"account": f"**Total {label.title()}**", "amount": format_pence(cat_total)})
+            rows.append({"account": "  " + acct.name, "amount": _money(balance)})
+        rows.append({"account": f"**Total {label.title()}**", "amount": _money(cat_total)})
         rows.append({"account": "", "amount": ""})
-    return render_table(rows, [("account", "Account"), ("amount", "Amount (£)")])
+    return render_table(rows, [("account", "Account"), ("amount", f"Amount ({_symbol()})")])
 
 
 async def _direct_aging(db: AsyncSession, report_type: str, as_at: date) -> dict:
     """Direct Aged Receivables or Payables report."""
-    from src.services.formatting import render_table, format_pence
+    from src.services.formatting import render_table
     from src.services.contact_service import ContactService
     contacts, _ = await ContactService.list_contacts(db)
     rows = []
     for c in contacts:
         owing = c.total_invoiced - c.total_paid
         if report_type == "aged_receivables" and owing > 0 and c.type in ("customer", "both", "other"):
-            rows.append({"name": c.name, "type": c.type, "owing": format_pence(owing)})
+            rows.append({"name": c.name, "type": c.type, "owing": _money(owing)})
         elif report_type == "aged_payables" and owing < 0 and c.type in ("supplier", "both", "other"):
-            rows.append({"name": c.name, "type": c.type, "owing": format_pence(abs(owing))})
-    return render_table(rows, [("name", "Contact"), ("type", "Type"), ("owing", "Outstanding (£)")])
+            rows.append({"name": c.name, "type": c.type, "owing": _money(abs(owing))})
+    return render_table(rows, [("name", "Contact"), ("type", "Type"), ("owing", f"Outstanding ({_symbol()})")])
 
 
 async def _report_run(db: AsyncSession, params: dict) -> Any:

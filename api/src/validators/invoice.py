@@ -147,11 +147,14 @@ class InvoiceCreate(BaseModel):
         default=None,
         description="Optional invoice notes / payment instructions",
     )
-    currency: str = Field(
-        default="GBP",
+    currency: Optional[str] = Field(
+        default=None,
         min_length=3,
         max_length=3,
-        description="ISO 4217 currency code",
+        description=(
+            "ISO 4217 code; omitted inherits the entity's currency, and a "
+            "code that differs from it is refused (one company, one book)"
+        ),
     )
     entity_id: Optional[uuid.UUID] = Field(
         default=None,

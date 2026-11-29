@@ -500,6 +500,11 @@ async def create_credit_note(
         raise HTTPException(status_code=exc.status_code, detail=exc.message)
     except InvoiceLifecycleError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message)
+    except InvoiceServiceError as exc:
+        # A journal the transaction service refuses is a typed 422 here
+        # (``invoice_journal_refused``), never a 500 — the same mapping the
+        # cancel and approve routes make.
+        raise _invoice_error(exc) from exc
 
 
 # ---------------------------------------------------------------------------

@@ -281,10 +281,10 @@
                 <td class="col-description">{{ line.description }}</td>
                 <td class="col-vat">{{ line.vat_rate }}</td>
                 <td class="col-qty">{{ line.quantity }}</td>
-                <td class="col-unit">&pound;{{ pence_to_pounds(line.unit_price) }}</td>
-                <td class="col-net">&pound;{{ pence_to_pounds(line.unit_price * line.quantity) }}</td>
-                <td class="col-vat-amount">&pound;{{ pence_to_pounds(line.vat_amount) }}</td>
-                <td class="col-net">&pound;{{ pence_to_pounds(line.line_total) }}</td>
+                <td class="col-unit">{{ currency_symbol }}{{ pence_to_pounds(line.unit_price) }}</td>
+                <td class="col-net">{{ currency_symbol }}{{ pence_to_pounds(line.unit_price * line.quantity) }}</td>
+                <td class="col-vat-amount">{{ currency_symbol }}{{ pence_to_pounds(line.vat_amount) }}</td>
+                <td class="col-net">{{ currency_symbol }}{{ pence_to_pounds(line.line_total) }}</td>
             </tr>
             {% endfor %}
         </tbody>
@@ -295,15 +295,15 @@
         <table>
             <tr class="subtotal">
                 <td class="label">Subtotal</td>
-                <td class="value">&pound;{{ pence_to_pounds(invoice.subtotal) }}</td>
+                <td class="value">{{ currency_symbol }}{{ pence_to_pounds(invoice.subtotal) }}</td>
             </tr>
             <tr class="vat">
                 <td class="label">VAT</td>
-                <td class="value">&pound;{{ pence_to_pounds(invoice.vat_total) }}</td>
+                <td class="value">{{ currency_symbol }}{{ pence_to_pounds(invoice.vat_total) }}</td>
             </tr>
             <tr class="grand-total">
                 <td class="label">Total</td>
-                <td class="value">&pound;{{ pence_to_pounds(invoice.total) }}</td>
+                <td class="value">{{ currency_symbol }}{{ pence_to_pounds(invoice.total) }}</td>
             </tr>
         </table>
     </div>

@@ -233,6 +233,12 @@ class EntityResponse(BaseModel):
     is_active: bool
     created_at: datetime
     updated_at: datetime
+    # F63-5 — presentation only. Derived from ``currency`` by the validator
+    # below, so the UI reads ONE source (GET /entities) rather than keeping
+    # its own symbol map. An unknown stored code prints the code itself (see
+    # ``src.services.currency``). Never stored, never client-supplied.
+    currency_symbol: str = ""
+    currency_locale: str = ""
     # F63 — where and how the entity is taxed.
     jurisdiction: Optional[str] = None
     tax_system: Optional[str] = None
@@ -258,6 +264,25 @@ class EntityResponse(BaseModel):
     @classmethod
     def _valid_jurisdiction(cls, v: Optional[str]) -> Optional[str]:
         return None if v is None else _jurisdiction(v)
+
+    @model_validator(mode="after")
+    def _fill_currency_presentation(self) -> EntityResponse:
+        """Fill the display pair from ``currency`` — the only stored fact.
+
+        A symbol stored per-entity would drift from the code; deriving it on
+        every response keeps one source of truth (F63-5).
+
+        Imported here, not at module scope: ``src.services.__init__`` pulls
+        in ``coa_service`` → ``entity_service``, which imports THIS module —
+        a module-level import is a circular import when the validator is the
+        first thing loaded.
+        """
+        from src.services.currency import currency_for
+
+        currency = currency_for(self.currency)
+        self.currency_symbol = currency.symbol
+        self.currency_locale = currency.locale
+        return self
 
 
 class SetupBankAccount(BaseModel):

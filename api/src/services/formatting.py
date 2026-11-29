@@ -9,6 +9,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from src.services.currency import format_money
+
 
 def render_table(
     rows: list[dict],
@@ -58,10 +60,12 @@ def render_table(
     return {"formatted": table, "count": total, "truncated": truncated}
 
 
-def format_pence(amount: int | None) -> str:
-    """Convert integer pence to £X,XXX.XX string."""
-    if amount is None:
-        return ""
-    sign = "-" if amount < 0 else ""
-    pounds = abs(amount) / 100
-    return f"{sign}£{pounds:,.2f}"
+def format_pence(amount: int | None, currency: str = "GBP") -> str:
+    """Convert integer pence to a display amount.
+
+    Delegates to :func:`src.services.currency.format_money` — the ONE money
+    formatter (F63-5). The one-argument call is unchanged byte for byte
+    (``format_pence(5000) == "£50.00"``); ``currency="USD"`` gives
+    ``"$50.00"`` and an unknown code prints the code (``"JPY 1,234.56"``).
+    """
+    return format_money(amount, currency)

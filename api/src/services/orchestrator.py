@@ -28,13 +28,19 @@ import httpx
 from sqlalchemy import select
 from pydantic import ValidationError
 
-from src.constructors import CONSTRUCTORS, ConstructorError, resolve_from_coa
+from src.constructors import (
+    CONSTRUCTORS,
+    ConstructorError,
+    construct,
+    resolve_from_coa,
+)
 from src.constructors.facts import (
     FACTS_MODELS,
     QUERY_TYPES,
     QueryFacts,
     parse_facts,
 )
+from src.models.entity import Entity
 from src.models.transaction import Transaction
 from src.services.coa_service import CoaService
 from src.services.contact_service import SIMILAR_CONTACT_THRESHOLD, ContactService
@@ -388,8 +394,9 @@ def build_system_prompt(
         "## Rules\n"
         "1. Respond with a single JSON object and nothing else:\n"
         '   {"skill_id": "<one of the skill ids above>", "facts": {<matching schema>}}\n'
-        "2. ALL money amounts are INTEGER PENCE. £50.00 -> 5000. Never use "
-        "floats or decimals for money.\n"
+        "2. ALL money amounts are INTEGER MINOR UNITS — pence or cents, never\n"
+        "  pounds or dollars. 50.00 -> 5000. Never use floats or decimals for\n"
+        "  money.\n"
         f"3. Dates are ISO 8601 (YYYY-MM-DD). Today is {today}.\n"
         '4. vat_rate must be one of the enum values in the schema: '
         '"20%", "5%", "0%", "exempt".\n'
@@ -715,13 +722,27 @@ def _document_description(
     return description or skill_id
 
 
-def _format_pounds(pence: int | None) -> str:
-    """Integer pence as pounds for a human message (£1,234.50)."""
+async def _entity_currency(db: Any, scope_id: uuid.UUID | None) -> str:
+    """The entity's currency for a message to the user (GBP when none)."""
+    if scope_id is None:
+        return "GBP"
+    try:
+        entity = await db.get(Entity, scope_id)
+    except Exception:  # noqa: BLE001 — wording must never fail the turn
+        return "GBP"
+    stored = getattr(entity, "currency", None)
+    if isinstance(stored, str) and stored.strip():
+        return stored
+    return "GBP"
+
+
+def _format_money(pence: int | None, currency: str | None = None) -> str:
+    """Integer minor units as the entity's money for a human message."""
     if pence is None:
         return "amount unknown"
-    sign = "-" if pence < 0 else ""
-    value = abs(pence)
-    return f"{sign}\u00a3{value // 100:,}.{value % 100:02d}"
+    from src.services.currency import format_money
+
+    return format_money(pence, currency)
 
 
 async def _find_duplicate_document(
@@ -1214,10 +1235,13 @@ async def _preview_chat_sale(
     # posting builder (a pydantic error nobody converts) and leave an
     # unpostable draft behind.
     if not isinstance(line.net_pence, int) or line.net_pence <= 0:
+        from src.services.currency import symbol_for
+
+        symbol = symbol_for(await _entity_currency(db, scope_id))
         return OrchestrateResult.failure(
             "invalid_amount",
             "A sale needs a positive net amount — say how much it was for "
-            "(e.g. £1,000) and try again.",
+            f"(e.g. {symbol}1,000) and try again.",
         )
     data = InvoiceCreate(
         contact_id=contact_id,
@@ -1385,7 +1409,17 @@ async def _classify_and_preview(
             codes = resolve_from_coa(
                 [{"code": a.code, "category": a.category, "type": a.type} for a in accounts]
             )
-            entry = CONSTRUCTORS[skill_id](facts, codes)
+            # F63-5 — the preview's Formance asset is the BOOK's currency,
+            # not a fixed GBP. No scoped entity (the legacy "main" ledger)
+            # is GBP. Only a string counts: a stubbed/absent entity must not
+            # turn a Money field into a Mock.
+            currency = "GBP"
+            if scope_id is not None:
+                entity = await db.get(Entity, scope_id)
+                stored = getattr(entity, "currency", None)
+                if isinstance(stored, str) and stored.strip():
+                    currency = stored
+            entry = construct(skill_id, facts, codes, currency=currency)
         except ConstructorError as exc:
             return OrchestrateResult.failure("constructor_error", str(exc))
 
@@ -1514,12 +1548,13 @@ async def _classify_and_preview(
             db, duplicate_contact_id, document_reference
         )
         if existing is not None:
+            existing_currency = await _entity_currency(db, scope_id)
             return OrchestrateResult.failure(
                 "duplicate_document",
                 (
                     f"Invoice {document_reference} for this supplier is "
                     f"already recorded as transaction {existing.id} "
-                    f"({_format_pounds(existing.total_amount)}, "
+                    f"({_format_money(existing.total_amount, existing_currency)}, "
                     f"{existing.status}); no new draft was created."
                 ),
                 transaction_id=existing.id,

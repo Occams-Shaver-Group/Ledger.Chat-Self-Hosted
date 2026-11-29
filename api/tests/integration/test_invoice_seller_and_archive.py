@@ -872,5 +872,8 @@ async def test_amounts_print_with_a_thousands_separator(world: SimpleNamespace) 
         line.line_total = 1_250_000
 
     html = await InvoiceService.render_invoice_html(world.db, world.invoice)
-    assert "&pound;12,500.00" in html
-    assert "&pound;12500.00" not in html
+    # F63-5: the symbol is the invoice's own currency, so the template now
+    # prints the character (Jinja does not autoescape; the old literal was
+    # the HTML entity). The thousands separator is what this test pins.
+    assert "£12,500.00" in html
+    assert "£12500.00" not in html

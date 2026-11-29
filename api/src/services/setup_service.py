@@ -196,8 +196,19 @@ async def _create_opening_draft(
             )
         )
 
+    # The opening entry is written in the entity's own currency (F63-5): a
+    # USD company's opening draft must be USD, not the legacy default. One
+    # lookup; no entity keeps GBP.
+    entry_currency = "GBP"
+    if entity_id is not None:
+        entity = await EntityService.get_entity(db, entity_id)
+        stored = getattr(entity, "currency", None)
+        if isinstance(stored, str) and stored.strip():
+            entry_currency = stored
+
     tx_data = TransactionCreate(
         description=f"Opening balances as at {ob.opening_date.isoformat()}",
+        currency=entry_currency,
         effective_date=ob.opening_date,
         idempotency_key=uuid.uuid4(),
         postings=postings,
@@ -207,6 +218,8 @@ async def _create_opening_draft(
     # Stamp the draft with the entity.  Done as a post-creation update
     # rather than a create_transaction keyword so callers that wrap
     # create_transaction with a strict (db, data) signature keep working.
+    # The currency was set at creation, so the draft never exists as GBP
+    # for a USD entity.
     transaction.entity_id = entity_id
     await db.commit()
     return transaction
@@ -255,6 +268,9 @@ async def setup_entity(
     #    (entity-scoped).  Created via the plain (db, data) call and
     #    stamped with the entity afterwards, so callers that wrap
     #    create_account with a strict (db, data) signature keep working.
+    #    The account is BORN in the entity's currency: the validator
+    #    defaults to GBP, and a USD entity's account stamped GBP afterwards
+    #    made every reconciliation refuse it (F63-5 verification).
     bank_account_ids: list[uuid.UUID] = []
     if await _bank_count(db, entity_id=entity.id) == 0:
         for ba in bank_accounts or []:
@@ -264,6 +280,7 @@ async def setup_entity(
                     name=ba.name,
                     sort_code=ba.sort_code,
                     account_number=ba.account_number,
+                    currency=getattr(entity, "currency", None) or "GBP",
                     opening_balance=ba.opening_balance,
                 ),
             )

@@ -829,7 +829,7 @@
       <div class="chat-input-bar">
         <div class="chat-input-row">
           <button class="chat-attach-btn" id="attach-btn" type="button" title="Upload a PDF or image (invoice, bill, payroll record)" aria-label="Upload a document" disabled>📎</button>
-          <input class="chat-input" id="msg-input" type="text" placeholder="Record a transaction, e.g. “paid £50 for office supplies”…" disabled />
+          <input class="chat-input" id="msg-input" type="text" placeholder="Record a transaction, e.g. “paid 50 for office supplies”…" disabled />
           <input type="file" id="file-input" accept=".pdf,.jpg,.jpeg,.png" style="display:none" disabled />
           <button class="chat-send-btn" id="send-btn" disabled>Send</button>
         </div>
@@ -896,7 +896,7 @@
               </div>
             </div>
             <div>
-              <label>Lines <span style="text-transform:none;letter-spacing:0;color:var(--text-dim4)">description · qty · unit price £ · VAT</span></label>
+              <label>Lines <span id="invoice-lines-label" style="text-transform:none;letter-spacing:0;color:var(--text-dim4)">description · qty · unit price · VAT</span></label>
               <div class="invoice-lines" id="invoice-lines"></div>
               <!-- F63-4: a sales-tax company with no registrations cannot
                    tax a line, so the card says so here, not at submit time. -->
@@ -1097,7 +1097,7 @@
         <input type="checkbox" id="settings-dual-approval" style="width:auto;margin:0" />
         <span>Require two people to approve large payments</span>
       </label>
-      <label>Approval threshold (£)</label>
+      <label id="approval-threshold-label">Approval threshold</label>
       <input type="number" id="settings-approval-threshold" min="0.01" step="0.01"
              placeholder="500.00" />
       <div class="settings-hint" id="settings-approval-hint"></div>
@@ -1207,7 +1207,7 @@
           <input class="admin-input" id="add-company-bank-name" type="text" placeholder="e.g. Barclays business" />
         </div>
         <div>
-          <label id="add-company-opening-label">Opening balance £ (optional)</label>
+          <label id="add-company-opening-label">Opening balance (optional)</label>
           <input class="admin-input" id="add-company-opening" type="number" min="0" step="0.01" placeholder="0.00" />
         </div>
       </div>
@@ -1700,11 +1700,43 @@ function esc(s) {
   return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 }
 
+// ═══════════════════════════════════════════
+//  MONEY — one currency, one formatter (F63-5)
+//  CURRENCY is filled from the ACTIVE entity's currency_symbol /
+//  currency_locale (GET /entities), falling back to GBP. fmtMoney is the
+//  only money formatter in the page: every one of its call sites keeps
+//  working, and switching entity switches the symbol. Amounts stay integer
+//  PENCE everywhere else.
+// ═══════════════════════════════════════════
+var CURRENCY = { symbol: '\u00a3', locale: 'en-GB' };
+
+function setCurrencyFor(entity) {
+  CURRENCY.symbol = (entity && entity.currency_symbol) || '\u00a3';
+  CURRENCY.locale = (entity && entity.currency_locale) || 'en-GB';
+  applyCurrencyLabels();
+}
+
+// The few static labels that name a unit follow the same symbol.
+function applyCurrencyLabels() {
+  if (typeof document === 'undefined') return;
+  var input = document.getElementById('msg-input');
+  if (input) {
+    input.placeholder = 'Record a transaction, e.g. “paid ' + CURRENCY.symbol +
+      '50 for office supplies”…';
+  }
+  var lines = document.getElementById('invoice-lines-label');
+  if (lines) lines.textContent = 'description · qty · unit price ' + CURRENCY.symbol + ' · VAT';
+  var threshold = document.getElementById('approval-threshold-label');
+  if (threshold) threshold.textContent = 'Approval threshold (' + CURRENCY.symbol + ')';
+  var opening = document.getElementById('add-company-opening-label');
+  if (opening) opening.textContent = 'Opening balance ' + CURRENCY.symbol + ' (optional)';
+}
+
 function fmtMoney(pence) {
   var n = Number(pence || 0);
   var sign = n < 0 ? '-' : '';
   var abs = Math.abs(n) / 100;
-  return sign + '\u00a3' + abs.toLocaleString('en-GB', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  return sign + CURRENCY.symbol + abs.toLocaleString(CURRENCY.locale, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 }
 
 // ═══════════════════════════════════════════
@@ -1737,6 +1769,8 @@ async function loadEntitiesFromAPI() {
       renderEntitySelect(items);
       var known = items.some(function(e) { return String(e.id) === String(AppState.entityId); });
       if (!AppState.entityId || !known) AppState.entityId = String(items[0].id);
+      // F63-5 — the first paint is already in the active company's currency.
+      setCurrencyFor(currentEntity());
       syncEntitySelect();
       return items;
     }
@@ -1769,6 +1803,9 @@ function syncEntitySelect() {
 
 function switchEntity(entityId) {
   AppState.entityId = entityId || null;
+  // F63-5 — every money render in this page reads CURRENCY, so the symbol
+  // (and the locale that groups its digits) changes with the company.
+  setCurrencyFor(currentEntity());
   syncEntitySelect();
   // One scope, full fan-out: the preview is cleared and every pane
   // (pending, reports, books) re-fetches under the new entity.
@@ -2369,7 +2406,7 @@ function renderPreview(data) {
           return '<tr>' +
             '<td class="leg-code">' + esc(x.source) + '</td>' +
             '<td class="leg-code">' + esc(x.destination) + '</td>' +
-            '<td class="leg-amt num">£' + esc(String(x.amount)) + '</td>' +
+            '<td class="leg-amt num">' + esc(CURRENCY.symbol) + esc(String(x.amount)) + '</td>' +
             '<td class="leg-class">' + esc(x.asset) + '</td>' +
             '</tr>';
         }).join('') + '</tbody></table>'
@@ -3017,9 +3054,9 @@ function coaBalanceCell(b) {
   if (b === null || b === undefined || b === '') return '<td class="num"></td>';
   var n = Number(b);
   if (isNaN(n)) return '<td class="num">' + esc(String(b)) + '</td>';
-  var sign = n < 0 ? '-' : '';
-  var abs = Math.abs(n);
-  return '<td class="num">' + sign + '\u00a3' + abs.toLocaleString('en-GB', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) + '</td>';
+  // The COA report's balance is in MAJOR units; fmtMoney takes pence, so
+  // round to pence first (a float multiply would be 8549.999999… for 85.50).
+  return '<td class="num">' + fmtMoney(Math.round(n * 100)) + '</td>';
 }
 
 function renderCoaTable(accounts) {
@@ -4090,7 +4127,9 @@ function invoiceUsesSalesTax() {
 // on every line. Anything finer than a penny rounds half-up from the third
 // decimal (85.499 → 8550).
 function poundsToPence(value) {
-  var s = String(value == null ? '' : value).trim().replace(/[\u00a3,\s]/g, '');
+  // F63-5 — strip ANY currency symbol rather than a hard-coded one: a USD
+  // company types "$1,234.56" and must get the same pence as a pounds entry.
+  var s = String(value == null ? '' : value).trim().replace(/[^0-9.\-]/g, '');
   if (!s) return null;
   var m = /^(\d*)(?:\.(\d*))?$/.exec(s);
   if (!m || (!m[1] && !m[2])) return null;
@@ -5333,12 +5372,12 @@ function addInvoiceLine(readOnly) {
     invoiceAccountOptions('') + '</select>' +
     '<div class="invoice-line-grid">' +
     '<input class="admin-input inv-line-qty" type="number" min="1" step="1" value="1" title="Quantity" style="flex:none;width:56px" />' +
-    '<input class="admin-input inv-line-price" type="text" inputmode="decimal" placeholder="Unit price £" title="Unit price in pounds, e.g. 85.50" style="flex:1;min-width:0" />' +
+    '<input class="admin-input inv-line-price" type="text" inputmode="decimal" placeholder="Unit price ' + esc(CURRENCY.symbol) + '" title="Unit price, e.g. 85.50" style="flex:1;min-width:0" />' +
     rateControl +
     '<button class="contact-edit-btn" type="button" onclick="removeInvoiceLine(this)" title="Remove line">✕</button>' +
     '</div>' +
-    '<div class="invoice-line-hint"><span>Net <span class="inv-line-net">£0.00</span></span>' +
-    '<span>VAT <span class="inv-line-vat-amt">£0.00</span></span></div>';
+    '<div class="invoice-line-hint"><span>Net <span class="inv-line-net">' + esc(CURRENCY.symbol) + '0.00</span></span>' +
+    '<span>VAT <span class="inv-line-vat-amt">' + esc(CURRENCY.symbol) + '0.00</span></span></div>';
   wrap.appendChild(row);
   var price = row.querySelector('.inv-line-price');
   if (price && !readOnly) price.focus();

@@ -31,6 +31,7 @@ from typing import Any, Optional
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from src.models.entity import Entity
 from src.models.report import ReportTemplate, ScheduledReport
 from src.scheduler.mailer import (
     MailerNotConfiguredError,
@@ -263,11 +264,41 @@ class SchedulerService:
         what an attachment (or an SMTP attachment) would carry. Both come from
         one `ReportService.run`, so a recipient and a download cannot
         disagree.
+
+        ``payload["currency"]`` is the entity's currency (F63-5) — the report
+        is a statement of THAT book, so the email must print its money in it.
+
+        ``ScheduledReport`` has no entity column, so an unscoped request
+        (``entity_id is None``) is resolved ONCE here through
+        :func:`get_active_entity`, not per row: a deployment with exactly one
+        active entity reports in that entity's currency. No active entity
+        (the legacy global book) or several (ambiguous — an explicit entity
+        scope is then required) falls back to GBP, exactly as before, and a
+        stored code that cannot be read does too.
         """
+        from src.services.entity_service import (
+            AmbiguousEntityError,
+            get_active_entity,
+        )
         from src.services.report_service import ReportService
 
         result = await ReportService.run(db, request)
         payload = result.model_dump()
+
+        entity = None
+        if request.entity_id is not None:
+            entity = await db.get(Entity, request.entity_id)
+        else:
+            try:
+                entity = await get_active_entity(db)
+            except AmbiguousEntityError:
+                entity = None
+
+        currency = "GBP"
+        stored = getattr(entity, "currency", None)
+        if isinstance(stored, str) and stored.strip():
+            currency = stored
+        payload["currency"] = currency
 
         if request.format == "csv":
             return payload, SchedulerService._to_csv(payload).encode("utf-8")

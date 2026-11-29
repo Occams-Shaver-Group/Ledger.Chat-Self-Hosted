@@ -401,6 +401,26 @@ async def test_setup_creates_ledger_and_bank(setup_patches, mock_db: AsyncMock) 
 
 
 @pytest.mark.asyncio
+async def test_a_bank_account_is_born_in_the_entity_currency(
+    setup_patches, mock_db: AsyncMock
+) -> None:
+    """A USD entity's account is created USD, not the validator's GBP default."""
+    with patch(
+        "src.services.setup_service.EntityService.get_entity",
+        AsyncMock(return_value=make_entity(currency="USD")),
+    ):
+        await setup_entity(
+            mock_db,
+            ENTITY_ID,
+            "uk_limited_company_vat",
+            bank_accounts=[SetupBankAccount(name="Chase Business Checking")],
+        )
+
+    data = setup_patches["create_bank"].await_args.args[1]
+    assert data.currency == "USD"
+
+
+@pytest.mark.asyncio
 async def test_opening_balance_facts_produce_balanced_draft(
     setup_patches, mock_db: AsyncMock
 ) -> None:

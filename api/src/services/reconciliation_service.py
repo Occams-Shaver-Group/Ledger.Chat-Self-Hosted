@@ -393,16 +393,44 @@ class ReconciliationService:
             description=data.description,
         )
 
+        # The entry belongs to the bank line's own book: the bank account's
+        # ENTITY, and money in that entity's currency — one company keeps one
+        # book. The account's own currency is only a fallback for the legacy
+        # (no-entity) scope, and GBP when neither names one. Setup used to
+        # create bank accounts as GBP and stamp the entity afterwards, so
+        # trusting the account's currency refused every setup-created account
+        # on a USD entity (422 on every reconcile).
+        from src.models.bank_account import BankAccount
+        from src.models.entity import Entity
+
+        bank_account = await db.get(BankAccount, bt.bank_account_id)
+        raw_entity_id = getattr(bank_account, "entity_id", None)
+        entry_entity_id = (
+            raw_entity_id if isinstance(raw_entity_id, uuid.UUID) else None
+        )
+        raw_currency = getattr(bank_account, "currency", None)
+        entry_currency: str | None = None
+        if entry_entity_id is not None:
+            entity = await db.get(Entity, entry_entity_id)
+            stored = getattr(entity, "currency", None)
+            if isinstance(stored, str) and stored.strip():
+                entry_currency = stored
+        elif isinstance(raw_currency, str) and raw_currency.strip():
+            entry_currency = raw_currency
+        entry_currency = entry_currency or "GBP"
+
         txn_data = TransactionCreate(
             description=data.description,
-            currency="GBP",
+            currency=entry_currency,
             effective_date=bt.date,
             postings=[posting1, posting2],
             idempotency_key=uuid.uuid4(),
         )
 
         try:
-            transaction = await TransactionService.create_transaction(db, txn_data)
+            transaction = await TransactionService.create_transaction(
+                db, txn_data, entity_id=entry_entity_id
+            )
             # Post the transaction
             transaction = await TransactionService.post_transaction(db, transaction.id)
         except AccountNotFoundError as exc:

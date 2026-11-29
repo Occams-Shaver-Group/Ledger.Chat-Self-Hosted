@@ -119,8 +119,12 @@ def _check_balance(legs: list[Leg], checks: list[str]) -> tuple[int, int]:
     return debits, credits
 
 
-def _formance_postings(legs: list[Leg]) -> list[dict[str, str]]:
-    """Mirror legs via the REAL build_formance_postings (F1)."""
+def _formance_postings(legs: list[Leg], currency: str = "GBP") -> list[dict[str, str]]:
+    """Mirror legs via the REAL build_formance_postings (F1).
+
+    ``currency`` is the entity's (F63-5): the preview must not say GBP for a
+    USD company. The default keeps every pre-F63 call byte-identical.
+    """
     postings = [
         PostingCreate(
             account_id=_uuid_for(leg.account),
@@ -130,7 +134,7 @@ def _formance_postings(legs: list[Leg]) -> list[dict[str, str]]:
         for leg in legs
     ]
     codes = {_uuid_for(leg.account): leg.account for leg in legs}
-    return build_formance_postings(postings, currency="GBP", codes=codes)
+    return build_formance_postings(postings, currency=currency, codes=codes)
 
 
 def _finish(
@@ -138,6 +142,8 @@ def _finish(
     legs: list[Leg],
     checks: list[str],
     derived: dict[str, int],
+    *,
+    currency: str = "GBP",
 ) -> ConstructedEntry:
     if not legs:
         raise ConstructorError(f"{skill_id}: entry has no legs")
@@ -145,7 +151,7 @@ def _finish(
     return ConstructedEntry(
         skill_id=skill_id,
         legs=legs,
-        formance_postings=_formance_postings(legs),
+        formance_postings=_formance_postings(legs, currency),
         derived=derived,
         checks=checks,
     )
@@ -181,7 +187,10 @@ def _month_share(net: int, periods: int, index: int) -> int:
 
 
 def bank_transfer(
-    facts: BankTransferFacts, codes: Mapping[str, str]
+    facts: BankTransferFacts,
+    codes: Mapping[str, str],
+    *,
+    currency: str = "GBP",
 ) -> ConstructedEntry:
     checks: list[str] = []
     if facts.amount_pence <= 0:
@@ -210,7 +219,7 @@ def bank_transfer(
         _dr(destination, destination_cls, facts.amount_pence, f"Transfer from {source}"),
         _cr(source, source_cls, facts.amount_pence, f"Transfer to {destination}"),
     ]
-    return _finish("bank-transfer", legs, checks, {})
+    return _finish("bank-transfer", legs, checks, {}, currency=currency)
 
 
 # ---------------------------------------------------------------------------
@@ -218,7 +227,12 @@ def bank_transfer(
 # ---------------------------------------------------------------------------
 
 
-def card_purchase(facts: CardPurchaseFacts, codes: Mapping[str, str]) -> ConstructedEntry:
+def card_purchase(
+    facts: CardPurchaseFacts,
+    codes: Mapping[str, str],
+    *,
+    currency: str = "GBP",
+) -> ConstructedEntry:
     """Cash-basis purchase paid immediately by card / bank transfer (F36b).
 
     Dr the expense/asset account net; standard/reduced-rated purchases add
@@ -269,7 +283,7 @@ def card_purchase(facts: CardPurchaseFacts, codes: Mapping[str, str]) -> Constru
     return _finish("card-purchase", legs, checks, {
         "gross_pence": gross,
         "vat_pence": vat,
-    })
+    }, currency=currency)
 
 
 # ---------------------------------------------------------------------------
@@ -278,7 +292,10 @@ def card_purchase(facts: CardPurchaseFacts, codes: Mapping[str, str]) -> Constru
 
 
 def customer_receipt(
-    facts: CustomerReceiptFacts, codes: Mapping[str, str]
+    facts: CustomerReceiptFacts,
+    codes: Mapping[str, str],
+    *,
+    currency: str = "GBP",
 ) -> ConstructedEntry:
     checks: list[str] = []
     if facts.amount_pence <= 0:
@@ -300,7 +317,7 @@ def customer_receipt(
             f"Receipt from {facts.customer_name}"),
         _cr("1100", ar_cls, facts.amount_pence, f"Receipt from {facts.customer_name}"),
     ]
-    return _finish("customer-receipt", legs, checks, {})
+    return _finish("customer-receipt", legs, checks, {}, currency=currency)
 
 
 # ---------------------------------------------------------------------------
@@ -309,7 +326,10 @@ def customer_receipt(
 
 
 def depreciation(
-    facts: DepreciationFacts, codes: Mapping[str, str]
+    facts: DepreciationFacts,
+    codes: Mapping[str, str],
+    *,
+    currency: str = "GBP",
 ) -> ConstructedEntry:
     checks: list[str] = []
     if facts.cost_pence <= 0:
@@ -360,7 +380,10 @@ def depreciation(
         _dr("6500", expense_cls, charge, "Monthly straight-line depreciation"),
         _cr("1360", contra_cls, charge, "Accumulated depreciation"),
     ]
-    return _finish("depreciation", legs, checks, {"monthly_charge_pence": charge})
+    return _finish(
+        "depreciation", legs, checks, {"monthly_charge_pence": charge},
+        currency=currency,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -373,6 +396,7 @@ def journal_accrual(
     codes: Mapping[str, str],
     *,
     reversal: bool = False,
+    currency: str = "GBP",
 ) -> ConstructedEntry:
     checks: list[str] = []
     if facts.amount_pence <= 0:
@@ -406,7 +430,7 @@ def journal_accrual(
         f"exactly two legs: Dr {expense_cls} expense, Cr {accrual_cls} accruals"
     )
     checks.append("no VAT leg on the accrual — VAT enters only via the invoice entry")
-    return _finish("journal-accrual", legs, checks, {})
+    return _finish("journal-accrual", legs, checks, {}, currency=currency)
 
 
 # ---------------------------------------------------------------------------
@@ -415,7 +439,10 @@ def journal_accrual(
 
 
 def opening_balances(
-    facts: OpeningBalancesFacts, codes: Mapping[str, str]
+    facts: OpeningBalancesFacts,
+    codes: Mapping[str, str],
+    *,
+    currency: str = "GBP",
 ) -> ConstructedEntry:
     checks: list[str] = []
     legs: list[Leg] = []
@@ -476,7 +503,10 @@ def opening_balances(
     checks.append("no Expense or Revenue legs")
     if not legs:
         raise ConstructorError("opening-balances: no accounts to open")
-    return _finish("opening-balances", legs, checks, {"equity_pence": equity})
+    return _finish(
+        "opening-balances", legs, checks, {"equity_pence": equity},
+        currency=currency,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -489,6 +519,7 @@ def payroll(
     codes: Mapping[str, str],
     *,
     journal: Literal["salary", "employer_ni", "employer_pension"] = "salary",
+    currency: str = "GBP",
 ) -> ConstructedEntry:
     checks: list[str] = []
     if facts.gross_pence <= 0:
@@ -588,7 +619,10 @@ def payroll(
             _cr(facts.pension_payable_account_code, pension_payable_cls,
                 facts.pension_employer_pence, "Employer pension due to scheme"),
         ]
-    return _finish("payroll", legs, checks, {"net_pence": net} if journal == "salary" else {})
+    return _finish(
+        "payroll", legs, checks, {"net_pence": net} if journal == "salary" else {},
+        currency=currency,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -602,6 +636,7 @@ def prepayment(
     *,
     stage: Literal["initial", "release"] = "initial",
     period_index: int = 0,
+    currency: str = "GBP",
 ) -> ConstructedEntry:
     checks: list[str] = []
     if facts.total_pence <= 0:
@@ -703,7 +738,7 @@ def prepayment(
     else:
         assert share is not None
         derived = {"month_share_pence": share}
-    return _finish("prepayment", legs, checks, derived)
+    return _finish("prepayment", legs, checks, derived, currency=currency)
 
 
 # ---------------------------------------------------------------------------
@@ -712,7 +747,10 @@ def prepayment(
 
 
 def sales_invoice(
-    facts: SalesInvoiceFacts | SalesInvoiceLinesFacts, codes: Mapping[str, str]
+    facts: SalesInvoiceFacts | SalesInvoiceLinesFacts,
+    codes: Mapping[str, str],
+    *,
+    currency: str = "GBP",
 ) -> ConstructedEntry:
     """A sale on credit: Dr AR gross / Cr revenue per account / Cr VAT 2210.
 
@@ -778,7 +816,7 @@ def sales_invoice(
     return _finish("sales-invoice", legs, checks, {
         "gross_pence": total_gross,
         "vat_pence": sum(vat_by_rate.values()),
-    })
+    }, currency=currency)
 
 
 # ---------------------------------------------------------------------------
@@ -787,7 +825,10 @@ def sales_invoice(
 
 
 def supplier_invoice(
-    facts: SupplierInvoiceFacts, codes: Mapping[str, str]
+    facts: SupplierInvoiceFacts,
+    codes: Mapping[str, str],
+    *,
+    currency: str = "GBP",
 ) -> ConstructedEntry:
     checks: list[str] = []
     if not facts.lines:
@@ -842,7 +883,7 @@ def supplier_invoice(
     return _finish("supplier-invoice", legs, checks, {
         "gross_pence": total_gross,
         "vat_pence": sum(vat_by_rate.values()),
-    })
+    }, currency=currency)
 
 
 # ---------------------------------------------------------------------------
@@ -851,7 +892,10 @@ def supplier_invoice(
 
 
 def supplier_payment(
-    facts: SupplierPaymentFacts, codes: Mapping[str, str]
+    facts: SupplierPaymentFacts,
+    codes: Mapping[str, str],
+    *,
+    currency: str = "GBP",
 ) -> ConstructedEntry:
     checks: list[str] = []
     if facts.amount_pence <= 0:
@@ -873,4 +917,4 @@ def supplier_payment(
         _cr(facts.bank_account_code, bank_cls, facts.amount_pence,
             f"Payment to {facts.supplier_name}"),
     ]
-    return _finish("supplier-payment", legs, checks, {})
+    return _finish("supplier-payment", legs, checks, {}, currency=currency)

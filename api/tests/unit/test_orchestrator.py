@@ -217,7 +217,7 @@ def test_build_system_prompt_lists_all_skills_with_schemas() -> None:
         assert f'"skill_id": "{skill_id}"' in prompt
     assert '"facts_schema"' in prompt
     assert "properties" in prompt  # JSON schema content
-    assert "INTEGER PENCE" in prompt
+    assert "INTEGER MINOR UNITS" in prompt
     assert "YYYY-MM-DD" in prompt
     assert '"20%", "5%", "0%", "exempt"' in prompt
     assert '"skill_id": null, "clarification"' in prompt
@@ -1182,7 +1182,7 @@ def test_build_document_system_prompt_carries_filename_and_text() -> None:
     assert "Total due 120.00" in prompt
     # The chat rules/skills still apply — same classification surface.
     assert '"skill_id": "supplier-invoice"' in prompt
-    assert "INTEGER PENCE" in prompt
+    assert "INTEGER MINOR UNITS" in prompt
 
 
 def test_build_document_system_prompt_truncates_long_text() -> None:

@@ -63,11 +63,14 @@ class TransactionCreate(BaseModel):
         default=None,
         description="Optional contact reference (Module 6)",
     )
-    currency: str = Field(
-        default="GBP",
+    currency: Optional[str] = Field(
+        default=None,
         min_length=3,
         max_length=3,
-        description="ISO 4217 currency code, defaults to GBP",
+        description=(
+            "ISO 4217 code; omitted inherits the entity's currency, and a "
+            "code that differs from it is refused (one company, one book)"
+        ),
     )
     effective_date: Optional[date] = Field(
         default=None,

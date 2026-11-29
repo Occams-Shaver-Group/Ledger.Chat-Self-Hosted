@@ -110,8 +110,9 @@ async def test_expense_with_cash_passes_the_cash_contact_to_the_transaction() ->
     cash_id = uuid.uuid4()
     captured = {}
 
-    async def _create_transaction(_db, tx_data):
+    async def _create_transaction(_db, tx_data, **kwargs):
         captured["contact_id"] = tx_data.contact_id
+        captured["entity_id"] = kwargs.get("entity_id")
         return MagicMock(id=uuid.uuid4(), total_amount=150000)
 
     with patch(

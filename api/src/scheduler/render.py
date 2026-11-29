@@ -13,10 +13,22 @@ its own shape:
     Trial Balance      code, account, debit, credit → totals → balanced
     Aged AR / AP       buckets summary → the outstanding lines → total
 
-UK presentation: dates as `1 October 2026`, amounts as `7,900.00` under a `£`
-column, totals on their own line under a rule, negatives in brackets. An
-unknown report type still falls back to the generic walker, so a sixth report
-degrades to "readable", not to "broken".
+UK presentation: dates as `1 October 2026`, amounts as `7,900.00` under a
+symbol column, totals on their own line under a rule, negatives in brackets.
+An unknown report type still falls back to the generic walker, so a sixth
+report degrades to "readable", not to "broken".
+
+**Currency (F63-5): the module-context mechanism, not parameter threading.**
+``render_text`` and ``render_html`` set the module-level ``_CURRENCY`` from
+``payload["currency"]`` before any row is built, and ``_amount`` /
+``_html_money`` / the HTML column headers read it. Chosen because the
+renderer is one synchronous pass over a payload: threading a currency
+argument through ~40 ``_row``/``_section``/``_total_row`` call sites would
+add a parameter that can only ever have one value per render, and a missed
+call site would silently print pounds. A payload without ``currency`` is
+GBP, exactly as before, and GBP keeps the bracket convention the existing
+statements use; any other currency prints its own sign and symbol
+(``-$5.00``, never ``$-5.00``).
 """
 
 from __future__ import annotations
@@ -24,10 +36,15 @@ from __future__ import annotations
 from datetime import date, datetime
 from typing import Any, Iterable, Optional
 
+from src.services.currency import currency_for, symbol_for
 from src.services.formatting import format_pence
 
 _AMOUNT_WIDTH = 12
 _CODE_WIDTH = 6
+
+#: The currency the current render is printing. Set by ``render_text`` /
+#: ``render_html`` from the payload; GBP until then (the legacy book).
+_CURRENCY = "GBP"
 
 
 # ---------------------------------------------------------------------------
@@ -64,14 +81,40 @@ def _long_date(value: Any) -> str:
     return str(value)
 
 
+def _set_currency(payload: dict[str, Any]) -> None:
+    """Point the module context at this payload's currency (default GBP)."""
+    global _CURRENCY
+    code = payload.get("currency")
+    _CURRENCY = code if isinstance(code, str) and code.strip() else "GBP"
+
+
 def _amount(pence: Optional[int]) -> str:
-    """A money cell; negatives in brackets, as accountants read them."""
+    """A money cell in the render's currency.
+
+    **GBP is the legacy statement, byte for byte:** the cell carries the
+    number only (the column heading carries the symbol), negatives in
+    brackets as accountants read them. **Any other currency names itself in
+    the cell** — the bare-number convention was built for a pounds column,
+    and a USD email that printed ``7,900.00`` with no marker would be no
+    better than the old ``£``. Its sign comes before the symbol, so a credit
+    reads ``-$5.00`` and never ``$-5.00``.
+    """
     if pence is None:
         return ""
+    legacy_gbp = currency_for(_CURRENCY).code == "GBP"
+    money = format_pence(abs(pence), _CURRENCY)
+    symbol = symbol_for(_CURRENCY)
+    inner = money[len(symbol):] if money.startswith(symbol) else money
     if pence < 0:
-        inner = format_pence(-pence).lstrip("£")
-        return f"({inner})"
-    return format_pence(pence).lstrip("£")
+        if legacy_gbp:
+            return f"({inner})"
+        return f"-{money}"
+    return inner if legacy_gbp else money
+
+
+def _money_symbol() -> str:
+    """The column-header symbol for the render's currency."""
+    return symbol_for(_CURRENCY)
 
 
 def _rule(width: int = 58) -> str:
@@ -315,7 +358,8 @@ def _text_for(payload: dict[str, Any]) -> list[str]:
 
 
 def render_text(payload: dict[str, Any]) -> str:
-    """The plain-text body of a report email."""
+    """The plain-text body of a report email (currency from the payload)."""
+    _set_currency(payload)
     lines = _text_for(payload)
     while lines and lines[-1] == "":
         lines.pop()
@@ -385,7 +429,7 @@ def _html_account_table(
         subtotal = section.get("total")
     return (
         "<table>"
-        "<tr><th>Code</th><th>Account</th><th class='num'>&pound;</th></tr>"
+        f"<tr><th>Code</th><th>Account</th><th class='num'>{_h(_money_symbol())}</th></tr>"
         + "".join(rows)
         + "<tr class='total'><td></td><td>Total</td>"
         f"<td class='num'>{_html_money(subtotal)}</td></tr>"
@@ -407,7 +451,7 @@ def _html_pl(payload: dict[str, Any]) -> str:
     """One table: header once, sections as rows, totals under a rule."""
     report = payload.get("report") or {}
     rows: list[str] = [
-        "<tr><th>Code</th><th>Account</th><th class='num'>&pound;</th></tr>"
+        f"<tr><th>Code</th><th>Account</th><th class='num'>{_h(_money_symbol())}</th></tr>"
     ]
 
     def section(title: str, data: dict[str, Any]) -> None:
@@ -454,7 +498,7 @@ def _html_pl(payload: dict[str, Any]) -> str:
 def _html_bs(payload: dict[str, Any]) -> str:
     report = payload.get("report") or {}
     rows: list[str] = [
-        "<tr><th>Code</th><th>Account</th><th class='num'>&pound;</th></tr>"
+        f"<tr><th>Code</th><th>Account</th><th class='num'>{_h(_money_symbol())}</th></tr>"
     ]
 
     def section(title: str, data: dict[str, Any]) -> None:
@@ -540,7 +584,8 @@ def _html_tb(payload: dict[str, Any]) -> str:
         f"<p class='sub'>{_h(_long_date(report.get('start_date','')))} to "
         f"{_h(_long_date(report.get('end_date','')))}</p>"
         "<table><tr><th>Code</th><th>Account</th>"
-        "<th class='num'>Debit &pound;</th><th class='num'>Credit &pound;</th></tr>"
+        f"<th class='num'>Debit {_h(_money_symbol())}</th>"
+        f"<th class='num'>Credit {_h(_money_symbol())}</th></tr>"
         + "".join(rows)
         + "<tr class='total'><td></td><td>Totals</td>"
         f"<td class='num'>{_html_money(report.get('total_debits'))}</td>"
@@ -574,7 +619,7 @@ def _html_aging(payload: dict[str, Any], kind: str) -> str:
         f"<h2>{_h(title)}</h2>",
         f"<p class='sub'>As at {_h(_long_date(report.get('as_of_date','')))}</p>",
         "<table><tr><th>Bucket</th><th class='num'>Invoices</th>"
-        "<th class='num'>&pound;</th></tr>"
+        f"<th class='num'>{_h(_money_symbol())}</th></tr>"
         + buckets
         + "<tr class='total'><td>Total</td><td></td>"
         f"<td class='num'>{_html_money(report.get('total_outstanding'))}</td></tr>"
@@ -583,7 +628,8 @@ def _html_aging(payload: dict[str, Any], kind: str) -> str:
     if lines:
         out.append(
             "<table><tr><th>Invoice</th><th>Customer</th><th>Due</th>"
-            "<th class='num'>Days</th><th class='num'>Outstanding &pound;</th></tr>"
+            "<th class='num'>Days</th>"
+            f"<th class='num'>Outstanding {_h(_money_symbol())}</th></tr>"
             + lines
             + "</table>"
         )
@@ -591,7 +637,8 @@ def _html_aging(payload: dict[str, Any], kind: str) -> str:
 
 
 def render_html(payload: dict[str, Any]) -> str:
-    """The HTML alternative of a report email."""
+    """The HTML alternative of a report email (currency from the payload)."""
+    _set_currency(payload)
     report_type = str(payload.get("report_type") or "")
     body = ""
     if report_type == "profit_and_loss":

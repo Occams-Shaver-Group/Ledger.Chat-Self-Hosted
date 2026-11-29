@@ -408,11 +408,30 @@ class TransactionService:
             p.debit_amount for p in data.postings
         )  # debits == credits at this point
 
+        from src.models.entity import Entity
+        from src.services.currency import (
+            CurrencyMismatchError,
+            effective_currency,
+        )
+
+        entity = await db.get(Entity, entity_id) if entity_id is not None else None
+        try:
+            tx_currency = effective_currency(
+                data.currency, getattr(entity, "currency", None) if entity is not None else None
+            )
+        except CurrencyMismatchError as exc:
+            raise TransactionServiceError(
+                f"transaction currency {exc.requested} does not match "
+                f"{getattr(entity, 'name', None) or 'the entity'}'s "
+                f"currency {exc.entity_currency} — one company keeps one "
+                "set of books.",
+                status_code=422,
+            ) from None
         transaction = Transaction(
             entity_id=entity_id,
             description=data.description,
             contact_id=data.contact_id,
-            currency=data.currency,
+            currency=tx_currency,
             status="draft",
             effective_date=data.effective_date,
             idempotency_key=data.idempotency_key,

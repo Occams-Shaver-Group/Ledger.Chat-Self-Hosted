@@ -25,6 +25,7 @@ __all__ = [
     "Leg",
     "ConstructedEntry",
     "canonical_class",
+    "construct",
     "resolve_from_coa",
     "CONSTRUCTORS",
 ]
@@ -107,3 +108,22 @@ CONSTRUCTORS: dict[str, Any] = {
     "supplier-invoice": _entry.supplier_invoice,
     "supplier-payment": _entry.supplier_payment,
 }
+
+
+def construct(
+    skill_id: str,
+    facts: Any,
+    codes: Mapping[str, str],
+    *,
+    currency: str = "GBP",
+) -> ConstructedEntry:
+    """Dispatch by skill id, forwarding the entity currency (F63-5).
+
+    One dispatcher so a caller cannot forget the currency: the preview's
+    Formance postings must name the entity's currency, not a fixed GBP. The
+    default keeps every pre-F63 caller byte-identical.
+    """
+    constructor = CONSTRUCTORS.get(skill_id)
+    if constructor is None:
+        raise ConstructorError(f"unknown skill id {skill_id!r}")
+    return constructor(facts, codes, currency=currency)

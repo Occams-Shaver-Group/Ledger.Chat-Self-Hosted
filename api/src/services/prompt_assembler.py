@@ -171,8 +171,8 @@ def _section_formance() -> str:
         "- **Transactions** are numbered, immutable postings.  Once written, they "
         "cannot be modified — corrections are made via reversing entries.\n"
         "- **Postings** have four fields: `source` (account address), `destination` "
-        "(account address), `amount` (in the smallest currency unit — INTEGER PENCE "
-        "for GBP), and `asset` (currency, e.g., 'GBP/2').\n"
+        "(account address), `amount` (INTEGER MINOR UNITS — 5000 = 50.00, never "
+        "a float), and `asset` (the entity's currency with `/2`, e.g. 'USD/2').\n"
         "- **Balances** are computed from the sum of all postings — there is no "
         "separate 'balance' table.  Every balance query is a live aggregation.\n"
         "- **Idempotency** is enforced — duplicate postings are rejected.\n\n"
@@ -241,7 +241,8 @@ def _section_rules() -> str:
     today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     return (
         "## OPERATIONAL RULES\n\n"
-        f"1. **All monetary amounts in INTEGER PENCE.**  £50.00 → 5000.  Never use floats.\n"
+        f"1. **All monetary amounts in INTEGER MINOR UNITS** (5000 = 50.00).  "
+        "Never use floats.\n"
         f"2. **Dates in ISO 8601 format** (YYYY-MM-DD).  Today is {today}.\n"
         "3. **Only call tools that exist** in the catalog above.\n"
         "4. **For setup: use `coa.load_template`** — never list individual accounts.\n"

@@ -52,7 +52,7 @@ The pre-F57 multi-line facts shape (`lines[]` of
 for the `sales_invoice` constructor and its tests, but no chat path produces
 it.
 
-Money is ALWAYS integer pence. VAT per line = floor(net × rate); for 20% this
+Money is ALWAYS integer minor units (pence for GBP, cents for USD/EUR). VAT per line = floor(net × rate); for 20% this
 is exactly net ÷ 5 in pence.
 
 ## US sales tax: name the state, or ask (F63-4c)
