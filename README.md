@@ -330,6 +330,9 @@ tool contracts, scope-mismatched approvals).
   (email, customer link, chat→invoice, entity scoping, payment links).
 - [`docs/reviews/2026-11-28-code-review.md`](docs/reviews/2026-11-28-code-review.md)
   — this review, with evidence.
+- [`docs/reviews/multi-jurisdiction-gap-2026-11-29.md`](docs/reviews/multi-jurisdiction-gap-2026-11-29.md)
+  — why company setup is UK/GBP only, and what a US/UK/EU-scoped build needs
+  (schema, charts, tax engine, currency, accounting basis).
 
 ## Contributing
 

@@ -89,7 +89,10 @@ limit is in the row rather than in a footnote.
 
 | You can | Where | Status |
 |---|---|---|
-| Keep several companies separate | Entity switcher | ✅ each has its own chart of accounts and books |
+| Keep several companies separate | Entity switcher | ✅ each has its own chart of accounts and books — **each in GBP, with a UK chart** |
+| Set up a US or EU company | Add Company | ⛔ **not built**: the form offers UK legal types and `uk-*` charts only, and `us-gaap` is rejected by the database. Gap analysis and plan: [`docs/reviews/multi-jurisdiction-gap-2026-11-29.md`](docs/reviews/multi-jurisdiction-gap-2026-11-29.md) |
+| Choose a currency per company | Add Company | ⚠️ the column exists (`entities.currency`), but the form never sets it and every amount is displayed and mirrored as GBP |
+| Cash vs accrual accounting | — | ⛔ not built (the `cash` option on an entity is a *VAT scheme*, not an accounting basis) |
 | Give people logins with different roles | Company → users | ✅ owner / admin / accountant / bookkeeper / viewer |
 | Require approval above a threshold | Approval settings | ✅ £500 default; a one-person book records a self-authorised decision instead of stranding the entry |
 | See what changed and who did it | Audit trail on entries | ✅ |
