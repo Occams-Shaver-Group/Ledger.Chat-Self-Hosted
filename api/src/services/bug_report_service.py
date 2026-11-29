@@ -50,6 +50,16 @@ RATE_LIMIT_PER_HOUR = 10
 #: instead of opening another one.
 DUPLICATE_WINDOW_HOURS = 24
 
+#: What the Where block says when the browser did not send a value. The
+#: metadata block records ``null`` for the same field; the prose cannot print
+#: a word like "unknown" in its place, because the two then disagree about the
+#: same fact and a reader learns to trust neither. Absence is stated as absence.
+NOT_CAPTURED = "not captured"
+
+#: A browser's user agent is the only unbounded Where value: clip it, because
+#: the issue body is not a log sink.
+USER_AGENT_MAX = 200
+
 _REDACTIONS: tuple[tuple[re.Pattern[str], str], ...] = (
     # JWTs (the session cookie is one of these)
     (re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b"), "<redacted-jwt>"),
@@ -93,6 +103,22 @@ def redact(text: str) -> str:
     for pattern, replacement in _REDACTIONS:
         text = pattern.sub(replacement, text)
     return text
+
+
+def where_value(value: Any, *, limit: Optional[int] = None) -> str:
+    """One "Where" value, or the truth that it was not captured.
+
+    Missing and blank are the same fact — the report does not know this field —
+    and both are reported as :data:`NOT_CAPTURED`. Substituting a plausible
+    word ("unknown", "unknown view") would put a fact in the prose that the
+    fenced metadata block contradicts with ``null``.
+    """
+    if value is None:
+        return NOT_CAPTURED
+    text = redact(str(value)).strip()
+    if not text:
+        return NOT_CAPTURED
+    return text[:limit] if limit else text
 
 
 def fingerprint(notes: str, context: Optional[dict[str, Any]] = None) -> str:
@@ -141,7 +167,7 @@ def build_issue(
     data, and nothing in the prose is treated as an instruction.
     """
     context = report.context or {}
-    route = redact(str(context.get("route") or "")) or "unknown view"
+    route = redact(str(context.get("route") or "")).strip()
     summary = (report.notes.strip().splitlines() or ["Bug report"])[0][:90]
     title = f"[bug] {summary}" if summary else "[bug] Bug report from the app"
 
@@ -153,7 +179,7 @@ def build_issue(
         "status": report.status,
         "risk_score": report.risk_score,
         "triage_layer": report.triage_layer,
-        "route": route,
+        "route": route or None,
         "app_version": context.get("app_version"),
         "api_version": context.get("api_version"),
         "user_agent": context.get("user_agent"),
@@ -173,11 +199,13 @@ def build_issue(
         "",
         "## Where",
         "",
-        f"- view: `{route}`",
-        f"- app version: `{meta['app_version'] or 'unknown'}`",
-        f"- api version: `{meta['api_version'] or 'unknown'}`",
+        f"- view: `{where_value(route)}`",
+        f"- app version: `{where_value(meta['app_version'])}`",
+        f"- api version: `{where_value(meta['api_version'])}`",
+        # "none" is a fact about the book, not an invented value: it means no
+        # entity was attached to the report, and the metadata block agrees.
         f"- entity: `{meta['entity_id'] or 'none'}`",
-        f"- browser: `{redact(str(meta['user_agent'] or 'unknown'))[:200]}`",
+        f"- browser: `{where_value(meta['user_agent'], limit=USER_AGENT_MAX)}`",
     ]
     if console:
         lines += ["", "## Console", "", "```text"]

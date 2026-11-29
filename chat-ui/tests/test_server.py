@@ -2998,6 +2998,32 @@ def test_f62_the_page_reports_the_commit_that_rendered_it(client: TestClient) ->
     assert "__AA_BUILD__" not in body
 
 
+def test_f62_a_build_nobody_knew_is_reported_as_nothing_not_as_a_version(
+    client: TestClient,
+) -> None:
+    """A build nobody recorded is absent, not a version called "unknown".
+
+    This value rides into the issue's Where section as ``app version``. The API
+    turns a missing version into "not captured"; a literal "unknown" injected
+    here would defeat that and put a fabricated fact back into the report.
+    """
+    import os
+
+    previous = os.environ.get("AA_BUILD")
+    os.environ.pop("AA_BUILD", None)
+    try:
+        body = client.get("/").text
+    finally:
+        if previous is None:
+            os.environ.pop("AA_BUILD", None)
+        else:
+            os.environ["AA_BUILD"] = previous
+
+    assert 'var APP_BUILD = "unknown";' not in body
+    assert "__AA_BUILD__" not in body
+    assert "var APP_BUILD = null;" in body
+
+
 def test_f62_the_report_is_proxied_to_the_api_route(client: TestClient, monkeypatch) -> None:
     import server as chat_server
 
