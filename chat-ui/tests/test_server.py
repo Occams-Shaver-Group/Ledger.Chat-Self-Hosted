@@ -1600,7 +1600,7 @@ def test_issue6_contacts_panel_is_scoped_to_the_selected_company() -> None:
         "'/merge')" in html
     )
     # Switching company clears the previous company's cards and re-fetches.
-    assert "contactCache = {};\n  loadContacts();" in html
+    assert "contactCache = {};\n  var contactsReady = loadContacts();" in html
     # The old "one global book" copy is gone: it was the bug in words.
     assert "shared across all entities" not in html
     assert "Contacts are global" not in html
@@ -1654,8 +1654,15 @@ def test_f54_invoice_list_proxy_forwards_query_and_caller_token(
     client: TestClient, admin_upstream
 ) -> None:
     """GET /api/invoices → /api/v1/invoices/ — the trailing slash is pinned
-    (the slash-less URL 307-redirects to a host the browser cannot reach)."""
-    resp = client.get("/api/invoices", params={"status": "draft", "limit": "10"})
+    (the slash-less URL 307-redirects to a host the browser cannot reach).
+
+    Issue #5 — the selected company rides along as ``entity_id``.
+    """
+    entity_id = "0b7b5e22-6b1e-4a0e-9f4e-0f0a2b1c3d4e"
+    resp = client.get(
+        "/api/invoices",
+        params={"status": "draft", "limit": "10", "entity_id": entity_id},
+    )
 
     assert resp.status_code == 200
     reqs = [r for r in admin_upstream if r.url.path == "/api/v1/invoices/"]
@@ -1664,6 +1671,7 @@ def test_f54_invoice_list_proxy_forwards_query_and_caller_token(
     assert req.method == "GET"
     assert req.url.params.get("status") == "draft"
     assert req.url.params.get("limit") == "10"
+    assert req.url.params.get("entity_id") == entity_id
     assert req.headers.get("authorization") == "Bearer test-token"
 
 
@@ -2038,8 +2046,11 @@ def test_f54_invoices_panel_and_new_invoice_contract() -> None:
     assert 'id="invoice-lines"' in html
     assert 'id="invoice-totals"' in html
     assert 'id="invoice-create-submit"' in html
-    # The four proxy calls (list, create, send, PDF).
-    assert "fetch('/api/invoices?limit=50' + invoiceFilterQuery())" in html
+    # The four proxy calls (list, create, send, PDF). Issue #5 — the list
+    # carries the range filters AND the selected company's scope.
+    assert "var url = '/api/invoices?limit=50' + invoiceFilterQuery();" in html
+    assert "url += '&entity_id=' + encodeURIComponent(AppState.entityId);" in html
+    assert "var resp = await fetch(url);" in html
     assert "fetch('/api/invoices', {" in html
     assert "'/api/invoices/' + encodeURIComponent(invoiceId) + '/send'" in html
     assert "'/api/invoices/' + encodeURIComponent(invoiceId) + '/pdf'" in html
@@ -2992,9 +3003,11 @@ def test_f60_the_invoice_list_collapses_and_the_state_is_remembered() -> None:
 def test_f60_the_range_is_sent_to_the_api_not_applied_to_one_page() -> None:
     html = CHATUI_INDEX.read_text(encoding="utf-8")
 
-    fetch_line = html.split("async function loadInvoices(contactsReady) {", 1)[1]
-    fetch_line = fetch_line.split("\n", 3)[3]
-    assert "fetch('/api/invoices?limit=50' + invoiceFilterQuery())" in fetch_line
+    load_body = html.split("async function loadInvoices(contactsReady) {", 1)[1]
+    load_body = load_body.split("function markInvoiceListSelection()", 1)[0]
+    assert "var url = '/api/invoices?limit=50' + invoiceFilterQuery();" in load_body
+    # Issue #5 — the same request names the selected company.
+    assert "entity_id=" in load_body
 
     query = html.split("function invoiceFilterQuery() {", 1)[1].split("\n}", 1)[0]
     assert "'&date_from='" in query

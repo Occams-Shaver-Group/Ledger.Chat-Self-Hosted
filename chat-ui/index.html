@@ -1810,18 +1810,25 @@ function switchEntity(entityId) {
   // One scope, full fan-out: the preview is cleared and every pane
   // (pending, reports, books) re-fetches under the new entity.
   renderPreview(null);
+  // Issue #5 — Invoices belongs to the selected company too. Clear the
+  // previous company's list, card and cached rows BEFORE the new list
+  // arrives; a stale card must not survive a company change.
+  resetInvoiceScope();
   setPreviewStatus('Entity scope changed — drafts, reports and books reloaded.', 'ready');
   loadPendingDrafts();
   loadFormanceReport();
   loadBooks();
   // Issue #6 — Contacts belongs to the selected company.  Clear the previous
   // company's cards at once (the edit modal must never offer them) and
-  // re-fetch this company's book.
+  // re-fetch this company's book. The invoice list waits for that fetch so
+  // its rows can name the customer from the new company's cards.
   contactCache = {};
-  loadContacts();
+  var contactsReady = loadContacts();
   // F57: the invoice line's revenue accounts belong to the entity's chart —
   // a cached list from the previous company must not be offered.
   _invoiceRevenueAccounts = null;
+  // Issue #5 — re-fetch the invoice panel under the new company.
+  loadInvoices(contactsReady);
   // F27: the company-details modal shows the SELECTED entity — re-render
   // it if it happens to be open during a switch.
   var adminOverlay = document.getElementById('company-admin-overlay');
@@ -4072,6 +4079,10 @@ document.getElementById('contact-add').addEventListener('click', addContact);
 //  integer pence, then total = subtotal + vat_total.
 // ═══════════════════════════════════════════
 var invoiceCache = [];
+// Issue #5 — the list is the SELECTED company's book. Every fetch and every
+// scope reset bumps this, so a reply that belongs to a company the user has
+// already left cannot repaint the panel with that company's invoices.
+var invoicesGen = 0;
 
 // ── F63-4 — a rate is a LABEL; the arithmetic is integer basis points ──
 // "8.25%" → 825, "20%" → 2000, exempt/0%/blank → 0, and tax is
@@ -4497,19 +4508,51 @@ function renderInvoiceCount(total, shown) {
   }
 }
 
+// Issue #5 — the invoice panel and card belong to the SELECTED company.
+// A company switch (or a newly created company) must not leave the previous
+// company's rows, card or cached list on screen: clear them at once, before
+// the new company's list arrives. The shared Entry preview is taken back too
+// — its invoice Approve/Reject buttons post to the PREVIOUS company's invoice.
+function resetInvoiceScope() {
+  invoicesGen++;                 // any reply still in flight is now stale
+  invoiceCache = [];
+  InvoiceState.cardInvoiceId = null;
+  InvoiceState.cardStatus = null;
+  InvoiceState.transactionStatus = null;
+  InvoiceState.approvalId = null;
+  var list = document.getElementById('invoices-list');
+  if (list) list.innerHTML = '<div class="contacts-empty">Loading invoices…</div>';
+  renderInvoiceCount(null, 0);
+  var card = document.getElementById('invoice-card');
+  if (card) card.style.display = 'none';
+  var status = document.getElementById('invoices-status');
+  if (status) status.textContent = '';
+  var err = document.getElementById('invoices-error');
+  if (err) err.textContent = '';
+  clearEntryPreview('', '');
+}
+
 async function loadInvoices(contactsReady) {
+  var myGen = ++invoicesGen;
   var list = document.getElementById('invoices-list');
   if (!list) return;
   var err = document.getElementById('invoices-error');
   if (err) err.textContent = '';
   try {
-    var resp = await fetch('/api/invoices?limit=50' + invoiceFilterQuery());
+    // Issue #5 — the list is the SELECTED company's invoice book (the API
+    // scopes on entity_id). Without the parameter the panel received every
+    // company's invoices, which is the reported defect.
+    var url = '/api/invoices?limit=50' + invoiceFilterQuery();
+    if (AppState.entityId) url += '&entity_id=' + encodeURIComponent(AppState.entityId);
+    var resp = await fetch(url);
     var data = await resp.json().catch(function() { return null; });
     if (!resp.ok) throw new Error(invoiceApiError(data, resp.status));
     // Customer names come from the selected company's contact cards; on
     // first paint the contacts fetch is still in flight, so wait for it
     // before rendering.
     if (contactsReady) await contactsReady;
+    // A reply for a company the user has already left must not repaint.
+    if (myGen !== invoicesGen) return;
     invoiceCache = (data && data.invoices) || [];
     renderInvoiceCount(data && data.total, invoiceCache.length);
     if (!invoiceCache.length) {
@@ -4537,6 +4580,7 @@ async function loadInvoices(contactsReady) {
     }).join('');
     markInvoiceListSelection();
   } catch (e) {
+    if (myGen !== invoicesGen) return;
     list.innerHTML = '<div class="contacts-empty">Invoices unavailable: ' + esc(e.message) + '</div>';
   }
 }
@@ -5567,9 +5611,8 @@ document.getElementById('invoice-reject').addEventListener('click', rejectInvoic
 
 // ═══════════════════════════════════════════
 //  INIT — entities first (they set the scope), then every pane fans out
-//  under that scope, then the backend status poll.  Contacts are GLOBAL
-//  (not entity-scoped): fetched once per page load, then again after
-//  each successful add.
+//  under that scope (contacts, invoices, pending, reports, books), then the
+//  backend status poll.
 // ═══════════════════════════════════════════
 (async function init() {
   loadInvoiceFilter();
