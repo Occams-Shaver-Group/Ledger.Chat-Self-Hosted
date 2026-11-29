@@ -20,7 +20,7 @@ from contextvars import ContextVar
 
 import httpx
 from fastapi import FastAPI, Request, Response
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 import uvicorn
 
 # The LLM transport is shared with the API service so there is exactly ONE
@@ -130,6 +130,10 @@ async def root():
             },
         )
     content = index_path.read_text()
+    # F62: the page reports the commit that rendered it. A bug report whose
+    # version is "unknown" sends the fixing agent looking at the wrong tree.
+    build = (os.getenv("AA_BUILD") or "").strip() or "unknown"
+    content = content.replace('"__AA_BUILD__"', json.dumps(build))
     # The page IS the app, so it must revalidate on every load: no-cache
     # (not no-store) still permits a cached copy, but never one shown
     # without asking the server — so a deploy is picked up on the next load.
@@ -740,6 +744,43 @@ async def merge_contact(contact_id: str, data: dict):
 # /api/v1/invoices 307-redirects to /invoices/, and a redirect to the
 # private API host is unreachable from the browser.
 # ---------------------------------------------------------------------------
+
+
+@app.get("/vendor/html2canvas.min.js")
+async def vendor_html2canvas():
+    """F62: the screenshot renderer, served locally (no CDN at runtime).
+
+    A bug reporter that depends on a third-party CDN is a reporter that fails
+    exactly when the network is the thing that broke.
+    """
+    path = UI_DIR / "vendor" / "html2canvas.min.js"
+    if not path.exists():
+        return JSONResponse(
+            status_code=404,
+            content={"status": "error", "type": "vendor_missing"},
+        )
+    return FileResponse(
+        path,
+        media_type="application/javascript",
+        headers={"Cache-Control": "public, max-age=86400"},
+    )
+
+
+@app.post("/api/bug-reports")
+async def create_bug_report(data: dict):
+    """POST → /api/v1/bug-reports (F62).
+
+    The session token rides along, so the report is attributed to the account
+    that filed it; the API triages and decides whether anything is published.
+    """
+    url = f"{API_BASE_URL}/api/v1/bug-reports"
+    headers = await _admin_auth_headers()
+    try:
+        client = _get_upstream_client()
+        resp = await client.post(url, headers=headers, json=dict(data or {}))
+    except httpx.HTTPError as exc:
+        return _admin_unreachable(exc)
+    return _admin_passthrough(resp)
 
 
 @app.get("/api/invoices")

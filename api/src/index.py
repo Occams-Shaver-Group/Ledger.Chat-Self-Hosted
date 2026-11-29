@@ -18,6 +18,7 @@ from src.middleware.auth import get_current_user
 from src.routes.auth import router as auth_router
 from src.routes.bank import router as bank_router
 from src.routes.bank_rules import router as bank_rules_router
+from src.routes.bug_reports import router as bug_reports_router
 from src.routes.chat import router as chat_router, ws_router as chat_ws_router
 from src.routes.coa import router as coa_router
 from src.routes.contacts import router as contacts_router
@@ -101,6 +102,7 @@ app.include_router(approval_settings_router, dependencies=_AUTH)
 app.include_router(auth_router)
 app.include_router(bank_router, dependencies=_AUTH)
 app.include_router(bank_rules_router, dependencies=_AUTH)
+app.include_router(bug_reports_router, dependencies=_AUTH)
 app.include_router(chat_router, dependencies=_AUTH)
 # No HTTP dependency here: the socket authenticates its own handshake.
 app.include_router(chat_ws_router)

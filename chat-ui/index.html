@@ -692,6 +692,25 @@
     color:var(--text-dim4); margin:16px 0 0; font-weight:700;
   }
 
+  /* ── F62: bug report — capture, triage, file ── */
+  .bug-btn { font-size:13px; padding:7px 10px; }
+  .bug-note {
+    font-size:10.5px; color:var(--text-dim3); line-height:1.45;
+  }
+  #bug-notes {
+    width:100%; box-sizing:border-box; min-height:96px; resize:vertical;
+    background:var(--surface2); border:1px solid var(--border4); color:var(--text);
+    border-radius:8px; padding:8px 10px; font-family:inherit; font-size:12.5px;
+  }
+  #bug-notes:focus { outline:none; border-color:var(--accent); }
+  .bug-receipt {
+    font-size:11.5px; line-height:1.5; color:var(--text2);
+    background:var(--surface2); border:1px solid var(--border4);
+    border-radius:8px; padding:8px 10px;
+  }
+  .bug-receipt.ok { border-color:#34a795; }
+  .bug-receipt.warn { border-color:var(--amber); }
+
   /* ── Responsive ── */
   @media (max-width:900px) {
     .body-columns { flex-direction:column; }
@@ -702,6 +721,7 @@
     .topbar { padding:0 12px; gap:10px; }
   }
 </style>
+<script src="/vendor/html2canvas.min.js" defer></script>
 </head>
 <body>
 
@@ -727,6 +747,8 @@
       <button class="topbar-pill" id="add-company-btn" title="Add a company — creates the entity, chart of accounts, bank account and opening balances" style="cursor:pointer;font-family:inherit">+ Add company</button>
       <button class="topbar-pill" id="company-admin-btn" title="Company details & users" style="cursor:pointer;font-family:inherit">🏢 Company</button>
       <button class="topbar-pill" id="settings-btn" title="Settings" style="cursor:pointer;font-family:inherit;font-size:14px;padding:7px 10px">⚙</button>
+      <button class="topbar-pill bug-btn" id="bug-btn" title="Report a bug — captures the console and a screenshot, then files it"
+              style="cursor:pointer;font-family:inherit" onclick="openBugReport()">🐞</button>
       <div class="status-dot" id="status-dot"></div>
       <span id="status-text" style="font-size:12px;color:var(--text-dim3)">connecting...</span>
     </div>
@@ -1008,6 +1030,35 @@
              onkeydown="if(event.key==='Enter'){doLogin();}" />
       <div id="login-error" style="color:var(--red);font-size:12px;display:none"></div>
       <button class="modal-btn-primary" id="login-btn" onclick="doLogin()">Sign in</button>
+    </div>
+  </div>
+</div>
+
+<!-- ── F62: bug report. The notes are untrusted text: the server triages
+     every report before anything reaches GitHub or an agent. ── -->
+<div class="modal-overlay" id="bug-overlay" onclick="closeBugReport()">
+  <div class="modal-panel" style="width:92%;max-width:520px" onclick="event.stopPropagation()">
+    <div class="modal-header"><span>Report a bug</span></div>
+    <div class="modal-body settings-form">
+      <label for="bug-notes">What happened?</label>
+      <textarea id="bug-notes" maxlength="8000"
+                placeholder="What you did, what you expected, and what happened instead."></textarea>
+      <label style="display:flex;align-items:center;gap:8px;font-size:12px">
+        <input type="checkbox" id="bug-include-context" checked style="width:auto" />
+        Include console errors and a screenshot of this view
+      </label>
+      <div class="bug-note" id="bug-context-summary"></div>
+      <div class="bug-note">
+        Reports are checked for instruction-shaped text before they are filed.
+        A held report says so and nothing leaves the app.
+      </div>
+      <div id="bug-error" style="color:var(--red);font-size:12px;display:none"></div>
+      <div class="bug-receipt" id="bug-receipt" style="display:none"></div>
+      <div style="display:flex;gap:8px">
+        <button class="modal-btn-primary" id="bug-send" onclick="sendBugReport()">Send report</button>
+        <button class="modal-btn-primary" id="bug-cancel" style="background:var(--surface3);color:var(--text)"
+                onclick="closeBugReport()">Close</button>
+      </div>
     </div>
   </div>
 </div>
@@ -1432,6 +1483,177 @@ var AppState = {
 // formance response look stale forever (reports pane stuck on 'Loading…').
 var formanceGen = 0;
 var booksGen = 0;
+
+// ═══════════════════════════════════════════
+//  F62 — bug reporting: capture, then triage
+// ═══════════════════════════════════════════
+// The report is untrusted text: the API triages it before anything reaches
+// GitHub or an agent. Capture is therefore bounded and redacted at the source —
+// a console line can carry a token, and the repository is public.
+var APP_BUILD = "__AA_BUILD__";
+var BugCapture = { console: [], requests: [], max: 40 };
+
+function recordBugLine(line) {
+  try {
+    BugCapture.console.push(String(line).slice(0, 500));
+    if (BugCapture.console.length > BugCapture.max) BugCapture.console.shift();
+  } catch (e) { /* capture must never break the app */ }
+}
+
+function recordBugRequest(item) {
+  try {
+    BugCapture.requests.push(item);
+    if (BugCapture.requests.length > 20) BugCapture.requests.shift();
+  } catch (e) { /* as above */ }
+}
+
+// Same shapes the server redacts, applied here too: a token that never leaves
+// the browser cannot leak from the server either.
+function redactClient(text) {
+  return String(text == null ? '' : text)
+    .replace(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g, '<redacted-jwt>')
+    .replace(/\bbearer\s+[A-Za-z0-9._\-]{12,}/gi, 'Bearer <redacted>')
+    .replace(/\baa_session=[^;\s,"']+/g, 'aa_session=<redacted>')
+    .replace(/\b(password|passwd|secret|api[_-]?key|access[_-]?token)\b\s*[:=]\s*[^\s"',;]{4,}/gi, '$1=<redacted>')
+    .replace(/\bsk-[A-Za-z0-9]{16,}\b/g, '<redacted-key>')
+    .replace(/\bgh[pousr]_[A-Za-z0-9]{20,}\b/g, '<redacted-github-token>');
+}
+
+(function installBugCapture() {
+  ['error', 'warn'].forEach(function(level) {
+    var original = console[level];
+    if (typeof original !== 'function') return;
+    console[level] = function() {
+      try {
+        var parts = Array.prototype.map.call(arguments, function(a) {
+          if (typeof a === 'string') return a;
+          try { return JSON.stringify(a); } catch (e) { return String(a); }
+        });
+        recordBugLine(level + ': ' + redactClient(parts.join(' ')));
+      } catch (e) { /* ignore */ }
+      return original.apply(console, arguments);
+    };
+  });
+  window.addEventListener('error', function(e) {
+    recordBugLine('error: ' + redactClient((e && e.message) || 'unknown') +
+      ' @ ' + ((e && e.filename) || '?') + ':' + ((e && e.lineno) || 0));
+  });
+  window.addEventListener('unhandledrejection', function(e) {
+    var reason = e && e.reason;
+    recordBugLine('unhandledrejection: ' + redactClient((reason && reason.message) || reason));
+  });
+  // Method, path and status only. Never a body: a request body can hold a
+  // password or a token, and this text is destined for a public issue tracker.
+  var originalFetch = window.fetch;
+  if (typeof originalFetch === 'function') {
+    window.fetch = function(input, init) {
+      var method = (init && init.method) || 'GET';
+      var url = typeof input === 'string' ? input : ((input && input.url) || '');
+      return originalFetch.apply(this, arguments).then(function(resp) {
+        if (!resp.ok) recordBugRequest({ method: method, url: url, status: resp.status });
+        return resp;
+      }, function(err) {
+        recordBugRequest({
+          method: method, url: url, status: 0,
+          error: redactClient((err && err.message) || err)
+        });
+        throw err;
+      });
+    };
+  }
+})();
+
+function openBugReport() {
+  var overlay = document.getElementById('bug-overlay');
+  var receipt = document.getElementById('bug-receipt');
+  var error = document.getElementById('bug-error');
+  if (receipt) { receipt.style.display = 'none'; receipt.textContent = ''; }
+  if (error) { error.style.display = 'none'; error.textContent = ''; }
+  var summary = document.getElementById('bug-context-summary');
+  if (summary) {
+    summary.textContent = BugCapture.console.length + ' console line(s) and ' +
+      BugCapture.requests.length + ' failed request(s) will be attached.';
+  }
+  if (overlay) overlay.classList.add('open');
+  var notes = document.getElementById('bug-notes');
+  if (notes) notes.focus();
+}
+
+function closeBugReport() {
+  var overlay = document.getElementById('bug-overlay');
+  if (overlay) overlay.classList.remove('open');
+}
+
+async function captureScreenshot() {
+  // Optional by design: a browser that cannot render a canvas still files a
+  // report with the console, and the report must never fail because of a image.
+  try {
+    if (typeof html2canvas !== 'function') return null;
+    var canvas = await html2canvas(document.body, {
+      backgroundColor: '#070708', scale: 1, logging: false, useCORS: true
+    });
+    var data = canvas.toDataURL('image/png');
+    // 3 MB decoded is the server cap; ~4 MB of base64 leaves room for padding.
+    return data.length > 4_000_000 ? null : data;
+  } catch (e) {
+    return null;
+  }
+}
+
+async function sendBugReport() {
+  var notesEl = document.getElementById('bug-notes');
+  var sendBtn = document.getElementById('bug-send');
+  var errorEl = document.getElementById('bug-error');
+  var receipt = document.getElementById('bug-receipt');
+  var includeContext = document.getElementById('bug-include-context');
+  var notes = notesEl ? notesEl.value.trim() : '';
+  if (notes.length < 10) {
+    if (errorEl) { errorEl.textContent = 'Please describe the problem in a sentence or two.'; errorEl.style.display = 'block'; }
+    return;
+  }
+  if (sendBtn) sendBtn.disabled = true;
+  if (errorEl) { errorEl.style.display = 'none'; errorEl.textContent = ''; }
+  try {
+    var payload = { notes: redactClient(notes) };
+    if (!includeContext || includeContext.checked) {
+      payload.context = {
+        route: location.pathname + location.hash,
+        app_version: APP_BUILD,
+        user_agent: navigator.userAgent,
+        entity_id: (typeof AppState !== 'undefined' && AppState.entityId) || null,
+        console: BugCapture.console.slice(-40).map(redactClient),
+        requests: BugCapture.requests.slice(-20),
+        reported_at: new Date().toISOString()
+      };
+      var shot = await captureScreenshot();
+      if (shot) payload.screenshot_base64 = shot;
+    }
+    var resp = await fetch('/api/bug-reports', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    var data = await resp.json().catch(function() { return null; });
+    if (!resp.ok) {
+      throw new Error((data && (data.message || data.detail)) || ('HTTP ' + resp.status));
+    }
+    if (receipt) {
+      receipt.className = 'bug-receipt ' + (data.status === 'filed' ? 'ok' : 'warn');
+      receipt.textContent = data.message +
+        (data.issue_url ? ' Tracked as ' + data.issue_url : '');
+      receipt.style.display = 'block';
+    }
+    if (data.status === 'filed') {
+      if (notesEl) notesEl.value = '';
+      BugCapture.console.length = 0;
+      BugCapture.requests.length = 0;
+    }
+  } catch (e) {
+    if (errorEl) { errorEl.textContent = 'Could not send the report: ' + e.message; errorEl.style.display = 'block'; }
+  } finally {
+    if (sendBtn) sendBtn.disabled = false;
+  }
+}
 
 function esc(s) {
   return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');

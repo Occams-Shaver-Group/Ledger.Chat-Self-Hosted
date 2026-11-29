@@ -4,6 +4,7 @@ from src.models.account import Account
 from src.models.approval import ApprovalRequest, ApprovalSettings, ApprovalStep
 from src.models.bank_account import BankAccount, BankTransaction
 from src.models.bank_rule import BankRule
+from src.models.bug_report import BugReport
 from src.models.chat_memory import ChatMemoryTurn
 from src.models.document import Document
 from src.models.entity import Entity
@@ -22,6 +23,7 @@ __all__ = [
     "ApprovalStep",
     "BankAccount",
     "BankRule",
+    "BugReport",
     "BankTransaction",
     "ChatMemoryTurn",
     "CreditNote",

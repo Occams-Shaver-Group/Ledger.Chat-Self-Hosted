@@ -2929,3 +2929,107 @@ def test_f61_the_chevron_flips_and_says_what_it_will_do() -> None:
     # Each button names its own pane, so the tooltip is never "this panel".
     for noun in ("the books", "the contacts", "the reports", "the invoice list"):
         assert 'data-pane-noun="%s"' % noun in html, noun
+
+
+# ---------------------------------------------------------------------------
+# Contract F62 — a bug report from the page is capture, redact, triage, then
+# file. The notes are untrusted text; the repository they become an issue in
+# is public.
+# ---------------------------------------------------------------------------
+
+
+def test_f62_the_bug_button_and_its_modal_exist(client: TestClient) -> None:
+    html = client.get("/").text
+
+    assert 'id="bug-btn"' in html
+    assert "onclick=\"openBugReport()\"" in html
+    assert 'id="bug-overlay"' in html
+    assert 'id="bug-notes"' in html
+    assert 'id="bug-include-context"' in html
+    assert 'id="bug-receipt"' in html
+    assert "function sendBugReport()" in html
+
+
+def test_f62_capture_is_bounded_and_redacted_at_the_source() -> None:
+    html = CHATUI_INDEX.read_text(encoding="utf-8")
+
+    cap = html.split("function recordBugLine(line) {", 1)[1].split("\n}", 1)[0]
+    assert "BugCapture.console.length > BugCapture.max" in cap
+    assert "BugCapture.console.shift()" in cap
+
+    redact = html.split("function redactClient(text) {", 1)[1].split("\n}", 1)[0]
+    for shape in ("eyJ", "bearer", "aa_session", "sk-", "gh[pousr]_"):
+        assert shape in redact, shape
+
+
+def test_f62_capture_never_records_a_request_body() -> None:
+    """A request body can hold a password; the issue tracker is public."""
+    html = CHATUI_INDEX.read_text(encoding="utf-8")
+    wrapper = html.split("window.fetch = function(input, init) {", 1)[1].split("\n    };", 1)[0]
+
+    assert "method: method, url: url, status: resp.status" in wrapper
+    assert "body" not in wrapper
+
+
+def test_f62_a_screenshot_failure_never_fails_the_report() -> None:
+    html = CHATUI_INDEX.read_text(encoding="utf-8")
+    shot = html.split("async function captureScreenshot() {", 1)[1].split("\n}", 2)[0]
+
+    assert "if (typeof html2canvas !== 'function') return null;" in shot
+    assert "} catch (e) {\n    return null;" in shot
+
+
+def test_f62_the_page_reports_the_commit_that_rendered_it(client: TestClient) -> None:
+    """A report whose version is "unknown" sends the fixer to the wrong tree."""
+    import json as _json
+    import os
+
+    previous = os.environ.get("AA_BUILD")
+    os.environ["AA_BUILD"] = "abc1234"
+    try:
+        body = client.get("/").text
+    finally:
+        if previous is None:
+            os.environ.pop("AA_BUILD", None)
+        else:
+            os.environ["AA_BUILD"] = previous
+
+    assert 'var APP_BUILD = "abc1234";' in body
+    assert "__AA_BUILD__" not in body
+
+
+def test_f62_the_report_is_proxied_to_the_api_route(client: TestClient, monkeypatch) -> None:
+    import server as chat_server
+
+    seen: dict = {}
+
+    class _Resp:
+        status_code = 201
+        content = b'{"status": "filed", "message": "Thank you"}'
+        headers = {"content-type": "application/json"}
+
+        def json(self):
+            return {"status": "filed", "message": "Thank you"}
+
+    class _Client:
+        async def post(self, url, headers=None, json=None):
+            seen["url"] = url
+            seen["json"] = json
+            return _Resp()
+
+    monkeypatch.setattr(chat_server, "_get_upstream_client", lambda: _Client())
+
+    resp = client.post("/api/bug-reports", json={"notes": "A genuine bug report"})
+
+    assert resp.status_code == 201
+    assert seen["url"].endswith("/api/v1/bug-reports")
+    assert seen["json"]["notes"] == "A genuine bug report"
+
+
+def test_f62_the_screenshot_renderer_is_served_locally_not_from_a_cdn(client: TestClient) -> None:
+    body = client.get("/").text
+    assert '<script src="/vendor/html2canvas.min.js" defer></script>' in body
+
+    vendor = client.get("/vendor/html2canvas.min.js")
+    assert vendor.status_code == 200
+    assert "javascript" in vendor.headers["content-type"]
