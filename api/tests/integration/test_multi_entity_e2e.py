@@ -222,7 +222,8 @@ _SQLITE_SCHEMA = [
     """
     CREATE TABLE IF NOT EXISTS invoices (
         id CHAR(36) PRIMARY KEY NOT NULL DEFAULT (gen_random_uuid()),
-        transaction_id CHAR(36) REFERENCES transactions(id) ON DELETE RESTRICT
+        transaction_id CHAR(36) REFERENCES transactions(id) ON DELETE RESTRICT,
+        entity_id CHAR(36) REFERENCES entities(id) ON DELETE RESTRICT
     )
     """,
     """

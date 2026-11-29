@@ -93,7 +93,10 @@ SKILL_DESCRIPTIONS: dict[str, str] = {
     "opening-balances": "Initial capital, assets, liabilities",
     "payroll": "Net pay + PAYE/NIC liabilities",
     "prepayment": "Prepaid expense & deferred income",
-    "sales-invoice": "Sale on credit (with & without VAT variants)",
+    "sales-invoice": (
+        "Sale on credit as ONE invoice line — creates an invoice draft (F57); "
+        "a request with several line items must be answered with a clarification"
+    ),
     "supplier-invoice": "Purchase on credit (with & without VAT variants)",
     "supplier-payment": "Pay an AP balance from bank",
     "query": (
@@ -206,6 +209,11 @@ class OrchestrateResult:
 
     status: str
     transaction_id: uuid.UUID | None = None
+    # F57 — a chat-captured sale is an INVOICE DRAFT, not a bare journal:
+    # this is the invoice whose preview the legs come from, and the id the
+    # UI hands to the invoice card so Approve/Reject use the invoice
+    # endpoints. None for every other skill.
+    invoice_id: uuid.UUID | None = None
     skill_id: str | None = None
     legs: list[PreviewLeg] | None = None
     total_pence: int | None = None
@@ -235,11 +243,12 @@ class OrchestrateResult:
     def preview(
         cls,
         *,
-        transaction_id: uuid.UUID,
         skill_id: str,
         legs: list[PreviewLeg],
         total_pence: int,
         formance_preview: list[dict[str, str]],
+        transaction_id: uuid.UUID | None = None,
+        invoice_id: uuid.UUID | None = None,
         contact: dict[str, Any] | None = None,
         counterparty_required: bool = False,
         suggested_counterparty: dict[str, Any] | None = None,
@@ -248,6 +257,7 @@ class OrchestrateResult:
         return cls(
             status="preview",
             transaction_id=transaction_id,
+            invoice_id=invoice_id,
             skill_id=skill_id,
             legs=legs,
             total_pence=total_pence,
@@ -408,7 +418,17 @@ def build_system_prompt(
         "printed on their bill. If no such number appears in the message, "
         "the conversation or the document, return an empty string (\"\") "
         "for it: NEVER invent, guess, count or derive one. A made-up "
-        "number looks like a duplicate of a real bill.\n\n"
+        "number looks like a duplicate of a real bill. For sales-invoice "
+        "it is the CUSTOMER's purchase-order reference, is optional, and "
+        "is never our own invoice number (the system issues that).\n"
+        "10. A sales-invoice is exactly ONE line: one description, one "
+        "net_pence, one vat_rate, one revenue_account_code. If the message "
+        "describes MORE THAN ONE line item (several products or services, "
+        "several amounts or rates), do NOT compress them into one line — "
+        "respond with {\"skill_id\": null, \"clarification\": \"<that a "
+        "single-line sale is all the chat records, and that the extra lines "
+        "must be added in the Invoices tab or the invoice started "
+        "there>\"}. ONE line is captured normally.\n\n"
         "## Conversation history\n\n"
         f"{context}"
     )
@@ -1098,6 +1118,173 @@ async def orchestrate_document(
     return result
 
 
+async def _preview_chat_sale(
+    db: Any,
+    facts: Any,
+    *,
+    scope_id: uuid.UUID | None,
+    contact_id: uuid.UUID | None,
+    contact_obj: Any,
+    contact_payload: dict[str, Any] | None,
+    blocked_by_similarity: bool,
+    best_similar: dict[str, Any] | None,
+    captured_name: str | None,
+    suggested_counterparty: dict[str, Any] | None,
+) -> OrchestrateResult:
+    """F57 — turn a chat-captured sale into an Invoice draft and preview it.
+
+    The facts are ONE line (the prompt refuses to compress several). The
+    invoice is created through :class:`InvoiceService`, so it carries the
+    contact, the entity scope, the line's revenue account and the customer's
+    PO reference (kept in ``invoices.notes`` — the only free-text field the
+    document prints). The preview is ``InvoiceService.preview_invoice``,
+    i.e. the SAME builder approval posts: the chat cannot show legs that the
+    invoice would not post.
+
+    Nothing is posted here, and no ``Transaction`` row is created — the
+    invoice's journal is created on approval, through the invoice approval
+    endpoint (the same one the panel uses).
+    """
+    from src.services.invoice_service import (
+        InvoiceService,
+        InvoiceServiceError,
+        payment_terms_due_date,
+    )
+    from src.validators.invoice import InvoiceCreate, InvoiceLineCreate
+
+    # The prompt's schema is ONE line, and a payload that still carries
+    # ``lines`` parses as the legacy multi-line model (facts.parse_facts).
+    # Normalise it here: exactly one line is the same sale; more than one is
+    # the clarification the prompt is told to ask for — never a compression.
+    lines = getattr(facts, "lines", None)
+    if lines is not None:
+        if len(lines) != 1:
+            return OrchestrateResult.failure(
+                "clarification",
+                f"This sale has {len(lines)} line items, and the chat records "
+                "exactly one per invoice. Add the extra lines in the Invoices "
+                "tab, or start the invoice there (New Invoice) — I will not "
+                "compress them into a single line.",
+            )
+        line = lines[0]
+    else:
+        line = facts
+
+    if contact_id is None:
+        # A sale names its customer, and an invoice cannot exist without
+        # one. Ask — creating a ledger-only sale is exactly what F57 ends.
+        if blocked_by_similarity and best_similar is not None:
+            message = (
+                f"Which customer is this? {captured_name!r} looks like your "
+                f"existing card {best_similar['name']!r}. Choose that card "
+                "(or type the customer's exact name) and say the sale again — "
+                "I will draft the invoice for the customer you pick."
+            )
+        else:
+            message = (
+                "Who is the customer? A sale needs a customer before an "
+                "invoice can be drafted — name them, or add the card in "
+                "Contacts first."
+            )
+        return OrchestrateResult.failure("clarification", message)
+
+    issue_date = facts.invoice_date
+    if facts.due_date is not None:
+        due_date = facts.due_date
+    else:
+        due_date = payment_terms_due_date(
+            issue_date, getattr(contact_obj, "payment_terms", None)
+        )
+    if due_date < issue_date:
+        return OrchestrateResult.failure(
+            "invalid_facts",
+            f"the due date {due_date.isoformat()} is before the invoice date "
+            f"{issue_date.isoformat()}",
+        )
+
+    # The customer's own PO reference — never our invoice number, which the
+    # system issues at approval. The document's only free-text block is the
+    # notes, so that is where it is kept (and printed).
+    po_ref = (facts.invoice_ref or "").strip()
+    notes = f"Customer PO: {po_ref}" if po_ref else None
+
+    vat_rate = getattr(line.vat_rate, "value", line.vat_rate)
+    # A sale of nothing is not a sale. The old constructor refused it with a
+    # ConstructorError; without this guard the zero legs fail inside the
+    # posting builder (a pydantic error nobody converts) and leave an
+    # unpostable draft behind.
+    if not isinstance(line.net_pence, int) or line.net_pence <= 0:
+        return OrchestrateResult.failure(
+            "invalid_amount",
+            "A sale needs a positive net amount — say how much it was for "
+            "(e.g. £1,000) and try again.",
+        )
+    data = InvoiceCreate(
+        contact_id=contact_id,
+        entity_id=scope_id,
+        issue_date=issue_date,
+        due_date=due_date,
+        lines=[
+            InvoiceLineCreate(
+                description=line.description,
+                quantity=1,
+                unit_price=line.net_pence,
+                vat_rate=vat_rate,
+                revenue_account_code=line.revenue_account_code,
+            )
+        ],
+        notes=notes,
+    )
+
+    try:
+        invoice = await InvoiceService.create_invoice(db, data)
+    except InvoiceServiceError as exc:
+        return OrchestrateResult.failure(
+            exc.error_type or "invoice_error", exc.message
+        )
+
+    try:
+        preview = await InvoiceService.preview_invoice(db, invoice.id)
+    except InvoiceServiceError as exc:
+        # A draft whose posting is already impossible (an account code not
+        # in this entity's COA) must not linger in the panel: discard it and
+        # report the reason.
+        try:
+            await InvoiceService.reject_invoice(db, invoice.id)
+        except Exception:  # noqa: BLE001 — the refusal is the result
+            logger.warning(
+                "could not discard unusable invoice draft %s", invoice.id,
+                exc_info=True,
+            )
+        return OrchestrateResult.failure(
+            exc.error_type or "invoice_error", exc.message
+        )
+
+    legs = [
+        PreviewLeg(
+            code=leg["account_code"],
+            name=leg["account_name"],
+            account_class=leg.get("account_class", ""),
+            debit_pence=leg["debit_pence"],
+            credit_pence=leg["credit_pence"],
+            description=leg["description"] or "",
+        )
+        for leg in preview["legs"]
+    ]
+
+    return OrchestrateResult.preview(
+        transaction_id=None,
+        invoice_id=invoice.id,
+        skill_id="sales-invoice",
+        legs=legs,
+        total_pence=preview["total"],
+        formance_preview=[],
+        contact=contact_payload,
+        counterparty_required=False,
+        suggested_counterparty=suggested_counterparty,
+    )
+
+
 async def _classify_and_preview(
     db: Any,
     user_message: str,
@@ -1179,51 +1366,59 @@ async def _classify_and_preview(
         return OrchestrateResult.failure("invalid_facts", str(exc))
 
     # ---- 3) constructor = CONSTRUCTORS[skill_id] (F4) ---------------------
-    try:
-        codes = resolve_from_coa(
-            [{"code": a.code, "category": a.category, "type": a.type} for a in accounts]
-        )
-        entry = CONSTRUCTORS[skill_id](facts, codes)
-    except ConstructorError as exc:
-        return OrchestrateResult.failure("constructor_error", str(exc))
-
-    # ---- 4) resolve account codes via the COA -> PostingCreate rows ------
+    # F57: a sales-invoice does NOT take the ledger-only branch. It becomes
+    # an Invoice draft (below), whose approval numbers and posts it — one
+    # sale, one document, one number. Every other skill constructs a journal
+    # exactly as before.
+    entry = None
     legs: list[PreviewLeg] = []
     postings: list[PostingCreate] = []
     leg_account_ids: list[uuid.UUID] = []
     nature_account_ids: list[uuid.UUID] = []
-    for leg in entry.legs:
-        account = await CoaService.get_account_by_code(
-            db, leg.account, entity_id=scope_id
-        )
-        if account is None:
-            return OrchestrateResult.failure(
-                "constructor_error",
-                f"account code {leg.account!r} is not in the chart of accounts",
+    if skill_id != "sales-invoice":
+        try:
+            codes = resolve_from_coa(
+                [{"code": a.code, "category": a.category, "type": a.type} for a in accounts]
             )
-        postings.append(
-            PostingCreate(
-                account_id=account.id,
-                debit_amount=leg.debit_amount,
-                credit_amount=leg.credit_amount,
-                description=leg.description,
-            )
-        )
-        leg_account_ids.append(account.id)
-        if account.category in ("Expense", "Revenue"):
-            nature_account_ids.append(account.id)
-        legs.append(
-            PreviewLeg(
-                code=leg.account,
-                name=account.name,
-                account_class=leg.account_class,
-                debit_pence=leg.debit_amount,
-                credit_pence=leg.credit_amount,
-                description=leg.description,
-            )
-        )
+            entry = CONSTRUCTORS[skill_id](facts, codes)
+        except ConstructorError as exc:
+            return OrchestrateResult.failure("constructor_error", str(exc))
 
-    total_pence = sum(leg.debit_amount for leg in entry.legs)
+        # ---- 4) resolve account codes via the COA -> PostingCreate rows ---
+        for leg in entry.legs:
+            account = await CoaService.get_account_by_code(
+                db, leg.account, entity_id=scope_id
+            )
+            if account is None:
+                return OrchestrateResult.failure(
+                    "constructor_error",
+                    f"account code {leg.account!r} is not in the chart of accounts",
+                )
+            postings.append(
+                PostingCreate(
+                    account_id=account.id,
+                    debit_amount=leg.debit_amount,
+                    credit_amount=leg.credit_amount,
+                    description=leg.description,
+                )
+            )
+            leg_account_ids.append(account.id)
+            if account.category in ("Expense", "Revenue"):
+                nature_account_ids.append(account.id)
+            legs.append(
+                PreviewLeg(
+                    code=leg.account,
+                    name=account.name,
+                    account_class=leg.account_class,
+                    debit_pence=leg.debit_amount,
+                    credit_pence=leg.credit_amount,
+                    description=leg.description,
+                )
+            )
+
+    total_pence = (
+        sum(leg.debit_amount for leg in entry.legs) if entry is not None else 0
+    )
     # Chat keeps its description (the message, 300 chars).  A document's
     # description is composed from its facts AFTER the contact is resolved
     # (Contract F49).
@@ -1361,6 +1556,25 @@ async def _classify_and_preview(
             reference=_document_reference(facts),
             effective_date=_derive_effective_date(facts),
             text=document_text,
+        )
+
+    # ---- 5e) F57 — a sale captured in words becomes an INVOICE DRAFT ----
+    #          One sale, one document, one number: the draft is created here
+    #          (nothing is posted), its preview is the invoice's own DR/CR
+    #          built by InvoiceService, and approval runs the invoice flow.
+    #          No transaction is created on this path.
+    if skill_id == "sales-invoice":
+        return await _preview_chat_sale(
+            db,
+            facts,
+            scope_id=scope_id,
+            contact_id=contact_id,
+            contact_obj=resolved_contact[0] if resolved_contact else None,
+            contact_payload=contact_payload,
+            blocked_by_similarity=blocked_by_similarity,
+            best_similar=best_similar,
+            captured_name=captured_name,
+            suggested_counterparty=suggested_counterparty,
         )
 
     # ---- 6) draft via TransactionService.create_transaction --------------

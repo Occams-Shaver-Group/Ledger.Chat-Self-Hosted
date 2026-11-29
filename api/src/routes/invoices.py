@@ -80,12 +80,16 @@ async def create_invoice(
 ) -> InvoiceResponse:
     """Create a new draft invoice with line items.
 
-    VAT and totals are calculated automatically.
+    VAT and totals are calculated automatically. F57: an optional
+    ``entity_id`` in the body scopes the invoice (and its posting); omitted,
+    the single active entity is used and several active entities are a 409.
     """
     try:
         return await InvoiceService.create_invoice(db, data)
     except ContactNotFoundError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message)
+    except InvoiceServiceError as exc:
+        raise _invoice_error(exc) from exc
 
 
 # ---------------------------------------------------------------------------

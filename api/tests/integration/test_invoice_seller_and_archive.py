@@ -147,6 +147,7 @@ _SQLITE_SCHEMA = [
         reference VARCHAR(14) UNIQUE,
         contact_id CHAR(36) NOT NULL REFERENCES contacts(id) ON DELETE RESTRICT,
         transaction_id CHAR(36) REFERENCES transactions(id) ON DELETE RESTRICT,
+        entity_id CHAR(36) REFERENCES entities(id) ON DELETE RESTRICT,
         status VARCHAR(20) NOT NULL DEFAULT 'draft',
         issue_date DATE NOT NULL,
         due_date DATE NOT NULL,
@@ -172,6 +173,7 @@ _SQLITE_SCHEMA = [
         vat_rate VARCHAR(10) NOT NULL,
         vat_amount INTEGER NOT NULL DEFAULT 0,
         line_total INTEGER NOT NULL DEFAULT 0,
+        revenue_account_code VARCHAR(10),
         sort_order INTEGER NOT NULL DEFAULT 0
     )
     """,

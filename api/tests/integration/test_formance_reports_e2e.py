@@ -63,6 +63,7 @@ from src.services.formance_reports import (
     generate_tb,
     verify_against_postgres,
 )
+from src.services.invoice_service import InvoiceService
 from src.services.orchestrator import approve_entry, orchestrate_message
 from src.services.transaction_service import TransactionService
 from src.validators.transaction import PostingCreate, TransactionCreate
@@ -119,6 +120,85 @@ _SQLITE_SCHEMA = [
     )
     """,
     """
+    CREATE TABLE IF NOT EXISTS contacts (
+        id CHAR(36) PRIMARY KEY NOT NULL DEFAULT (gen_random_uuid()),
+        type VARCHAR(10) NOT NULL,
+        name VARCHAR(255) NOT NULL,
+        company VARCHAR(255),
+        email VARCHAR(255),
+        phone VARCHAR(50),
+        address_line1 VARCHAR(255),
+        address_line2 VARCHAR(255),
+        city VARCHAR(100),
+        postcode VARCHAR(10),
+        country VARCHAR(2) NOT NULL DEFAULT 'GB',
+        vat_number VARCHAR(20),
+        payment_terms VARCHAR(50) NOT NULL DEFAULT 'Net 30',
+        default_gl_account_id CHAR(36),
+        currency VARCHAR(3) NOT NULL DEFAULT 'GBP',
+        status VARCHAR(10) NOT NULL DEFAULT 'active',
+        total_invoiced INTEGER NOT NULL DEFAULT 0,
+        total_paid INTEGER NOT NULL DEFAULT 0,
+        total_owing INTEGER NOT NULL DEFAULT 0,
+        created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS invoices (
+        id CHAR(36) PRIMARY KEY NOT NULL DEFAULT (gen_random_uuid()),
+        reference VARCHAR(14) UNIQUE,
+        contact_id CHAR(36) NOT NULL REFERENCES contacts(id) ON DELETE RESTRICT,
+        transaction_id CHAR(36) REFERENCES transactions(id) ON DELETE RESTRICT,
+        entity_id CHAR(36),
+        status VARCHAR(20) NOT NULL DEFAULT 'draft',
+        issue_date DATE NOT NULL,
+        due_date DATE NOT NULL,
+        subtotal INTEGER NOT NULL,
+        vat_total INTEGER NOT NULL,
+        total INTEGER NOT NULL,
+        currency VARCHAR(3) NOT NULL DEFAULT 'GBP',
+        notes TEXT,
+        sent_at DATETIME,
+        viewed_at DATETIME,
+        paid_at DATETIME,
+        created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS invoice_lines (
+        id CHAR(36) PRIMARY KEY NOT NULL DEFAULT (gen_random_uuid()),
+        invoice_id CHAR(36) NOT NULL REFERENCES invoices(id) ON DELETE CASCADE,
+        description VARCHAR(500) NOT NULL,
+        quantity INTEGER NOT NULL DEFAULT 1,
+        unit_price INTEGER NOT NULL,
+        vat_rate VARCHAR(10) NOT NULL,
+        vat_amount INTEGER NOT NULL DEFAULT 0,
+        line_total INTEGER NOT NULL DEFAULT 0,
+        revenue_account_code VARCHAR(10),
+        sort_order INTEGER NOT NULL DEFAULT 0
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS credit_notes (
+        id CHAR(36) PRIMARY KEY NOT NULL DEFAULT (gen_random_uuid()),
+        invoice_id CHAR(36) NOT NULL REFERENCES invoices(id) ON DELETE CASCADE,
+        reference VARCHAR(14),
+        contact_id CHAR(36) NOT NULL,
+        total INTEGER NOT NULL,
+        reason TEXT,
+        created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS documents (
+        id CHAR(36) PRIMARY KEY NOT NULL DEFAULT (gen_random_uuid()),
+        invoice_id CHAR(36),
+        created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+    )
+    """,
+    """
     CREATE TABLE IF NOT EXISTS vat_lines (
         id CHAR(36) PRIMARY KEY NOT NULL DEFAULT (gen_random_uuid()),
         posting_id CHAR(36) NOT NULL REFERENCES postings(id) ON DELETE CASCADE,
@@ -158,10 +238,9 @@ OPENING_RAW = (
 
 SALES_RAW = (
     '{"skill_id": "sales-invoice", "facts": {'
-    '"customer_name": "Acme Corp", "invoice_ref": "INV-2001", '
-    '"invoice_date": "2026-10-01", "lines": ['
-    '{"description": "Consulting services", "net_pence": 100000, '
-    '"vat_rate": "20%", "revenue_account_code": "4000"}]}}'
+    '"customer_name": "Acme Corp", "invoice_ref": "PO-2001", '
+    '"invoice_date": "2026-10-01", "description": "Consulting services", '
+    '"net_pence": 100000, "vat_rate": "20%", "revenue_account_code": "4000"}}'
 )
 
 SUPPLIER_RAW = (
@@ -333,8 +412,12 @@ async def _seed_scenario(ctx) -> dict:
         db, "sales invoice INV-2001 to Acme Corp", llm=llm
     )
     assert sales.status == "preview", sales.error
-    post = await approve_entry(db, sales.transaction_id)
-    assert post.parity_ok is True
+    # F57: the sale is an invoice draft; it posts through the invoice flow.
+    assert sales.invoice_id is not None
+    assert sales.transaction_id is None
+    outcome = await InvoiceService.approve_invoice(db, sales.invoice_id, None)
+    assert outcome["status"] == "posted"
+    sales_transaction_id = str(outcome["transaction_id"])
 
     supplier = await orchestrate_message(
         db, "supplier invoice INV-3001 from Beta Office Ltd", llm=llm
@@ -370,7 +453,7 @@ async def _seed_scenario(ctx) -> dict:
     assert posted.status == "posted"
     assert posted.reference == "JE-2026-0005"
 
-    return {"sales": sales}
+    return {"sales": sales, "sales_transaction_id": sales_transaction_id}
 
 
 async def _all_reports(ctx):
@@ -603,7 +686,7 @@ async def test_sabotage_mirror_amount_flags_identity_and_diff(ctx) -> None:
     db, fake = ctx["db"], ctx["fake"]
 
     # Sabotage the sales mirror: £1,000.00 net sale becomes £1,001.00.
-    sales_mirror = fake.mirror_for(str(seeded["sales"].transaction_id))
+    sales_mirror = fake.mirror_for(seeded["sales_transaction_id"])
     assert sales_mirror["postings"][0]["source"] == "4000"
     sales_mirror["postings"][0]["amount"] = "1001.00"
 

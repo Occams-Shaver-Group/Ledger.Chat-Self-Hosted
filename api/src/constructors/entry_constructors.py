@@ -32,6 +32,7 @@ from .facts import (
     PayrollFacts,
     PrepaymentFacts,
     SalesInvoiceFacts,
+    SalesInvoiceLinesFacts,
     SupplierInvoiceFacts,
     SupplierPaymentFacts,
 )
@@ -718,11 +719,26 @@ def prepayment(
 
 
 def sales_invoice(
-    facts: SalesInvoiceFacts, codes: Mapping[str, str]
+    facts: SalesInvoiceFacts | SalesInvoiceLinesFacts, codes: Mapping[str, str]
 ) -> ConstructedEntry:
+    """A sale on credit: Dr AR gross / Cr revenue per account / Cr VAT 2210.
+
+    Kept for compatibility (F57 moved the chat's sale onto the invoice
+    document path): the chat no longer calls this, but the legs it builds
+    are still the reference the invoice's posting builder must agree with.
+    Accepts both the pre-F57 multi-line facts and the F57 single-line facts
+    — a single-line facts model is treated as a one-item list.
+    """
     checks: list[str] = []
-    if not facts.lines:
-        raise ConstructorError("sales-invoice: at least one line is required")
+    raw_lines = getattr(facts, "lines", None)
+    if raw_lines is None:
+        lines = [facts]  # the F57 single-line facts ARE the one line
+    else:
+        lines = list(raw_lines)
+        if not lines:
+            raise ConstructorError(
+                "sales-invoice: at least one line is required"
+            )
     ar_cls = _resolve(
         codes, "1100", {"Asset (CurrentAsset)"}, "sales-invoice trade debtors"
     )
@@ -732,7 +748,7 @@ def sales_invoice(
     revenue_by_code: dict[str, int] = {}
     revenue_cls_by_code: dict[str, str] = {}
     vat_by_rate: dict[str, int] = {"20%": 0, "5%": 0}
-    for line in facts.lines:
+    for line in lines:
         if line.net_pence <= 0:
             raise ConstructorError(
                 f"sales-invoice: line net_pence must be > 0, got {line.net_pence}"
@@ -754,7 +770,7 @@ def sales_invoice(
         )
         if line.vat_rate in ("20%", "5%"):
             vat_by_rate[line.vat_rate.value] += vat
-    total_gross = sum(l.net_pence for l in facts.lines) + sum(vat_by_rate.values())
+    total_gross = sum(l.net_pence for l in lines) + sum(vat_by_rate.values())
     legs = [_dr("1100", ar_cls, total_gross, f"Sales invoice {facts.invoice_ref}")]
     for code in revenue_by_code:
         legs.append(_cr(code, revenue_cls_by_code[code], revenue_by_code[code], "Sales (net)"))

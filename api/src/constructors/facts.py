@@ -28,6 +28,7 @@ __all__ = [
     "PrepaymentFacts",
     "SalesInvoiceLineFacts",
     "SalesInvoiceFacts",
+    "SalesInvoiceLinesFacts",
     "SupplierInvoiceLineFacts",
     "SupplierInvoiceFacts",
     "SupplierPaymentFacts",
@@ -154,8 +155,36 @@ class SalesInvoiceLineFacts(BaseModel):
 
 
 class SalesInvoiceFacts(BaseModel):
+    """F57 — a chat-captured sale is exactly ONE invoice line.
+
+    One description, one revenue account, one net value, one VAT rate. A
+    message describing more than one line is answered with a clarification
+    (add the extra lines in the Invoices tab), never compressed into a
+    single line. ``invoice_ref`` is the CUSTOMER's own PO reference and is
+    optional: the system issues our ``INV-YYYY-NNNN`` at approval.
+    """
+
     customer_name: str
-    invoice_ref: str
+    invoice_ref: str | None = None
+    invoice_date: date
+    due_date: date | None = None
+    description: str
+    net_pence: int
+    vat_rate: VatRate
+    revenue_account_code: str
+
+
+class SalesInvoiceLinesFacts(BaseModel):
+    """The pre-F57 multi-line sales-invoice facts — kept for compatibility.
+
+    Still parsed by :func:`parse_facts` when the payload carries ``lines``
+    (and still returned by the ``sales_invoice`` constructor's own tests).
+    No chat path produces it: the prompt's schema is the single-line
+    :class:`SalesInvoiceFacts`.
+    """
+
+    customer_name: str
+    invoice_ref: str | None = None
     invoice_date: date
     due_date: date | None = None
     lines: list[SalesInvoiceLineFacts]
@@ -239,6 +268,12 @@ def parse_facts(skill_id: str, data: Mapping[str, Any]) -> BaseModel:
     model_cls = FACTS_MODELS.get(skill_id)
     if model_cls is None:
         raise ConstructorError(f"unknown skill id {skill_id!r}")
+    # F57 compatibility: the prompt's sales-invoice schema is ONE line, but
+    # the ``sales_invoice`` constructor and its callers still speak the
+    # pre-F57 multi-line facts. A payload carrying ``lines`` parses as the
+    # legacy model — no chat path produces one (the prompt never shows it).
+    if skill_id == "sales-invoice" and "lines" in data:
+        model_cls = SalesInvoiceLinesFacts
     try:
         return model_cls.model_validate(dict(data))
     except ValidationError as exc:

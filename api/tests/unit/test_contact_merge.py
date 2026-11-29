@@ -134,6 +134,7 @@ _SQLITE_SCHEMA = [
         id CHAR(36) PRIMARY KEY NOT NULL,
         contact_id CHAR(36) NOT NULL,
         transaction_id CHAR(36),
+        entity_id CHAR(36),
         updated_at DATETIME
     )
     """,

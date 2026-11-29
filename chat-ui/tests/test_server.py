@@ -1551,6 +1551,34 @@ def test_f54_invoice_create_proxy_forwards_pence_body(
     assert req.headers.get("authorization") == "Bearer test-token"
 
 
+def test_f57_invoice_create_proxy_forwards_the_switched_entity(
+    client: TestClient, admin_upstream
+) -> None:
+    """F57 — the UI's switched entity reaches POST /invoices.
+
+    The page sends ``entity_id`` in the body; a switched entity passed as a
+    query parameter is merged in when the body has none. Either way the
+    upstream create is scoped, so a multi-entity book does not refuse it.
+    """
+    entity_id = "8c1a2b3d-0000-4a2b-9c3d-00000000000e"
+    resp = client.post("/api/invoices", json=INVOICE_CREATE_BODY)
+
+    assert resp.status_code == 200
+    req = [r for r in admin_upstream if r.url.path == "/api/v1/invoices/"][-1]
+    assert json.loads(req.content) == INVOICE_CREATE_BODY
+
+    resp = client.post(
+        "/api/invoices", json=INVOICE_CREATE_BODY, params={"entity_id": entity_id}
+    )
+    assert resp.status_code == 200
+    sent = json.loads(
+        [r for r in admin_upstream if r.url.path == "/api/v1/invoices/"][-1].content
+    )
+    assert sent["entity_id"] == entity_id
+    # The rest of the body is untouched.
+    assert sent["lines"] == INVOICE_CREATE_BODY["lines"]
+
+
 def test_f54_invoice_create_proxy_passes_validation_422(
     client: TestClient, monkeypatch
 ) -> None:
@@ -2479,3 +2507,33 @@ def test_f52_the_missing_seller_address_is_said_before_approving() -> None:
     assert "async function downloadInvoicePdf(" in html
     assert "await resp.blob()" in html
     assert "setPreviewStatus('Cannot print this invoice yet — '" in html
+
+
+def test_f57_each_invoice_line_names_its_revenue_account() -> None:
+    """The panel path must be able to choose the account the API now accepts.
+
+    A hand-made (complex) invoice is the one place a per-line account matters,
+    and the field exists on the API from F57. A form that cannot set it would
+    post every line to 4000.
+    """
+    html = CHATUI_INDEX.read_text(encoding="utf-8")
+
+    assert "loadInvoiceAccounts" in html
+    assert "inv-line-account" in html
+    assert "revenue_account_code: (row.querySelector('.inv-line-account') || {}).value || null" in html
+    assert "revenue_account_code: raw[i].revenue_account_code" in html
+    # The chart is loaded before the card renders its lines, and a stored code
+    # that is no longer in the chart still shows.
+    assert html.count("await loadInvoiceAccounts();") >= 2
+    assert "still has to show" in html
+
+
+def test_f57_the_revenue_account_cache_follows_the_entity() -> None:
+    """A company switch must refetch the chart the line select draws on.
+
+    The cache holds the previous entity's accounts; offering them after a
+    switch means a sale is offered accounts its entity does not have.
+    """
+    html = CHATUI_INDEX.read_text(encoding="utf-8")
+    switch = html.split("function switchEntity(", 1)[1].split("function ", 1)[0]
+    assert "_invoiceRevenueAccounts = null" in switch

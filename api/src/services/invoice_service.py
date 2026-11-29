@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import logging
 import uuid
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timezone, timedelta
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Any, Optional
 
 from sqlalchemy import Integer, cast, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -25,6 +26,8 @@ if TYPE_CHECKING:  # imported lazily at runtime to keep model loading light
     from src.models.entity import Entity
     from src.models.transaction import Transaction
     from src.validators.transaction import PostingCreate
+
+logger = logging.getLogger(__name__)
 
 
 # ---------------------------------------------------------------------------
@@ -156,6 +159,28 @@ class InvoiceAlreadyPostedError(InvoiceServiceError):
 #: Fields a seller block must carry before any invoice can be printed (F52).
 SELLER_REQUIRED_FIELDS = ("name", "address_line1", "city", "postcode")
 
+#: The account a sales line credits when it names none (F57).
+DEFAULT_REVENUE_ACCOUNT_CODE = "4000"
+
+
+def payment_terms_due_date(issue_date: date, payment_terms: Optional[str]) -> date:
+    """``issue_date`` + the contact's payment terms, in whole days (F57).
+
+    Mirrors the recurring-invoice rule: ``Net <n>`` → n days,
+    ``Due on Receipt`` → same day, anything else → 30. Kept integer-only so
+    the due date is a fact, never a float rounding accident.
+    """
+    terms = (payment_terms or "").strip()
+    days = 30
+    if terms.upper().startswith("NET "):
+        try:
+            days = int(terms.split()[1])
+        except (IndexError, ValueError):
+            days = 30
+    elif terms.lower().replace(" ", "") == "dueonreceipt":
+        days = 0
+    return issue_date + timedelta(days=days)
+
 
 def render_pdf_bytes(html: str) -> bytes:
     """Render HTML to PDF bytes (WeasyPrint).
@@ -266,12 +291,19 @@ class InvoiceService:
     ) -> InvoiceResponse:
         """Create a new invoice in Draft status with calculated totals.
 
+        F57: the entity scope is stored on the invoice — an explicit
+        ``entity_id`` from the body/route, otherwise the single active
+        entity (and the existing 409 when several are active and none was
+        named). The scope is what approve/send/PDF/preview then use.
+
         Raises ContactNotFoundError if contact_id does not exist.
         """
         # Validate contact exists
         contact = await db.get(Contact, data.contact_id)
         if contact is None:
             raise ContactNotFoundError(data.contact_id)
+
+        entity_id = await InvoiceService._entity_scope_for(db, data.entity_id)
 
         # Calculate line totals
         lines_orm: list[InvoiceLine] = []
@@ -292,6 +324,7 @@ class InvoiceService:
                 vat_amount=vat_amount,
                 line_total=line_total,
                 sort_order=i,
+                revenue_account_code=line_data.revenue_account_code or None,
             )
             lines_orm.append(line)
             subtotal += line_data.unit_price * line_data.quantity
@@ -301,6 +334,7 @@ class InvoiceService:
 
         invoice = Invoice(
             contact_id=data.contact_id,
+            entity_id=entity_id,
             status="draft",
             issue_date=data.issue_date,
             due_date=data.due_date,
@@ -321,6 +355,45 @@ class InvoiceService:
         return _invoice_to_response(invoice)
 
     @staticmethod
+    async def _entity_scope_for(
+        db: AsyncSession,
+        entity_id: Optional[uuid.UUID],
+    ) -> Optional[uuid.UUID]:
+        """The entity a NEW invoice is stamped with (F57).
+
+        An explicit id must name an existing entity (404), otherwise the
+        single-active-entity resolution applies — including its 409 when
+        several are active and the caller named none.
+        """
+        if entity_id is None:
+            return await InvoiceService._resolve_invoice_entity(db)
+
+        from src.models.entity import Entity
+
+        entity = await db.get(Entity, entity_id)
+        if entity is None:
+            raise InvoiceServiceError(
+                f"entity '{entity_id}' not found", status_code=404
+            )
+        return entity_id
+
+    @staticmethod
+    async def _invoice_entity_scope(
+        db: AsyncSession,
+        invoice: Invoice,
+    ) -> Optional[uuid.UUID]:
+        """The scope an EXISTING invoice posts and prints under (F57).
+
+        The row's own ``entity_id`` wins; a legacy NULL row falls back to the
+        single active entity (and refuses loudly with 409 when that is
+        ambiguous). One resolution for the journal and the seller block, so
+        an invoice and its posting can never name different companies.
+        """
+        if invoice.entity_id is not None:
+            return invoice.entity_id
+        return await InvoiceService._resolve_invoice_entity(db)
+
+    @staticmethod
     async def _resolve_invoice_entity(db: AsyncSession) -> Optional[uuid.UUID]:
         """Entity scope for an invoice posting.
 
@@ -331,7 +404,21 @@ class InvoiceService:
         """
         from src.models.entity import Entity
 
-        result = await db.execute(select(Entity.id).where(Entity.is_active.is_(True)))
+        from sqlalchemy.exc import OperationalError, ProgrammingError
+
+        try:
+            result = await db.execute(
+                select(Entity.id).where(Entity.is_active.is_(True))
+            )
+        except (ProgrammingError, OperationalError) as exc:
+            # A pre-F11 schema has no entities table; anything else is a
+            # real failure and must not silently become an unscoped posting.
+            logger.warning(
+                "invoice entity scope lookup found no entities table (%s); "
+                "falling back to the legacy single-ledger scope",
+                exc,
+            )
+            return None
         ids = list(result.scalars().all())
         if len(ids) == 1:
             return ids[0]
@@ -345,19 +432,21 @@ class InvoiceService:
         )
 
     @staticmethod
-    async def _resolve_invoice_seller(db: AsyncSession) -> "Entity":
+    async def _resolve_invoice_seller(db: AsyncSession, invoice: Invoice) -> "Entity":
         """The entity whose identity is printed on an invoice (F52).
 
         Deliberately the SAME resolution as the GL posting
-        (:meth:`_resolve_invoice_entity`): the invoice and its journal can
-        never name different companies. No fallback literal — with no active
-        entity, several active entities, or an incomplete identity the call
-        refuses with 422 ``seller_identity_incomplete`` naming the reason.
+        (:meth:`_invoice_entity_scope`): the invoice and its journal can
+        never name different companies. F57: the invoice's own stored scope
+        wins; a legacy NULL row falls back to the single active entity. No
+        fallback literal — with no active entity, several active entities,
+        or an incomplete identity the call refuses with 422
+        ``seller_identity_incomplete`` naming the reason.
         """
         from src.models.entity import Entity
 
         try:
-            entity_id = await InvoiceService._resolve_invoice_entity(db)
+            entity_id = await InvoiceService._invoice_entity_scope(db, invoice)
         except InvoiceServiceError as exc:
             raise SellerIdentityError(
                 f"seller identity cannot be determined: {exc.message}"
@@ -403,41 +492,97 @@ class InvoiceService:
         db: AsyncSession,
         invoice: Invoice,
     ) -> list[PostingCreate]:
-        """The DR/CR of an invoice, as posting legs (F55).
+        """The DR/CR of an invoice, as posting legs (F55, grouped per F57).
 
-        Debits Accounts Receivable (1100) for the gross amount, credits
-        Revenue (4000) for the net subtotal, and credits Output VAT (2210)
-        for the VAT portion.  2210, not 2100: 2100 is a long-term liability
-        in every shipped COA (review finding 2).
+        Debits Accounts Receivable (1100) for the gross amount, credits the
+        line's revenue account for each line's net — ONE credit leg per
+        distinct account, the line's ``revenue_account_code`` or 4000 when it
+        names none — and credits Output VAT (2210) for the VAT portion.
+        2210, not 2100: 2100 is a long-term liability in every shipped COA
+        (review finding 2).
 
-        This is the ONE builder: the preview, the draft creation and the
-        approval posting all call it, so what a human is shown cannot drift
-        from what posts. Amounts come from the stored ``subtotal`` and
-        ``vat_total`` — never recomputed from the lines, because
-        ``_calculate_vat`` floors VAT per line and a recomputation would
-        disagree by pennies with the invoice the customer was given.
+        This is the ONE builder: the preview, the draft creation, the
+        approval posting, the cancellation reversal and the credit-note
+        reversal all call it, so what a human is shown cannot drift from
+        what posts. Amounts come from the stored line nets and the stored
+        ``vat_total`` — never a recomputed VAT, because ``_calculate_vat``
+        floors VAT per line and a recomputation would disagree by pennies
+        with the invoice the customer was given.
+
+        F57: every account is resolved with the INVOICE's entity; a code
+        that is not in that entity's COA is a 422 naming the code and the
+        invoice, never a silent posting to whatever else shares the code.
         """
         from src.validators.transaction import PostingCreate
         from src.services.coa_service import CoaService
 
         gross = invoice.subtotal + invoice.vat_total
-        entity_id = await InvoiceService._resolve_invoice_entity(db)
+        entity_id = await InvoiceService._invoice_entity_scope(db, invoice)
+
+        # Net per revenue account, from the lines themselves. A legacy row
+        # with no lines (only possible for rows written outside the service)
+        # falls back to the stored subtotal on 4000, so it still balances.
+        net_by_code: dict[str, int] = {}
+        line_net_total = 0
+        for line in invoice.lines:
+            line_net = line.unit_price * line.quantity
+            line_net_total += line_net
+            code = line.revenue_account_code or DEFAULT_REVENUE_ACCOUNT_CODE
+            net_by_code[code] = net_by_code.get(code, 0) + line_net
+        if not net_by_code and invoice.subtotal:
+            net_by_code[DEFAULT_REVENUE_ACCOUNT_CODE] = invoice.subtotal
+        elif net_by_code and line_net_total != invoice.subtotal:
+            # The stored subtotal is computed from these lines at creation;
+            # a disagreement means the row was edited outside the service or
+            # written by hand. Posting it would produce an unbalanced journal
+            # (or silently credit the wrong amount) — refuse by name.
+            raise InvoiceServiceError(
+                f"invoice {invoice.id} posting: its lines total "
+                f"{line_net_total} pence but its stored subtotal is "
+                f"{invoice.subtotal} pence — the invoice is inconsistent and "
+                "cannot be posted.",
+                status_code=422,
+                error_type="invoice_lines_mismatch",
+            )
 
         ar_acct = await CoaService.get_account_by_code(db, "1100", entity_id=entity_id)
-        sales_acct = await CoaService.get_account_by_code(db, "4000", entity_id=entity_id)
         vat_acct = await CoaService.get_account_by_code(db, "2210", entity_id=entity_id)
-        missing = [
-            code
-            for code, acct in (("1100", ar_acct), ("4000", sales_acct))
-            if acct is None
-        ]
+
+        missing: list[str] = []
+        if ar_acct is None:
+            missing.append("1100")
+        if invoice.vat_total > 0 and vat_acct is None:
+            missing.append("2210")
+
+        revenue_accounts: dict[str, Any] = {}
+        for code in net_by_code:
+            acct = await CoaService.get_account_by_code(
+                db, code, entity_id=entity_id
+            )
+            if acct is None:
+                raise InvoiceServiceError(
+                    f"invoice {invoice.id} posting: revenue account {code!r} "
+                    "is not in the chart of accounts for this entity — add "
+                    "the account or correct the invoice line.",
+                    status_code=422,
+                    error_type="invoice_account_missing",
+                )
+            if acct.category != "Revenue":
+                raise InvoiceServiceError(
+                    f"invoice {invoice.id} posting: account {code!r} is "
+                    f"{acct.category}, not Revenue, and cannot be credited as "
+                    "a sales line.",
+                    status_code=422,
+                    error_type="invoice_account_not_revenue",
+                )
+            revenue_accounts[code] = acct
+
         if missing:
             raise InvoiceServiceError(
-                f"invoice posting: COA is missing {', '.join(missing)}", status_code=422
-            )
-        if invoice.vat_total > 0 and vat_acct is None:
-            raise InvoiceServiceError(
-                "invoice posting: COA has no output VAT account (2210)", status_code=422
+                f"invoice {invoice.id} posting: COA is missing "
+                f"{', '.join(missing)}",
+                status_code=422,
+                error_type="invoice_account_missing",
             )
 
         ref = invoice.reference or "INV"
@@ -446,12 +591,14 @@ class InvoiceService:
                 account_id=ar_acct.id, debit_amount=gross, credit_amount=0,
                 description=f"{ref} — Accounts Receivable",
             ),
-            PostingCreate(
-                account_id=sales_acct.id, debit_amount=0,
-                credit_amount=invoice.subtotal,
-                description=f"{ref} — Revenue",
-            ),
         ]
+        for code, net in net_by_code.items():
+            postings.append(PostingCreate(
+                account_id=revenue_accounts[code].id,
+                debit_amount=0,
+                credit_amount=net,
+                description=f"{ref} — Revenue {code}",
+            ))
         if invoice.vat_total > 0:
             postings.append(PostingCreate(
                 account_id=vat_acct.id, debit_amount=0,
@@ -479,7 +626,7 @@ class InvoiceService:
             TransactionService,
         )
 
-        entity_id = await InvoiceService._resolve_invoice_entity(db)
+        entity_id = await InvoiceService._invoice_entity_scope(db, invoice)
         postings = await InvoiceService.build_invoice_postings(db, invoice)
         # Deterministic key: a double call for the same invoice cannot leave
         # two journal entries behind, even if the first call's response was
@@ -542,6 +689,7 @@ class InvoiceService:
                 {
                     "account_code": account.code if account is not None else "",
                     "account_name": account.name if account is not None else "",
+                    "account_class": account.category if account is not None else "",
                     "debit_pence": posting.debit_amount,
                     "credit_pence": posting.credit_amount,
                     "description": posting.description,
@@ -703,11 +851,13 @@ class InvoiceService:
         """Reverse the invoice's ledger entry when it is credited in full.
 
         Without this the AR, revenue and output VAT stay on the books after a
-        credit note (review finding 28).
+        credit note (review finding 28). F57: the mirror is built from the
+        SAME posting builder as the approval, debit and credit swapped, so a
+        sale split across several revenue accounts is reversed on exactly
+        those accounts — never all on 4000.
         """
         from src.validators.transaction import PostingCreate, TransactionCreate
         from src.services.transaction_service import TransactionService
-        from src.services.coa_service import CoaService
 
         gross = invoice.subtotal + invoice.vat_total
         if abs(credit_total) < gross:
@@ -717,30 +867,18 @@ class InvoiceService:
                 status_code=422,
             )
 
-        entity_id = await InvoiceService._resolve_invoice_entity(db)
-        ar_acct = await CoaService.get_account_by_code(db, "1100", entity_id=entity_id)
-        sales_acct = await CoaService.get_account_by_code(db, "4000", entity_id=entity_id)
-        vat_acct = await CoaService.get_account_by_code(db, "2210", entity_id=entity_id)
-
-        ref = invoice.reference or "INV"
+        entity_id = await InvoiceService._invoice_entity_scope(db, invoice)
         postings = [
             PostingCreate(
-                account_id=ar_acct.id, debit_amount=0, credit_amount=gross,
-                description=f"{ref} — Credit note AR reversal",
-            ),
-            PostingCreate(
-                account_id=sales_acct.id, debit_amount=invoice.subtotal,
-                credit_amount=0,
-                description=f"{ref} — Credit note revenue reversal",
-            ),
+                account_id=p.account_id,
+                debit_amount=p.credit_amount,  # swapped
+                credit_amount=p.debit_amount,  # swapped
+                description=f"Credit note reversal of {p.description}",
+            )
+            for p in await InvoiceService.build_invoice_postings(db, invoice)
         ]
-        if invoice.vat_total > 0:
-            postings.append(PostingCreate(
-                account_id=vat_acct.id, debit_amount=invoice.vat_total,
-                credit_amount=0,
-                description=f"{ref} — Credit note output VAT reversal",
-            ))
 
+        ref = invoice.reference or "INV"
         tx = TransactionCreate(
             idempotency_key=uuid.uuid4(),
             description=f"Credit note for {ref}",
@@ -1015,7 +1153,7 @@ class InvoiceService:
             for p in postings
         ]
         reference = invoice.reference or "INV"
-        entity_id = await InvoiceService._resolve_invoice_entity(db)
+        entity_id = await InvoiceService._invoice_entity_scope(db, invoice)
         data = TransactionCreate(
             # Deterministic: a retried cancel cannot post the mirror twice.
             idempotency_key=uuid.uuid5(
@@ -1229,7 +1367,7 @@ class InvoiceService:
 
         from jinja2 import Environment, FileSystemLoader
 
-        seller = await InvoiceService._resolve_invoice_seller(db)
+        seller = await InvoiceService._resolve_invoice_seller(db, invoice)
 
         templates_dir = Path(__file__).resolve().parent.parent / "templates"
         env = Environment(loader=FileSystemLoader(str(templates_dir)))

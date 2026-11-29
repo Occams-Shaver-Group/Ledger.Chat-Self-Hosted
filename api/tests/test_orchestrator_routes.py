@@ -181,6 +181,38 @@ def test_message_preview_forwards_contact(client: TestClient) -> None:
     assert body["preview"]["contact"] == contact
 
 
+def test_message_preview_carries_the_invoice_id(client: TestClient) -> None:
+    """F57 — a chat sale's preview names the invoice draft it came from.
+
+    There is no transaction on that path (nothing is drafted on the ledger),
+    so the payload must say null rather than "None", and the UI uses
+    ``invoice_id`` to hand the area to the invoice card.
+    """
+    invoice_id = uuid.uuid4()
+    result = OrchestrateResult.preview(
+        transaction_id=None,
+        invoice_id=invoice_id,
+        skill_id="sales-invoice",
+        legs=_legs(),
+        total_pence=10000,
+        formance_preview=[],
+    )
+    with patch(
+        "src.routes.orchestrator.orchestrate_message", new_callable=AsyncMock
+    ) as mock:
+        mock.return_value = result
+        response = client.post(
+            "/api/v1/orchestrator/message",
+            json={"message": "Sold £83.33 of consulting"},
+        )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["status"] == "preview"
+    assert body["preview"]["invoice_id"] == str(invoice_id)
+    assert body["preview"]["transaction_id"] is None
+
+
 def test_message_answer_returns_200_with_data(client: TestClient) -> None:
     result = OrchestrateResult.answer(
         "trial_balance",

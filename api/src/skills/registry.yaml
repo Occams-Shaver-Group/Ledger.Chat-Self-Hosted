@@ -419,7 +419,9 @@
             quantity: {type: integer}
             unit_price: {type: integer, description: "In pence (£550.00 = 55000)"}
             vat_rate: {type: string, enum: ["20%","5%","0%","exempt"]}
+            revenue_account_code: {type: string, description: "Revenue account this line credits (e.g. 4000); omitted posts it to 4000"}
       notes: {type: string}
+      entity_id: {type: string, format: uuid, description: "Entity this invoice books to; omitted uses the single active entity (409 when several are active)"}
     required: [lines]
   example: "Create an invoice for CSFI Inc for £550 for consulting"
 

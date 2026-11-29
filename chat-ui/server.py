@@ -755,13 +755,24 @@ async def list_invoices(request: Request):
 
 
 @app.post("/api/invoices")
-async def create_invoice(data: dict):
-    """POST → /api/v1/invoices/ (draft; line unit_price is INTEGER PENCE)."""
+async def create_invoice(data: dict, request: Request):
+    """POST → /api/v1/invoices/ (draft; line unit_price is INTEGER PENCE).
+
+    F57: the entity the UI is switched to rides along — in the body
+    (``entity_id``, as the page sends it) or as a query parameter — so the
+    invoice is scoped where the user is working instead of being refused by
+    a multi-entity book.
+    """
     url = f"{API_BASE_URL}/api/v1/invoices/"
     headers = await _admin_auth_headers()
+    payload = dict(data or {})
+    if not payload.get("entity_id"):
+        entity_id = request.query_params.get("entity_id")
+        if entity_id:
+            payload["entity_id"] = entity_id
     try:
         client = _get_upstream_client()
-        resp = await client.post(url, headers=headers, json=data)
+        resp = await client.post(url, headers=headers, json=payload)
     except httpx.HTTPError as exc:
         return _admin_unreachable(exc)
     return _admin_passthrough(resp)

@@ -831,6 +831,8 @@ async def _invoice_create(db: AsyncSession, params: dict) -> Any:
             quantity=int(l.get("quantity", 1)),
             unit_price=int(l.get("unit_price", 0)),
             vat_rate=l.get("vat_rate", "20%"),
+            # F57 — a forwarded line keeps its own revenue account.
+            revenue_account_code=l.get("revenue_account_code"),
         ) for l in lines_data] if lines_data else [
             InvoiceLineCreate(
                 description="Services",
@@ -840,6 +842,13 @@ async def _invoice_create(db: AsyncSession, params: dict) -> Any:
             )
         ],
         notes=params.get("notes"),
+        # F57 — a forwarded scope is honoured; omitted, the single active
+        # entity applies (and several active entities are the usual 409).
+        entity_id=(
+            uuid.UUID(str(params["entity_id"]))
+            if params.get("entity_id")
+            else None
+        ),
     )
     invoice = await InvoiceService.create_invoice(db, data)
     return invoice.model_dump()

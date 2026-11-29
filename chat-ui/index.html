@@ -1435,6 +1435,9 @@ function switchEntity(entityId) {
   loadPendingDrafts();
   loadFormanceReport();
   loadBooks();
+  // F57: the invoice line's revenue accounts belong to the entity's chart —
+  // a cached list from the previous company must not be offered.
+  _invoiceRevenueAccounts = null;
   // F27: the company-details modal shows the SELECTED entity — re-render
   // it if it happens to be open during a switch.
   var adminOverlay = document.getElementById('company-admin-overlay');
@@ -1855,6 +1858,19 @@ async function uploadDocument(file) {
       return;
     }
     if (data && data.status === 'preview') {
+      var pDoc = data.preview || {};
+      if (pDoc.invoice_id) {
+        // F57 — a sale read from a document is the same invoice draft path.
+        renderPreview(null);
+        await openChatSaleInvoice(pDoc.invoice_id);
+        loadPendingDrafts();
+        if (!pDoc.contact || pDoc.contact.created) loadContacts();
+        pushChatHistory('assistant', 'Invoice draft ready — ' + (pDoc.skill_id || 'sales-invoice') + ' for ' + fmtMoney(pDoc.total_pence) + '.');
+        addMessage('assistant', 'Read **' + (data.filename || file.name) + '** — invoice draft ready: **' +
+          (pDoc.skill_id || 'sales-invoice') + '** for ' + fmtMoney(pDoc.total_pence) +
+          '. Review the DR/CR, then approve or reject it in the invoice card.');
+        return;
+      }
       renderPreview(data);   // shows the "Extracted text" panel (escaped)
       loadPendingDrafts();
       var p = data.preview || {};
@@ -2129,6 +2145,28 @@ function renderAnswer(data) {
   setPreviewStatus(title + ' — answered from the ledger (no draft created).', 'ready');
 }
 
+// F57 — the chat's sale created an INVOICE DRAFT. Re-read the panel list
+// (the draft is new), then open it in the SAME card the panel uses, so the
+// shared Entry preview is rendered by renderInvoicePreview and its buttons
+// are the invoice endpoint's (approve → INV-YYYY-NNNN, reject → discard).
+// Ownership: openInvoiceCard → refreshInvoicePreview bumps previewGen, so a
+// chat render that lands later still takes the area back cleanly.
+async function openChatSaleInvoice(invoiceId) {
+  if (!invoiceId) return;
+  try {
+    if (!Object.keys(contactCache).length) await loadContacts();
+    await loadInvoices();
+    var inv = invoiceCache.find(function(x) { return String(x.id) === String(invoiceId); });
+    if (!inv) {
+      setPreviewStatus('The invoice draft was created but is not in the list yet — open Invoices to find it.', 'error');
+      return;
+    }
+    await openInvoiceCard(invoiceId);
+  } catch (e) {
+    setPreviewStatus('The invoice draft was created; could not open its card: ' + e.message, 'error');
+  }
+}
+
 async function requestOrchestratorPreview(text) {
   try {
     setPreviewStatus('Classifying & constructing draft…', 'working');
@@ -2155,9 +2193,26 @@ async function requestOrchestratorPreview(text) {
       return;
     }
     if (data.status === 'preview') {
+      var p = data.preview || {};
+      // F57 — a sale captured in words is an INVOICE. The preview carries
+      // invoice_id: hand the shared Entry area to the invoice card (whose
+      // Approve/Reject call the invoice endpoints, the same ones the panel
+      // uses) and select the invoice in the panel list. The chat still logs
+      // the message. Nothing here posts.
+      if (p.invoice_id) {
+        renderPreview(null);
+        await openChatSaleInvoice(p.invoice_id);
+        loadPendingDrafts();
+        if (!p.contact || p.contact.created) loadContacts();
+        pushChatHistory('assistant', 'Invoice draft ready — ' + (p.skill_id || 'sales-invoice') +
+          ' for ' + fmtMoney(p.total_pence) + '.');
+        addMessage('assistant', 'Invoice draft ready — **' + (p.skill_id || 'sales-invoice') +
+          '** for ' + fmtMoney(p.total_pence) +
+          '. Review the DR/CR, then approve or reject it in the invoice card.');
+        return;
+      }
       renderPreview(data);
       loadPendingDrafts();
-      var p = data.preview || {};
       // Contract F29 — a preview may have auto-created the customer/supplier
       // contact (preview.contact = {id, name, created}).  Refresh the global
       // contacts panel so a NEW contact shows up without a page reload.
@@ -3745,6 +3800,7 @@ async function openInvoiceNew() {
   var status = document.getElementById('invoices-status');
   if (status) status.textContent = '';
   if (!Object.keys(contactCache).length) await loadContacts();
+  await loadInvoiceAccounts();
   var sel = document.getElementById('invoice-contact');
   if (!sel) return;
   InvoiceState.cardInvoiceId = null;
@@ -3788,6 +3844,7 @@ async function openInvoiceCard(invoiceId) {
   var inv = invoiceCache.find(function(x) { return String(x.id) === String(invoiceId); });
   if (!inv) return;
   if (!Object.keys(contactCache).length) await loadContacts();
+  await loadInvoiceAccounts();
   InvoiceState.cardInvoiceId = String(inv.id);
   InvoiceState.cardStatus = inv.status || 'draft';
   InvoiceState.transactionStatus = inv.transaction_status || null;
@@ -3832,6 +3889,8 @@ function fillInvoiceForm(inv) {
       row.querySelector('.inv-line-qty').value = line.quantity || 1;
       row.querySelector('.inv-line-price').value = (Number(line.unit_price || 0) / 100).toFixed(2);
       row.querySelector('.inv-line-vat').value = line.vat_rate || '20%';
+      var acct = row.querySelector('.inv-line-account');
+      if (acct) acct.value = line.revenue_account_code || '';
     });
   }
   recalcInvoiceTotals();
@@ -4208,6 +4267,44 @@ function refreshInvoiceDueDate() {
   if (hint) hint.textContent = contact.payment_terms ? '(' + contact.payment_terms + ')' : '(default 30 days)';
 }
 
+// F57 — each invoice line names the revenue account it posts to. Loaded once
+// per session from the switched entity's chart; an unset line falls back to
+// 4000 on the server, so the select is a choice, not a requirement.
+var _invoiceRevenueAccounts = null;
+
+async function loadInvoiceAccounts() {
+  if (_invoiceRevenueAccounts) return _invoiceRevenueAccounts;
+  try {
+    var qs = entityParam();
+    var resp = await fetch('/api/accounts' + (qs ? '?' + qs : ''));
+    var data = await resp.json().catch(function() { return null; });
+    var list = Array.isArray(data) ? data : (data && data.accounts) || [];
+    _invoiceRevenueAccounts = list.filter(function(a) {
+      return String(a.category || '').toLowerCase() === 'revenue';
+    }).map(function(a) { return { code: String(a.code), name: a.name || '' }; })
+      .sort(function(x, y) { return x.code < y.code ? -1 : x.code > y.code ? 1 : 0; });
+  } catch (e) {
+    _invoiceRevenueAccounts = [];
+  }
+  return _invoiceRevenueAccounts;
+}
+
+function invoiceAccountOptions(selected) {
+  var accts = _invoiceRevenueAccounts || [];
+  var out = '<option value="">4000 — default revenue</option>';
+  accts.forEach(function(a) {
+    if (a.code === '4000') return;
+    out += '<option value="' + esc(a.code) + '"' +
+      (String(selected || '') === a.code ? ' selected' : '') + '>' +
+      esc(a.code) + ' — ' + esc(a.name) + '</option>';
+  });
+  // A stored code that is no longer in the chart still has to show.
+  if (selected && !accts.some(function(a) { return a.code === String(selected); })) {
+    out += '<option value="' + esc(selected) + '" selected>' + esc(selected) + '</option>';
+  }
+  return out;
+}
+
 function addInvoiceLine(readOnly) {
   var wrap = document.getElementById('invoice-lines');
   if (!wrap) return;
@@ -4215,6 +4312,8 @@ function addInvoiceLine(readOnly) {
   row.className = 'invoice-line';
   row.innerHTML =
     '<input class="admin-input inv-line-desc" type="text" maxlength="500" placeholder="Description — e.g. Website design, 10 hours" />' +
+    '<select class="admin-select inv-line-account" title="Revenue account this line posts to" style="width:100%">' +
+    invoiceAccountOptions('') + '</select>' +
     '<div class="invoice-line-grid">' +
     '<input class="admin-input inv-line-qty" type="number" min="1" step="1" value="1" title="Quantity" style="flex:none;width:56px" />' +
     '<input class="admin-input inv-line-price" type="text" inputmode="decimal" placeholder="Unit price £" title="Unit price in pounds, e.g. 85.50" style="flex:1;min-width:0" />' +
@@ -4251,7 +4350,8 @@ function readInvoiceLines() {
       description: row.querySelector('.inv-line-desc').value.trim(),
       quantity: isNaN(qty) || qty < 1 ? 1 : qty,
       unit_price: poundsToPence(row.querySelector('.inv-line-price').value),
-      vat_rate: row.querySelector('.inv-line-vat').value
+      vat_rate: row.querySelector('.inv-line-vat').value,
+      revenue_account_code: (row.querySelector('.inv-line-account') || {}).value || null
     };
   });
 }
@@ -4311,7 +4411,8 @@ async function submitInvoice() {
       description: raw[i].description,
       quantity: raw[i].quantity,
       unit_price: raw[i].unit_price,
-      vat_rate: raw[i].vat_rate
+      vat_rate: raw[i].vat_rate,
+      revenue_account_code: raw[i].revenue_account_code
     });
   }
   var notes = document.getElementById('invoice-notes').value.trim();
@@ -4326,7 +4427,10 @@ async function submitInvoice() {
         issue_date: issue,
         due_date: due,
         lines: lines,
-        notes: notes || null
+        notes: notes || null,
+        // F57 — the invoice books to the entity the UI is switched to; the
+        // server refuses an unscoped create when several are active.
+        entity_id: AppState.entityId || null
       })
     });
     var data = await resp.json().catch(function() { return null; });
@@ -4410,6 +4514,9 @@ document.getElementById('invoice-reject').addEventListener('click', rejectInvoic
   loadPendingDrafts();
   loadFormanceReport();
   loadBooks();
+  // F57: the invoice line's revenue accounts belong to the entity's chart —
+  // a cached list from the previous company must not be offered.
+  _invoiceRevenueAccounts = null;
   checkBackend();
   setInterval(checkBackend, 15000);
 })();

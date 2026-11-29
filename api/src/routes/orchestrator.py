@@ -167,7 +167,19 @@ def _error_response(result: OrchestrateResult) -> JSONResponse:
 def _preview_content(result: OrchestrateResult) -> dict[str, Any]:
     """The preview payload shared by /message and /document (F38)."""
     return {
-        "transaction_id": str(result.transaction_id),
+        # F57: an invoice-backed preview has no transaction (nothing is
+        # drafted on the ledger) — the UI must see null, never "None".
+        "transaction_id": (
+            str(result.transaction_id)
+            if result.transaction_id is not None
+            else None
+        ),
+        # F57 — the invoice draft this preview came from; the UI hands the
+        # shared preview area to that invoice so Approve/Reject call the
+        # invoice endpoints.
+        "invoice_id": (
+            str(result.invoice_id) if result.invoice_id is not None else None
+        ),
         "skill_id": result.skill_id,
         "legs": [
             {

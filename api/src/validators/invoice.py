@@ -38,6 +38,15 @@ class InvoiceLineCreate(BaseModel):
         description="VAT rate: 20%, 5%, 0%, or exempt",
         examples=["20%"],
     )
+    revenue_account_code: Optional[str] = Field(
+        default=None,
+        max_length=10,
+        description=(
+            "Revenue account this line credits (F57). Omitted/NULL posts the "
+            "line to 4000."
+        ),
+        examples=["4000"],
+    )
 
 
 class InvoiceLineResponse(BaseModel):
@@ -52,6 +61,8 @@ class InvoiceLineResponse(BaseModel):
     vat_amount: int
     line_total: int
     sort_order: int
+    # F57 — the account this line credits; NULL falls back to 4000.
+    revenue_account_code: Optional[str] = None
 
     model_config = {"from_attributes": True}
 
@@ -87,6 +98,13 @@ class InvoiceCreate(BaseModel):
         max_length=3,
         description="ISO 4217 currency code",
     )
+    entity_id: Optional[uuid.UUID] = Field(
+        default=None,
+        description=(
+            "Entity this invoice books to (F57). Omitted: the single active "
+            "entity, and 409 when several are active."
+        ),
+    )
 
 
 class InvoiceResponse(BaseModel):
@@ -95,6 +113,8 @@ class InvoiceResponse(BaseModel):
     id: uuid.UUID
     reference: Optional[str] = None
     contact_id: uuid.UUID
+    # F57 — the stored entity scope; None on legacy rows.
+    entity_id: Optional[uuid.UUID] = None
     status: str
     issue_date: date
     due_date: date
@@ -124,6 +144,9 @@ class InvoicePreviewLeg(BaseModel):
 
     account_code: str
     account_name: str
+    # F57 — the account's class, so a chat preview rendered from these legs
+    # keeps the same columns as every other preview.
+    account_class: str = ""
     debit_pence: int = 0
     credit_pence: int = 0
     description: Optional[str] = None

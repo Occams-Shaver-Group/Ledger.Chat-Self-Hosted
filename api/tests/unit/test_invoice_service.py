@@ -776,6 +776,10 @@ class TestInvoiceLedgerPosting:
         invoice = _make_invoice(status="draft", total=120000)
         invoice.subtotal = 100000
         invoice.vat_total = 20000
+        # The line and the stored subtotal must agree (F57 groups by line).
+        invoice.lines[0].unit_price = 100000
+        invoice.lines[0].vat_amount = 20000
+        invoice.lines[0].line_total = 120000
         invoice.issue_date = TODAY
         invoice.reference = "INV-2026-0001"
 
@@ -787,9 +791,13 @@ class TestInvoiceLedgerPosting:
         )
 
         accounts = {
-            "1100": SimpleNamespace(id=uuid.uuid4(), code="1100"),
-            "4000": SimpleNamespace(id=uuid.uuid4(), code="4000"),
-            "2210": SimpleNamespace(id=uuid.uuid4(), code="2210"),
+            "1100": SimpleNamespace(id=uuid.uuid4(), code="1100", category="Asset"),
+            "4000": SimpleNamespace(
+                id=uuid.uuid4(), code="4000", category="Revenue"
+            ),
+            "2210": SimpleNamespace(
+                id=uuid.uuid4(), code="2210", category="Liability"
+            ),
         }
 
         async def fake_get_account(db, code, *, entity_id=None):

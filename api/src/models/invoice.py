@@ -66,6 +66,16 @@ class Invoice(Base):
             "invoice is approved"
         ),
     )
+    entity_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("entities.id", ondelete="RESTRICT"),
+        nullable=True,
+        index=True,
+        comment=(
+            "The entity this invoice books to (F57); NULL on legacy rows, "
+            "resolved from the single active entity"
+        ),
+    )
     status: Mapped[str] = mapped_column(
         String(20),
         nullable=False,
@@ -262,6 +272,14 @@ class InvoiceLine(Base):
         Integer,
         nullable=False,
         comment="Line total = quantity * unit_price + vat_amount (pence)",
+    )
+    revenue_account_code: Mapped[Optional[str]] = mapped_column(
+        String(10),
+        nullable=True,
+        comment=(
+            "Revenue account this line credits (F57); NULL falls back to "
+            "4000 in the posting builder"
+        ),
     )
     sort_order: Mapped[int] = mapped_column(
         Integer,

@@ -25,20 +25,34 @@ revenue).
 
 ## Facts
 
+F57: the CHAT captures exactly ONE line per sale — one description, one net
+value, one VAT rate, one revenue account. A message describing more than one
+line item is answered with a clarification (add the extra lines in the
+Invoices tab, or start the invoice there). A multi-line invoice is still the
+normal thing to create in the Invoices panel.
+
 | field | type | required | notes |
 |-------|------|----------|-------|
 | customer_name | string | yes | trade name, informational |
-| invoice_ref | string | yes | entity's invoice number — part of the idempotency key |
+| invoice_ref | string | no | the CUSTOMER's purchase-order reference, printed on the document. Never our number — the system issues `INV-YYYY-NNNN` at approval (F57) |
 | invoice_date | date | yes | posting date (tax point under the standard scheme) |
-| due_date | date | no | payment terms, informational |
-| lines[].description | string | yes | what was sold |
-| lines[].net_pence | integer | yes | line net amount in integer pence |
-| lines[].vat_rate | enum | yes | `20%` \| `5%` \| `0%` \| `exempt` (engine enum `VALID_VAT_RATES`) |
-| lines[].revenue_account_code | string | yes | e.g. `4000` Sales - Standard Rated, `4020` Sales - Zero Rated, `4030` Sales - Exempt |
-| gross_pence | integer | derived | sum of (net + VAT) per line |
+| due_date | date | no | given, or `invoice_date` + the contact's payment terms |
+| description | string | yes | what was sold |
+| net_pence | integer | yes | net amount in integer pence |
+| vat_rate | enum | yes | `20%` \| `5%` \| `0%` \| `exempt` (engine enum `VALID_VAT_RATES`) |
+| revenue_account_code | string | yes | e.g. `4000` Sales - Standard Rated, `4020` Sales - Zero Rated, `4030` Sales - Exempt |
 
-Money is ALWAYS integer pence. VAT per line = round_half_up(net × rate);
-for 20% this is exactly net ÷ 5 in pence.
+An invoice line owns its revenue account (`invoice_lines.revenue_account_code`,
+migration 033); a line with no account posts to `4000`. The posting groups net
+BY ACCOUNT, so an invoice with two accounts gets two revenue credit legs.
+
+The pre-F57 multi-line facts shape (`lines[]` of
+`{description, net_pence, vat_rate, revenue_account_code}`) is still parsed
+for the `sales_invoice` constructor and its tests, but no chat path produces
+it.
+
+Money is ALWAYS integer pence. VAT per line = floor(net × rate); for 20% this
+is exactly net ÷ 5 in pence.
 
 ## DR/CR construction
 

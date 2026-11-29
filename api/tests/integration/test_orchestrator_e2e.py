@@ -19,6 +19,7 @@ recorded mirror makes parity flag the drift.
 from __future__ import annotations
 
 import copy
+import re
 import uuid
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -122,7 +123,55 @@ _SQLITE_SCHEMA = [
     """
     CREATE TABLE IF NOT EXISTS invoices (
         id CHAR(36) PRIMARY KEY NOT NULL DEFAULT (gen_random_uuid()),
-        transaction_id CHAR(36) REFERENCES transactions(id) ON DELETE RESTRICT
+        reference VARCHAR(14) UNIQUE,
+        contact_id CHAR(36) NOT NULL REFERENCES contacts(id) ON DELETE RESTRICT,
+        transaction_id CHAR(36) REFERENCES transactions(id) ON DELETE RESTRICT,
+        entity_id CHAR(36) REFERENCES entities(id) ON DELETE RESTRICT,
+        status VARCHAR(20) NOT NULL DEFAULT 'draft',
+        issue_date DATE NOT NULL,
+        due_date DATE NOT NULL,
+        subtotal INTEGER NOT NULL,
+        vat_total INTEGER NOT NULL,
+        total INTEGER NOT NULL,
+        currency VARCHAR(3) NOT NULL DEFAULT 'GBP',
+        notes TEXT,
+        sent_at DATETIME,
+        viewed_at DATETIME,
+        paid_at DATETIME,
+        created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS invoice_lines (
+        id CHAR(36) PRIMARY KEY NOT NULL DEFAULT (gen_random_uuid()),
+        invoice_id CHAR(36) NOT NULL REFERENCES invoices(id) ON DELETE CASCADE,
+        description VARCHAR(500) NOT NULL,
+        quantity INTEGER NOT NULL DEFAULT 1,
+        unit_price INTEGER NOT NULL,
+        vat_rate VARCHAR(10) NOT NULL,
+        vat_amount INTEGER NOT NULL DEFAULT 0,
+        line_total INTEGER NOT NULL DEFAULT 0,
+        revenue_account_code VARCHAR(10),
+        sort_order INTEGER NOT NULL DEFAULT 0
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS credit_notes (
+        id CHAR(36) PRIMARY KEY NOT NULL DEFAULT (gen_random_uuid()),
+        invoice_id CHAR(36) NOT NULL REFERENCES invoices(id) ON DELETE CASCADE,
+        reference VARCHAR(14),
+        contact_id CHAR(36) NOT NULL,
+        total INTEGER NOT NULL,
+        reason TEXT,
+        created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS documents (
+        id CHAR(36) PRIMARY KEY NOT NULL DEFAULT (gen_random_uuid()),
+        invoice_id CHAR(36),
+        created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
     )
     """,
     """
@@ -206,13 +255,13 @@ RECEIPT_RAW = (
     '"invoice_refs": ["INV-001"], "allocated_pence": [15000]}}'
 )
 
-# Contract F29 — a sale to a customer that does not exist yet.
+# Contract F29 + F57 — a ONE-line sale to a customer that does not exist yet.
+# ``invoice_ref`` is the customer's own PO reference (printed, optional).
 SALES_RAW = (
     '{"skill_id": "sales-invoice", "facts": {'
-    '"customer_name": "Brand New Customer Ltd", "invoice_ref": "INV-9001", '
-    '"invoice_date": "2026-10-07", "lines": ['
-    '{"description": "Consulting", "net_pence": 20000, '
-    '"vat_rate": "20%", "revenue_account_code": "4000"}]}}'
+    '"customer_name": "Brand New Customer Ltd", "invoice_ref": "PO-9001", '
+    '"invoice_date": "2026-10-07", "description": "Consulting", '
+    '"net_pence": 20000, "vat_rate": "20%", "revenue_account_code": "4000"}}'
 )
 
 
@@ -662,13 +711,22 @@ async def test_entity_scoped_orchestration_roundtrip(ctx) -> None:
 # ---------------------------------------------------------------------------
 
 
-async def test_sales_invoice_to_new_customer_creates_contact(ctx) -> None:
-    """Contract F29: invoicing a customer the books have never seen creates
-    the contact (visible via ContactService.list_contacts), stamps it on
-    the draft, and the approved entry still posts + balances."""
-    from src.services.contact_service import ContactService
+async def test_sales_invoice_becomes_an_invoice_draft(ctx) -> None:
+    """F57 + F29: a sale captured in words is an INVOICE draft.
 
-    db, fake = ctx["db"], ctx["fake"]
+    The customer the books have never seen is still created (F29, visible
+    via ContactService.list_contacts) and stamped on the invoice, but no
+    ledger transaction exists until the invoice is approved — then it is
+    numbered INV-YYYY-NNNN and its DR/CR posts exactly once.
+    """
+    from sqlalchemy import func
+
+    from src.models.invoice import Invoice
+    from src.models.transaction import Posting
+    from src.services.contact_service import ContactService
+    from src.services.invoice_service import InvoiceService
+
+    db = ctx["db"]
 
     before, total_before = await ContactService.list_contacts(db)
     assert before == [] and total_before == 0
@@ -686,6 +744,14 @@ async def test_sales_invoice_to_new_customer_creates_contact(ctx) -> None:
     assert preview.contact is not None
     assert preview.contact["name"] == "Brand New Customer Ltd"
     assert preview.contact["created"] is True
+    # F57: the preview is an invoice, never a bare ledger draft.
+    assert preview.invoice_id is not None
+    assert preview.transaction_id is None
+    assert [(leg.code, leg.debit_pence, leg.credit_pence) for leg in preview.legs] == [
+        ("1100", 24000, 0),
+        ("4000", 0, 20000),
+        ("2210", 0, 4000),
+    ]
 
     # The contact is REAL (a row) and listed by the contacts service.
     contacts, total = await ContactService.list_contacts(db)
@@ -693,31 +759,54 @@ async def test_sales_invoice_to_new_customer_creates_contact(ctx) -> None:
     assert [c.name for c in contacts] == ["Brand New Customer Ltd"]
     assert str(contacts[0].id) == preview.contact["id"]
 
-    # ... and the DRAFT carries it.
-    draft = await TransactionService.get_transaction(db, preview.transaction_id)
-    assert draft is not None
-    assert str(draft.contact_id) == preview.contact["id"]
+    # ... and the INVOICE carries it, with one line and no journal yet.
+    invoice = await db.get(Invoice, preview.invoice_id)
+    assert invoice is not None
+    assert str(invoice.contact_id) == preview.contact["id"]
+    assert invoice.transaction_id is None
+    assert invoice.status == "draft"
+    assert [line.revenue_account_code for line in invoice.lines] == ["4000"]
 
-    # Idempotent: the same customer on a second invoice is NOT re-created.
-    second_llm = make_fake_llm({"invoice INV-9002": SALES_RAW.replace("INV-9001", "INV-9002")})
+    # Nothing was drafted on the ledger by the chat (F57: no ledger-only sale).
+    tx_count = (
+        await db.execute(select(func.count()).select_from(Transaction))
+    ).scalar_one()
+    assert tx_count == 0
+
+    # Idempotent contact: the same customer on a second sale is NOT re-created.
+    second_llm = make_fake_llm(
+        {"invoice INV-9002": SALES_RAW.replace("INV-9001", "INV-9002")}
+    )
     second = await orchestrate_message(
         db, "Send invoice INV-9002 to Brand New Customer Ltd", llm=second_llm
     )
     assert second.status == "preview", second.error
     assert second.contact["created"] is False
     assert second.contact["id"] == preview.contact["id"]
+    assert second.invoice_id is not None and second.invoice_id != preview.invoice_id
     contacts_after, total_after = await ContactService.list_contacts(db)
     assert len(contacts_after) == 1
     assert total_after == 1
 
-    # Approve -> posted, mirrored, parity ok (postings untouched by F29).
-    post = await approve_entry(db, preview.transaction_id)
-    assert post.transaction.status == "posted"
-    assert post.parity_ok is True, post.parity_report.summary
-    assert fake.transactions[-1]["metadata"]["transaction_id"] == str(
-        preview.transaction_id
-    )
-    assert fake.transactions[-1]["postings"] == preview.formance_preview
+    # Approve through the INVOICE flow: numbered, posted once.
+    outcome = await InvoiceService.approve_invoice(db, preview.invoice_id, None)
+    assert outcome["status"] == "posted"
+    assert re.fullmatch(r"INV-\d{4}-\d{4}", outcome["reference"]), outcome
+    posted = (
+        await db.execute(
+            select(Transaction).where(Transaction.status == "posted")
+        )
+    ).scalars().all()
+    assert len(posted) == 1
+    assert posted[0].id == outcome["transaction_id"]
+    posting_count = (
+        await db.execute(
+            select(func.count())
+            .select_from(Posting)
+            .where(Posting.transaction_id == outcome["transaction_id"])
+        )
+    ).scalar_one()
+    assert posting_count == 3
 
 
 # ---------------------------------------------------------------------------

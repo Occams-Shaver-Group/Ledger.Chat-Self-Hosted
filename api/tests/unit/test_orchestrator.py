@@ -514,44 +514,35 @@ async def test_orchestrate_customer_receipt_creates_customer_contact(
 
 
 @pytest.mark.asyncio
-async def test_orchestrate_sales_invoice_reuses_existing_customer_contact(
-    mock_db: AsyncMock, coa: dict[str, Account]
-) -> None:
-    """The REAL ``ContactService.find_or_create`` runs here: a case-
-    insensitive name match reuses the existing contact (created=False) and
-    the draft still carries its contact_id."""
-    existing = _contact_orm("Acme Corp")
+async def test_orchestrate_multi_line_sale_is_a_clarification(mock_db: AsyncMock) -> None:
+    """F57: a request describing MORE THAN ONE line item is answered with a
+    clarification — never compressed into one line, and never turned into a
+    ledger-only sale or an invoice draft."""
+    from src.models.invoice import Invoice
+
     llm = await _llm_returning(
         '{"skill_id": "sales-invoice", "facts": {'
-        '"customer_name": "acme corp", "invoice_ref": "INV-2001", '
-        '"invoice_date": "2026-10-01", "lines": [{"description": "Consulting", '
-        '"net_pence": 10000, "vat_rate": "20%", "revenue_account_code": "4000"}]}}'
+        '"customer_name": "Acme Corp", "invoice_date": "2026-10-01", '
+        '"lines": ['
+        '{"description": "Consulting", "net_pence": 10000, '
+        '"vat_rate": "20%", "revenue_account_code": "4000"}, '
+        '{"description": "Hosting", "net_pence": 5000, '
+        '"vat_rate": "20%", "revenue_account_code": "4000"}]}}'
     )
-    mock_db.execute.side_effect = [
-        _result(scalars=[]),  # resolve_entity_scope
-        _result(scalars=list(coa.values())),  # list_accounts
-        _result(scalar=coa["1100"]),  # Dr trade debtors
-        _result(scalar=coa["4000"]),  # Cr sales revenue
-        _result(scalar=coa["2210"]),  # Cr output VAT
-        _result(scalar=existing),  # find_or_create — name match
-        _result(scalar=None),  # idempotency check
-        _result(scalars=[coa["1100"], coa["4000"], coa["2210"]]),
-    ]
+    # A permissive result: the clarification is decided before any draft.
+    mock_db.execute.return_value = _result()
 
     result = await orchestrate_message(
-        mock_db, "Invoice Acme Corp £120 for consulting", llm=llm
+        mock_db, "Invoice Acme Corp for consulting and hosting", llm=llm
     )
 
-    assert result.status == "preview", result.error
-    assert result.skill_id == "sales-invoice"
-    assert result.contact == {
-        "id": str(existing.id),
-        "name": "Acme Corp",
-        "created": False,
-    }
-    drafts = [o for o in mock_db.added if isinstance(o, Transaction)]
-    assert len(drafts) == 1
-    assert drafts[0].contact_id == existing.id
+    assert result.status == "error", result
+    assert result.error["type"] == "clarification"
+    assert "Invoices tab" in result.error["message"]
+    assert result.invoice_id is None
+    assert result.transaction_id is None
+    assert not [o for o in mock_db.added if isinstance(o, Transaction)]
+    assert not [o for o in mock_db.added if isinstance(o, Invoice)]
 
 
 @pytest.mark.asyncio
