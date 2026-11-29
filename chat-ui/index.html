@@ -1586,9 +1586,13 @@ function closeBugReport() {
 
 async function captureScreenshot() {
   // Optional by design: a browser that cannot render a canvas still files a
-  // report with the console, and the report must never fail because of a image.
+  // report with the console, and the report must never fail because of an image.
+  if (typeof html2canvas !== 'function') return null;
+  // The dialog is what the reporter is LOOKING at, not what they are reporting:
+  // hide it for the capture so the image shows the broken view underneath.
+  var overlay = document.getElementById('bug-overlay');
+  if (overlay) overlay.style.visibility = 'hidden';
   try {
-    if (typeof html2canvas !== 'function') return null;
     var canvas = await html2canvas(document.body, {
       backgroundColor: '#070708', scale: 1, logging: false, useCORS: true
     });
@@ -1597,6 +1601,8 @@ async function captureScreenshot() {
     return data.length > 4_000_000 ? null : data;
   } catch (e) {
     return null;
+  } finally {
+    if (overlay) overlay.style.visibility = '';
   }
 }
 

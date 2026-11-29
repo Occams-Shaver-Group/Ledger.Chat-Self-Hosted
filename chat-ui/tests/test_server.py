@@ -3033,3 +3033,15 @@ def test_f62_the_screenshot_renderer_is_served_locally_not_from_a_cdn(client: Te
     vendor = client.get("/vendor/html2canvas.min.js")
     assert vendor.status_code == 200
     assert "javascript" in vendor.headers["content-type"]
+
+
+def test_f62_the_screenshot_shows_the_view_not_the_dialog() -> None:
+    """The reporter is looking at the dialog; they are reporting the view under it."""
+    html = CHATUI_INDEX.read_text(encoding="utf-8")
+    shot = html.split("async function captureScreenshot() {", 1)[1].split("\n}", 2)[0]
+
+    assert "overlay.style.visibility = 'hidden';" in shot
+    assert "} finally {" in shot
+    assert "overlay.style.visibility = '';" in shot
+    # The dialog is hidden BEFORE the canvas is taken, and restored after.
+    assert shot.index("visibility = 'hidden'") < shot.index("html2canvas(document.body")
