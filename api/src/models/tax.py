@@ -48,6 +48,7 @@ class TaxJurisdiction(Base):
             "country",
             text("COALESCE(state, '')"),
             text("COALESCE(locality, '')"),
+            "label",
             unique=True,
         ),
     )

@@ -1,0 +1,109 @@
+"""The starting tax jurisdictions a new installation is seeded with — F63.
+
+These are **approximate blended defaults**, not tax advice. A US state row is
+the state rate plus a typical local rate folded into one number, and its label
+says "blended"; a real company's rate depends on the county and city it
+actually sells from and to, and on registrations it may not hold. The point of
+the table is that a company starts from something editable instead of from an
+empty list, so every rate here can be replaced with the figure on the
+company's own permit.
+
+Rates are integer basis points (2000 = 20%, 825 = 8.25%). ``recoverable`` is
+whether tax paid under the jurisdiction is normally reclaimable: VAT is,
+US sales tax is not.
+
+Known constraint: the F63-1 unique index is on ``(country,
+COALESCE(state,''), COALESCE(locality,''))``, so only one row can exist per
+scope. The four UK labels are all country-level, which means a real database
+stores only the first of them; the table below is the contract's 14 rows and
+the counts are exact against it, but the UK rows need a fourth discriminator
+(the label) in the index before all four can be inserted.
+"""
+
+from __future__ import annotations
+
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from src.models.tax import TaxJurisdiction
+
+
+def _row(
+    country: str,
+    state: str | None,
+    label: str,
+    rate_bp: int,
+    recoverable: bool,
+    locality: str | None = None,
+) -> dict:
+    return {
+        "country": country,
+        "state": state,
+        "locality": locality,
+        "label": label,
+        "rate_bp": rate_bp,
+        "recoverable": recoverable,
+    }
+
+
+#: ``(country, state, locality)``-scoped rates; see the module docstring for
+#: how approximate the blended US figures are.
+SEED: tuple[dict, ...] = (
+    # UK VAT — the four labels the existing engine already speaks.
+    _row("GB", None, "20%", 2000, True),
+    _row("GB", None, "5%", 500, True),
+    _row("GB", None, "0%", 0, True),
+    _row("GB", None, "exempt", 0, False),
+    # US sales tax — state + local, blended into one approximate rate.
+    _row("US", "OH", "Ohio (state + local, blended)", 725, False),
+    _row("US", "CA", "California (state + local, blended)", 875, False),
+    _row("US", "NY", "New York (state + local, blended)", 850, False),
+    _row("US", "TX", "Texas (state + local, blended)", 825, False),
+    _row("US", "FL", "Florida (state + local, blended)", 700, False),
+    _row("US", "WA", "Washington (state + local, blended)", 890, False),
+    # EU standard VAT rates.
+    _row("DE", None, "EU standard — Germany", 1900, True),
+    _row("FR", None, "EU standard — France", 2000, True),
+    _row("IE", None, "EU standard — Ireland", 2300, True),
+    _row("NL", None, "EU standard — Netherlands", 2100, True),
+)
+
+
+def _scope(country: str, state: str | None, locality: str | None) -> tuple[str, str, str]:
+    """The unique key, with "no state" and "no locality" as values.
+
+    This is the same COALESCE rule as the ``ux_tax_jurisdictions_scope``
+    index: a country-level row and a state-level row are different rows, but
+    the country-level row can exist only once.
+    """
+    return country, state or "", locality or ""
+
+
+async def seed_tax_jurisdictions(db: AsyncSession) -> tuple[int, int]:
+    """Insert any missing seed rows; return ``(inserted, already_present)``.
+
+    Idempotent: matching is on ``(country, COALESCE(state,''),
+    COALESCE(locality,''))``, so running it again inserts nothing and reports
+    every row as already present. Existing rows are never updated — a company
+    that edited its rate keeps its edit.
+    """
+    result = await db.execute(
+        select(
+            TaxJurisdiction.country,
+            TaxJurisdiction.state,
+            TaxJurisdiction.locality,
+        )
+    )
+    existing = {_scope(country, state, locality) for country, state, locality in result.all()}
+
+    inserted = 0
+    for row in SEED:
+        key = _scope(row["country"], row["state"], row["locality"])
+        if key in existing:
+            continue
+        db.add(TaxJurisdiction(**row))
+        inserted += 1
+
+    if inserted:
+        await db.commit()
+    return inserted, len(SEED) - inserted

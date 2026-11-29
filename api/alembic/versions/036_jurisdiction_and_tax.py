@@ -180,7 +180,12 @@ def upgrade() -> None:
     op.create_index(
         "ux_tax_jurisdictions_scope",
         "tax_jurisdictions",
-        ["country", sa.text("COALESCE(state, '')"), sa.text("COALESCE(locality, '')")],
+        [
+            "country",
+            sa.text("COALESCE(state, '')"),
+            sa.text("COALESCE(locality, '')"),
+            "label",
+        ],
         unique=True,
     )
 

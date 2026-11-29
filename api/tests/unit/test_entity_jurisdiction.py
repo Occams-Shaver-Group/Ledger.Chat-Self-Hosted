@@ -457,7 +457,10 @@ def test_036_upgrade_adds_backfills_widens_and_creates() -> None:
     assert scope_index[2] == "tax_jurisdictions"
     rendered = [str(part) for part in scope_index[3]]
     assert rendered[0] == "country"
-    assert all("COALESCE" in part for part in rendered[1:])
+    assert all("COALESCE" in part for part in rendered[1:-1])
+    # A jurisdiction HAS several rates (UK 20/5/0/exempt), so the key ends
+    # with the label — without it a country could hold exactly one rate.
+    assert rendered[-1] == "label"
     assert scope_index[4].get("unique") is True
 
     registrations = next(
