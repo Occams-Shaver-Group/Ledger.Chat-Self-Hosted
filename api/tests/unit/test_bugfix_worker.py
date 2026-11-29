@@ -217,3 +217,26 @@ def test_every_git_call_uses_the_deploy_key_not_just_the_push() -> None:
     assert "env=git_env()" in fetch
     push = source.split("def push_branch(", 1)[1].split("\n\ndef ", 1)[0]
     assert "env=git_env()" in push
+
+
+def test_the_goal_asks_for_a_commit_and_still_forbids_a_push() -> None:
+    """The first real run: correct fix, test, no commit — 'do not push' was
+    read as 'do not commit'. Both halves must be explicit."""
+    report = worker.parse_report(BODY)
+    goal = worker.build_goal(issue(), Path("/tmp/b.md"), "bugfix/7-attempt-1")
+
+    assert "Commit your work" in goal
+    assert "Do NOT push" in goal
+
+
+def test_the_worker_commits_what_the_agent_leaves_uncommitted() -> None:
+    source = (REPO_ROOT / "scripts" / "bugfix_worker.py").read_text()
+
+    assert "def commit_work(" in source
+    body = source.split("def commit_work(", 1)[1].split("\n\ndef ", 1)[0]
+    assert 'git("status", "--porcelain", cwd=root)' in body
+    assert 'git("add", "-A", cwd=root)' in body
+    assert 'git(\n            "commit"' in body
+    # And it is actually called after the agent runs.
+    handle = source.split('code, tail = run_agent(', 1)[1].split("\n", 1)[0]
+    assert "commit_work(workdir(), number, attempt)" in source

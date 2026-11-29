@@ -259,8 +259,9 @@ def build_goal(issue: dict[str, Any], brief_path: Path, branch: str) -> str:
             "3. Both suites must pass at the end:",
             "     cd api && ./.venv/bin/python -m pytest -q",
             "     cd chat-ui && ../api/.venv/bin/python -m pytest -q tests",
-            "4. Stay on the current branch. Do NOT push, do NOT merge, do NOT",
-            "   switch branches — the worker pushes and opens the pull request.",
+            "4. Commit your work on the current branch (a normal git commit).",
+            "   Do NOT push, do NOT merge, do NOT switch branches — the worker",
+            "   pushes and opens the pull request.",
             "5. Finish with a short report: root cause, files changed, the test",
             "   you added.",
             "",
@@ -426,6 +427,26 @@ def prepare_checkout(root: Path, branch: str) -> None:
     git("checkout", "-B", branch, "origin/main", cwd=root)
 
 
+def commit_work(root: Path, issue_number: int, attempt: int) -> int:
+    """Commit whatever the agent left in the tree. Returns the commit count.
+
+    The first real run produced a correct fix with a test and NO commit: the
+    goal said "do not push" and the agent read that as "do not commit". The
+    worker owns the git state, so it commits (a human reviews the PR anyway).
+    """
+    dirty = git("status", "--porcelain", cwd=root)
+    if dirty:
+        git("add", "-A", cwd=root)
+        git(
+            "commit", "-m",
+            f"fix: address bug report #{issue_number} (attempt {attempt})\n\n"
+            "Committed by the bug-fix worker from the agent's working tree. The\n"
+            "reproduction and rationale are in the pull request.",
+            cwd=root,
+        )
+    return commits_ahead(root)
+
+
 def commits_ahead(root: Path) -> int:
     out = git("rev-list", "--count", "origin/main..HEAD", cwd=root)
     return int(out or "0")
@@ -492,7 +513,7 @@ async def handle(issue: dict, *, dry_run: bool) -> None:
         except Exception as exc:  # noqa: BLE001 — the clone, not the issue, is broken
             raise WorkerError(str(exc)) from exc
         code, tail = run_agent(workdir(), build_goal(issue, brief, branch))
-        ahead = commits_ahead(workdir())
+        ahead = commit_work(workdir(), number, attempt)
         if ahead == 0:
             await broker.comment(
                 number,
