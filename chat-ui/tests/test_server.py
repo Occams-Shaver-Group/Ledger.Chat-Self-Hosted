@@ -2537,3 +2537,177 @@ def test_f57_the_revenue_account_cache_follows_the_entity() -> None:
     html = CHATUI_INDEX.read_text(encoding="utf-8")
     switch = html.split("function switchEntity(", 1)[1].split("function ", 1)[0]
     assert "_invoiceRevenueAccounts = null" in switch
+
+
+# ---------------------------------------------------------------------------
+# Contract F58 — a draft is corrected in place, and the customer is named by
+# the invoice's own response (the chat hand-off used to show a blank one).
+# ---------------------------------------------------------------------------
+
+
+def test_f58_invoice_patch_proxy_forwards_body_and_caller_token(
+    client: TestClient, monkeypatch
+) -> None:
+    """PATCH /api/invoices/{id} → /api/v1/invoices/{id} with the caller.
+
+    The edit is a mutation of a draft's amounts, so the API must see the
+    real person; the response (with ``contact_name``) passes through as-is.
+    """
+    _reset_admin_login(monkeypatch)
+    captured: list[httpx.Request] = []
+    updated = {
+        "id": INVOICE_ID,
+        "contact_id": "3f2a1b4c-0000-4a2b-9c3d-000000000001",
+        "contact_name": "SweetMoments.me",
+        "status": "draft",
+        "total": 120000,
+        "lines": [],
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(request)
+        return httpx.Response(200, json=updated)
+
+    _set_transport(monkeypatch, handler)
+    body = {"notes": "fixed", "due_date": "2026-12-28"}
+    resp = client.patch(f"/api/invoices/{INVOICE_ID}", json=body)
+
+    assert resp.status_code == 200
+    assert resp.json() == updated
+    reqs = [
+        r for r in captured if r.url.path == f"/api/v1/invoices/{INVOICE_ID}"
+    ]
+    assert len(reqs) == 1
+    assert reqs[0].method == "PATCH"
+    assert reqs[0].headers.get("authorization") == "Bearer test-token"
+    assert json.loads(reqs[0].content) == body
+
+
+def test_f58_invoice_patch_proxy_passes_not_editable_422_through(
+    client: TestClient, monkeypatch
+) -> None:
+    """A draft whose journal exists is refused; the type reaches the card."""
+    _reset_admin_login(monkeypatch)
+    detail = {
+        "type": "invoice_not_editable",
+        "message": "Its journal entry already exists — reject and recreate it.",
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(422, json={"detail": detail})
+
+    _set_transport(monkeypatch, handler)
+    resp = client.patch(f"/api/invoices/{INVOICE_ID}", json={"notes": "late"})
+
+    assert resp.status_code == 422
+    assert resp.json() == {"detail": detail}
+
+
+def test_f58_the_customer_select_uses_the_invoices_own_name() -> None:
+    """The 'unknown id' option is named by contact_name, never by the cache.
+
+    The reported defect: the invoice was linked to the right contact, but
+    ``invoiceContactName(id)`` had never cached that id, so the card showed a
+    blank customer. Both card-opening paths now also refresh the contacts
+    unconditionally, so the dropdown is complete after a chat hand-off.
+    """
+    html = CHATUI_INDEX.read_text(encoding="utf-8")
+
+    assert "function populateInvoiceContactSelect(selectedId, selectedName)" in html
+    assert "name: selectedName || invoiceContactName(selectedId)" in html
+    assert "populateInvoiceContactSelect(inv.contact_id, inv.contact_name)" in html
+    # Rows and the preview's header prefer the API's name too.
+    assert "function invoiceCustomerName(inv)" in html
+    assert "inv.contact_name || invoiceContactName(inv.contact_id)" in html
+
+    # openInvoiceCard fills the form (which passes the name) on every open.
+    card = html.split("async function openInvoiceCard(invoiceId) {", 1)[1].split("\n}", 1)[0]
+    assert "fillInvoiceForm(inv);" in card
+
+    for opener in (
+        "async function openInvoiceCard(invoiceId)",
+        "async function openChatSaleInvoice(invoiceId)",
+    ):
+        block = html.split(opener, 1)[1].split("\n}", 1)[0]
+        assert "await loadContacts();" in block
+        assert "if (!Object.keys(contactCache).length) await loadContacts();" not in block
+
+
+def test_f58_a_draft_with_no_journal_is_editable_in_place() -> None:
+    """Edit → Save changes / Cancel on the card; PATCH only what changed.
+
+    Editable is exactly a draft with no journal: the customer, dates, lines
+    (description / qty / price / VAT / account) and notes are unlocked in
+    the SAME form, and Save re-fetches the preview so the DR/CR matches.
+    """
+    html = CHATUI_INDEX.read_text(encoding="utf-8")
+
+    for dom_id in (
+        "invoice-edit",
+        "invoice-edit-save",
+        "invoice-edit-cancel",
+        "invoice-edit-hint",
+    ):
+        assert f'id="{dom_id}"' in html
+    assert 'onclick="startInvoiceEdit()"' in html
+    assert 'onclick="saveInvoiceEdit()"' in html
+    assert 'onclick="cancelInvoiceEdit()"' in html
+
+    assert "function invoiceIsEditable(inv)" in html
+    assert "inv.status === 'draft' && !inv.transaction_id" in html
+
+    start = html.split("function startInvoiceEdit() {", 1)[1].split("\n}", 1)[0]
+    assert "if (!invoiceIsEditable(inv)) return;" in start
+    assert "setInvoiceFormEnabled(true);" in start   # the existing form unlocks
+    assert "setInvoiceFormEnabled(false);" in html.split(
+        "function cancelInvoiceEdit() {", 1
+    )[1].split("\n}", 1)[0]
+
+    # Lines still come from the one reader the create path uses.
+    payload = html.split("function invoiceLinesPayload(errEl) {", 1)[1].split("\n}", 1)[0]
+    assert "var raw = readInvoiceLines();" in payload
+
+    save = html.split("async function saveInvoiceEdit() {", 1)[1].split("\n}", 1)[0]
+    assert "if (!invoiceIsEditable(inv)) return;" in save
+    assert "method: 'PATCH'" in save
+    assert "encodeURIComponent(inv.id)" in save
+    assert "if (JSON.stringify(lines) !== invoiceLinesJson(inv)) body.lines = lines;" in save
+    # Reload the list, re-open the card (which re-fetches the preview).
+    assert "await loadInvoices();" in save
+    assert "await openInvoiceCard(fresh.id);" in save
+    card = html.split("async function openInvoiceCard(invoiceId) {", 1)[1].split("\n}", 1)[0]
+    assert "await refreshInvoicePreview(inv);" in card
+
+
+def test_f58_a_card_with_a_journal_or_a_sent_status_is_read_only() -> None:
+    """A posted/sent/pending card cannot be edited, and says why.
+
+    A journal-bearing invoice is awaiting or holding an approval — the entry
+    a human reviewed must not change underneath it — so it is rejected and
+    recreated instead. Edit is hidden and Save refuses even if clicked.
+    """
+    html = CHATUI_INDEX.read_text(encoding="utf-8")
+
+    state = html.split("function setInvoiceEditState(inv) {", 1)[1].split("\n}", 1)[0]
+    assert "var editable = invoiceIsEditable(inv);" in state
+    assert "editBtn.style.display = editable ? '' : 'none';" in state
+
+    hint = html.split("function invoiceEditHint(inv) {", 1)[1].split("\n}", 1)[0]
+    assert "inv.status !== 'draft'" in hint
+    assert "inv.transaction_id" in hint
+    assert "reject it and create a new draft" in hint
+
+    # Opening a stored invoice paints the state; a just-created draft offers
+    # Edit immediately (the most likely correction).
+    card = html.split("async function openInvoiceCard(invoiceId) {", 1)[1].split("\n}", 1)[0]
+    assert "setInvoiceEditState(inv);" in card
+    submit = html.split("async function submitInvoice() {", 1)[1].split(
+        "\n// Same origin as the page", 1
+    )[0]
+    assert "setInvoiceEditState(created);" in submit
+    # And a decision that links the journal locks the card it just decided on.
+    approve = html.split("async function approveInvoicePreview() {", 1)[1].split(
+        "async function rejectInvoicePreview()", 1
+    )[0]
+    assert "setInvoiceFormEnabled(false);" in approve
+    assert "setInvoiceEditState(inv);" in approve

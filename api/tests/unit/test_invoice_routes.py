@@ -576,6 +576,163 @@ async def test_get_invoice_not_found(client: TestClient) -> None:
     assert response.status_code == 404
 
 
+@pytest.mark.asyncio
+async def test_get_invoice_route_round_trips_contact_name(
+    client: TestClient,
+) -> None:
+    """F58: the customer's name is a declared field, not a dropped kwarg.
+
+    Pydantic v2 validates the response model and would silently drop an
+    undeclared ``contact_name``; a route that serializes it as null is the
+    regression this pins.
+    """
+    with patch(
+        "src.routes.invoices.InvoiceService.get_invoice",
+        new_callable=AsyncMock,
+    ) as mock_get:
+        mock_get.return_value = make_response(contact_name="SweetMoments.me")
+        response = client.get(f"/api/v1/invoices/{INVOICE_ID}")
+
+    assert response.status_code == 200
+    assert response.json()["contact_name"] == "SweetMoments.me"
+
+
+# ---------------------------------------------------------------------------
+# PATCH /{id} — update_invoice (F58)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_update_invoice_route_carries_contact_name_and_body(
+    client: TestClient,
+) -> None:
+    """The edit route passes the validated fields and keeps contact_name."""
+    with patch(
+        "src.routes.invoices.InvoiceService.update_invoice",
+        new_callable=AsyncMock,
+    ) as mock_update:
+        mock_update.return_value = make_response(
+            contact_name="SweetMoments.me", notes="corrected"
+        )
+        response = client.patch(
+            f"/api/v1/invoices/{INVOICE_ID}",
+            json={"notes": "corrected", "due_date": "2026-07-27"},
+        )
+
+    assert response.status_code == 200
+    assert response.json()["contact_name"] == "SweetMoments.me"
+    assert response.json()["notes"] == "corrected"
+    args = mock_update.await_args
+    assert args.args[1] == INVOICE_ID
+    assert args.args[2].notes == "corrected"
+    assert args.args[2].due_date == date(2026, 7, 27)
+
+
+@pytest.mark.asyncio
+async def test_update_invoice_route_passes_replace_all_lines(
+    client: TestClient,
+) -> None:
+    with patch(
+        "src.routes.invoices.InvoiceService.update_invoice",
+        new_callable=AsyncMock,
+    ) as mock_update:
+        mock_update.return_value = make_response()
+        response = client.patch(
+            f"/api/v1/invoices/{INVOICE_ID}",
+            json={
+                "lines": [
+                    {
+                        "description": "Fixed line",
+                        "quantity": 2,
+                        "unit_price": 50000,
+                        "vat_rate": "20%",
+                        "revenue_account_code": "4010",
+                    }
+                ]
+            },
+        )
+
+    assert response.status_code == 200
+    lines = mock_update.await_args.args[2].lines
+    assert len(lines) == 1
+    assert lines[0].description == "Fixed line"
+    assert lines[0].revenue_account_code == "4010"
+
+
+@pytest.mark.asyncio
+async def test_update_invoice_route_refuses_an_empty_patch(
+    client: TestClient,
+) -> None:
+    with patch(
+        "src.routes.invoices.InvoiceService.update_invoice",
+        new_callable=AsyncMock,
+    ) as mock_update:
+        response = client.patch(f"/api/v1/invoices/{INVOICE_ID}", json={})
+
+    assert response.status_code == 422
+    mock_update.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_update_invoice_route_maps_invoice_not_editable(
+    client: TestClient,
+) -> None:
+    """A journal-bearing draft is a typed 422 the client can branch on."""
+    from src.services.invoice_service import InvoiceServiceError
+
+    with patch(
+        "src.routes.invoices.InvoiceService.update_invoice",
+        new_callable=AsyncMock,
+    ) as mock_update:
+        mock_update.side_effect = InvoiceServiceError(
+            "its journal entry already exists — reject and recreate it",
+            status_code=422,
+            error_type="invoice_not_editable",
+        )
+        response = client.patch(
+            f"/api/v1/invoices/{INVOICE_ID}", json={"notes": "late"}
+        )
+
+    assert response.status_code == 422
+    assert response.json()["detail"]["type"] == "invoice_not_editable"
+    assert "reject" in response.json()["detail"]["message"]
+
+
+@pytest.mark.asyncio
+async def test_update_invoice_route_maps_unknown_contact_to_404(
+    client: TestClient,
+) -> None:
+    with patch(
+        "src.routes.invoices.InvoiceService.update_invoice",
+        new_callable=AsyncMock,
+    ) as mock_update:
+        mock_update.side_effect = ContactNotFoundError(uuid.uuid4())
+        response = client.patch(
+            f"/api/v1/invoices/{INVOICE_ID}",
+            json={"contact_id": str(uuid.uuid4())},
+        )
+
+    assert response.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_update_invoice_route_maps_a_lifecycle_refusal_to_422(
+    client: TestClient,
+) -> None:
+    with patch(
+        "src.routes.invoices.InvoiceService.update_invoice",
+        new_callable=AsyncMock,
+    ) as mock_update:
+        mock_update.side_effect = InvoiceLifecycleError(
+            INVOICE_ID, "sent", "edited"
+        )
+        response = client.patch(
+            f"/api/v1/invoices/{INVOICE_ID}", json={"notes": "too late"}
+        )
+
+    assert response.status_code == 422
+
+
 # ---------------------------------------------------------------------------
 # PATCH /{id}/viewed — mark_as_viewed
 # ---------------------------------------------------------------------------

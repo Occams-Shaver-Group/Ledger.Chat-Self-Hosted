@@ -8,7 +8,7 @@ from datetime import date, datetime, timezone, timedelta
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Optional
 
-from sqlalchemy import Integer, cast, func, or_, select, update
+from sqlalchemy import Integer, cast, func, inspect as sa_inspect, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -20,6 +20,7 @@ from src.validators.invoice import (
     InvoiceLineCreate,
     InvoiceListResponse,
     InvoiceResponse,
+    InvoiceUpdate,
 )
 
 if TYPE_CHECKING:  # imported lazily at runtime to keep model loading light
@@ -217,8 +218,22 @@ def _calculate_vat(unit_price: int, quantity: int, vat_rate: str) -> tuple[int, 
 # ---------------------------------------------------------------------------
 
 def _invoice_to_response(invoice: Invoice) -> InvoiceResponse:
-    """Map an ORM Invoice to an InvoiceResponse."""
-    return InvoiceResponse.model_validate(invoice)
+    """Map an ORM Invoice to an InvoiceResponse.
+
+    F58: the customer's NAME travels with the invoice. A client that only has
+    the id (a chat hand-off, a stale contact cache) can then name the
+    customer instead of showing a blank. ``contact`` is selectin-loaded with
+    every invoice, so this costs no extra query; an invoice whose
+    relationship was never loaded (a detached object) carries no name rather
+    than triggering an async lazy load in a sync mapper.
+    """
+    response = InvoiceResponse.model_validate(invoice)
+    state = sa_inspect(invoice)
+    if "contact" not in state.unloaded:
+        contact = invoice.contact
+        if contact is not None:
+            response.contact_name = contact.name
+    return response
 
 
 def _credit_note_to_response(cn: CreditNote) -> CreditNoteResponse:
@@ -351,6 +366,132 @@ class InvoiceService:
 
         # Update contact AR balance
         await InvoiceService._update_contact_balance(db, data.contact_id)
+
+        return _invoice_to_response(invoice)
+
+    # ------------------------------------------------------------------
+    # Correct a draft in place (F58)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    async def update_invoice(
+        db: AsyncSession,
+        invoice_id: uuid.UUID,
+        data: InvoiceUpdate,
+    ) -> InvoiceResponse:
+        """Correct a DRAFT invoice in place: customer, dates, lines, notes.
+
+        Editable means: still a draft AND no journal entry yet. The moment a
+        journal exists the invoice is either awaiting an approval or holds
+        one, and changing the amounts underneath it would change what a human
+        approved — 422 ``invoice_not_editable`` says to reject and recreate
+        it. A posted journal is append-only in every direction, so it is
+        refused by the same rule; the status must be a draft as well, so a
+        sent invoice (issued document) can never be rewritten.
+
+        ``lines`` is replace-all: the list given becomes the invoice's lines,
+        in order, each re-priced by the same ``_calculate_vat`` the create
+        path uses, and subtotal/vat_total/total are recomputed from them. The
+        per-line ``revenue_account_code`` is kept exactly as given (F57), so
+        the DR/CR the preview shows changes only where the edit says it does.
+
+        One commit: the invoice, its lines and its totals move together.
+        """
+        # Lock the row: the draft/journal guard must not be read one moment and
+        # acted on the next, or an approval landing in between would leave a
+        # posted invoice with rewritten lines.
+        invoice = (
+            await db.execute(
+                select(Invoice)
+                .where(Invoice.id == invoice_id)
+                .options(selectinload(Invoice.lines))
+                .with_for_update()
+            )
+        ).scalar_one_or_none()
+        if invoice is None:
+            raise InvoiceNotFoundError(str(invoice_id))
+
+        if invoice.status != "draft":
+            raise InvoiceLifecycleError(invoice_id, invoice.status, "edited")
+
+        if invoice.transaction_id is not None:
+            raise InvoiceServiceError(
+                f"Invoice {invoice_id} cannot be edited: its journal entry "
+                f"{invoice.transaction_id} already exists, so the invoice is "
+                "awaiting or holding an approval. Reject the invoice and "
+                "recreate it — a journal entry is append-only, so the entry "
+                "that was reviewed must not change underneath it.",
+                status_code=422,
+                error_type="invoice_not_editable",
+            )
+
+        if data.contact_id is not None:
+            contact = await db.get(Contact, data.contact_id)
+            if contact is None:
+                raise ContactNotFoundError(data.contact_id)
+
+        issue_date = (
+            data.issue_date if data.issue_date is not None else invoice.issue_date
+        )
+        due_date = data.due_date if data.due_date is not None else invoice.due_date
+        if due_date < issue_date:
+            # A 422 with a sentence, never an IntegrityError from the
+            # ck_invoices_due_date constraint.
+            raise InvoiceServiceError(
+                f"Invoice {invoice_id} cannot be edited: its due date "
+                f"{due_date.isoformat()} would be before its issue date "
+                f"{issue_date.isoformat()}. Set the issue date first, or a "
+                "due date on or after it.",
+                status_code=422,
+                error_type="invoice_due_date_before_issue",
+            )
+
+        # ── Replace-all lines, priced by the create path's own helper ──
+        if data.lines is not None:
+            replacement: list[InvoiceLine] = []
+            subtotal = 0
+            vat_total = 0
+            for i, line_data in enumerate(data.lines):
+                vat_amount, line_total = _calculate_vat(
+                    line_data.unit_price,
+                    line_data.quantity,
+                    line_data.vat_rate,
+                )
+                replacement.append(
+                    InvoiceLine(
+                        description=line_data.description,
+                        quantity=line_data.quantity,
+                        unit_price=line_data.unit_price,
+                        vat_rate=line_data.vat_rate,
+                        vat_amount=vat_amount,
+                        line_total=line_total,
+                        sort_order=i,
+                        revenue_account_code=(
+                            line_data.revenue_account_code or None
+                        ),
+                    )
+                )
+                subtotal += line_data.unit_price * line_data.quantity
+                vat_total += vat_amount
+            invoice.lines = replacement
+            invoice.subtotal = subtotal
+            invoice.vat_total = vat_total
+            invoice.total = subtotal + vat_total
+
+        # ── The scalar fields ───────────────────────────────────────
+        if data.contact_id is not None:
+            invoice.contact_id = data.contact_id
+        if data.issue_date is not None:
+            invoice.issue_date = data.issue_date
+        if data.due_date is not None:
+            invoice.due_date = data.due_date
+        if "notes" in data.model_fields_set:
+            # Present-but-null clears the notes; absent leaves them alone.
+            invoice.notes = data.notes
+        invoice.updated_at = datetime.now(timezone.utc)
+
+        await db.commit()
+        await db.refresh(invoice)
 
         return _invoice_to_response(invoice)
 

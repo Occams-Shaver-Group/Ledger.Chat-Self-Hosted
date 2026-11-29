@@ -574,6 +574,10 @@
   .invoice-card input:disabled, .invoice-card select:disabled {
     opacity:.8; cursor:not-allowed;
   }
+  /* F58 — a draft can be corrected in place; the hint says why a card is not. */
+  .invoice-edit-hint {
+    font-size:10.5px; color:var(--text-dim3); line-height:1.4;
+  }
   .invoice-card-actions { display:flex; gap:6px; }
   .invoice-card-actions button { padding:7px; font-size:11.5px; }
   .invoice-line {
@@ -818,8 +822,14 @@
           </div>
           <div class="invoice-card-actions" id="invoice-card-actions">
             <button class="modal-btn-primary" id="invoice-create-submit" onclick="submitInvoice()">Create draft</button>
+            <button class="modal-btn-secondary" id="invoice-edit" onclick="startInvoiceEdit()" style="display:none">Edit</button>
+            <button class="modal-btn-secondary" id="invoice-edit-cancel" onclick="cancelInvoiceEdit()" style="display:none">Cancel</button>
+            <button class="modal-btn-primary" id="invoice-edit-save" onclick="saveInvoiceEdit()" style="display:none">Save changes</button>
             <button class="modal-btn-secondary" onclick="closeInvoiceCard()">Close</button>
           </div>
+          <!-- F58 — a draft with no journal is editable; every other card says
+               why it is not (the entry reviewed must not change underneath). -->
+          <div class="invoice-edit-hint" id="invoice-edit-hint" style="display:none"></div>
           <div class="admin-error" id="invoice-seller-warning" style="display:none"></div>
           <!-- F56 — revealed only once the entry has POSTED. -->
           <div class="invoice-card-actions" id="invoice-issued-actions" style="display:none">
@@ -2154,7 +2164,9 @@ function renderAnswer(data) {
 async function openChatSaleInvoice(invoiceId) {
   if (!invoiceId) return;
   try {
-    if (!Object.keys(contactCache).length) await loadContacts();
+    // Always refresh: a chat hand-off may be the first thing that needs the
+    // contacts, and a stale cache would open the card on a nameless customer.
+    await loadContacts();
     await loadInvoices();
     var inv = invoiceCache.find(function(x) { return String(x.id) === String(invoiceId); });
     if (!inv) {
@@ -3618,6 +3630,14 @@ function invoiceContactName(contactId) {
   return c.name || c.company || 'Unknown customer';
 }
 
+// F58 — the invoice's own response carries the customer's name, so a row or
+// card can name it even when this browser has not cached that contact (a
+// chat sale opened before the contacts fetch settled used to show a blank).
+function invoiceCustomerName(inv) {
+  if (!inv) return 'Unknown customer';
+  return inv.contact_name || invoiceContactName(inv.contact_id);
+}
+
 // ── F56 — the card, and the SHARED Entry preview ───────────────────
 // The right column's preview area belongs to whichever rendered last: a
 // chat preview (renderPreview) or the selected invoice's DR/CR. Exactly one
@@ -3721,7 +3741,9 @@ function invoiceStatusLabel(inv) {
 
 // The customer <select>: the active customer cards, with the invoice's own
 // contact kept as an option even if it is not typed as a customer.
-function populateInvoiceContactSelect(selectedId) {
+// selectedName comes from the invoice's own response (F58), so the option is
+// named even when contactCache is stale or has never seen the id.
+function populateInvoiceContactSelect(selectedId, selectedName) {
   var sel = document.getElementById('invoice-contact');
   if (!sel) return;
   var customers = Object.keys(contactCache).map(function(id) { return contactCache[id]; })
@@ -3729,7 +3751,7 @@ function populateInvoiceContactSelect(selectedId) {
       return c && c.id && c.status !== 'archived' && (c.type === 'customer' || c.type === 'both');
     });
   if (selectedId && !customers.some(function(c) { return String(c.id) === String(selectedId); })) {
-    customers.unshift({ id: selectedId, name: invoiceContactName(selectedId) });
+    customers.unshift({ id: selectedId, name: selectedName || invoiceContactName(selectedId) });
   }
   customers.sort(function(a, b) { return (a.name || '').localeCompare(b.name || ''); });
   if (!customers.length) {
@@ -3767,7 +3789,7 @@ async function loadInvoices(contactsReady) {
         '<div class="invoice-row-head">' +
         '<div style="flex:1;min-width:0">' +
         '<span class="invoice-ref">' + esc(inv.reference || 'draft') + '</span>' +
-        '<span class="invoice-customer">' + esc(invoiceContactName(inv.contact_id)) + '</span>' +
+        '<span class="invoice-customer">' + esc(invoiceCustomerName(inv)) + '</span>' +
         '</div>' +
         '<span class="invoice-total">' + esc(fmtMoney(inv.total)) + '</span>' +
         '</div>' +
@@ -3817,6 +3839,7 @@ async function openInvoiceNew() {
   // Say it up front, not at Download time.
   renderInvoiceSellerWarning();
   setInvoiceFormEnabled(true);
+  setInvoiceEditState(null);
   document.getElementById('invoice-create-submit').style.display = '';
   document.getElementById('invoice-card-title').textContent = 'New invoice';
   document.getElementById('invoice-card-sub').textContent = 'not saved yet';
@@ -3833,17 +3856,22 @@ function closeInvoiceCard(keepPreview) {
   InvoiceState.cardStatus = null;
   InvoiceState.transactionStatus = null;
   InvoiceState.approvalId = null;
+  setInvoiceEditState(null);
   markInvoiceListSelection();
   // keepPreview: the chat took the shared area while we were mid-request.
   if (!keepPreview) clearEntryPreview('Invoice closed — nothing was posted or sent.', '');
 }
 
-// ── Clicking an invoice opens it in the same card, read-only, and fetches
-// the DR/CR approving it would post (GET /preview) into Entry preview. ──
+// ── Clicking an invoice opens it in the same card, read-only unless it is a
+// draft with no journal (F58), and fetches the DR/CR approving it would post
+// (GET /preview) into Entry preview. ──
 async function openInvoiceCard(invoiceId) {
   var inv = invoiceCache.find(function(x) { return String(x.id) === String(invoiceId); });
   if (!inv) return;
-  if (!Object.keys(contactCache).length) await loadContacts();
+  // Always refresh: the card is opened from a chat hand-off too, and a stale
+  // contact cache would build the customer <select> without the invoice's own
+  // contact (F58).
+  await loadContacts();
   await loadInvoiceAccounts();
   InvoiceState.cardInvoiceId = String(inv.id);
   InvoiceState.cardStatus = inv.status || 'draft';
@@ -3858,6 +3886,7 @@ async function openInvoiceCard(invoiceId) {
   document.getElementById('invoice-card-title').textContent = inv.reference || 'Draft invoice';
   setInvoiceCardState(inv);
   setInvoiceCardIssued(inv.status === 'sent' || inv.transaction_status === 'posted', inv.status === 'sent');
+  setInvoiceEditState(inv);
   document.getElementById('invoice-card').style.display = 'flex';
   markInvoiceListSelection();
   await refreshInvoicePreview(inv);
@@ -3866,7 +3895,7 @@ async function openInvoiceCard(invoiceId) {
 // Fill the one form in the card from a stored invoice. The price field is
 // the pounds string poundsToPence() reads back to the same integer pence.
 function fillInvoiceForm(inv) {
-  populateInvoiceContactSelect(inv.contact_id);
+  populateInvoiceContactSelect(inv.contact_id, inv.contact_name);
   var issue = document.getElementById('invoice-issue-date');
   var due = document.getElementById('invoice-due-date');
   if (issue) issue.value = inv.issue_date || '';
@@ -3890,7 +3919,17 @@ function fillInvoiceForm(inv) {
       row.querySelector('.inv-line-price').value = (Number(line.unit_price || 0) / 100).toFixed(2);
       row.querySelector('.inv-line-vat').value = line.vat_rate || '20%';
       var acct = row.querySelector('.inv-line-account');
-      if (acct) acct.value = line.revenue_account_code || '';
+      if (acct) {
+        var wantCode = line.revenue_account_code || '';
+        acct.value = wantCode;
+        // A code with no option (chart not loaded yet, another entity, or an
+        // explicit 4000) would silently read back null and make a notes-only
+        // save rewrite the account. Add it so the form tells the truth.
+        if (wantCode && acct.value !== wantCode) {
+          acct.insertAdjacentHTML('beforeend',
+            '<option value="' + esc(wantCode) + '" selected>' + esc(wantCode) + '</option>');
+        }
+      }
     });
   }
   recalcInvoiceTotals();
@@ -3904,6 +3943,186 @@ function setInvoiceFormEnabled(enabled) {
   });
   var addBtn = document.getElementById('invoice-add-line');
   if (addBtn) addBtn.disabled = !enabled;
+}
+
+// ── F58 — correcting a draft in place ──────────────────────────────
+// Editable is exactly: still a draft AND no journal entry. Once a journal
+// exists the invoice is awaiting or holding an approval, and the entry a
+// human reviewed must not change underneath it; a posted journal is
+// append-only, so such an invoice is rejected and recreated (or credited),
+// never edited.
+function invoiceIsEditable(inv) {
+  return !!inv && inv.status === 'draft' && !inv.transaction_id;
+}
+
+function invoiceEditHint(inv) {
+  if (!inv) return '';
+  if (inv.status !== 'draft') {
+    return 'This invoice is ' + (inv.status || 'issued') +
+      ' — the document has been issued, so it is read-only. Issue a credit ' +
+      'note and a new invoice instead.';
+  }
+  if (inv.transaction_id) {
+    return 'This draft ' +
+      (inv.transaction_status === 'draft'
+        ? 'is awaiting or holding an approval'
+        : 'has a journal entry') +
+      ', so it is read-only: reject it and create a new draft instead — the ' +
+      'entry that was reviewed must not change.';
+  }
+  return '';
+}
+
+function currentCardInvoice() {
+  if (!InvoiceState.cardInvoiceId) return null;
+  return invoiceCache.find(function(x) {
+    return String(x.id) === String(InvoiceState.cardInvoiceId);
+  }) || null;
+}
+
+// Paint the card's edit affordances for this invoice: Edit only when it is
+// editable, and otherwise the sentence that says why it is not.
+function setInvoiceEditState(inv) {
+  var editable = invoiceIsEditable(inv);
+  var editBtn = document.getElementById('invoice-edit');
+  var saveBtn = document.getElementById('invoice-edit-save');
+  var cancelBtn = document.getElementById('invoice-edit-cancel');
+  var hint = document.getElementById('invoice-edit-hint');
+  if (editBtn) editBtn.style.display = editable ? '' : 'none';
+  if (saveBtn) saveBtn.style.display = 'none';
+  if (cancelBtn) cancelBtn.style.display = 'none';
+  if (hint) {
+    var text = editable ? '' : invoiceEditHint(inv);
+    hint.textContent = text;
+    hint.style.display = text ? '' : 'none';
+  }
+}
+
+function startInvoiceEdit() {
+  var inv = currentCardInvoice();
+  if (!invoiceIsEditable(inv)) return;
+  var errEl = document.getElementById('invoice-new-error');
+  if (errEl) errEl.textContent = '';
+  setInvoiceFormEnabled(true);
+  var editBtn = document.getElementById('invoice-edit');
+  var saveBtn = document.getElementById('invoice-edit-save');
+  var cancelBtn = document.getElementById('invoice-edit-cancel');
+  var hint = document.getElementById('invoice-edit-hint');
+  if (editBtn) editBtn.style.display = 'none';
+  if (saveBtn) saveBtn.style.display = '';
+  if (cancelBtn) cancelBtn.style.display = '';
+  if (hint) {
+    hint.style.display = '';
+    hint.textContent = 'Editing this draft — Save changes to keep the ' +
+      'correction, Cancel to discard it.';
+  }
+}
+
+function cancelInvoiceEdit() {
+  var inv = currentCardInvoice();
+  if (!inv) return;
+  var errEl = document.getElementById('invoice-new-error');
+  if (errEl) errEl.textContent = '';
+  fillInvoiceForm(inv);       // the stored values are the truth again
+  setInvoiceFormEnabled(false);
+  setInvoiceEditState(inv);
+}
+
+// readInvoiceLines() plus the same checks POST /invoices applies. Returns
+// null and writes the reason into errEl when a line is incomplete.
+function invoiceLinesPayload(errEl) {
+  var raw = readInvoiceLines();
+  if (!raw.length) { errEl.textContent = 'Add at least one line.'; return null; }
+  var lines = [];
+  for (var i = 0; i < raw.length; i++) {
+    if (!raw[i].description) {
+      errEl.textContent = 'Line ' + (i + 1) + ' needs a description.';
+      return null;
+    }
+    if (raw[i].unit_price === null) {
+      errEl.textContent = 'Line ' + (i + 1) + ': enter the unit price in pounds, e.g. 85.50.';
+      return null;
+    }
+    lines.push({
+      description: raw[i].description,
+      quantity: raw[i].quantity,
+      unit_price: raw[i].unit_price,
+      vat_rate: raw[i].vat_rate,
+      revenue_account_code: raw[i].revenue_account_code
+    });
+  }
+  return lines;
+}
+
+// The stored lines in readInvoiceLines()'s shape, so a string comparison can
+// tell whether the form actually changed them (an untouched line list must
+// not be re-sent — a date or customer correction does not re-price anything).
+function invoiceLinesJson(inv) {
+  return JSON.stringify((inv.lines || []).map(function(l) {
+    return {
+      description: l.description || '',
+      quantity: l.quantity || 1,
+      unit_price: Number(l.unit_price || 0),
+      vat_rate: l.vat_rate || '20%',
+      revenue_account_code: l.revenue_account_code || null
+    };
+  }));
+}
+
+// PATCH only the fields the form owns; lines only when they changed. On
+// success the list reloads, the card re-opens on the stored invoice and the
+// preview re-fetches — so the DR/CR shown is what approval would now post.
+async function saveInvoiceEdit() {
+  var inv = currentCardInvoice();
+  if (!invoiceIsEditable(inv)) return;
+  var errEl = document.getElementById('invoice-new-error');
+  var btn = document.getElementById('invoice-edit-save');
+  var sel = document.getElementById('invoice-contact');
+  var contactId = sel ? sel.value : '';
+  if (!contactId) {
+    errEl.textContent = 'Choose a customer first — customers are added in the Contacts panel.';
+    return;
+  }
+  var issue = document.getElementById('invoice-issue-date').value;
+  var due = document.getElementById('invoice-due-date').value;
+  if (!issue || !due) { errEl.textContent = 'Issue and due dates are required.'; return; }
+  if (due < issue) { errEl.textContent = 'The due date cannot be before the issue date.'; return; }
+  var lines = invoiceLinesPayload(errEl);
+  if (!lines) return;
+  var notes = document.getElementById('invoice-notes').value.trim();
+  var body = {
+    contact_id: contactId,
+    issue_date: issue,
+    due_date: due,
+    notes: notes || null
+  };
+  if (JSON.stringify(lines) !== invoiceLinesJson(inv)) body.lines = lines;
+  errEl.textContent = '';
+  if (btn) btn.disabled = true;
+  try {
+    var resp = await fetch('/api/invoices/' + encodeURIComponent(inv.id), {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body)
+    });
+    var data = await resp.json().catch(function() { return null; });
+    if (!resp.ok) {
+      errEl.textContent = 'Could not save the invoice: ' + invoiceApiError(data, resp.status);
+      return;
+    }
+    await loadContacts();
+    await loadInvoices();
+    var fresh = invoiceCache.find(function(x) { return String(x.id) === String(data.id); });
+    if (!fresh) { fresh = data; invoiceCache.push(fresh); }
+    await openInvoiceCard(fresh.id);
+    var statusEl = document.getElementById('invoices-status');
+    if (statusEl) statusEl.textContent =
+      'Draft updated. The DR/CR in Entry preview is what approval would now post.';
+  } catch (e) {
+    errEl.textContent = 'Could not save the invoice: ' + e.message;
+  } finally {
+    if (btn) btn.disabled = false;
+  }
 }
 
 function setInvoiceCardState(inv) {
@@ -4010,7 +4229,7 @@ function renderInvoicePreview(inv, p) {
   if (skillEl) {
     skillEl.innerHTML = '<span class="skill-badge">invoice</span>' +
       '<span class="skill-badge">' + esc(ref) + '</span>' +
-      '<span class="orch-skill-label">' + esc(invoiceContactName(inv.contact_id)) +
+      '<span class="orch-skill-label">' + esc(invoiceCustomerName(inv)) +
       ' · ' + esc(stateText) + '</span>';
   }
   var legs = (p && p.legs) || [];
@@ -4115,6 +4334,13 @@ async function approveInvoicePreview() {
     var cardOwns = invoiceCardStillShows(invoiceId);
     if (owns) renderInvoicePreview(inv, InvoiceState.preview);
     if (cardOwns) setInvoiceCardState(inv);
+    // F58: the decision created/linked the journal, so the card stops being
+    // editable — lock the form (in case Approve was pressed mid-edit) and
+    // repaint Edit/hint from the server's own record.
+    if (cardOwns) {
+      setInvoiceFormEnabled(false);
+      setInvoiceEditState(inv);
+    }
     if (outcome === 'posted') {
       if (cardOwns) setInvoiceCardIssued(true, false);
       if (owns) {
@@ -4448,6 +4674,8 @@ async function submitInvoice() {
     fillInvoiceForm(created);
     setInvoiceFormEnabled(false);
     if (btn) btn.style.display = 'none';
+    // A just-created draft is the most likely thing to be corrected (F58).
+    setInvoiceEditState(created);
     document.getElementById('invoice-card-title').textContent =
       created.reference || 'Draft invoice';
     setInvoiceCardState(created);

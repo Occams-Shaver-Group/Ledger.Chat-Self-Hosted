@@ -28,6 +28,7 @@ from src.validators.invoice import (
     InvoiceListResponse,
     InvoicePreviewResponse,
     InvoiceResponse,
+    InvoiceUpdate,
 )
 
 router = APIRouter(prefix="/api/v1/invoices", tags=["Invoices"])
@@ -326,6 +327,49 @@ async def get_invoice(
             detail=f"Invoice '{invoice_id}' not found",
         )
     return invoice
+
+
+# ---------------------------------------------------------------------------
+# PATCH /{invoice_id} — Correct a draft in place (F58)
+# ---------------------------------------------------------------------------
+
+
+@router.patch(
+    "/{invoice_id}",
+    response_model=InvoiceResponse,
+    summary="Edit a draft invoice (customer, dates, lines, notes)",
+    status_code=status.HTTP_200_OK,
+    responses={
+        404: {"description": "Invoice or contact not found"},
+        422: {"description": "Invoice is not an unposted draft, or bad dates"},
+    },
+)
+async def update_invoice(
+    invoice_id: uuid.UUID,
+    data: InvoiceUpdate,
+    db: AsyncSession = Depends(get_db),
+) -> InvoiceResponse:
+    """Correct a draft invoice in place instead of rejecting and re-running.
+
+    Only a draft with no journal entry may be edited. Once a journal exists
+    the invoice is awaiting or holding an approval and the entry that was
+    reviewed must not change — 422 ``invoice_not_editable`` says to reject
+    and recreate it. ``lines`` is replace-all and the totals are recomputed;
+    the response carries ``contact_name`` so a caller that only knows the
+    contact id can name the customer.
+    """
+    try:
+        return await InvoiceService.update_invoice(db, invoice_id, data)
+    except (InvoiceNotFoundError, ContactNotFoundError) as exc:
+        raise HTTPException(
+            status_code=exc.status_code, detail=exc.message
+        ) from exc
+    except InvoiceLifecycleError as exc:
+        raise HTTPException(
+            status_code=exc.status_code, detail=exc.message
+        ) from exc
+    except InvoiceServiceError as exc:
+        raise _invoice_error(exc) from exc
 
 
 # ---------------------------------------------------------------------------

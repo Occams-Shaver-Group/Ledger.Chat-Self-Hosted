@@ -6,7 +6,7 @@ import uuid
 from datetime import date, datetime
 from typing import Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 VatRate = str  # "20%", "5%", "0%", "exempt"
 
@@ -107,12 +107,56 @@ class InvoiceCreate(BaseModel):
     )
 
 
+class InvoiceUpdate(BaseModel):
+    """Fields a DRAFT invoice may be corrected with (F58).
+
+    Every field is optional but at least one must be sent. ``lines`` is
+    replace-all: the list given becomes the invoice's lines, in order, with
+    each line's VAT and total recomputed by the same helper the create path
+    uses. ``notes`` is applied only when it is present in the request, so a
+    PATCH of the dates cannot silently wipe the notes.
+    """
+
+    contact_id: Optional[uuid.UUID] = Field(
+        default=None,
+        description="UUID of the customer contact",
+    )
+    issue_date: Optional[date] = Field(
+        default=None,
+        description="Date the invoice was issued",
+    )
+    due_date: Optional[date] = Field(
+        default=None,
+        description="Date payment is due (must be >= issue_date)",
+    )
+    lines: Optional[list[InvoiceLineCreate]] = Field(
+        default=None,
+        min_length=1,
+        max_length=200,
+        description="Replacement line items (replace-all semantics)",
+    )
+    notes: Optional[str] = Field(
+        default=None,
+        description="Optional invoice notes / payment instructions",
+    )
+
+    @model_validator(mode="after")
+    def _at_least_one_field(self) -> "InvoiceUpdate":
+        """An empty PATCH is a client bug, not a no-op (422)."""
+        if not self.model_fields_set:
+            raise ValueError("at least one field must be provided")
+        return self
+
+
 class InvoiceResponse(BaseModel):
     """Schema for invoice responses (all fields including computed totals)."""
 
     id: uuid.UUID
     reference: Optional[str] = None
     contact_id: uuid.UUID
+    # F58 — the customer's name, so a client can name an invoice without
+    # having cached its contacts (a chat hand-off used to show a blank one).
+    contact_name: Optional[str] = None
     # F57 — the stored entity scope; None on legacy rows.
     entity_id: Optional[uuid.UUID] = None
     status: str

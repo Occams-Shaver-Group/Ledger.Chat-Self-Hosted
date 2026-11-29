@@ -778,6 +778,25 @@ async def create_invoice(data: dict, request: Request):
     return _admin_passthrough(resp)
 
 
+@app.patch("/api/invoices/{invoice_id}")
+async def update_invoice(invoice_id: str, data: dict):
+    """PATCH → /api/v1/invoices/{id} (F58: correct a draft in place).
+
+    Only a draft with no journal entry is editable upstream; the typed 422
+    ``invoice_not_editable`` (awaiting/holding an approval) and the 404 for
+    an unknown invoice or contact pass through untouched, so the card can
+    say why instead of guessing.
+    """
+    url = f"{API_BASE_URL}/api/v1/invoices/{invoice_id}"
+    headers = await _admin_auth_headers()
+    try:
+        client = _get_upstream_client()
+        resp = await client.patch(url, headers=headers, json=dict(data or {}))
+    except httpx.HTTPError as exc:
+        return _admin_unreachable(exc)
+    return _admin_passthrough(resp)
+
+
 @app.get("/api/invoices/{invoice_id}/preview")
 async def preview_invoice(invoice_id: str):
     """GET → /api/v1/invoices/{id}/preview (F55).

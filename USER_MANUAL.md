@@ -552,10 +552,12 @@ been approved. Numbering is `MAX(suffix)+1`: rejecting the highest draft
 reuses its number, while rejecting a lower draft leaves a permanent gap;
 cancelling keeps the number on the cancelled row.
 
-Invoice statuses: **Draft** (not editable — there is no invoice update
-endpoint, only `PATCH /{id}/viewed`; correct a draft by rejecting it and
-creating a new one. “Approved but unsent” is still a draft with a posted
-journal), **Sent** (immutable; corrections by credit
+Invoice statuses: **Draft** — editable in place with `PATCH /api/v1/invoices/{id}`
+(customer, dates, lines and notes; totals are recomputed) **until a journal
+exists** for it. Once an approval has been started the draft refuses the edit
+(422 `invoice_not_editable`) and must be rejected and recreated, because the
+journal is append-only. “Approved but unsent” is still a draft with a posted
+journal, so it is read-only too. **Sent** (immutable; corrections by credit
 note), **Viewed** (set only by `PATCH /api/v1/invoices/{id}/viewed`, which
 nothing links to), **Paid**, **Overdue**, **Cancelled**.
 
