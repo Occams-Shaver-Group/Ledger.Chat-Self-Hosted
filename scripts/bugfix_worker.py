@@ -242,6 +242,17 @@ def build_brief(issue: dict[str, Any], report: Report) -> str:
     )
 
 
+def test_python() -> str:
+    """The interpreter that actually has the test dependencies.
+
+    The worker's clone has no venv of its own, so the first real run was told
+    to use `./.venv/bin/python` — a path that does not exist there. The claim
+    "both suites pass" was therefore unverifiable. One shared venv, named in
+    the goal, makes the claim checkable.
+    """
+    return _env("BUGFIX_TEST_PYTHON", "/home/johnpellew/aa-work/test-venv/bin/python")
+
+
 def build_goal(issue: dict[str, Any], brief_path: Path, branch: str) -> str:
     """What the agent is asked to do. Rules the worker does not rely on faith."""
     return "\n".join(
@@ -256,9 +267,9 @@ def build_goal(issue: dict[str, Any], brief_path: Path, branch: str) -> str:
             "1. Reproduce first. Add a test that FAILS for the stated reason and",
             "   run it. A fix without a failing test first is a guess.",
             "2. Fix the cause, not the symptom.",
-            "3. Both suites must pass at the end:",
-            "     cd api && ./.venv/bin/python -m pytest -q",
-            "     cd chat-ui && ../api/.venv/bin/python -m pytest -q tests",
+            "3. Both suites must pass at the end, using this interpreter:",
+            f"     cd api && {test_python()} -m pytest -q",
+            f"     cd chat-ui && {test_python()} -m pytest -q tests",
             "4. Commit your work on the current branch (a normal git commit).",
             "   Do NOT push, do NOT merge, do NOT switch branches — the worker",
             "   pushes and opens the pull request.",

@@ -240,3 +240,15 @@ def test_the_worker_commits_what_the_agent_leaves_uncommitted() -> None:
     # And it is actually called after the agent runs.
     handle = source.split('code, tail = run_agent(', 1)[1].split("\n", 1)[0]
     assert "commit_work(workdir(), number, attempt)" in source
+
+
+def test_the_goal_names_an_interpreter_that_exists_in_the_worker_clone() -> None:
+    """`./.venv/bin/python` does not exist in the worker's clone, so the first
+    real run was told to prove its tests with a binary that was not there."""
+    report = worker.parse_report(BODY)
+    goal = worker.build_goal(issue(), Path("/tmp/b.md"), "bugfix/7-attempt-1")
+
+    python = worker.test_python()
+    assert f"cd api && {python} -m pytest" in goal
+    assert f"cd chat-ui && {python} -m pytest" in goal
+    assert "./.venv/bin/python" not in goal
