@@ -52,6 +52,17 @@ class InvoiceLineCreate(BaseModel):
             "client cannot name a rate the registration does not have."
         ),
     )
+    tax_state: Optional[str] = Field(
+        default=None,
+        pattern=r"^[A-Za-z]{2}$",
+        description=(
+            "F63-4c — US state code (e.g. 'OH') naming the entity's ACTIVE "
+            "sales-tax registration this line is taxed under. Exactly one of "
+            "this and tax_jurisdiction_id. Only meaningful for a "
+            "'sales_tax' entity; the state is normalised to upper case."
+        ),
+        examples=["OH"],
+    )
     reverse_charge: bool = Field(
         default=False,
         description=(
@@ -68,6 +79,12 @@ class InvoiceLineCreate(BaseModel):
         ),
         examples=["4000"],
     )
+
+    @field_validator("tax_state")
+    @classmethod
+    def _upper_state(cls, value: Optional[str]) -> Optional[str]:
+        """'oh' and 'Oh' name the same state; the column stores 'OH'."""
+        return value.upper() if value else None
 
 
 class InvoiceLineResponse(BaseModel):
@@ -86,6 +103,9 @@ class InvoiceLineResponse(BaseModel):
     vat_rate_bp: Optional[int] = None
     tax_jurisdiction_id: Optional[uuid.UUID] = None
     reverse_charge: bool = False
+    # F63-4c — the state of the stored registration, when its row is loaded
+    # (the contact_name pattern: absent, never a lazy load).
+    tax_state: Optional[str] = None
     # F57 — the account this line credits; NULL falls back to 4000.
     revenue_account_code: Optional[str] = None
 

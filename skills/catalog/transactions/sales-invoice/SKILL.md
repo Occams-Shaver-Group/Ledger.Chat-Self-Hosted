@@ -40,6 +40,7 @@ normal thing to create in the Invoices panel.
 | description | string | yes | what was sold |
 | net_pence | integer | yes | net amount in integer pence |
 | vat_rate | enum | yes | `20%` \| `5%` \| `0%` \| `exempt` (engine enum `VALID_VAT_RATES`) |
+| tax_state | string | no | two-letter US state (`OH`) naming the company's ACTIVE sales-tax registration for this line. Only on a US `sales_tax` company — see "US sales tax" below |
 | revenue_account_code | string | yes | e.g. `4000` Sales - Standard Rated, `4020` Sales - Zero Rated, `4030` Sales - Exempt |
 
 An invoice line owns its revenue account (`invoice_lines.revenue_account_code`,
@@ -53,6 +54,27 @@ it.
 
 Money is ALWAYS integer pence. VAT per line = floor(net × rate); for 20% this
 is exactly net ÷ 5 in pence.
+
+## US sales tax: name the state, or ask (F63-4c)
+
+A US company collects sales tax only where it holds a registration, and the
+rate belongs to that registration — never to the `vat_rate` label you send.
+On a US sale the label is a placeholder (send `20%`); the registration's rate
+is what is booked.
+
+- The company has ONE active registration: **omit `tax_state`**. There is
+  exactly one possible answer, so the system resolves it.
+- The company has SEVERAL and the user has not said which: **ASK** — "Which
+  state is this sale taxed in: CA or OH?" — and re-issue the sale with
+  `tax_state` once they answer. Never pick one, and never split the
+  difference.
+- The state is not one the company is registered in: the system refuses with
+  the registered states listed, in that message. Tell the user, and do not
+  re-try with a different state they did not name.
+- An exempt or zero-rated sale is not taxed anywhere: send `vat_rate` `0%` or
+  `exempt` and **omit `tax_state`** (a state plus a zero is refused — that
+  pair contradicts itself).
+- `tax_state` and `tax_jurisdiction_id` are exclusive; chat never sends an id.
 
 ## DR/CR construction
 

@@ -1230,6 +1230,11 @@ async def _preview_chat_sale(
                 quantity=1,
                 unit_price=line.net_pence,
                 vat_rate=vat_rate,
+                # F63-4c — a US sale names the STATE the user gave; the
+                # resolver turns it into the entity's registration and
+                # refuses a state the entity is not registered in, so the
+                # assistant can ask rather than guess.
+                tax_state=getattr(line, "tax_state", None),
                 revenue_account_code=line.revenue_account_code,
             )
         ],

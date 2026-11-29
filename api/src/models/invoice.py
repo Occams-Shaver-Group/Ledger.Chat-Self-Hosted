@@ -317,6 +317,14 @@ class InvoiceLine(Base):
         "Invoice",
         back_populates="lines",
     )
+    # F63-4c — the registration row behind ``tax_jurisdiction_id``, so the
+    # response can name its STATE without a query per line and without the
+    # sync response mapper triggering a lazy load (selectin, like
+    # ``Invoice.contact``).
+    tax_jurisdiction: Mapped[Optional["TaxJurisdiction"]] = relationship(  # noqa: F821
+        "TaxJurisdiction",
+        lazy="selectin",
+    )
 
     __table_args__ = (
         CheckConstraint("quantity > 0", name="ck_invoice_lines_quantity_positive"),

@@ -152,6 +152,10 @@ class SalesInvoiceLineFacts(BaseModel):
     net_pence: int
     vat_rate: VatRate
     revenue_account_code: str
+    # F63-4c — the US state (e.g. "CA") naming the registration this line is
+    # taxed under. Only meaningful on a sales_tax entity; a state with no
+    # active registration is refused, never guessed.
+    tax_state: str | None = Field(default=None, pattern=r"^[A-Za-z]{2}$")
 
 
 class SalesInvoiceFacts(BaseModel):
@@ -172,6 +176,8 @@ class SalesInvoiceFacts(BaseModel):
     net_pence: int
     vat_rate: VatRate
     revenue_account_code: str
+    # F63-4c — see SalesInvoiceLineFacts.tax_state.
+    tax_state: str | None = Field(default=None, pattern=r"^[A-Za-z]{2}$")
 
 
 class SalesInvoiceLinesFacts(BaseModel):

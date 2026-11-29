@@ -831,6 +831,9 @@ async def _invoice_create(db: AsyncSession, params: dict) -> Any:
             quantity=int(l.get("quantity", 1)),
             unit_price=int(l.get("unit_price", 0)),
             vat_rate=l.get("vat_rate", "20%"),
+            # F63-4c — a forwarded line may name the US state it is taxed in
+            # instead of an opaque jurisdiction id.
+            tax_state=l.get("tax_state"),
             # F57 — a forwarded line keeps its own revenue account.
             revenue_account_code=l.get("revenue_account_code"),
         ) for l in lines_data] if lines_data else [

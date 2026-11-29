@@ -395,6 +395,8 @@
             quantity: {type: integer}
             unit_price: {type: integer}
             vat_rate: {type: string, enum: ["20%","5%","0%","exempt"]}
+            tax_state: {type: string, description: "US state code (e.g. OH) — the line is taxed under the entity's registration in that state. Omit it when the company has one registration; ASK the user which state when it has several"}
+            tax_jurisdiction_id: {type: string, format: uuid, description: "The registration's id, when known; name either this or tax_state, not both"}
       notes: {type: string}
     required: [contact_id, lines]
   example: "Create an invoice for Acme Ltd for £2,500 for website design"

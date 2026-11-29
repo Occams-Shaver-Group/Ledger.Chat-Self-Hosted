@@ -276,6 +276,10 @@ def _invoice_to_response(invoice: Invoice) -> InvoiceResponse:
     every invoice, so this costs no extra query; an invoice whose
     relationship was never loaded (a detached object) carries no name rather
     than triggering an async lazy load in a sync mapper.
+
+    F63-4c: each line's ``tax_state`` is derived from its stored
+    ``tax_jurisdiction`` row by the same rule (selectin-loaded; unloaded →
+    absent, never a lazy load).
     """
     response = InvoiceResponse.model_validate(invoice)
     state = sa_inspect(invoice)
@@ -283,6 +287,17 @@ def _invoice_to_response(invoice: Invoice) -> InvoiceResponse:
         contact = invoice.contact
         if contact is not None:
             response.contact_name = contact.name
+    # F63-4c — a line's STATE comes from the registration row it stores. The
+    # row is selectin-loaded with the lines; an unloaded one is left absent
+    # rather than triggering an async lazy load inside this sync mapper.
+    if "lines" not in state.unloaded:
+        for response_line, line in zip(response.lines, invoice.lines):
+            line_state = sa_inspect(line)
+            if "tax_jurisdiction" in line_state.unloaded:
+                continue
+            jurisdiction = line.tax_jurisdiction
+            if jurisdiction is not None:
+                response_line.tax_state = jurisdiction.state
     return response
 
 
@@ -393,6 +408,30 @@ class InvoiceService:
             return TAX_SYSTEM_VAT
 
     @staticmethod
+    def _active_registration_query(entity_id: uuid.UUID):
+        """The ONE registration predicate: this entity, ACTIVE, country US.
+
+        Every lookup below extends this statement with its own key (an id, a
+        state, or nothing), so "is_active" and "country='US'" cannot be
+        dropped from one query and kept in another — a second copy of the
+        predicate is the defect this repository keeps finding (F63-4c).
+        """
+        from src.models.tax import EntityTaxRegistration, TaxJurisdiction
+
+        return (
+            select(TaxJurisdiction)
+            .join(
+                EntityTaxRegistration,
+                EntityTaxRegistration.tax_jurisdiction_id == TaxJurisdiction.id,
+            )
+            .where(
+                EntityTaxRegistration.entity_id == entity_id,
+                EntityTaxRegistration.is_active.is_(True),
+                TaxJurisdiction.country == "US",
+            )
+        )
+
+    @staticmethod
     async def _active_sales_tax_jurisdiction(
         db: AsyncSession,
         entity_id: Optional[uuid.UUID],
@@ -407,20 +446,34 @@ class InvoiceService:
         if entity_id is None:
             return None
 
-        from src.models.tax import EntityTaxRegistration, TaxJurisdiction
+        from src.models.tax import TaxJurisdiction
+
+        stmt = InvoiceService._active_registration_query(entity_id).where(
+            TaxJurisdiction.id == jurisdiction_id
+        )
+        result = await db.execute(stmt)
+        return result.scalars().first()
+
+    @staticmethod
+    async def _active_sales_tax_jurisdiction_by_state(
+        db: AsyncSession,
+        entity_id: Optional[uuid.UUID],
+        state: str,
+    ):
+        """The ACTIVE US registration row in ``state``, or ``None`` (F63-4c).
+
+        A state is a LOOKUP KEY, not a rate: the row it finds supplies the
+        rate, the label and the id, exactly as naming the row's id would.
+        """
+        if entity_id is None:
+            return None
+
+        from src.models.tax import TaxJurisdiction
 
         stmt = (
-            select(TaxJurisdiction)
-            .join(
-                EntityTaxRegistration,
-                EntityTaxRegistration.tax_jurisdiction_id == TaxJurisdiction.id,
-            )
-            .where(
-                EntityTaxRegistration.entity_id == entity_id,
-                EntityTaxRegistration.is_active.is_(True),
-                TaxJurisdiction.id == jurisdiction_id,
-                TaxJurisdiction.country == "US",
-            )
+            InvoiceService._active_registration_query(entity_id)
+            .where(TaxJurisdiction.state == state)
+            .order_by(TaxJurisdiction.label)
         )
         result = await db.execute(stmt)
         return result.scalars().first()
@@ -439,20 +492,10 @@ class InvoiceService:
         if entity_id is None:
             return []
 
-        from src.models.tax import EntityTaxRegistration, TaxJurisdiction
+        from src.models.tax import TaxJurisdiction
 
-        stmt = (
-            select(TaxJurisdiction)
-            .join(
-                EntityTaxRegistration,
-                EntityTaxRegistration.tax_jurisdiction_id == TaxJurisdiction.id,
-            )
-            .where(
-                EntityTaxRegistration.entity_id == entity_id,
-                EntityTaxRegistration.is_active.is_(True),
-                TaxJurisdiction.country == "US",
-            )
-            .order_by(TaxJurisdiction.state, TaxJurisdiction.label)
+        stmt = InvoiceService._active_registration_query(entity_id).order_by(
+            TaxJurisdiction.state, TaxJurisdiction.label
         )
         result = await db.execute(stmt)
         return list(result.scalars().all())
@@ -468,7 +511,10 @@ class InvoiceService:
 
         Used by create, re-price and credit-note, so the three paths cannot
         disagree. A refusal is always a 422 with the reason in the message:
-        a silent 0 is exactly the defect F63-4 removes.
+        a silent 0 is exactly the defect F63-4 removes. F63-4c adds
+        ``tax_state``: a US state code that the resolver turns into the
+        entity's ACTIVE registration, refused on a non-sales_tax entity and
+        when it is given together with an explicit id.
         """
         from src.services.tax_rate_service import (
             UnknownTaxRateError,
@@ -477,8 +523,16 @@ class InvoiceService:
 
         label = getattr(line, "vat_rate", None)
         jurisdiction_id = getattr(line, "tax_jurisdiction_id", None)
+        tax_state = getattr(line, "tax_state", None)
+        tax_state = str(tax_state).upper() if tax_state else None
         reverse_charge = bool(getattr(line, "reverse_charge", False))
         where = f"invoice line {line.description!r}"
+
+        # Naming a row AND a state is allowed only when they AGREE: a GET
+        # returns both, and a client that echoes the line back must not be
+        # refused for it. Disagreement is the thing worth refusing — the id
+        # says one registration, the state another, and a line is taxed under
+        # one. (Checked inside the sales_tax branch, where both can resolve.)
 
         def parse(text: str) -> int:
             try:
@@ -497,8 +551,37 @@ class InvoiceService:
                     "tax system is 'sales_tax'.",
                     "invoice_line_reverse_charge_not_allowed",
                 )
-            derived = jurisdiction_id is None
-            if derived:
+            derived = jurisdiction_id is None and tax_state is None
+            if tax_state is not None:
+                # The state names an existing registration; that row supplies
+                # the rate, label and id below, exactly as its id would.
+                row = await InvoiceService._active_sales_tax_jurisdiction_by_state(
+                    db, entity_id, tax_state
+                )
+                if row is not None and jurisdiction_id is not None:
+                    by_id = await InvoiceService._active_sales_tax_jurisdiction(
+                        db, entity_id, jurisdiction_id
+                    )
+                    if by_id is None or by_id.id != row.id:
+                        raise _tax_refusal(
+                            f"{where}: tax_jurisdiction_id {jurisdiction_id} "
+                            f"and tax_state {tax_state!r} name different "
+                            "registrations — a line is taxed under one.",
+                            "invoice_line_tax_jurisdiction_conflict",
+                        )
+                if row is None:
+                    rows = await InvoiceService._active_sales_tax_jurisdictions(
+                        db, entity_id
+                    )
+                    registered = ", ".join(
+                        sorted(r.state or r.label for r in rows)
+                    ) or "none"
+                    raise _tax_refusal(
+                        f'{where}: "{tax_state}" is not an active registration '
+                        f"of this entity; registered: {registered}",
+                        "invoice_line_tax_jurisdiction_not_registered",
+                    )
+            elif derived:
                 # With one registration there is exactly one possible
                 # answer; that is a fact, not a guess — the same rule as a
                 # single active entity. Zero registrations stay a refusal
@@ -537,7 +620,8 @@ class InvoiceService:
                     raise _tax_refusal(
                         f"{where}: this entity collects sales tax in "
                         f"{len(rows)} states ({states}); the line must name "
-                        "the tax_jurisdiction_id it is taxed under.",
+                        "the tax_jurisdiction_id it is taxed under (or the "
+                        "tax_state).",
                         "invoice_line_tax_jurisdiction_required",
                     )
                 # The single row supplies all three facts. A caller that
@@ -557,10 +641,17 @@ class InvoiceService:
                         "invoice_line_tax_jurisdiction_not_registered",
                     )
             # A line that NAMED a jurisdiction also named a rate; it must be
-            # that row's. (The derived case above has no such claim.)
-            if label is not None and not derived:
+            # that row's. A line that named a STATE did not: a state says
+            # WHERE, not HOW MUCH, and chat/MCP cannot spell a US rate (their
+            # facts enum has only 20/5/0/exempt) — so their label is the same
+            # placeholder the single-registration path already ignores. A
+            # stated ZERO is still a claim, though: naming a state and
+            # charging nothing contradicts itself (G4) and is refused.
+            if label is not None:
                 stated = parse(label)
-                if stated != row.rate_bp:
+                if stated != row.rate_bp and (
+                    jurisdiction_id is not None or stated == 0
+                ):
                     raise _tax_refusal(
                         f"{where}: the line states {label!r} "
                         f"({stated} bp) but jurisdiction {row.id} "
@@ -580,10 +671,10 @@ class InvoiceService:
 
         # ── Nothing is taxed at all ─────────────────────────────────────
         if tax_system == TAX_SYSTEM_NONE:
-            if jurisdiction_id is not None:
+            if jurisdiction_id is not None or tax_state is not None:
                 raise _tax_refusal(
                     f"{where}: this entity's tax system is 'none', so the line "
-                    "cannot name a tax jurisdiction.",
+                    "cannot name a tax jurisdiction or a tax_state.",
                     "invoice_line_tax_jurisdiction_not_allowed",
                 )
             if reverse_charge:
@@ -602,6 +693,13 @@ class InvoiceService:
             return LineTax(vat_rate_bp=0, vat_rate=label or "0%")
 
         # ── VAT: the label is the rate, the client parses nothing ───────
+        if tax_state is not None:
+            raise _tax_refusal(
+                f"{where}: this entity's tax system is 'vat', so tax_state "
+                f"{tax_state!r} does not apply — a US state is not a VAT "
+                "scope.",
+                "invoice_line_tax_jurisdiction_not_allowed",
+            )
         if jurisdiction_id is not None:
             raise _tax_refusal(
                 f"{where}: a VAT line cannot name a tax_jurisdiction_id "
@@ -1571,7 +1669,7 @@ class InvoiceService:
         invoice = await db.get(
             Invoice,
             invoice_id,
-            options=[selectinload(Invoice.lines)],
+            options=[selectinload(Invoice.lines).selectinload(InvoiceLine.tax_jurisdiction)],
         )
         if invoice is None:
             return None
@@ -1593,7 +1691,7 @@ class InvoiceService:
         offset: int = 0,
     ) -> tuple[list[InvoiceResponse], int]:
         """List invoices with optional filters. Returns (items, total_count)."""
-        stmt = select(Invoice).options(selectinload(Invoice.lines))
+        stmt = select(Invoice).options(selectinload(Invoice.lines).selectinload(InvoiceLine.tax_jurisdiction))
 
         if status:
             stmt = stmt.where(Invoice.status == status)
