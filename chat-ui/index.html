@@ -543,17 +543,20 @@
     flex:0 0 auto; min-height:0; max-height:132px; overflow-y:auto;
     padding:8px 12px; display:flex; flex-direction:column; gap:5px;
   }
-  /* F60 — the list is a window on a growing table: collapse it, and let a
-     date range decide what the window shows. Collapsed hides the filter too
-     (the header alone is the "space saving"), and the choice is remembered. */
-  .invoices-panel.collapsed .invoices-list,
-  .invoices-panel.collapsed .invoices-filter-row { display:none; }
-  .invoice-toggle-btn {
-    font-size:11px; line-height:1; padding:5px 7px; margin-left:6px;
+  /* F60 — the list is a window on a growing table: a date range decides what
+     the window shows. Collapsing it is F61's job, shared with every pane. */
+  /* F61 — a pane collapses to its header. One chevron per pane, one remembered
+     map, so the office never has to show the whole ledger to a room.
+     Descendant vs child matters: Contacts lives INSIDE Books, and collapsing
+     Books must not take Contacts' body with it. */
+  .pane-collapsed > .collapse-target { display:none !important; }
+  .pane-toggle-btn {
+    flex:none; margin-left:auto; font-size:11px; line-height:1; padding:5px 7px;
     background:transparent; border:1px solid var(--border4); border-radius:6px;
     color:var(--text-dim2); cursor:pointer; font-family:inherit;
+    transition:border-color .15s, color .15s;
   }
-  .invoice-toggle-btn:hover { border-color:var(--accent); color:var(--accent); }
+  .pane-toggle-btn:hover { border-color:var(--accent); color:var(--accent); }
   .invoice-count {
     font-size:10.5px; font-weight:600; color:var(--text-dim3);
     background:var(--surface2); border:1px solid var(--border4);
@@ -740,11 +743,13 @@
           <div class="pane-header-title">Books in plain English</div>
           <div class="pane-header-sub">Explained from your real reports</div>
         </div>
+        <button class="pane-toggle-btn" aria-expanded="true" title="Hide the books" data-pane-noun="the books"
+                onclick="togglePaneCollapse('books-panel')">▾</button>
       </div>
-      <div class="books-output sb" id="books-output">
+      <div class="books-output sb collapse-target" id="books-output">
         <div class="books-empty">Select an entity to read its books.</div>
       </div>
-      <div class="books-sources" id="books-sources"></div>
+      <div class="books-sources collapse-target" id="books-sources"></div>
 
       <div class="contacts-panel" id="contacts-panel">
         <div class="pane-header" style="padding:10px 14px">
@@ -753,11 +758,13 @@
             <div class="pane-header-title">Contacts</div>
             <div class="pane-header-sub">Global — shared across all entities</div>
           </div>
+          <button class="pane-toggle-btn" aria-expanded="true" title="Hide the contacts" data-pane-noun="the contacts"
+                  onclick="togglePaneCollapse('contacts-panel')">▾</button>
         </div>
-        <div class="contacts-list sb" id="contacts-list">
+        <div class="contacts-list sb collapse-target" id="contacts-list">
           <div class="contacts-empty">Loading…</div>
         </div>
-        <div class="contacts-add">
+        <div class="contacts-add collapse-target">
           <input class="admin-input" id="contact-name" type="text" placeholder="Contact name" />
           <div style="display:flex;gap:6px">
             <select class="admin-select" id="contact-type" style="flex:none;width:100px">
@@ -818,12 +825,12 @@
             <div class="pane-header-sub">Draft → approve → download or send</div>
           </div>
           <button class="contact-edit-btn" id="invoice-new-btn" style="margin-left:auto" onclick="openInvoiceNew()">+ New</button>
-          <button class="invoice-toggle-btn" id="invoices-toggle" aria-expanded="true"
-                  title="Hide or show the invoice list" onclick="toggleInvoiceList()">▾</button>
+          <button class="pane-toggle-btn" id="invoices-toggle" aria-expanded="true"
+                  title="Hide the invoice list" data-pane-noun="the invoice list" onclick="togglePaneCollapse('invoices-panel')">▾</button>
         </div>
         <!-- F60 — what the list shows is a window on a growing table: a date
              range decides it, and the count says how many matched in total. -->
-        <div class="invoices-filter-row" id="invoices-filter-row">
+        <div class="invoices-filter-row collapse-target" id="invoices-filter-row">
           <span class="invoices-filter-label">Issued</span>
           <select id="invoices-range" onchange="onInvoiceRangeChange(this.value)"
                   title="Which issue dates the list shows">
@@ -838,7 +845,7 @@
           <input type="date" id="invoices-to" style="display:none" onchange="onInvoiceRangeChange('custom')" title="Issue date to" />
           <span class="invoices-filter-truncated" id="invoices-truncated"></span>
         </div>
-        <div class="invoices-list sb" id="invoices-list">
+        <div class="invoices-list sb collapse-target" id="invoices-list">
           <div class="contacts-empty">Loading…</div>
         </div>
         <div class="admin-error" id="invoices-error"></div>
@@ -955,9 +962,11 @@
           <div class="pane-header-title">Financial Reports</div>
           <div class="pane-header-sub">Ledger reports · Postgres cross-check</div>
         </div>
+        <button class="pane-toggle-btn" aria-expanded="true" title="Hide the reports" data-pane-noun="the reports"
+                onclick="togglePaneCollapse('reports-pane')">▾</button>
       </div>
 
-      <div class="report-controls">
+      <div class="report-controls collapse-target">
         <select id="report-type-select" class="report-select">
           <option value="pl">Profit &amp; Loss</option>
           <option value="balance-sheet">Balance Sheet</option>
@@ -978,10 +987,10 @@
         <button class="report-fetch-btn" id="report-fetch">Fetch report</button>
       </div>
 
-      <div class="report-output" id="report-output">
+      <div class="report-output collapse-target" id="report-output">
         <div class="report-empty">Pick a report and fetch it — amounts come straight from the Formance ledger.</div>
       </div>
-      <div class="report-crosscheck" id="report-crosscheck"></div>
+      <div class="report-crosscheck collapse-target" id="report-crosscheck"></div>
     </div>
 
   </div>
@@ -3845,7 +3854,54 @@ function populateInvoiceContactSelect(selectedId, selectedName) {
 // `issue_date`), so the count beside the title is the true count of what
 // matched — not merely what fitted in one page.
 var INVOICE_FILTER_KEY = 'aa.invoices.filter';
-var InvoiceFilter = { preset: 'month', from: '', to: '', collapsed: false };
+var InvoiceFilter = { preset: 'month', from: '', to: '' };
+
+// ── F61: any pane collapses to its header ──
+// One chevron per pane, one remembered map. This is a privacy control as much
+// as a space control: the office does not need the whole ledger on screen
+// between tasks, and a click puts it back.
+// The rule is `.pane-collapsed > .collapse-target` — a CHILD selector, because
+// Contacts lives inside Books and collapsing Books must leave Contacts whole.
+var PANE_COLLAPSE_KEY = 'aa.panes.collapsed';
+var PanesCollapsed = {};
+
+function loadPaneCollapse() {
+  try {
+    var raw = localStorage.getItem(PANE_COLLAPSE_KEY);
+    if (!raw) return;
+    var s = JSON.parse(raw);
+    if (!s || typeof s !== 'object') return;
+    Object.keys(s).forEach(function(id) { PanesCollapsed[id] = !!s[id]; });
+  } catch (e) { /* a corrupt preference must not break the layout */ }
+}
+
+function savePaneCollapse() {
+  try { localStorage.setItem(PANE_COLLAPSE_KEY, JSON.stringify(PanesCollapsed)); } catch (e) {}
+}
+
+function setPaneCollapsed(panelId, collapsed) {
+  var panel = document.getElementById(panelId);
+  if (!panel) return;
+  var on = !!collapsed;
+  panel.classList.toggle('pane-collapsed', on);
+  var btn = panel.querySelector('.pane-toggle-btn');
+  if (!btn) return;
+  btn.textContent = on ? '▸' : '▾';
+  btn.setAttribute('aria-expanded', String(!on));
+  btn.title = (on ? 'Show ' : 'Hide ') + (btn.getAttribute('data-pane-noun') || 'this panel');
+}
+
+function togglePaneCollapse(panelId) {
+  PanesCollapsed[panelId] = !PanesCollapsed[panelId];
+  setPaneCollapsed(panelId, PanesCollapsed[panelId]);
+  savePaneCollapse();
+}
+
+function applyPaneCollapse() {
+  Object.keys(PanesCollapsed).forEach(function(id) {
+    if (PanesCollapsed[id]) setPaneCollapsed(id, true);
+  });
+}
 
 function isoDay(d) {
   return d.getFullYear() + '-' +
@@ -3886,7 +3942,6 @@ function loadInvoiceFilter() {
     if (['month', '30', '90', 'year', 'all', 'custom'].indexOf(s.preset) >= 0) InvoiceFilter.preset = s.preset;
     if (typeof s.from === 'string') InvoiceFilter.from = s.from;
     if (typeof s.to === 'string') InvoiceFilter.to = s.to;
-    InvoiceFilter.collapsed = !!s.collapsed;
   } catch (e) { /* a corrupt preference must not break the panel */ }
 }
 
@@ -3902,20 +3957,6 @@ function applyInvoiceFilterUi() {
   var toEl = document.getElementById('invoices-to');
   if (fromEl) { fromEl.style.display = custom ? '' : 'none'; fromEl.value = InvoiceFilter.from || ''; }
   if (toEl) { toEl.style.display = custom ? '' : 'none'; toEl.value = InvoiceFilter.to || ''; }
-  var panel = document.getElementById('invoices-panel');
-  if (panel) panel.classList.toggle('collapsed', InvoiceFilter.collapsed);
-  var btn = document.getElementById('invoices-toggle');
-  if (btn) {
-    btn.textContent = InvoiceFilter.collapsed ? '▸' : '▾';
-    btn.setAttribute('aria-expanded', String(!InvoiceFilter.collapsed));
-    btn.title = InvoiceFilter.collapsed ? 'Show the invoice list' : 'Hide the invoice list';
-  }
-}
-
-function toggleInvoiceList() {
-  InvoiceFilter.collapsed = !InvoiceFilter.collapsed;
-  applyInvoiceFilterUi();
-  saveInvoiceFilter();
 }
 
 function onInvoiceRangeChange(preset) {
@@ -4936,6 +4977,8 @@ document.getElementById('invoice-reject').addEventListener('click', rejectInvoic
 (async function init() {
   loadInvoiceFilter();
   applyInvoiceFilterUi();
+  loadPaneCollapse();
+  applyPaneCollapse();
   await loadEntitiesFromAPI();
   loadInvoices(loadContacts());
   loadPendingDrafts();

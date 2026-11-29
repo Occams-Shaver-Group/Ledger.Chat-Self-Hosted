@@ -2786,15 +2786,15 @@ def test_f59_a_draft_preview_names_the_number_approval_would_issue() -> None:
 def test_f60_the_invoice_list_collapses_and_the_state_is_remembered() -> None:
     html = CHATUI_INDEX.read_text(encoding="utf-8")
 
-    # The toggle lives in the panel header and starts expanded.
+    # The toggle lives in the panel header and starts expanded. Collapsing is
+    # F61's shared mechanism (one map of panes), not an invoices-only flag.
     assert 'id="invoices-toggle"' in html
     assert 'aria-expanded="true"' in html
-    assert "function toggleInvoiceList()" in html
-    assert "InvoiceFilter.collapsed = !InvoiceFilter.collapsed;" in html
-
-    # Collapsed hides the rows AND the filter — the header alone is the saving.
-    assert ".invoices-panel.collapsed .invoices-list," in html
-    assert ".invoices-panel.collapsed .invoices-filter-row { display:none; }" in html
+    assert "onclick=\"togglePaneCollapse('invoices-panel')\"" in html
+    assert "function togglePaneCollapse(panelId)" in html
+    # The rows AND the filter hide with it — the header alone is the saving.
+    assert 'class="invoices-list sb collapse-target"' in html
+    assert 'class="invoices-filter-row collapse-target"' in html
 
     # Remembered across reloads, and a corrupt preference must not break it.
     assert "var INVOICE_FILTER_KEY = 'aa.invoices.filter';" in html
@@ -2850,3 +2850,82 @@ def test_f60_the_count_is_the_matched_total_and_an_empty_range_says_so() -> None
     assert "No invoices issued in this range." in html
     assert "Show all time" in html
     assert 'onclick="setInvoiceRange(' in html
+
+
+# ---------------------------------------------------------------------------
+# Contract F61 — every pane collapses to its header, and remembers it.
+# This is a privacy control as much as a space control: the office should not
+# have to see the whole ledger between tasks.
+# ---------------------------------------------------------------------------
+
+
+def test_f61_each_named_pane_has_a_toggle_and_hides_its_body() -> None:
+    html = CHATUI_INDEX.read_text(encoding="utf-8")
+
+    # The four panes the owner asked for (invoices came first, in F60).
+    for panel in ("books-panel", "contacts-panel", "reports-pane", "invoices-panel"):
+        assert "onclick=\"togglePaneCollapse('%s')\"" % panel in html, panel
+        assert 'id="%s"' % panel in html, panel
+
+    # Each body that must disappear carries the class the rule targets.
+    for target in (
+        'class="books-output sb collapse-target" id="books-output"',
+        'class="books-sources collapse-target" id="books-sources"',
+        'class="contacts-list sb collapse-target" id="contacts-list"',
+        'class="contacts-add collapse-target"',
+        'class="report-controls collapse-target"',
+        'class="report-output collapse-target" id="report-output"',
+        'class="report-crosscheck collapse-target" id="report-crosscheck"',
+    ):
+        assert target in html, target
+
+    assert ".pane-collapsed > .collapse-target { display:none !important; }" in html
+
+
+def test_f61_collapsing_books_must_not_collapse_contacts_inside_it() -> None:
+    """Contacts is nested in Books — the rule has to be a child selector."""
+    html = CHATUI_INDEX.read_text(encoding="utf-8")
+
+    # Contacts lives inside the books pane...
+    books = html.split('<div class="books-pane" id="books-panel">', 1)[1]
+    books = books.split('<div class="chat-panel">', 1)[0]
+    assert 'id="contacts-panel"' in books
+
+    # ...so a DESCENDANT rule would take Contacts' body with it. Guard the
+    # selector itself, since that is the whole bug.
+    assert ".pane-collapsed .collapse-target" not in html
+    assert ".pane-collapsed > .collapse-target" in html
+
+
+def test_f61_the_collapsed_set_is_remembered_across_reloads() -> None:
+    html = CHATUI_INDEX.read_text(encoding="utf-8")
+
+    assert "var PANE_COLLAPSE_KEY = 'aa.panes.collapsed';" in html
+    assert "function loadPaneCollapse()" in html
+    assert "function applyPaneCollapse()" in html
+    assert "function setPaneCollapsed(panelId, collapsed)" in html
+
+    load = html.split("function loadPaneCollapse() {", 1)[1].split("\n}", 1)[0]
+    assert "localStorage.getItem(PANE_COLLAPSE_KEY)" in load
+    assert "catch (e) {" in load  # a corrupt preference must not break layout
+    save = html.split("function savePaneCollapse() {", 1)[1].split("\n}", 1)[0]
+    assert "localStorage.setItem(PANE_COLLAPSE_KEY" in save
+
+    # Restored before the panels are populated, so nothing flashes open first.
+    init = html.split("(async function init() {", 1)[1].split("\n", 6)
+    assert any("loadPaneCollapse();" in line for line in init)
+    assert any("applyPaneCollapse();" in line for line in init)
+
+
+def test_f61_the_chevron_flips_and_says_what_it_will_do() -> None:
+    html = CHATUI_INDEX.read_text(encoding="utf-8")
+
+    setter = html.split("function setPaneCollapsed(panelId, collapsed) {", 1)[1].split(
+        "\n}", 1
+    )[0]
+    assert "btn.textContent = on ? '▸' : '▾';" in setter
+    assert "btn.setAttribute('aria-expanded', String(!on));" in setter
+    assert "(on ? 'Show ' : 'Hide ') + (btn.getAttribute('data-pane-noun')" in setter
+    # Each button names its own pane, so the tooltip is never "this panel".
+    for noun in ("the books", "the contacts", "the reports", "the invoice list"):
+        assert 'data-pane-noun="%s"' % noun in html, noun
