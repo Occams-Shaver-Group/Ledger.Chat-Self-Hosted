@@ -849,7 +849,11 @@ async def create_bug_report(data: dict):
 
 @app.get("/api/invoices")
 async def list_invoices(request: Request):
-    """GET → /api/v1/invoices/ (status/contact/date + pagination pass through)."""
+    """GET → /api/v1/invoices/ (status/contact/date/entity + pagination pass through).
+
+    ``?entity_id=`` is forwarded (issue #5): the list is the SELECTED
+    company's invoice book, so a newly formed company starts empty.
+    """
     url = f"{API_BASE_URL}/api/v1/invoices/"
     headers = await _admin_auth_headers()
     try:

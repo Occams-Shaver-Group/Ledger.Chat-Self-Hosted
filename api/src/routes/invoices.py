@@ -281,11 +281,19 @@ async def list_invoices(
         None,
         description="Filter to issue date (inclusive)",
     ),
+    entity_id: Optional[uuid.UUID] = Query(
+        None,
+        description=(
+            "The company whose invoice book is read (issue #5). The Invoices "
+            "panel always sends the selected company, so a newly formed "
+            "company starts with zero invoices."
+        ),
+    ),
     limit: int = Query(50, ge=1, le=200),
     offset: int = Query(0, ge=0),
     db: AsyncSession = Depends(get_db),
 ) -> InvoiceListResponse:
-    """List invoices with optional status, contact, and date range filters."""
+    """List invoices with optional status, contact, date and company filters."""
     items, total = await InvoiceService.list_invoices(
         db,
         status=status_filter,
@@ -294,6 +302,7 @@ async def list_invoices(
         date_to=date_to,
         limit=limit,
         offset=offset,
+        entity_id=entity_id,
     )
     return InvoiceListResponse(invoices=items, total=total)
 

@@ -1769,10 +1769,22 @@ class InvoiceService:
         date_to: Optional[date] = None,
         limit: int = 50,
         offset: int = 0,
+        entity_id: Optional[uuid.UUID] = None,
     ) -> tuple[list[InvoiceResponse], int]:
-        """List invoices with optional filters. Returns (items, total_count)."""
+        """List invoices with optional filters. Returns (items, total_count).
+
+        ``entity_id`` is the company whose book is being read (issue #5):
+        only invoices stamped with that company are returned, so a newly
+        formed company starts with an empty Invoices panel and one company's
+        invoices never appear under another.  ``None`` keeps the legacy
+        unscoped listing (every row, including entity-owned ones) for a
+        deployment or client that has no company scope — the UI always sends
+        the selected company.
+        """
         stmt = select(Invoice).options(selectinload(Invoice.lines).selectinload(InvoiceLine.tax_jurisdiction))
 
+        if entity_id is not None:
+            stmt = stmt.where(Invoice.entity_id == entity_id)
         if status:
             stmt = stmt.where(Invoice.status == status)
         if contact_id:

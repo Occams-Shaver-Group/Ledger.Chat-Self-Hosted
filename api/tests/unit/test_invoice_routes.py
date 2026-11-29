@@ -534,6 +534,26 @@ async def test_list_invoices_with_filters(client: TestClient) -> None:
 
 
 @pytest.mark.asyncio
+async def test_list_invoices_forwards_the_entity_scope(client: TestClient) -> None:
+    """Issue #5 — ``?entity_id=`` reaches the service, so the list is scoped.
+
+    The Invoices panel sends the selected company; without this the route
+    answered with every company's invoices (the reported defect).
+    """
+    entity_id = uuid.uuid4()
+    with patch(
+        "src.routes.invoices.InvoiceService.list_invoices",
+        new_callable=AsyncMock,
+    ) as mock_list:
+        mock_list.return_value = ([], 0)
+        response = client.get(f"/api/v1/invoices/?entity_id={entity_id}&limit=10")
+
+    assert response.status_code == 200
+    kwargs = mock_list.call_args.kwargs
+    assert kwargs["entity_id"] == entity_id
+
+
+@pytest.mark.asyncio
 async def test_list_invoices_empty(client: TestClient) -> None:
     """Should return empty list."""
     with patch(
