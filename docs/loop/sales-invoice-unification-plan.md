@@ -1,6 +1,31 @@
 # Sales invoices: one sale, one document, one number
 
-**Investigation and plan, 2026-11-29.** Not implemented.
+**Investigation and plan, 2026-11-29.** F57 is approved for build;
+F58 (retrospective adoption) is dropped.
+
+## Decisions (owner, 2026-11-29)
+
+1. **Invoice lines own their revenue account** — a nullable
+   `invoice_lines.revenue_account_code`, falling back to `4000` when unset, and
+   the posting groups net by account (one credit leg per account). Hand-made
+   invoices get this too.
+2. **A chat-requested invoice is exactly one line** — one description, one
+   revenue account, one net value, one VAT rate. A request that describes more
+   than one line is answered with a clarification telling the user to add the
+   lines in the Invoices tab (or to start there). Complex invoices start from
+   **New Invoice**.
+3. **Both entry points approve through the existing workflow** — the same
+   `POST /invoices/{id}/approve`, the same gate, the same numbering.
+4. **`invoice_ref` stays** — it is the customer's own PO reference, printed on
+   the document, and no longer confused with our `INV-YYYY-NNNN`.
+5. **No ledger-only sale**: every sale captured in words produces an invoice
+   document.
+6. **Entity scoping now** — `invoices.entity_id`, resolved at creation and used
+   by approve/send/PDF/preview; legacy rows fall back to the single active
+   entity.
+7. **F58 (adopt a posted sale) is not needed** on this book. The numbering gap
+   it exposed in `approve_invoice` (early return before numbering) is recorded
+   here and left alone until an adoption path exists.
 **Reported:** the chat produced the correct accounting for *"I just sold GBP1000
 of web development to ASYS.co.me, due in 30 days"* — but the New Invoice screen
 stayed empty and no `INV-YYYY-NNNN` was issued. A sale can therefore exist as a
@@ -88,8 +113,7 @@ multi-entity book, and unnecessary on this one (one active entity).
 
 **D. Leave it and document it.** Rejected: it is the reported defect.
 
-**Recommendation: A + B.** C only if multi-entity sales are used; do not block
-A+B on it.
+**Recommendation: A + C** (adopt is dropped — see decisions).
 
 ---
 
