@@ -119,6 +119,7 @@ async def _seed(db, *, similar_supplier=False):
         db.add(
             Contact(
                 id=uuid.uuid4(),
+                entity_id=entity.id,
                 type="supplier",
                 name="Contoso Supply Ltd",
                 country="GB",

@@ -1,7 +1,7 @@
-"""039_einvoice_fields — the fields an EN 16931 document needs.
+"""040_einvoice_fields — the fields an EN 16931 document needs.
 
-Revision ID: 039
-Revises: 038
+Revision ID: 040
+Revises: 039 (the contact entity scope)
 Create Date: 2026-11-29
 
 F64-2a: three nullable invoice columns the standard asks for and this ledger
@@ -24,8 +24,8 @@ import sqlalchemy as sa
 from alembic import op
 
 # revision identifiers
-revision: str = "039"
-down_revision: Union[str, None] = "038"
+revision: str = "040"
+down_revision: Union[str, None] = "039"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 

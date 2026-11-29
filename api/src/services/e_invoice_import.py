@@ -685,7 +685,7 @@ class EInvoiceImportService:
             )
 
         contact, created = await cls._resolve_supplier(
-            db, document, create_supplier=create_supplier
+            db, entity, document, create_supplier=create_supplier
         )
 
         existing = await _find_duplicate_document(db, contact.id, document.number)
@@ -810,12 +810,24 @@ class EInvoiceImportService:
 
     @classmethod
     async def _resolve_supplier(
-        cls, db: AsyncSession, document: SupplierDocument, *, create_supplier: bool
+        cls,
+        db: AsyncSession,
+        entity: Entity,
+        document: SupplierDocument,
+        *,
+        create_supplier: bool,
     ) -> tuple[Contact, bool]:
         import difflib
 
+        from src.services.contact_service import _book_scope
+
+        # Issue #6: a contact card belongs to ONE company's book.  The supplier
+        # is matched inside this entity's book only — the importer must never
+        # attach a bill to another company's card.
         contacts = list(
-            (await db.execute(select(Contact))).scalars().all()
+            (
+                await db.execute(select(Contact).where(_book_scope(entity.id)))
+            ).scalars().all()
         )
         # A VAT identifier is a legal identity: it matches any card (a "both"
         # contact is a supplier too). A NAME only matches supplier cards — a
@@ -859,6 +871,7 @@ class EInvoiceImportService:
         country = (document.supplier_country or "GB").strip().upper()[:2] or "GB"
         contact = Contact(
             id=uuid.uuid4(),
+            entity_id=entity.id,
             type="supplier",
             name=document.supplier_name.strip(),
             vat_number=document.supplier_vat,

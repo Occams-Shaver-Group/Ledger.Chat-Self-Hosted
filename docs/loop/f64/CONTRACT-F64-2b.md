@@ -135,7 +135,7 @@ Baseline: api **2549 passed / 26 skipped**, chat-ui **145**.
 5. Diff touches only: `docs/loop/f64/CONTRACT-F64-2b.md`,
    `api/src/services/e_invoice_import.py`, `api/src/routes/invoices.py`,
    `api/src/services/document_service.py` (only if a content type is missing),
-   `api/tests/**`. **No migration. No deploy.**
+   `api/tests/**`. **No migration of its own. No deploy.**
 
 ## H. Out of scope
 
@@ -195,5 +195,25 @@ An independent verifier read the diff against this contract and returned
 supplier who sends another group company's invoice must not land in this ledger,
 so BT-48 is compared with the entity's VAT number when both exist.
 
-Verified after the fixes: `pytest api` 2572 passed / 31 skipped; chat-ui 145;
-real Postgres 5/5 against the schema-only clone with 039 applied.
+Verified after the fixes: `pytest api` 2580 passed / 31 skipped; chat-ui 150;
+real Postgres 5/5 against the schema-only clone with 039 and 040 applied.
+
+
+## Rebase note (2026-11-29, after verification)
+
+While this iteration was being verified, `main` received PR #7 (issue #6): a
+contact card now belongs to **one company's book** (`contacts.entity_id`,
+migration 039). That landed on main before this work, so this branch was
+rebased onto it, and two things changed as a result:
+
+- **The migration was renumbered.** This contract's `039_einvoice_fields` is
+  now **`040_einvoice_fields`**, `down_revision = "039"` (the contact scope).
+  Both migrations apply cleanly in order on the schema-only clone:
+  `038 → 039 (contacts) → 040 (e-invoice fields)`.
+- **The supplier lookup is scoped to the company.** `_resolve_supplier` now
+  reads `Contact` rows through `contact_service._book_scope(entity.id)` — the
+  same predicate the capture path uses — and creates a supplier with
+  `entity_id = entity.id`. Without this, an import could attach a bill to
+  another company's card, which is the exact defect issue #6 fixed. The
+  real-Postgres near-duplicate test seeds the candidate inside the entity's
+  book, so the scoping is exercised rather than assumed.
