@@ -664,7 +664,10 @@ class EInvoiceService:
             price = ram(agreement, "NetPriceProductTradePrice")
             ram(price, "ChargeAmount", amount(line.unit_price))
             delivery = ram(item, "SpecifiedLineTradeDelivery")
-            udt(delivery, "BilledQuantity", line.quantity, unitCode=UNIT_CODE)
+            # BilledQuantity is a ram element of type udt:QuantityType —
+            # only DateTimeString lives in the udt namespace (the round-trip
+            # import test is what caught this).
+            ram(delivery, "BilledQuantity", line.quantity, unitCode=UNIT_CODE)
             settlement = ram(item, "SpecifiedLineTradeSettlement")
             tax = ram(settlement, "ApplicableTradeTax")
             # BT-117 (line VAT amount) comes first in the CII TradeTax

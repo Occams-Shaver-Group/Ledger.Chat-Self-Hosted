@@ -483,3 +483,24 @@ async def test_both_syntaxes_carry_the_line_vat_amount() -> None:
         NS_CII,
     )
     assert ubl_line_tax.text == cii_line_tax.text == "200.00"
+
+
+@pytest.mark.asyncio
+async def test_cii_billed_quantity_is_a_ram_element_not_udt() -> None:
+    """A round-trip import caught this: CII puts BilledQuantity in `ram`."""
+    document = await _build(_invoice())
+    root = _xml(EInvoiceService.to_cii(document))
+
+    assert root.find(
+        "rsm:SupplyChainTradeTransaction/"
+        "ram:IncludedSupplyChainTradeLineItem/"
+        "ram:SpecifiedLineTradeDelivery/ram:BilledQuantity",
+        NS_CII,
+    ) is not None
+    assert root.find(
+        "rsm:SupplyChainTradeTransaction/"
+        "ram:IncludedSupplyChainTradeLineItem/"
+        "ram:SpecifiedLineTradeDelivery/udt:BilledQuantity",
+        {"rsm": CII_RSM, "ram": CII_RAM,
+         "udt": "urn:un:unece:uncefact:data:standard:UnqualifiedDataType:100"},
+    ) is None
