@@ -33,6 +33,7 @@ from src.models.transaction import Posting, Transaction
 from src.services.report_presentation import labels_for
 from src.validators.report import (
     AgedAPLine,
+    CashBasisDisclosure,
     AgedAPReport,
     AgedARLine,
     AgedARReport,
@@ -91,25 +92,25 @@ class InvalidReportParameterError(ReportServiceError):
 
 
 class CashBasisReportUnavailableError(ReportServiceError):
-    """The entity keeps its books on a cash basis — refuse, do not fake (F63-6).
+    """A cash-basis statement this book cannot answer — refuse, do not fake.
 
-    ``code`` is the machine-readable name the API contract gives this refusal.
-    The message is the contract's own: it names the entity, says why a
-    cash-basis statement is not derivable from this ledger, and says what the
-    reader CAN have. No cash-basis adjustment is invented — the receivables
-    movement would drag VAT into revenue, and without payment allocation there
-    is no honest cash revenue figure.
+    F64-1 made the **P&L** available on the settlement view; the balance sheet
+    and the aging reports stay refused, because a cash balance sheet omits
+    debtors and creditors (its own feature) and an aging measures the unpaid
+    trade balance. ``code`` is the machine-readable name the API contract gives
+    this refusal.
     """
 
     code = "cash_basis_reports_unavailable"
 
-    def __init__(self, entity_name: str) -> None:
+    def __init__(self, entity_name: str, report: str = "statement") -> None:
         super().__init__(
-            "Cash-basis reports are not available: this ledger records accrual "
-            "entries (an invoice posts at approval), and a cash-basis statement "
-            "needs payment allocation, which the system does not do. "
-            f"The entity '{entity_name}' is set to 'cash'; the trial balance "
-            "remains available because it is basis-independent.",
+            f"Cash-basis {report} is not available: the profit & loss IS "
+            "available on the cash settlement view (basis: cash, method: "
+            "settlement), but a cash balance sheet omits debtors and creditors "
+            "and is its own feature, and an aging report measures the unpaid "
+            f"trade balance. The entity '{entity_name}' is set to 'cash'; the "
+            "trial balance remains available because it is basis-independent.",
             status_code=409,
         )
 
@@ -165,13 +166,16 @@ def _presentation_facts(entity: Optional[Entity]) -> tuple[str, str]:
     return framework, basis
 
 
-def _refuse_cash(entity: Optional[Entity], basis: str) -> None:
-    """Raise the 409 when the entity keeps a cash basis (F63-6 B)."""
+def _refuse_cash(
+    entity: Optional[Entity], basis: str, report: str = "statement"
+) -> None:
+    """Raise the 409 when a statement this book cannot answer is asked for."""
     if basis != "cash":
         return
     name = getattr(entity, "name", None)
     raise CashBasisReportUnavailableError(
-        name if isinstance(name, str) and name.strip() else "this entity"
+        name if isinstance(name, str) and name.strip() else "this entity",
+        report,
     )
 
 
@@ -183,6 +187,140 @@ _CURRENT_PROFIT_ACCOUNT_ID = uuid.UUID("00000000-0000-0000-0000-0000000000f4")
 _CURRENT_PROFIT_ACCOUNT_CODE = "profit_for_period"
 _CURRENT_PROFIT_ACCOUNT_NAME = "Profit for the period"
 _RETAINED_EARNINGS_ACCOUNT_NAME = "Retained earnings brought forward"
+
+
+def _assemble_pl(
+    current: dict[uuid.UUID, tuple[Any, int]],
+    previous: dict[uuid.UUID, tuple[Any, int]],
+    *,
+    data: ReportRunRequest,
+    labels: dict[str, str],
+    basis: str,
+    framework: str,
+    disclosure: Optional[CashBasisDisclosure] = None,
+) -> ProfitAndLossReport:
+    """Assemble the P&L from per-account signed totals (F64-1 extraction).
+
+    ``current``/``previous`` map an account id to ``(account, credit − debit)``.
+    Revenue lines read that sign directly; expense lines invert it (a debit is a
+    positive expense). Both bases feed the same shape, so the accrual output is
+    identical to the pre-F64-1 implementation.
+    """
+
+    def _line(aid: uuid.UUID, account: Any, amount: int, previous_amount: Optional[int]) -> PnLAccountLine:
+        return PnLAccountLine(
+            account_id=aid,
+            account_code=account.code,
+            account_name=account.name,
+            amount=amount,
+            previous_amount=previous_amount,
+        )
+
+    revenue_lines: list[PnLAccountLine] = []
+    for aid, (account, signed) in sorted(current.items(), key=lambda kv: kv[1][0].code):
+        if account.category != "Revenue":
+            continue
+        prev = previous.get(aid)
+        revenue_lines.append(
+            _line(aid, account, signed, prev[1] if prev is not None else None)
+        )
+    revenue_total = sum(line.amount for line in revenue_lines)
+    prev_revenue_total = (
+        sum(
+            line.previous_amount
+            for line in revenue_lines
+            if line.previous_amount is not None
+        )
+        if data.comparison
+        else None
+    )
+    revenue_section = PnLSection(
+        section_name=labels["revenue"],
+        accounts=revenue_lines,
+        subtotal=revenue_total,
+        previous_subtotal=prev_revenue_total,
+    )
+
+    direct_cost_lines: list[PnLAccountLine] = []
+    expense_lines: list[PnLAccountLine] = []
+    for aid, (account, signed) in sorted(current.items(), key=lambda kv: kv[1][0].code):
+        if account.category != "Expense":
+            continue
+        prev = previous.get(aid)
+        previous_amount = -prev[1] if prev is not None else None
+        if account.type == "DirectCost":
+            direct_cost_lines.append(
+                _line(aid, account, -signed, previous_amount)
+            )
+        else:
+            expense_lines.append(_line(aid, account, -signed, previous_amount))
+
+    direct_costs_total = sum(line.amount for line in direct_cost_lines)
+    prev_direct_costs_total = (
+        sum(
+            line.previous_amount
+            for line in direct_cost_lines
+            if line.previous_amount is not None
+        )
+        if data.comparison
+        else None
+    )
+    direct_costs_section = PnLSection(
+        section_name=labels["direct_costs"],
+        accounts=direct_cost_lines,
+        subtotal=direct_costs_total,
+        previous_subtotal=prev_direct_costs_total,
+    )
+
+    expenses_total = sum(line.amount for line in expense_lines)
+    prev_expenses_total = (
+        sum(
+            line.previous_amount
+            for line in expense_lines
+            if line.previous_amount is not None
+        )
+        if data.comparison
+        else None
+    )
+    expenses_section = PnLSection(
+        section_name=labels["expenses"],
+        accounts=expense_lines,
+        subtotal=expenses_total,
+        previous_subtotal=prev_expenses_total,
+    )
+
+    gross_profit = revenue_total - direct_costs_total
+    prev_gross_profit = (
+        (prev_revenue_total - prev_direct_costs_total)
+        if prev_revenue_total is not None and prev_direct_costs_total is not None
+        else None
+    )
+    net_profit = gross_profit - expenses_total
+    prev_net_profit = (
+        (prev_gross_profit - prev_expenses_total)
+        if prev_gross_profit is not None and prev_expenses_total is not None
+        else None
+    )
+
+    return ProfitAndLossReport(
+        report_type="profit_and_loss",
+        start_date=data.start_date,
+        end_date=data.end_date,
+        comparison=data.comparison,
+        revenue=revenue_section,
+        direct_costs=direct_costs_section,
+        gross_profit=gross_profit,
+        gross_profit_label=labels["gross_profit"],
+        previous_gross_profit=prev_gross_profit,
+        expenses=expenses_section,
+        net_profit=net_profit,
+        net_profit_label=labels["net_profit"],
+        previous_net_profit=prev_net_profit,
+        basis=basis,
+        cash_basis=disclosure,
+        framework=framework,
+        generated_at=_now(),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -315,20 +453,6 @@ class ReportService:
     # ------------------------------------------------------------------
 
     @staticmethod
-    def _group_postings_by_category(
-        transactions: list[Transaction],
-    ) -> dict[str, list[Posting]]:
-        """Group all postings by their account category."""
-        groups: dict[str, list[Posting]] = {}
-        for txn in transactions:
-            for posting in txn.postings:
-                if posting.account is None:
-                    continue
-                cat = posting.account.category
-                groups.setdefault(cat, []).append(posting)
-        return groups
-
-    @staticmethod
     def _group_postings_by_account(
         transactions: list[Transaction],
     ) -> dict[uuid.UUID, dict[str, Any]]:
@@ -347,26 +471,6 @@ class ReportService:
                     }
                 accounts[aid]["debit_total"] += posting.debit_amount
                 accounts[aid]["credit_total"] += posting.credit_amount
-        return accounts
-
-    @staticmethod
-    def _group_filtered_postings_by_account(
-        postings: list[Posting],
-    ) -> dict[uuid.UUID, dict[str, Any]]:
-        """Group a list of postings by account_id, returning debit/credit sums."""
-        accounts: dict[uuid.UUID, dict[str, Any]] = {}
-        for p in postings:
-            if p.account is None:
-                continue
-            aid = p.account_id
-            if aid not in accounts:
-                accounts[aid] = {
-                    "account": p.account,
-                    "debit_total": 0,
-                    "credit_total": 0,
-                }
-            accounts[aid]["debit_total"] += p.debit_amount
-            accounts[aid]["credit_total"] += p.credit_amount
         return accounts
 
     # ------------------------------------------------------------------
@@ -494,6 +598,30 @@ class ReportService:
     # ------------------------------------------------------------------
 
     @staticmethod
+    def _pl_totals(
+        transactions: list[Transaction],
+    ) -> dict[uuid.UUID, tuple[Any, int]]:
+        """Revenue/expense accounts and their signed (credit-positive) totals.
+
+        One shape for both bases: the accrual path builds this from postings,
+        the cash path from recognitions (F64-1), and ``_assemble_pl`` renders
+        either.
+        """
+        totals: dict[uuid.UUID, tuple[Any, int]] = {}
+        for txn in transactions:
+            for posting in txn.postings:
+                account = posting.account
+                if account is None or account.category not in ("Revenue", "Expense"):
+                    continue
+                amount = posting.credit_amount - posting.debit_amount
+                existing = totals.get(account.id)
+                if existing is None:
+                    totals[account.id] = (account, amount)
+                else:
+                    totals[account.id] = (existing[0], existing[1] + amount)
+        return totals
+
+    @staticmethod
     async def run_pl(
         db: AsyncSession,
         data: ReportRunRequest,
@@ -510,179 +638,60 @@ class ReportService:
 
         F63-6: the entity is resolved ONCE here. Its ``framework`` chooses the
         words (Turnover vs Revenue vs …) and its ``accounting_basis`` decides
-        whether the report can exist at all — a cash entity is refused with
-        409 rather than faked, because this ledger records accrual entries and
-        has no payment allocation. The numbers never depend on the framework.
+        how revenue and expense are timed.
+
+        F64-1: a ``cash`` entity is no longer refused — its P&L is the
+        settlement view computed by :class:`CashBasisService`, which carries an
+        auditable accrual-to-cash bridge in ``cash_basis``. An ``accrual``
+        entity's report is unchanged, byte for byte.
         """
         # Stage 1: validate
         ReportService._validate_params(data)
 
         entity = await _resolve_entity(db, entity_id)
         framework, basis = _presentation_facts(entity)
-        _refuse_cash(entity, basis)
         labels = labels_for(framework)
 
-        # Stage 2: query
+        if basis == "cash" and entity is not None:
+            from src.services.cash_basis import (
+                CashBasisService,
+                ControlAccountMismatchError,
+            )
+
+            try:
+                return await CashBasisService.build_pl(
+                    db, data, entity, framework, labels
+                )
+            except ControlAccountMismatchError as exc:
+                error = ReportServiceError(exc.message, status_code=exc.status_code)
+                error.code = exc.code  # type: ignore[attr-defined]
+                raise error from exc
+
+        # Stage 2: query (accrual, the legacy path)
         transactions = await ReportService._query_transactions(
             db, data.start_date, data.end_date, entity_id=entity_id
         )
 
         # Previous period for comparison
-        prev_transactions: list[Transaction] = []
+        previous: dict[uuid.UUID, tuple[Any, int]] = {}
         if data.comparison:
             delta = data.end_date - data.start_date
             prev_start = data.start_date - delta - timedelta(days=1)
             prev_end = data.start_date - timedelta(days=1)
-            prev_transactions = await ReportService._query_transactions(
-                db, prev_start, prev_end, entity_id=entity_id
+            previous = ReportService._pl_totals(
+                await ReportService._query_transactions(
+                    db, prev_start, prev_end, entity_id=entity_id
+                )
             )
 
-        # Stage 3: group by category
-        groups = ReportService._group_postings_by_category(transactions)
-        prev_groups = ReportService._group_postings_by_category(prev_transactions)
-
-        # Revenue section — only Revenue category accounts
-        revenue_postings = groups.get("Revenue", [])
-        revenue_accounts = ReportService._group_filtered_postings_by_account(revenue_postings)
-        prev_revenue_accounts = (
-            ReportService._group_filtered_postings_by_account(prev_groups.get("Revenue", []))
-            if prev_transactions else {}
-        )
-
-        revenue_lines: list[PnLAccountLine] = []
-        for aid, info in sorted(revenue_accounts.items(), key=lambda x: x[1]["account"].code):
-            amt = info["credit_total"] - info["debit_total"]
-            prev_amt = None
-            if aid in prev_revenue_accounts:
-                pi = prev_revenue_accounts[aid]
-                prev_amt = pi["credit_total"] - pi["debit_total"]
-            revenue_lines.append(PnLAccountLine(
-                account_id=aid,
-                account_code=info["account"].code,
-                account_name=info["account"].name,
-                amount=amt,
-                previous_amount=prev_amt,
-            ))
-        revenue_total = sum(l.amount for l in revenue_lines)
-        prev_revenue_total = sum(l.previous_amount for l in revenue_lines if l.previous_amount is not None) if data.comparison else None
-
-        revenue_section = PnLSection(
-            section_name=labels["revenue"],
-            accounts=revenue_lines,
-            subtotal=revenue_total,
-            previous_subtotal=prev_revenue_total,
-        )
-
-        # Direct Costs section (Expense category, DirectCost type only)
-        direct_cost_postings = [
-            p for p in groups.get("Expense", [])
-            if p.account and p.account.type == "DirectCost"
-        ]
-        dc_accounts = ReportService._group_filtered_postings_by_account(direct_cost_postings)
-        prev_dc_accounts = (
-            ReportService._group_filtered_postings_by_account([
-                p for p in prev_groups.get("Expense", [])
-                if p.account and p.account.type == "DirectCost"
-            ])
-            if prev_transactions else {}
-        )
-
-        dc_lines: list[PnLAccountLine] = []
-        for aid, info in sorted(dc_accounts.items(), key=lambda x: x[1]["account"].code):
-            amt = info["debit_total"] - info["credit_total"]
-            prev_amt = None
-            if aid in prev_dc_accounts:
-                pi = prev_dc_accounts[aid]
-                prev_amt = pi["debit_total"] - pi["credit_total"]
-            dc_lines.append(PnLAccountLine(
-                account_id=aid,
-                account_code=info["account"].code,
-                account_name=info["account"].name,
-                amount=amt,
-                previous_amount=prev_amt,
-            ))
-        dc_total = sum(l.amount for l in dc_lines)
-        prev_dc_total = sum(l.previous_amount for l in dc_lines if l.previous_amount is not None) if data.comparison else None
-
-        direct_costs_section = PnLSection(
-            section_name=labels["direct_costs"],
-            accounts=dc_lines,
-            subtotal=dc_total,
-            previous_subtotal=prev_dc_total,
-        )
-
-        # Stage 4: Gross Profit = Revenue - Direct Costs
-        gross_profit = revenue_total - dc_total
-        prev_gross_profit = (
-            (prev_revenue_total - prev_dc_total)
-            if prev_revenue_total is not None and prev_dc_total is not None
-            else None
-        )
-
-        # Expenses section (Expense category, Expense type — not DirectCost)
-        expense_postings = [
-            p for p in groups.get("Expense", [])
-            if p.account and p.account.type not in ("DirectCost",)
-        ]
-        exp_accounts = ReportService._group_filtered_postings_by_account(expense_postings)
-        prev_exp_accounts = (
-            ReportService._group_filtered_postings_by_account([
-                p for p in prev_groups.get("Expense", [])
-                if p.account and p.account.type not in ("DirectCost",)
-            ])
-            if prev_transactions else {}
-        )
-
-        exp_lines: list[PnLAccountLine] = []
-        for aid, info in sorted(exp_accounts.items(), key=lambda x: x[1]["account"].code):
-            amt = info["debit_total"] - info["credit_total"]
-            prev_amt = None
-            if aid in prev_exp_accounts:
-                pi = prev_exp_accounts[aid]
-                prev_amt = pi["debit_total"] - pi["credit_total"]
-            exp_lines.append(PnLAccountLine(
-                account_id=aid,
-                account_code=info["account"].code,
-                account_name=info["account"].name,
-                amount=amt,
-                previous_amount=prev_amt,
-            ))
-        exp_total = sum(l.amount for l in exp_lines)
-        prev_exp_total = sum(l.previous_amount for l in exp_lines if l.previous_amount is not None) if data.comparison else None
-
-        expenses_section = PnLSection(
-            section_name=labels["expenses"],
-            accounts=exp_lines,
-            subtotal=exp_total,
-            previous_subtotal=prev_exp_total,
-        )
-
-        # Net Profit = Gross Profit - Expenses
-        net_profit = gross_profit - exp_total
-        prev_net_profit = (
-            (prev_gross_profit - prev_exp_total)
-            if prev_gross_profit is not None and prev_exp_total is not None
-            else None
-        )
-
-        # Stage 5: format output
-        return ProfitAndLossReport(
-            report_type="profit_and_loss",
-            start_date=data.start_date,
-            end_date=data.end_date,
-            comparison=data.comparison,
-            revenue=revenue_section,
-            direct_costs=direct_costs_section,
-            gross_profit=gross_profit,
-            gross_profit_label=labels["gross_profit"],
-            previous_gross_profit=prev_gross_profit,
-            expenses=expenses_section,
-            net_profit=net_profit,
-            net_profit_label=labels["net_profit"],
-            previous_net_profit=prev_net_profit,
+        # Stages 3-5: group, apply the P&L rules, format
+        return _assemble_pl(
+            ReportService._pl_totals(transactions),
+            previous,
+            data=data,
+            labels=labels,
             basis=basis,
             framework=framework,
-            generated_at=_now(),
         )
 
     # ------------------------------------------------------------------
@@ -714,7 +723,7 @@ class ReportService:
 
         entity = await _resolve_entity(db, entity_id)
         framework, basis = _presentation_facts(entity)
-        _refuse_cash(entity, basis)
+        _refuse_cash(entity, basis, "balance sheet")
         labels = labels_for(framework)
 
         # Use end_date as the as_of_date for balance sheet
@@ -1008,7 +1017,7 @@ class ReportService:
 
         entity = await _resolve_entity(db, entity_id)
         framework, basis = _presentation_facts(entity)
-        _refuse_cash(entity, basis)
+        _refuse_cash(entity, basis, "aging report")
 
         as_of_date = data.end_date
 
@@ -1123,7 +1132,7 @@ class ReportService:
 
         entity = await _resolve_entity(db, entity_id)
         framework, basis = _presentation_facts(entity)
-        _refuse_cash(entity, basis)
+        _refuse_cash(entity, basis, "aging report")
 
         as_of_date = data.end_date
 

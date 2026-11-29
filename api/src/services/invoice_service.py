@@ -1604,6 +1604,11 @@ class InvoiceService:
             description=f"Credit note for {ref}",
             effective_date=datetime.now(timezone.utc).date(),
             currency=invoice.currency,
+            # The reversal is a customer journal exactly like the invoice it
+            # reverses; without the contact it cannot be matched to the
+            # customer's refund (F64-1 settlement view). approve_invoice and
+            # the cancellation reversal already set it.
+            contact_id=invoice.contact_id,
             postings=postings,
         )
         try:

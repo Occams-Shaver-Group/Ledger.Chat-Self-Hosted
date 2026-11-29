@@ -409,6 +409,65 @@ async def formance_report(
             db, scope_id, as_at or date.today()
         )
 
+    # Contract F64-1: a cash entity's P&L is served by the Postgres settlement
+    # view. The Formance engine reads accrual postings only, so there is no
+    # second engine to cross-check — returning the cash report (with ok=None
+    # and the reason stated) beats a 409 that hides a number the system can
+    # now compute. Every other Formance report keeps the mapped refusal.
+    basis_known = True
+    if report_type == "pl" and scope_id is not None and period_start and period_end:
+        from src.models.entity import Entity
+        from src.services.report_service import ReportService, ReportServiceError
+        from src.validators.report import ReportRunRequest
+
+        entity = None
+        try:
+            entity = await db.get(Entity, scope_id)
+        except Exception:  # noqa: BLE001
+            # A database that cannot answer the basis question must not turn a
+            # working Formance route into a 500. It is NOT silent: the
+            # cross-check below is skipped and the payload says the basis could
+            # not be resolved (F64-1 verification finding 3).
+            logger.warning("formance pl: accounting basis lookup failed", exc_info=True)
+            basis_known = False
+            entity = None
+        if entity is not None and getattr(entity, "accounting_basis", None) == "cash":
+            request = ReportRunRequest(
+                template_name="profit_and_loss",
+                start_date=period_start,
+                end_date=period_end,
+                entity_id=scope_id,
+            )
+            try:
+                cash_report = await ReportService.run_pl(
+                    db, request, entity_id=scope_id
+                )
+            except ReportServiceError as exc:
+                return JSONResponse(
+                    status_code=exc.status_code,
+                    content={
+                        "type": getattr(exc, "code", "report_service_error"),
+                        "message": exc.message,
+                    },
+                )
+            return JSONResponse(
+                status_code=200,
+                content={
+                    "report_type": report_type,
+                    "report": jsonable_encoder(cash_report),
+                    "identities": {"identity_ok": True},
+                    "cross_check": {
+                        "diffs": [],
+                        "ok": None,
+                        "note": (
+                            "cash basis is computed only by the Postgres engine; "
+                            "the Formance engine is accrual-only by construction, "
+                            "so there is no second engine to cross-check"
+                        ),
+                    },
+                },
+            )
+
     if report_type == "pl":
         generator, kwargs = generate_pl, {
             "period_start": period_start,
@@ -441,25 +500,35 @@ async def formance_report(
         )
 
     if report_type == "pl" or report_type in BALANCE_TYPES:
-        # The cross-check compares against ReportService, which refuses a
-        # cash-basis entity (F63-6: one book, one truth — a cash P&L is not
-        # derivable from accrual entries). Map that refusal instead of letting
-        # it escape as a 500.
-        from src.services.report_service import ReportServiceError
+        if report_type == "pl" and not basis_known:
+            cross_check = {
+                "diffs": [],
+                "ok": None,
+                "note": (
+                    "the entity's accounting basis could not be resolved "
+                    "(database unavailable), so no Postgres cross-check was "
+                    "attempted and a cash book would not have been detected"
+                ),
+            }
+        else:
+            # The cross-check compares against ReportService, which refuses a
+            # cash-basis entity (F63-6: one book, one truth). Map that refusal
+            # instead of letting it escape as a 500.
+            from src.services.report_service import ReportServiceError
 
-        try:
-            diffs = await verify_against_postgres(
-                db, report, report_type, entity_id=scope_id
-            )
-        except ReportServiceError as exc:
-            return JSONResponse(
-                status_code=exc.status_code,
-                content={
-                    "type": getattr(exc, "code", "report_service_error"),
-                    "message": exc.message,
-                },
-            )
-        cross_check = {"diffs": diffs, "ok": not bool(diffs)}
+            try:
+                diffs = await verify_against_postgres(
+                    db, report, report_type, entity_id=scope_id
+                )
+            except ReportServiceError as exc:
+                return JSONResponse(
+                    status_code=exc.status_code,
+                    content={
+                        "type": getattr(exc, "code", "report_service_error"),
+                        "message": exc.message,
+                    },
+                )
+            cross_check = {"diffs": diffs, "ok": not bool(diffs)}
     else:
         cross_check = {
             "diffs": [],

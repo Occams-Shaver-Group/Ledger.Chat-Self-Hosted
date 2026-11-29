@@ -37,7 +37,9 @@ carries an auditable bridge back to the accrual figures.
 timing view):
 
 1. `mark_paid` is all-or-nothing; partial settlement exists only where a
-   receipt was recorded.
+   receipt was recorded. (Fixed in verification: the credit-note reversal now
+   carries `contact_id=invoice.contact_id`, so a customer's refund matches the
+   credit note it settles instead of becoming unapplied income.)
 2. Items routed through other balance-sheet accounts (prepayments, accruals,
    payroll liabilities) are recognised when their P&L leg posts, not when cash
    moves, because this ledger does not model their settlement.
@@ -55,7 +57,13 @@ timing view):
    recognised as income at the receipt date on the synthetic
    `unapplied_customer_receipts` line — a cash basis recognises cash received.
    A later document absorbs the same amount on the same date, moving the *line*
-   but never the period total.
+   but never the period total. **Unapplied cash is withheld while the report is
+   incomplete** (an unclassified trade movement may be the document it pays),
+   and a refund is the opposite sign of a receipt: cash paid out is never
+   income.
+7. Rows with no counterparty are matched within one "unknown" bucket per side;
+   that bucket pools unrelated counterparties, which is a limit of the data,
+   not an allocation rule.
 
 ## A. The recognition engine — `api/src/services/cash_basis.py` (new)
 
@@ -176,6 +184,9 @@ it against `HEAD`.
 ## B. The disclosure block — schema additions in `api/src/validators/report.py`
 
 `ProfitAndLossReport` gains one optional field; nothing is removed or renamed.
+The field is `null` on an accrual report, so an accrual payload differs from
+HEAD only by that null — its numbers, section membership and labels are
+byte-identical (proved against HEAD on the live book, §E3).
 
 ```python
 class CashBasisAmounts(BaseModel):
@@ -191,7 +202,7 @@ class CashBasisSettlement(BaseModel):
     document_date: date
     contact_name: str | None
     gross: int; settled: int               # pence, signed legs carry the sign
-    settled_by: Literal["receipt","payment","declared_paid","mixed"]
+    settled_by: Literal["receipt","payment","refund","declared_paid","mixed"]
     recognised: int                        # net recognised for this document IN THE WINDOW
     legs: list[CashBasisLeg]
 
@@ -204,7 +215,7 @@ class CashBasisUnclassified(BaseModel):
     ar_net: int; ap_net: int; reason: str
 
 class CashBasisFxExcluded(BaseModel):
-    kind: Literal["transaction","invoice"]; id: uuid.UUID
+    kind: Literal["transaction"]; id: uuid.UUID
     reference: str | None; currency: str; amount: int
 
 class CashBasisDisclosure(BaseModel):
@@ -316,10 +327,9 @@ Baseline before this change: api **2484 passed / 12 skipped**, chat-ui **145**.
    against this contract and gets a written report; every finding is either
    fixed or answered in the contract's `Verification rounds` section.
 4. **Real Postgres scratch database** (created for the run, dropped after,
-   confirmed gone): the integration file passes, and a live probe of
-   `POST /api/v1/reports/run {"template_name":"profit_and_loss"}` on the scratch
-   API returns the settlement view for a cash entity and the accrual view for an
-   accrual one.
+   confirmed gone): the integration file passes against a **schema-only clone of
+   the deployed schema** (`pg_dump -s`), including a live probe of
+   `POST /api/v1/reports/run` returning the settlement view for a cash entity.
 5. `git diff --stat` touches only `docs/loop/f64/CONTRACT-F64-1.md`,
    `api/src/services/cash_basis.py`, `api/src/services/report_service.py`,
    `api/src/validators/report.py`, `api/src/routes/formance_reports.py`,
@@ -332,3 +342,57 @@ Cash balance sheet, cash aging, cash-basis sales-tax/VAT returns (a sale-date
 tax), FX (F64-3), changing `mark_paid` to record partial payments, any change to
 the tax engine, a stored allocation table (revisit only if the derived
 allocation is ever shown to be unstable — the stability test is the guard).
+
+
+## Verification rounds (2026-11-29)
+
+An independent verifier read the diff against this contract and returned
+**FAIL** with fifteen findings. All were resolved in the working tree:
+
+1. **BLOCKER — a product credit note could never be settled.** `create_credit_note`
+   built its reversal journal with no `contact_id`, so the credit note sat in the
+   NULL bucket while the customer's refund sat in the contact bucket and became
+   unapplied income (verified scenario: revenue 2200 where the truth is 0).
+   Fixed at the breach, not the symptom: the reversal now carries
+   `contact_id=invoice.contact_id` (`invoice_service.create_credit_note`), the
+   same field `approve_invoice` and the cancellation reversal already set.
+2. **BLOCKER — an unapplied refund was recognised as positive revenue.** The
+   unapplied amount now takes the settlement's direction
+   (`amount = −direction × remaining`), so a refund reduces revenue and a
+   supplier refund reduces expense. Tested both sides.
+3. **MAJOR — the Formance route swallowed any database error.** It now logs the
+   failure, skips the Postgres cross-check and says so in `cross_check.note`
+   (`ok: null`) instead of silently presenting accrual engine numbers as
+   cross-checked.
+4. **MAJOR — integration coverage was thin.** The real-Postgres file grew from
+   four to eight tests (bill + payment, foreign-currency exclusion, the bridge
+   equalling the accrual report, the cash trial balance, the HTTP route) and runs
+   against the **deployed** schema, not a `create_all` approximation.
+5. **MAJOR — chat showed cash numbers without saying so.** `_format_pl` now
+   prints the basis line, the accrual figure and the cash adjustment; the chat
+   test asserts the label, so it can only pass on a real settlement view.
+6. **MINOR — `settled_by` reported `mixed` for a single refund.** `refund` is now
+   its own value.
+7. **MINOR — the NULL-contact bucket was undisclosed.** Added to `LIMITS` (limit 7).
+8. **MINOR — `fx_excluded.kind == "invoice"` was unreachable.** The variant is
+   gone; FX is excluded at transaction level.
+9. **MINOR — a zero-net (VAT-only) document's cash became income.** Such a
+   document is now `unclassified` per A.4, and unapplied cash is withheld while
+   the report is incomplete (limit 6).
+10. **MINOR — exclusion `count` counted postings.** It now counts journals.
+11. **MINOR — the control-account gate checked type but not category.** It now
+    requires Asset (1100) and Liability (2000) as well.
+12. **NIT — dead helpers and an `Any` leak.** The two helpers the refactor
+    orphaned are gone; `_assemble_pl` takes `Optional[CashBasisDisclosure]`.
+13. **NIT — the skip count.** The suite is 2514 passed / 20 skipped: the 12
+    pre-existing skips plus the 8 conditional real-Postgres tests.
+14. **NIT — test quality.** The determinism test now compares the disclosure
+    JSON; the mixed-rate comment states the correct target formula.
+15. **NIT — contract tension.** A.5 now says what is true: numbers and section
+    membership are identical; the only addition is the null `cash_basis` field.
+
+Verified after the fixes: `pytest api` 2514 passed / 20 skipped; chat-ui 145;
+real Postgres 8/8 against the schema-only clone; the accrual P&L is still
+byte-identical to HEAD on the live book (empty diff over 83 lines of JSON); and
+the live book's settlement view is `complete: true` with 10 documents and no
+unclassified or foreign-currency rows.

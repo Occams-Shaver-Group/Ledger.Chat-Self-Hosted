@@ -236,6 +236,36 @@ def _pl_text(payload: dict[str, Any]) -> list[str]:
         lines.append(
             "Comparison: prior-period figures are in the attached report."
         )
+    lines.extend(_cash_basis_text(report))
+    return lines
+
+
+def _cash_basis_text(report: dict[str, Any]) -> list[str]:
+    """The basis line and the accrual-to-cash bridge (F64-1 C4).
+
+    A cash P&L is a *timing* view, and an emailed statement a reader cannot
+    reconcile is worse than no statement — so the bridge travels with it.
+    """
+    if report.get("basis") != "cash":
+        return []
+    bridge = report.get("cash_basis")
+    if not isinstance(bridge, dict):
+        return []
+    accrual = bridge.get("accrual") or {}
+    adjustment = bridge.get("adjustment") or {}
+    cash = bridge.get("cash") or {}
+    lines = [
+        _rule(),
+        str(bridge.get("label") or "Cash basis — settlement view"),
+    ]
+    if accrual.get("net_profit") is not None:
+        lines.append(_row("Accrual net profit", accrual.get("net_profit")))
+        lines.append(_row("Cash adjustment", adjustment.get("net_profit")))
+        lines.append(_row("Cash net profit", cash.get("net_profit")))
+    if bridge.get("complete") is False:
+        lines.append(
+            "INCOMPLETE: some rows could not be classified — see the report payload."
+        )
     return lines
 
 
@@ -528,7 +558,39 @@ def _html_pl(payload: dict[str, Any]) -> str:
         f"<p class='sub'>{_h(_long_date(report.get('start_date','')))} to "
         f"{_h(_long_date(report.get('end_date','')))}</p>"
         "<table>" + "".join(rows) + "</table>"
+        + _cash_basis_html(report)
     )
+
+
+def _cash_basis_html(report: dict[str, Any]) -> str:
+    """The HTML twin of :func:`_cash_basis_text` (F64-1 C4)."""
+    if report.get("basis") != "cash":
+        return ""
+    bridge = report.get("cash_basis")
+    if not isinstance(bridge, dict):
+        return ""
+    accrual = bridge.get("accrual") or {}
+    adjustment = bridge.get("adjustment") or {}
+    cash = bridge.get("cash") or {}
+    parts = [
+        "<h3>"
+        + _h(str(bridge.get("label") or "Cash basis — settlement view"))
+        + "</h3>",
+        "<table>"
+        f"<tr><td>Accrual net profit</td>"
+        f"<td class='num'>{_html_money(accrual.get('net_profit'))}</td></tr>"
+        f"<tr><td>Cash adjustment</td>"
+        f"<td class='num'>{_html_money(adjustment.get('net_profit'))}</td></tr>"
+        f"<tr class='grand'><td>Cash net profit</td>"
+        f"<td class='num'>{_html_money(cash.get('net_profit'))}</td></tr>"
+        "</table>",
+    ]
+    if bridge.get("complete") is False:
+        parts.append(
+            "<p class='sub'>INCOMPLETE: some rows could not be classified — "
+            "see the report payload.</p>"
+        )
+    return "".join(parts)
 
 
 def _html_bs(payload: dict[str, Any]) -> str:

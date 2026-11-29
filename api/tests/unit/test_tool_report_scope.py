@@ -113,10 +113,17 @@ class _FakeDb:
         sql = str(stmt)
         self.statements.append(sql)
         table = sql.lower().split("from ", 1)[1].split()[0]
-        rows = self.transactions if table == "transactions" else [self.entity]
+        if table == "transactions":
+            rows = self.transactions
+        elif table == "entities":
+            rows = [self.entity]
+        else:
+            rows = []
         result = MagicMock()
         result.scalars.return_value.all.return_value = rows
+        result.scalars.return_value.first.return_value = None
         result.scalar_one_or_none.return_value = self.entity
+        result.all.return_value = []
         return result
 
 
@@ -197,17 +204,18 @@ async def test_the_chat_pl_is_scoped_to_the_active_entity() -> None:
 
 
 @pytest.mark.asyncio
-async def test_a_cash_entitys_chat_pl_is_refused() -> None:
+async def test_a_cash_entitys_chat_pl_is_the_settlement_view() -> None:
+    """F64-1: chat gets the cash P&L, and it says so in the answer."""
     db = _FakeDb(_entity(basis="cash"))
-    result = await _chat(db, "profit_and_loss")
+    formatted = _formatted(await _chat(db, "profit_and_loss"))
 
-    # The executor's documented failure shape, which chat_service branches on.
-    assert result["success"] is False
-    assert set(result) == {"success", "error"}
-    assert "Cash-basis reports are not available" in result["error"]
-    assert "Test Trading Ltd" in result["error"]
-    # Nothing was computed from postings behind the refusal.
-    assert "formatted" not in result
+    assert "TURNOVER" in formatted
+    assert "NET PROFIT" in formatted
+    # The label and the bridge are what make it distinguishable from an
+    # accrual answer on the same book.
+    assert "Cash basis — settlement view" in formatted
+    assert "Accrual net profit" in formatted
+    assert "Cash adjustment" in formatted
 
 
 @pytest.mark.asyncio
@@ -215,7 +223,8 @@ async def test_a_cash_entitys_chat_bs_and_aging_are_refused() -> None:
     for report_type in ("balance_sheet", "aged_receivables", "aged_payables"):
         result = await _chat(_FakeDb(_entity(basis="cash")), report_type)
         assert result["success"] is False, report_type
-        assert "Cash-basis reports are not available" in result["error"]
+        assert "Cash-basis" in result["error"]
+        assert "is not available" in result["error"]
 
 
 @pytest.mark.asyncio

@@ -37,6 +37,7 @@ def _entity(basis: str, framework: str = "uk-gaap") -> SimpleNamespace:
         fiscal_year_start="04-06",
         jurisdiction="US",
         tax_system="sales_tax",
+        currency="GBP",
     )
 
 
@@ -44,6 +45,8 @@ def _db(entity: SimpleNamespace | None = None) -> AsyncMock:
     """A session that answers ``db.get`` with the entity and every query empty."""
     result = MagicMock()
     result.scalars.return_value.all.return_value = []
+    result.scalars.return_value.first.return_value = None
+    result.all.return_value = []
     result.scalar_one_or_none.return_value = entity
     db = AsyncMock()
     db.execute = AsyncMock(return_value=result)
@@ -106,13 +109,34 @@ async def test_an_unscoped_report_behaves_as_today_and_says_accrual() -> None:
 
 
 # ---------------------------------------------------------------------------
-# A cash entity: P&L, BS and both aging reports refuse with 409
+# A cash entity: the P&L is answered on the settlement view; the balance sheet
+# and the aging reports still refuse with 409
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("template", ["profit_and_loss", "balance_sheet", "aged_ar", "aged_ap"])
 @pytest.mark.asyncio
-async def test_a_cash_entity_is_refused_by_the_statements(template: str) -> None:
+async def test_a_cash_entitys_pl_is_the_settlement_view() -> None:
+    entity = _entity("cash")
+    report = await ReportService.run_pl(
+        _db(entity), _request("profit_and_loss", entity.id), entity_id=entity.id
+    )
+
+    assert report.basis == "cash"
+    disclosure = report.cash_basis
+    assert disclosure is not None
+    assert disclosure.method == "settlement"
+    assert disclosure.label == "Cash basis — settlement view"
+    # The bridge is complete even on an empty book.
+    assert disclosure.accrual.revenue == 0
+    assert disclosure.cash.revenue == 0
+    assert disclosure.adjustment.revenue == 0
+    assert disclosure.complete is True
+    assert disclosure.limits
+
+
+@pytest.mark.parametrize("template", ["balance_sheet", "aged_ar", "aged_ap"])
+@pytest.mark.asyncio
+async def test_a_cash_entity_is_refused_by_the_other_statements(template: str) -> None:
     entity = _entity("cash")
     db = _db(entity)
 
@@ -124,16 +148,17 @@ async def test_a_cash_entity_is_refused_by_the_statements(template: str) -> None
     assert exc.code == "cash_basis_reports_unavailable"
     # The message names the entity …
     assert "Acme Widgets Inc" in exc.message
-    # … explains why there is no honest cash figure …
-    assert "payment allocation, which the system does not do" in exc.message
+    # … says the P&L IS available and where …
+    assert "profit & loss IS available" in exc.message
+    assert "settlement view" in exc.message
     # … and what the reader can still have.
     assert "trial balance remains available" in exc.message
     assert "basis-independent" in exc.message
 
 
-@pytest.mark.parametrize("static_builder", ["run_pl", "run_bs", "run_ar_aging", "run_ap_aging"])
+@pytest.mark.parametrize("static_builder", ["run_bs", "run_ar_aging", "run_ap_aging"])
 @pytest.mark.asyncio
-async def test_each_statement_method_refuses_directly(static_builder: str) -> None:
+async def test_each_remaining_statement_refuses_directly(static_builder: str) -> None:
     entity = _entity("cash")
     db = _db(entity)
     method = getattr(ReportService, static_builder)
@@ -161,7 +186,8 @@ async def test_a_cash_entitys_trial_balance_still_runs() -> None:
 
 
 # ---------------------------------------------------------------------------
-# On the wire: 409 for the P&L, 200 for the trial balance
+# On the wire: 200 for the P&L (with the bridge), 409 for the balance sheet,
+# 200 for the trial balance
 # ---------------------------------------------------------------------------
 
 
@@ -169,16 +195,15 @@ def _client() -> AsyncClient:
     return AsyncClient(transport=ASGITransport(app=app), base_url="http://test")
 
 
-@pytest.mark.asyncio
-async def test_the_run_route_sends_the_cash_refusal_as_409() -> None:
+async def _post(template: str):
     entity = _entity("cash")
     app.dependency_overrides[get_db] = lambda: _db(entity)
     try:
         async with _client() as client:
-            response = await client.post(
+            return await client.post(
                 "/api/v1/reports/run",
                 json={
-                    "template_name": "profit_and_loss",
+                    "template_name": template,
                     "start_date": "2026-04-06",
                     "end_date": "2026-06-30",
                     "entity_id": str(entity.id),
@@ -186,6 +211,22 @@ async def test_the_run_route_sends_the_cash_refusal_as_409() -> None:
             )
     finally:
         app.dependency_overrides.pop(get_db, None)
+
+
+@pytest.mark.asyncio
+async def test_the_run_route_returns_the_cash_pl_as_200_with_the_bridge() -> None:
+    response = await _post("profit_and_loss")
+
+    assert response.status_code == 200
+    report = response.json()["report"]
+    assert report["basis"] == "cash"
+    assert report["cash_basis"]["method"] == "settlement"
+    assert report["cash_basis"]["accrual"]["revenue"] == 0
+
+
+@pytest.mark.asyncio
+async def test_the_run_route_sends_the_cash_refusal_as_409() -> None:
+    response = await _post("balance_sheet")
 
     assert response.status_code == 409
     # F63-6 H4: the refusal keeps its machine-readable code at the boundary,
@@ -198,21 +239,7 @@ async def test_the_run_route_sends_the_cash_refusal_as_409() -> None:
 
 @pytest.mark.asyncio
 async def test_the_run_route_returns_the_cash_trial_balance_as_200() -> None:
-    entity = _entity("cash")
-    app.dependency_overrides[get_db] = lambda: _db(entity)
-    try:
-        async with _client() as client:
-            response = await client.post(
-                "/api/v1/reports/run",
-                json={
-                    "template_name": "trial_balance",
-                    "start_date": "2026-04-06",
-                    "end_date": "2026-06-30",
-                    "entity_id": str(entity.id),
-                },
-            )
-    finally:
-        app.dependency_overrides.pop(get_db, None)
+    response = await _post("trial_balance")
 
     assert response.status_code == 200
     assert response.json()["report"]["basis"] == "cash"

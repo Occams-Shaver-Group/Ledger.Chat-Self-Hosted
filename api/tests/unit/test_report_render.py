@@ -244,3 +244,54 @@ def test_the_mailer_does_not_repeat_the_report_as_json(monkeypatch) -> None:
     assert "Profit & Loss" in payload["text"]
     assert '{"raw": true}' not in payload["text"]
     assert "<table" in payload["html"]
+
+
+# ---------------------------------------------------------------------------
+# F64-1 — a cash P&L email states the basis and carries its bridge
+# ---------------------------------------------------------------------------
+
+
+def test_a_cash_pl_email_states_the_basis_and_the_bridge() -> None:
+    import copy
+
+    payload = copy.deepcopy(PL)
+    payload["report"]["basis"] = "cash"
+    payload["report"]["cash_basis"] = {
+        "method": "settlement",
+        "label": "Cash basis — settlement view",
+        "complete": True,
+        "accrual": {
+            "revenue": 890_000,
+            "direct_costs": 4_000,
+            "expenses": 153_000,
+            "net_profit": 733_000,
+        },
+        "cash": {
+            "revenue": 700_000,
+            "direct_costs": 4_000,
+            "expenses": 153_000,
+            "net_profit": 543_000,
+        },
+        "adjustment": {
+            "revenue": -190_000,
+            "direct_costs": 0,
+            "expenses": 0,
+            "net_profit": -190_000,
+        },
+    }
+
+    text = render_text(payload)
+    assert "Cash basis — settlement view" in text
+    assert "Accrual net profit" in text
+    assert "Cash adjustment" in text
+    assert "Cash net profit" in text
+
+    html = render_html(payload)
+    assert "Cash basis — settlement view" in html
+    assert "Accrual net profit" in html
+    assert "Cash net profit" in html
+
+
+def test_an_accrual_pl_email_carries_no_bridge() -> None:
+    text = render_text(PL)
+    assert "Cash basis" not in text

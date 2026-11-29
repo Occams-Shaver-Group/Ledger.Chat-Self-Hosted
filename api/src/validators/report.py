@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import uuid
 from datetime import date, datetime
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 
 from pydantic import BaseModel, Field
 
@@ -165,6 +165,99 @@ class PnLSection(BaseModel):
     previous_subtotal: Optional[int] = Field(default=None)
 
 
+class CashBasisAmounts(BaseModel):
+    """One side of the cash-basis bridge: revenue / direct costs / expenses."""
+
+    revenue: int = 0
+    direct_costs: int = 0
+    expenses: int = 0
+    net_profit: int = 0
+
+
+class CashBasisLeg(BaseModel):
+    """A P&L account and the amount recognised against it (pence)."""
+
+    account_code: str
+    account_name: str
+    amount: int
+
+
+class CashBasisSettlement(BaseModel):
+    """One trade document with recognition activity inside the report window."""
+
+    document_kind: Literal[
+        "sales_invoice", "sales_credit_note", "bill", "supplier_credit_note"
+    ]
+    document_id: Optional[uuid.UUID] = Field(
+        default=None, description="invoices.id when the document is an invoice"
+    )
+    reference: Optional[str] = None
+    document_date: date
+    contact_name: Optional[str] = None
+    gross: int = Field(description="Absolute gross of the document, pence")
+    settled: int = Field(description="Absolute amount settled by the window end")
+    settled_by: Literal["receipt", "payment", "refund", "declared_paid", "mixed"]
+    recognised: int = Field(description="Net recognised for this document in the window")
+    legs: list[CashBasisLeg] = Field(default_factory=list)
+
+
+class CashBasisExclusion(BaseModel):
+    """A P&L amount deliberately left out of the cash figure, with its reason."""
+
+    account_code: str
+    account_name: str
+    amount: int
+    count: int
+    reason: Literal["non_cash_journal", "write_off"]
+
+
+class CashBasisUnclassified(BaseModel):
+    """A trade movement the engine could not classify — never silently dropped."""
+
+    transaction_id: uuid.UUID
+    reference: Optional[str] = None
+    date: date
+    ar_net: int
+    ap_net: int
+    reason: str
+
+
+class CashBasisFxExcluded(BaseModel):
+    """A foreign-currency row excluded from the derivation (no conversion, F64-3)."""
+
+    kind: Literal["transaction"]
+    id: uuid.UUID
+    reference: Optional[str] = None
+    currency: str
+    amount: int
+
+
+class CashBasisDisclosure(BaseModel):
+    """The auditable bridge from the accrual figure to the cash figure (F64-1)."""
+
+    method: Literal["settlement"] = "settlement"
+    label: str = "Cash basis — settlement view"
+    complete: bool = Field(
+        description="False when a row could not be classified or was excluded for FX"
+    )
+    accrual: CashBasisAmounts = Field(
+        description="The accrual figure for the same window — identical to the accrual report"
+    )
+    cash: CashBasisAmounts
+    adjustment: CashBasisAmounts = Field(description="cash − accrual")
+    unapplied_receipts: CashBasisAmounts
+    unapplied_payments: CashBasisAmounts
+    declared_paid: CashBasisAmounts = Field(
+        description="Revenue/expense recognised on mark_paid, with no receipt on file"
+    )
+    settlements: list[CashBasisSettlement] = Field(default_factory=list)
+    direct_cash: list[CashBasisLeg] = Field(default_factory=list)
+    exclusions: list[CashBasisExclusion] = Field(default_factory=list)
+    unclassified: list[CashBasisUnclassified] = Field(default_factory=list)
+    fx_excluded: list[CashBasisFxExcluded] = Field(default_factory=list)
+    limits: list[str] = Field(default_factory=list)
+
+
 class ProfitAndLossReport(BaseModel):
     """Full Profit & Loss (Income Statement) report."""
 
@@ -190,6 +283,13 @@ class ProfitAndLossReport(BaseModel):
     basis: str = Field(
         "accrual",
         description="Accounting basis the entity keeps: accrual|cash (F63-6)",
+    )
+    cash_basis: Optional[CashBasisDisclosure] = Field(
+        default=None,
+        description=(
+            "Present only on a cash entity's P&L: the accrual-to-cash bridge, "
+            "the settlement audit trail and the named limits (F64-1)"
+        ),
     )
     framework: str = Field(
         "uk-gaap",

@@ -1327,6 +1327,29 @@ def _format_pl(report) -> dict:
     )
     rows.append({"account": "", "amount": ""})
     rows.append({"account": f"**{report.net_profit_label.upper()}**", "amount": _money(report.net_profit)})
+    cash_basis = getattr(report, "cash_basis", None)
+    if report.basis == "cash" and cash_basis is not None:
+        rows.append({"account": "", "amount": ""})
+        rows.append({"account": f"Basis: {cash_basis.label}", "amount": ""})
+        rows.append(
+            {
+                "account": "Accrual net profit",
+                "amount": _money(cash_basis.accrual.net_profit),
+            }
+        )
+        rows.append(
+            {
+                "account": "Cash adjustment",
+                "amount": _money(cash_basis.adjustment.net_profit),
+            }
+        )
+        if cash_basis.complete is False:
+            rows.append(
+                {
+                    "account": "INCOMPLETE — some rows could not be classified",
+                    "amount": "",
+                }
+            )
     return render_table(rows, [("account", "Account"), ("amount", f"Amount ({_symbol()})")])
 
 

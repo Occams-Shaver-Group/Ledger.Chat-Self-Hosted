@@ -51,6 +51,7 @@ class _FakeDb:
         rows = self.entities if "from entities" in sql else []
         result = MagicMock()
         result.scalars.return_value.all.return_value = rows
+        result.scalars.return_value.first.return_value = None
         result.scalar_one_or_none.return_value = None
         return result
 
@@ -91,7 +92,12 @@ def _request() -> ReportRunRequest:
 
 
 @pytest.mark.asyncio
-async def test_a_single_cash_entity_fails_the_run_visibly() -> None:
+async def test_a_single_cash_entity_runs_as_the_settlement_view() -> None:
+    """F64-1: the scheduled cash P&L now succeeds — as the cash settlement view.
+
+    F63-6 made it fail visibly rather than email an unscoped accrual report;
+    now the scoped run answers with the cash basis and its bridge.
+    """
     entity = _entity(basis="cash")
     db = _FakeDb([entity])
     schedule = _schedule()
@@ -99,13 +105,14 @@ async def test_a_single_cash_entity_fails_the_run_visibly() -> None:
 
     result = await SchedulerService.run_schedule(db, schedule, now=MOMENT)
 
-    assert result["status"] == "failed", result
-    assert schedule.last_status == "failed"
-    assert "cash" in (schedule.last_error or "").lower()
-    assert "Cash-basis reports are not available" in schedule.last_error
-    assert "Cash Retail Ltd" in schedule.last_error
-    # The defect: this used to record "generated" from an unscoped accrual P&L.
-    assert schedule.last_status != "generated"
+    assert result["status"] == "generated", result
+    assert schedule.last_status == "generated"
+    assert schedule.last_error in (None, "")
+
+    payload, _ = await SchedulerService._build_report(db, _request())
+    assert payload["report"]["basis"] == "cash"
+    assert payload["report"]["cash_basis"]["method"] == "settlement"
+    assert payload["report"]["cash_basis"]["accrual"]["revenue"] == 0
 
 
 @pytest.mark.asyncio
