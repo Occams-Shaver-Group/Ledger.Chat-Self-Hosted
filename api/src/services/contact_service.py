@@ -62,6 +62,35 @@ class ContactMergeError(ContactServiceError):
         super().__init__(message, status_code=422)
 
 
+async def _require_entity(db: AsyncSession, entity_id: uuid.UUID) -> None:
+    """Refuse a contact scope that names no company (issue #6, 404).
+
+    A card stamped with an unknown entity would be invisible to every
+    company's book and only recoverable by hand — worse than refusing the
+    request that named it.
+    """
+    from src.models.entity import Entity
+
+    entity = await db.get(Entity, entity_id)
+    if entity is None:
+        raise ContactServiceError(
+            f"entity '{entity_id}' not found", status_code=404
+        )
+
+
+def _book_scope(entity_id: Optional[uuid.UUID]) -> Any:
+    """The company's OWN book as a SQL predicate (issue #6).
+
+    ``None`` is the legacy NULL scope, not "every company": comparing a
+    legacy card with an entity-owned one would let one company's duplicate
+    check block another's.  Listings deliberately differ — see
+    :meth:`ContactService.list_contacts`.
+    """
+    if entity_id is None:
+        return Contact.entity_id.is_(None)
+    return Contact.entity_id == entity_id
+
+
 # ---------------------------------------------------------------------------
 # Merge (Contract F51)
 #
@@ -208,8 +237,15 @@ class ContactService:
         email: Optional[str] = None,
         vat_number: Optional[str] = None,
         exclude_id: Optional[uuid.UUID] = None,
+        entity_id: Optional[uuid.UUID] = None,
     ) -> None:
         """Check for duplicate contacts by name, email, or VAT number.
+
+        The check runs INSIDE one company (issue #6): the US company may hold
+        its own "Acme" card, and its card may carry an email/VAT number the
+        UK company already uses — two companies do not share a counterparty
+        book, so neither may block or claim the other's card.  ``entity_id=None``
+        is the legacy NULL book, compared only with other NULL rows.
 
         Raises DuplicateContactError if a match is found.
         """
@@ -237,7 +273,7 @@ class ContactService:
         if not conditions:
             return
 
-        stmt = select(Contact).where(or_(*conditions))
+        stmt = select(Contact).where(or_(*conditions), _book_scope(entity_id))
 
         # Exclude self when updating
         if exclude_id is not None:
@@ -267,6 +303,7 @@ class ContactService:
         name: str,
         limit: int = 3,
         contact_type: str | None = None,
+        entity_id: Optional[uuid.UUID] = None,
     ) -> list[dict[str, Any]]:
         """Existing contacts whose name probably IS this one (Contract F50).
 
@@ -281,6 +318,11 @@ class ContactService:
         as BOTH can carry either, so it counts as a supplier and as a
         customer: the "both" Ryman is still the Ryman whose bill this is.
 
+        ``entity_id`` restricts the scan to the company's OWN book (issue
+        #6): a near-match on the UK company's Ryman must not stop the US
+        company from adding its own Ryman.  ``None`` keeps the legacy
+        unscoped scan (no entities in the deployment).
+
         The scoring runs in Python over the active book: a small business
         has hundreds of contacts, and ``difflib`` cannot run in Postgres
         without the pg_trgm extension this project does not install.
@@ -292,6 +334,8 @@ class ContactService:
         query = select(Contact).where(Contact.status == "active")
         if acceptable:
             query = query.where(Contact.type.in_(acceptable))
+        if entity_id is not None:
+            query = query.where(Contact.entity_id == entity_id)
         result = await db.scalars(query)
         rows = result.all()
         if isawaitable(rows):  # a session double whose .all() is a coroutine
@@ -322,19 +366,33 @@ class ContactService:
     async def create_contact(
         db: AsyncSession,
         data: ContactCreate,
+        *,
+        entity_id: Optional[uuid.UUID] = None,
     ) -> ContactResponse:
-        """Create a new contact after duplicate checks.
+        """Create a new contact after duplicate checks, in the caller's company.
 
-        Raises DuplicateContactError if name, email, or VAT number already exists.
+        The scope is ``data.entity_id`` when the body names one, otherwise the
+        ``entity_id`` argument, otherwise None (the legacy/global book, issue
+        #6).  An explicit company must exist — an unknown id is a 404, not a
+        card nobody can see.
+
+        Raises DuplicateContactError if name, email, or VAT number already
+        exists IN THE SAME COMPANY.
         """
+        scope = data.entity_id if data.entity_id is not None else entity_id
+        if scope is not None:
+            await _require_entity(db, scope)
+
         await ContactService._check_duplicates(
             db,
             name=data.name,
             email=data.email,
             vat_number=data.vat_number,
+            entity_id=scope,
         )
 
         contact = Contact(
+            entity_id=scope,
             type=data.type,
             name=data.name,
             company=data.company,
@@ -359,9 +417,18 @@ class ContactService:
     async def get_contact(
         db: AsyncSession,
         contact_id: uuid.UUID,
+        *,
+        entity_id: Optional[uuid.UUID] = None,
     ) -> Optional[ContactResponse]:
-        """Return a single contact by ID, or None if not found."""
+        """Return a single contact by ID, or None if not found.
+
+        When ``entity_id`` is given the card must belong to that company
+        (issue #6): an id copied from another company's book answers 404,
+        never that company's card.
+        """
         stmt = select(Contact).where(Contact.id == contact_id)
+        if entity_id is not None:
+            stmt = stmt.where(Contact.entity_id == entity_id)
         result = await db.execute(stmt)
         contact = result.scalar_one_or_none()
         return ContactService._to_response(contact) if contact else None
@@ -375,11 +442,22 @@ class ContactService:
         search: Optional[str] = None,
         limit: int = 50,
         offset: int = 0,
+        entity_id: Optional[uuid.UUID] = None,
     ) -> tuple[list[ContactResponse], int]:
-        """List contacts with optional filters. Returns (items, total_count)."""
+        """List contacts with optional filters. Returns (items, total_count).
+
+        ``entity_id`` is the company whose book is being read (issue #6):
+        only cards stamped with that company are returned, so a newly formed
+        company starts with an empty Contacts panel.  ``None`` keeps the
+        legacy unscoped listing (every row, including entity-owned ones) for
+        a deployment or client that has no company scope — the UI always
+        sends the selected company.
+        """
         stmt = select(Contact)
 
         # ---- Filters ----
+        if entity_id is not None:
+            stmt = stmt.where(Contact.entity_id == entity_id)
         if type:
             stmt = stmt.where(Contact.type == type)
         if status:
@@ -411,13 +489,23 @@ class ContactService:
         db: AsyncSession,
         contact_id: uuid.UUID,
         data: ContactUpdate,
+        *,
+        entity_id: Optional[uuid.UUID] = None,
     ) -> ContactResponse:
         """Partially update a contact. Returns updated contact.
 
-        Raises ContactNotFoundError if contact does not exist.
-        Raises DuplicateContactError if updated fields conflict with another contact.
+        A scoped call may only update a card of that company (issue #6); the
+        duplicate check runs inside the CARD'S own company, so a US edit is
+        never blocked by a same-named UK card.
+
+        Raises ContactNotFoundError if contact does not exist (or is outside
+        the requested company).
+        Raises DuplicateContactError if updated fields conflict with another
+        contact in the same company.
         """
         stmt = select(Contact).where(Contact.id == contact_id)
+        if entity_id is not None:
+            stmt = stmt.where(Contact.entity_id == entity_id)
         result = await db.execute(stmt)
         contact = result.scalar_one_or_none()
 
@@ -434,6 +522,7 @@ class ContactService:
                 email=update_data.get("email", contact.email),
                 vat_number=update_data.get("vat_number", contact.vat_number),
                 exclude_id=contact_id,
+                entity_id=contact.entity_id,
             )
 
         for field, value in update_data.items():
@@ -447,12 +536,19 @@ class ContactService:
     async def archive_contact(
         db: AsyncSession,
         contact_id: uuid.UUID,
+        *,
+        entity_id: Optional[uuid.UUID] = None,
     ) -> ContactResponse:
         """Archive a contact by setting status='archived'.
 
-        Raises ContactNotFoundError if contact does not exist.
+        A scoped call may only archive a card of that company (issue #6).
+
+        Raises ContactNotFoundError if contact does not exist (or is outside
+        the requested company).
         """
         stmt = select(Contact).where(Contact.id == contact_id)
+        if entity_id is not None:
+            stmt = stmt.where(Contact.entity_id == entity_id)
         result = await db.execute(stmt)
         contact = result.scalar_one_or_none()
 
@@ -474,6 +570,8 @@ class ContactService:
         target_id: uuid.UUID,
         source_id: uuid.UUID,
         user_id: Optional[uuid.UUID] = None,
+        *,
+        entity_id: Optional[uuid.UUID] = None,
     ) -> dict[str, Any]:
         """Fold ``source`` into ``target`` and archive the source (F51).
 
@@ -484,8 +582,12 @@ class ContactService:
         anywhere: a merged card keeps its name, email and VAT number for
         the audit trail; it simply stops being active.
 
-        Contacts are global (the model has no per-account column), so the
-        session's database is the account boundary.
+        A merge stays INSIDE one company (issue #6): both cards must belong
+        to the same book, because the references moved include transactions
+        and invoices of every entity — folding a US card into a UK one would
+        repoint the US books at a UK counterparty.  ``entity_id``, when
+        given, also keeps the lookups inside that company (an id from
+        another book is a 404).
 
         Returns ``{target, source_archived, moved, carried}``; ``moved``
         maps each scanned table to the number of rows repointed (including
@@ -494,24 +596,30 @@ class ContactService:
         the retired card to the survivor.
 
         Raises ContactNotFoundError (404) for an unknown id and
-        ContactMergeError (422) for a self-merge, an archived card, or a
-        cross-family merge.  Nothing is committed until every step has
-        succeeded.
+        ContactMergeError (422) for a self-merge, an archived card, a
+        cross-company merge, or a cross-family merge.  Nothing is committed
+        until every step has succeeded.
         """
-        target = (
-            await db.execute(select(Contact).where(Contact.id == target_id))
-        ).scalar_one_or_none()
+        target_stmt = select(Contact).where(Contact.id == target_id)
+        source_stmt = select(Contact).where(Contact.id == source_id)
+        if entity_id is not None:
+            target_stmt = target_stmt.where(Contact.entity_id == entity_id)
+            source_stmt = source_stmt.where(Contact.entity_id == entity_id)
+        target = (await db.execute(target_stmt)).scalar_one_or_none()
         if target is None:
             raise ContactNotFoundError(str(target_id))
 
-        source = (
-            await db.execute(select(Contact).where(Contact.id == source_id))
-        ).scalar_one_or_none()
+        source = (await db.execute(source_stmt)).scalar_one_or_none()
         if source is None:
             raise ContactNotFoundError(str(source_id))
 
         if target.id == source.id:
             raise ContactMergeError("a contact cannot be merged into itself")
+        if target.entity_id != source.entity_id:
+            raise ContactMergeError(
+                "cannot merge contacts from different companies: a merge "
+                "moves every reference, including the other company's books"
+            )
         if target.status == "archived":
             raise ContactMergeError(
                 f"contact '{target.name}' is archived and cannot be a merge target"
@@ -615,6 +723,7 @@ class ContactService:
         email: Optional[str] = None,
         vat_number: Optional[str] = None,
         type: str = "supplier",
+        entity_id: Optional[uuid.UUID] = None,
     ) -> tuple[ContactResponse, bool]:
         """Find a contact by email, VAT number, or name; create if not found.
 
@@ -626,12 +735,20 @@ class ContactService:
         still carries the twin's name must not file silently against the
         card the UI no longer shows: asking, or creating a card the human
         can see, both beat a ghost.
+
+        The lookup runs inside ``entity_id``'s own book (issue #6): the US
+        company's bill for "Ryman" must not silently attach to the UK
+        company's Ryman card, and the card it creates is stamped with the
+        US company.  ``entity_id=None`` keeps the legacy NULL book.
         """
+        scope = _book_scope(entity_id)
+
         # Try exact match on email first
         if email:
             stmt = select(Contact).where(
                 func.lower(Contact.email) == email.lower(),
                 Contact.status == "active",
+                scope,
             )
             result = await db.execute(stmt)
             contact = result.scalar_one_or_none()
@@ -643,6 +760,7 @@ class ContactService:
             stmt = select(Contact).where(
                 Contact.vat_number == vat_number,
                 Contact.status == "active",
+                scope,
             )
             result = await db.execute(stmt)
             contact = result.scalar_one_or_none()
@@ -653,6 +771,7 @@ class ContactService:
         stmt = select(Contact).where(
             func.lower(Contact.name) == name.lower(),
             Contact.status == "active",
+            scope,
         )
         result = await db.execute(stmt)
         contact = result.scalar_one_or_none()
@@ -665,6 +784,7 @@ class ContactService:
             type=type,
             email=email,
             vat_number=vat_number,
+            entity_id=entity_id,
         )
         created = await ContactService.create_contact(db, create_data)
         return created, True
@@ -706,6 +826,7 @@ async def resolve_counterparty(
     name: str,
     *,
     default_type: str = "supplier",
+    entity_id: Optional[uuid.UUID] = None,
 ) -> tuple[ContactResponse, bool]:
     """Resolve what the user called the other side of a transaction.
 
@@ -714,6 +835,9 @@ async def resolve_counterparty(
     recorded counterparty rather than a blank. Anything else is found or
     created with the caller's type — ``supplier`` for money out,
     ``customer`` for money in.
+
+    The card is resolved inside the transaction's own company (issue #6), so
+    "Cash" or "Ryman" on the US book is never the UK company's card.
 
     Returns ``(contact, created)``.
     """
@@ -726,10 +850,10 @@ async def resolve_counterparty(
         )
     if is_cash_counterparty(cleaned):
         return await ContactService.find_or_create(
-            db, name=CASH_CONTACT_NAME, type="other"
+            db, name=CASH_CONTACT_NAME, type="other", entity_id=entity_id
         )
     return await ContactService.find_or_create(
-        db, name=cleaned, type=default_type
+        db, name=cleaned, type=default_type, entity_id=entity_id
     )
 
 

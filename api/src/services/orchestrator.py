@@ -772,7 +772,12 @@ async def _find_duplicate_document(
 
 
 async def _resolve_contact(
-    db: Any, skill_id: str, facts: Any, *, name: str | None = None
+    db: Any,
+    skill_id: str,
+    facts: Any,
+    *,
+    name: str | None = None,
+    entity_id: uuid.UUID | None = None,
 ) -> tuple[Any, bool] | None:
     """Find-or-create the counterparty contact — never blocks the draft.
 
@@ -784,6 +789,10 @@ async def _resolve_contact(
     ``name`` overrides the name derived from the facts (Contract F50): the
     capture said "Ryman Ltd" and the card is "Ryman", so the name that is
     looked up is the one that exists — an exact lookup, not a merge.
+
+    ``entity_id`` is the company the capture books to (issue #6): the card
+    is found or created in THAT company's own book, never attached to
+    another company's card.
     """
     derived_name, email, vat_number = _derive_contact_identity(skill_id, facts)
     name = name or derived_name
@@ -792,7 +801,12 @@ async def _resolve_contact(
     contact_type = CONTACT_TYPE_BY_SKILL.get(skill_id, "supplier")
     try:
         return await ContactService.find_or_create(
-            db, name, email=email, vat_number=vat_number, type=contact_type
+            db,
+            name,
+            email=email,
+            vat_number=vat_number,
+            type=contact_type,
+            entity_id=entity_id,
         )
     except Exception as exc:  # noqa: BLE001 — degrade, never block the draft
         logger.warning(
@@ -823,7 +837,10 @@ def _same_capture_name(captured: str, stored: str) -> bool:
 
 
 async def _find_similar_contacts(
-    db: Any, name: str, contact_type: str | None = None
+    db: Any,
+    name: str,
+    contact_type: str | None = None,
+    entity_id: uuid.UUID | None = None,
 ) -> list[dict[str, Any]]:
     """Existing cards the captured name looks like, best first (F50).
 
@@ -831,10 +848,14 @@ async def _find_similar_contacts(
     best-effort: a lookup that fails (or a session that cannot answer)
     degrades to "nothing similar" — i.e. exactly today's behaviour — rather
     than blocking a capture the user needs.
+
+    ``entity_id`` keeps the near-duplicate question inside the company's own
+    book (issue #6): the UK company's Ryman is not "your existing card" on a
+    US bill.
     """
     try:
         return await ContactService.find_similar(
-            db, name, limit=3, contact_type=contact_type
+            db, name, limit=3, contact_type=contact_type, entity_id=entity_id
         )
     except Exception as exc:  # noqa: BLE001 — the draft matters more
         logger.warning(
@@ -973,7 +994,9 @@ async def _answer_query(
             )
 
         if query_type == "contacts":
-            contacts, total = await ContactService.list_contacts(db)
+            contacts, total = await ContactService.list_contacts(
+                db, entity_id=scope_id
+            )
             return OrchestrateResult.answer(
                 "contacts",
                 {
@@ -1485,7 +1508,9 @@ async def _classify_and_preview(
     captured_name = _derive_contact_identity(skill_id, facts)[0]
     contact_type = CONTACT_TYPE_BY_SKILL.get(skill_id, "supplier")
     similar_contacts: list[dict[str, Any]] = (
-        await _find_similar_contacts(db, captured_name, contact_type)
+        await _find_similar_contacts(
+            db, captured_name, contact_type, entity_id=scope_id
+        )
         if captured_name
         else []
     )
@@ -1509,7 +1534,7 @@ async def _classify_and_preview(
         if exact_similar is None and len(equally_close) == 1:
             attach_name = equally_close[0]["name"]
         resolved_contact = await _resolve_contact(
-            db, skill_id, facts, name=attach_name
+            db, skill_id, facts, name=attach_name, entity_id=scope_id
         )
     contact_payload: dict[str, Any] | None = None
     contact_id: uuid.UUID | None = None

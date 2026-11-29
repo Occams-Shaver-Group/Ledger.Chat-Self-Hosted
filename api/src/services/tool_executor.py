@@ -465,7 +465,10 @@ async def _gl_record_expense(
     if not bank_acct:
         raise ToolExecutorError("No bank account found — add a bank account first")
 
-    contact, _ = await resolve_counterparty(db, contact_name, default_type="supplier")
+    entity_id, currency = await _active_entity_scope(db)
+    contact, _ = await resolve_counterparty(
+        db, contact_name, default_type="supplier", entity_id=entity_id
+    )
     contact_id = contact.id
 
     amount = int(params["amount"])
@@ -477,7 +480,6 @@ async def _gl_record_expense(
         PostingCreate(account_id=bank_acct.id, debit_amount=0, credit_amount=amount, description=description),
     ]
 
-    entity_id, currency = await _active_entity_scope(db)
     tx_data = TransactionCreate(
         idempotency_key=uuid.uuid4(),
         description=description,
@@ -525,7 +527,10 @@ async def _gl_record_income(
     if not bank_acct:
         raise ToolExecutorError("No bank account found")
 
-    contact, _ = await resolve_counterparty(db, contact_name, default_type="customer")
+    entity_id, currency = await _active_entity_scope(db)
+    contact, _ = await resolve_counterparty(
+        db, contact_name, default_type="customer", entity_id=entity_id
+    )
     contact_id = contact.id
 
     amount = int(params["amount"])
@@ -535,7 +540,6 @@ async def _gl_record_income(
         PostingCreate(account_id=bank_acct.id, debit_amount=amount, credit_amount=0, description=description),
         PostingCreate(account_id=income_acct.id, debit_amount=0, credit_amount=amount, description=description),
     ]
-    entity_id, currency = await _active_entity_scope(db)
     tx_data = TransactionCreate(
         idempotency_key=uuid.uuid4(),
         description=description,
@@ -738,6 +742,17 @@ async def _gl_undo_transaction(db: AsyncSession, params: dict) -> Any:
 
 # ── Contacts ─────────────────────────────────────────────────────────
 
+async def _contact_entity_id(db: AsyncSession) -> uuid.UUID | None:
+    """The company a contact tool writes to (issue #6).
+
+    The same resolution the money tools use for their journal entry: the
+    single active entity.  Several active entities (or none) keep the legacy
+    NULL scope rather than guessing a company.
+    """
+    entity_id, _currency = await _active_entity_scope(db)
+    return entity_id
+
+
 async def _contact_create(db: AsyncSession, params: dict) -> Any:
     from src.services.contact_service import ContactService
     from src.validators.contact import ContactCreate
@@ -751,7 +766,9 @@ async def _contact_create(db: AsyncSession, params: dict) -> Any:
         postcode=params.get("postcode"),
         notes=params.get("notes"),
     )
-    contact = await ContactService.create_contact(db, data)
+    contact = await ContactService.create_contact(
+        db, data, entity_id=await _contact_entity_id(db)
+    )
     return contact.model_dump()
 
 
@@ -759,7 +776,12 @@ async def _contact_edit(db: AsyncSession, params: dict) -> Any:
     from src.services.contact_service import ContactService
     from src.validators.contact import ContactUpdate
     data = ContactUpdate(**{k: v for k, v in params.items() if k != "contact_id" and v is not None})
-    contact = await ContactService.update_contact(db, uuid.UUID(params["contact_id"]), data)
+    contact = await ContactService.update_contact(
+        db,
+        uuid.UUID(params["contact_id"]),
+        data,
+        entity_id=await _contact_entity_id(db),
+    )
     return contact.model_dump()
 
 
@@ -770,6 +792,7 @@ async def _contact_list(db: AsyncSession, params: dict) -> Any:
         db,
         type=params.get("type"),
         search=params.get("search"),
+        entity_id=await _contact_entity_id(db),
     )
     return render_table(
         [c.model_dump() for c in items],
@@ -786,7 +809,11 @@ async def _contact_list(db: AsyncSession, params: dict) -> Any:
 
 async def _contact_detail(db: AsyncSession, params: dict) -> Any:
     from src.services.contact_service import ContactService, ContactNotFoundError
-    contact = await ContactService.get_contact(db, uuid.UUID(params["contact_id"]))
+    contact = await ContactService.get_contact(
+        db,
+        uuid.UUID(params["contact_id"]),
+        entity_id=await _contact_entity_id(db),
+    )
     if contact is None:
         raise ContactNotFoundError(params["contact_id"])
     return contact.model_dump()
@@ -794,7 +821,11 @@ async def _contact_detail(db: AsyncSession, params: dict) -> Any:
 
 async def _contact_archive(db: AsyncSession, params: dict) -> Any:
     from src.services.contact_service import ContactService
-    contact = await ContactService.archive_contact(db, uuid.UUID(params["contact_id"]))
+    contact = await ContactService.archive_contact(
+        db,
+        uuid.UUID(params["contact_id"]),
+        entity_id=await _contact_entity_id(db),
+    )
     return contact.model_dump()
 
 
@@ -1149,9 +1180,12 @@ async def _business_set_profile(db: AsyncSession, params: dict) -> Any:
     from src.services.contact_service import ContactService
     from src.validators.contact import ContactCreate, ContactUpdate
     name = str(params.get("company_name", "My Business"))
+    entity_id = await _contact_entity_id(db)
 
-    # First check if this business is already stored
-    existing = await ContactService.find_or_create(db, name=name, email=None, vat_number=None)
+    # First check if this business is already stored (in this company's book)
+    existing = await ContactService.find_or_create(
+        db, name=name, email=None, vat_number=None, entity_id=entity_id
+    )
     contact, is_new = existing
 
     if is_new:
@@ -1165,7 +1199,9 @@ async def _business_set_profile(db: AsyncSession, params: dict) -> Any:
             postcode=params.get("postcode"),
             country=params.get("country", "GB"),
         )
-        updated = await ContactService.update_contact(db, contact.id, update)
+        updated = await ContactService.update_contact(
+            db, contact.id, update, entity_id=entity_id
+        )
         return updated.model_dump()
     else:
         # Already exists — update address if provided
@@ -1177,7 +1213,9 @@ async def _business_set_profile(db: AsyncSession, params: dict) -> Any:
             update_data["company"] = params["company_name"]
         if update_data:
             update = ContactUpdate(**update_data)
-            updated = await ContactService.update_contact(db, contact.id, update)
+            updated = await ContactService.update_contact(
+                db, contact.id, update, entity_id=entity_id
+            )
             return updated.model_dump()
     return contact.model_dump()
 

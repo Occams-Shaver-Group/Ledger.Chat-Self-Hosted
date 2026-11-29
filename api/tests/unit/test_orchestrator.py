@@ -371,6 +371,9 @@ async def test_orchestrate_card_purchase_preview_with_supplier_contact(
         "email": None,
         "vat_number": None,
         "type": "supplier",
+        # Issue #6 — the card is resolved inside the company's own book
+        # (None here: this fixture has no entity scope).
+        "entity_id": None,
     }
     assert result.contact == {
         "id": str(supplier_contact.id),
@@ -499,6 +502,8 @@ async def test_orchestrate_customer_receipt_creates_customer_contact(
         "email": None,
         "vat_number": None,
         "type": "customer",
+        # Issue #6 — the customer card is resolved per company.
+        "entity_id": None,
     }
     assert result.contact == {
         "id": str(contact.id),

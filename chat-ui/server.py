@@ -598,15 +598,17 @@ async def entity_tax_registrations(entity_id: str):
 
 # ---------------------------------------------------------------------------
 # Admin forwarding (Contract F27) — owner-token injection + proxies for
-# entity creation/update, the global contacts list and the users list.
+# entity creation/update, the contacts list and the users list.
 # Real pipeline only, NO mock fallback.
 #
 # The owner logs in ONCE (lazy, cached — first admin-proxied request wins)
 # with OWNER_EMAIL/OWNER_PASSWORD and the token rides as the Authorization
 # header on every admin-proxied call.  A failed login logs a warning and
 # degrades to EMPTY headers: the upstream answers 401 and the UI shows that
-# message.  Contacts are global + unauthenticated upstream, so they forward
-# WITHOUT a token.  Status/JSON pass through untouched; an unreachable
+# message.  Contacts are unauthenticated upstream, so they forward WITHOUT a
+# token; their list/read/update calls carry the selected company as
+# ``?entity_id=`` (issue #6), and every proxy forwards the caller's query
+# string untouched.  Status/JSON pass through untouched; an unreachable
 # upstream is 502 upstream_unreachable.  Same injectable _upstream_client
 # test seam as the F7 routes.
 # ---------------------------------------------------------------------------
@@ -719,7 +721,11 @@ async def update_entity(entity_id: str, data: dict):
 
 @app.get("/api/contacts")
 async def list_contacts(request: Request):
-    """GET → /api/v1/contacts/ (global, unauthenticated — no token)."""
+    """GET → /api/v1/contacts/ (unauthenticated — no token).
+
+    ``?entity_id=`` is forwarded: the list is the SELECTED company's own
+    contact book (issue #6).
+    """
     url = f"{API_BASE_URL}/api/v1/contacts/"
     try:
         client = _get_upstream_client()
@@ -731,7 +737,11 @@ async def list_contacts(request: Request):
 
 @app.post("/api/contacts")
 async def create_contact(data: dict):
-    """POST → /api/v1/contacts/ (global, unauthenticated — no token)."""
+    """POST → /api/v1/contacts/ (unauthenticated — no token).
+
+    ``entity_id`` travels in the body: the card is stamped with the
+    company it was added under (issue #6).
+    """
     url = f"{API_BASE_URL}/api/v1/contacts/"
     try:
         client = _get_upstream_client()
@@ -742,32 +752,44 @@ async def create_contact(data: dict):
 
 
 @app.patch("/api/contacts/{contact_id}")
-async def patch_contact(contact_id: str, data: dict):
-    """PATCH → /api/v1/contacts/{contact_id} (Contract F42 — same global,
-    unauthenticated contact resource as GET/POST /api/contacts; no token)."""
+async def patch_contact(contact_id: str, request: Request, data: dict):
+    """PATCH → /api/v1/contacts/{contact_id} (Contract F42 — same
+    unauthenticated contact resource as GET/POST /api/contacts; no token).
+
+    ``?entity_id=`` is forwarded so the API refuses a card from another
+    company (issue #6).
+    """
     url = f"{API_BASE_URL}/api/v1/contacts/{contact_id}"
     try:
         client = _get_upstream_client()
-        resp = await client.patch(url, json=data)
+        resp = await client.patch(
+            url, params=dict(request.query_params), json=data
+        )
     except httpx.HTTPError as exc:
         return _admin_unreachable(exc)
     return _admin_passthrough(resp)
 
 
 @app.post("/api/contacts/{contact_id}/merge")
-async def merge_contact(contact_id: str, data: dict):
+async def merge_contact(contact_id: str, request: Request, data: dict):
     """POST → /api/v1/contacts/{contact_id}/merge (Contract F51).
 
     Forwards the CALLER's session token: merging two cards is owner/admin
     only and the API must refuse a bookkeeper rather than see the owner
     service account.  ``{contact_id}`` is the target; ``source_id`` is in
-    the body.  Nothing is deleted — the source is archived upstream.
+    the body.  ``?entity_id=`` scopes both cards to one company (issue #6).
+    Nothing is deleted — the source is archived upstream.
     """
     url = f"{API_BASE_URL}/api/v1/contacts/{contact_id}/merge"
     headers = await _admin_auth_headers()
     try:
         client = _get_upstream_client()
-        resp = await client.post(url, headers=headers, json=data)
+        resp = await client.post(
+            url,
+            headers=headers,
+            params=dict(request.query_params),
+            json=data,
+        )
     except httpx.HTTPError as exc:
         return _admin_unreachable(exc)
     return _admin_passthrough(resp)

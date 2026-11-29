@@ -778,7 +778,7 @@
           <div class="pane-avatar" style="width:26px;height:26px;font-size:13px">👥</div>
           <div>
             <div class="pane-header-title">Contacts</div>
-            <div class="pane-header-sub">Global — shared across all entities</div>
+            <div class="pane-header-sub">For the selected company</div>
           </div>
           <button class="pane-toggle-btn" aria-expanded="true" title="Hide the contacts" data-pane-noun="the contacts"
                   onclick="togglePaneCollapse('contacts-panel')">▾</button>
@@ -1814,6 +1814,11 @@ function switchEntity(entityId) {
   loadPendingDrafts();
   loadFormanceReport();
   loadBooks();
+  // Issue #6 — Contacts belongs to the selected company.  Clear the previous
+  // company's cards at once (the edit modal must never offer them) and
+  // re-fetch this company's book.
+  contactCache = {};
+  loadContacts();
   // F57: the invoice line's revenue accounts belong to the entity's chart —
   // a cached list from the previous company must not be offered.
   _invoiceRevenueAccounts = null;
@@ -3371,12 +3376,12 @@ document.getElementById('modal-overlay').addEventListener('click', function(e) {
 });
 
 // ═══════════════════════════════════════════
-//  ADMIN (F27) — add company, company details, users, contacts (global)
+//  ADMIN (F27) — add company, company details, users, contacts
 //  Everything is backed by the REAL API through the chat-ui proxies:
 //  POST/PATCH /api/entities (owner token injected server-side),
-//  GET /api/users, GET/POST /api/contacts (global, no entity scoping).
-//  Every interpolated value goes through esc() — no raw innerHTML with
-//  unsanitized data anywhere in this section.
+//  GET /api/users, GET/POST /api/contacts (scoped to the selected company,
+//  issue #6).  Every interpolated value goes through esc() — no raw
+//  innerHTML with unsanitized data anywhere in this section.
 // ═══════════════════════════════════════════
 
 function adminErrorMessage(data, status) {
@@ -3810,23 +3815,26 @@ async function loadUsers() {
 
 document.getElementById('company-admin-btn').addEventListener('click', window.openCompanyAdmin);
 
-// ── Contacts (global — not entity-scoped) ──
+// ── Contacts (issue #6 — scoped to the selected company) ──
 // F42: the last-loaded contacts, keyed by id, so the edit modal can be
-// pre-filled with ALL fields without re-fetching.
+// pre-filled with ALL fields without re-fetching.  The cache is per company
+// because the list is: switching company empties it and re-fetches.
 var contactCache = {};
 
 async function loadContacts() {
   var list = document.getElementById('contacts-list');
   if (!list) return;
   try {
-    var resp = await fetch('/api/contacts');
+    var resp = await fetch(entityUrl('/api/contacts'));
     var data = await resp.json().catch(function() { return null; });
     if (!resp.ok) throw new Error(adminErrorMessage(data, resp.status));
     var contacts = (data && data.contacts) || [];
     contactCache = {};
     contacts.forEach(function(c) { if (c && c.id) contactCache[c.id] = c; });
     if (!contacts.length) {
-      list.innerHTML = '<div class="contacts-empty">No contacts yet — add one below. Contacts are global, shared across all entities.</div>';
+      var company = currentEntity();
+      list.innerHTML = '<div class="contacts-empty">No contacts yet for ' +
+        (company ? esc(company.name) : 'this company') + ' — add one below.</div>';
       return;
     }
     list.innerHTML = contacts.map(function(c) {
@@ -3944,7 +3952,7 @@ async function mergeContact() {
   errEl.textContent = '';
   if (btn) btn.disabled = true;
   try {
-    var resp = await fetch('/api/contacts/' + encodeURIComponent(targetId) + '/merge', {
+    var resp = await fetch(entityUrl('/api/contacts/' + encodeURIComponent(targetId) + '/merge'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ source_id: editContactId })
@@ -3981,7 +3989,7 @@ async function submitContactEdit() {
   errEl.textContent = '';
   btn.disabled = true;
   try {
-    var resp = await fetch('/api/contacts/' + encodeURIComponent(editContactId || ''), {
+    var resp = await fetch(entityUrl('/api/contacts/' + encodeURIComponent(editContactId || '')), {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body)
@@ -4016,6 +4024,8 @@ async function addContact() {
       type: typeInput.value,
       email: emailInput.value.trim() || null
     };
+    // Issue #6 — the card belongs to the company selected in the topbar.
+    if (AppState.entityId) body.entity_id = AppState.entityId;
     CONTACT_FIELDS.forEach(function(item) {
       var value = contactFieldValue(item.add);
       if (value) body[item.field] = value;
@@ -4496,8 +4506,9 @@ async function loadInvoices(contactsReady) {
     var resp = await fetch('/api/invoices?limit=50' + invoiceFilterQuery());
     var data = await resp.json().catch(function() { return null; });
     if (!resp.ok) throw new Error(invoiceApiError(data, resp.status));
-    // Customer names come from the global contact cards; on first paint the
-    // contacts fetch is still in flight, so wait for it before rendering.
+    // Customer names come from the selected company's contact cards; on
+    // first paint the contacts fetch is still in flight, so wait for it
+    // before rendering.
     if (contactsReady) await contactsReady;
     invoiceCache = (data && data.invoices) || [];
     renderInvoiceCount(data && data.total, invoiceCache.length);

@@ -73,7 +73,8 @@ BOOKS_ENDPOINTS = [
 ]
 
 # Contract F27 — the restored admin surface: add company, company details,
-# contacts (global) and the users list, all wired to the real pipeline.
+# contacts (per selected company since issue #6) and the users list, all
+# wired to the real pipeline.
 ADMIN_DOM_IDS = [
     "add-company-btn",
     "add-company-overlay",

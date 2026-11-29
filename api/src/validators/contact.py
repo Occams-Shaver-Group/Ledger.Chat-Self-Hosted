@@ -22,6 +22,14 @@ class ContactCreate(BaseModel):
         description="Contact display name",
         examples=["Acme Corp", "John Doe"],
     )
+    entity_id: Optional[uuid.UUID] = Field(
+        default=None,
+        description=(
+            "The company this contact belongs to (issue #6). Omitted keeps "
+            "the legacy global scope; the UI always sends the selected "
+            "company."
+        ),
+    )
     type: ContactType = Field(
         ...,
         description="Contact type: customer, supplier, or both",
@@ -169,6 +177,7 @@ class ContactResponse(BaseModel):
     """Schema for contact responses (all fields)."""
 
     id: uuid.UUID
+    entity_id: Optional[uuid.UUID] = None
     type: str
     name: str
     company: Optional[str] = None

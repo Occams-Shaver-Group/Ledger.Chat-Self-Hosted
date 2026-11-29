@@ -186,7 +186,9 @@ def test_an_existing_contact_keeps_its_own_name_and_type(monkeypatch) -> None:
 
     calls = {}
 
-    async def _find_or_create(db, name, email=None, vat_number=None, type="supplier"):
+    async def _find_or_create(
+        db, name, email=None, vat_number=None, type="supplier", entity_id=None
+    ):
         calls["name"] = name
         calls["type"] = type
         return MagicMock(id=uuid.uuid4(), name=name), False
