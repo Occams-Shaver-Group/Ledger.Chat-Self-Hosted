@@ -1,5 +1,10 @@
 # Test-suite skip audit — 2026-11-28
 
+> **Current counts (2026-11-29, head `032`):** api `1812 passed / 12
+> skipped`; chat-ui `113 passed`. The audit below was taken at `1546 passed
+> / 13 skipped`; the rewrite of the two formatting tests into one opt-in REST
+> test is why the skip count is now 12.
+
 Scope: the 13 tests the api suite skipped on the Mac (`1546 passed / 13
 skipped`). Question for each: is it redundant (delete), is the code broken
 (fix), or is it an environment gate that hides real coverage?

@@ -13,13 +13,17 @@ what was sent, and a screen to create/send/download. What they do not deliver is
 
 ## C — Email the invoice
 
-`send_invoice` currently flips status, numbers the invoice and posts to the GL
-(`api/src/services/invoice_service.py:362-400`) — it sends nothing. The mailer
+`send_invoice` currently marks the invoice `sent` and archives the PDF it
+issues (`api/src/services/invoice_service.py`) — it sends nothing. It no
+longer numbers or posts: approval owns both (`approve_invoice` assigns
+`INV-YYYY-NNNN` and posts the DR/CR), and `send` refuses with **422
+`invoice_not_approved`** until that journal is posted. The mailer
 exists (`api/src/scheduler/mailer.py`, SMTP **or** AgentMail via the Katra vault)
 but:
 
-- the live deployment has neither `SMTP_*` nor `AGENTMAIL_INBOX`, so mail is
-  unconfigured (`agentmail.configured()` requires an inbox);
+- mail is only partly configured: the deployment's `start-api.sh` exports
+  `AGENTMAIL_INBOX` (so `agentmail.configured()` has an inbox), but no
+  `SMTP_*` is set and no invoice-email path calls the mailer;
 - **attachments are deliberately degraded to inline text**
   (`api/src/scheduler/agentmail.py:15-19`: "an attachment that 400s"). A PDF
   invoice is exactly the attachment that must not degrade.
@@ -29,9 +33,10 @@ So C is two jobs: prove the AgentMail attachment shape (the broker's
 that records the outcome honestly — `sent` only when a transport accepted it,
 otherwise the invoice stays `draft` with the failure on the row.
 
-**Question a human must answer:** does `send_invoice` mean "numbered and posted"
-or "delivered"? Today it means the former. Conflating them is how a book claims
-an invoice went out when it did not.
+**Question a human must answer:** does `send_invoice` mean "issued and
+archived" or "delivered"? Today it means the former: approval numbers and
+posts, send archives and marks sent. Conflating them is how a book claims an
+invoice went out when it did not.
 
 ## D — A hosted invoice the customer can open
 
@@ -48,21 +53,25 @@ model.
 
 ## E — Generate the invoice from the chat
 
-The product's own premise, and the biggest gap: **the chat does not know invoices
-exist.** The `sales-invoice` skill builds a *ledger transaction*
-(`api/src/constructors/entry_constructors.py`), while the `invoices` module (with
-lines, numbering, VAT breakdown, PDF) is never touched by chat. Two parallel
-worlds that must reconcile or diverge.
+The product's own premise, and a real gap in the path the UI uses: **the
+orchestrator does not know invoices exist.** The `sales-invoice` skill builds a
+*ledger transaction* (`api/src/constructors/entry_constructors.py`), and the
+chat UI's `/api/v1/orchestrator/message` can do no more. The tool path is
+further along: `POST /api/v1/chat/message` → `ToolExecutor` implements
+`invoice.create`, `invoice.send` and `invoice.list`. But the human-facing chat
+goes through the orchestrator, so for it the `invoices` module (lines,
+numbering, VAT breakdown, PDF) is unreachable. Two parallel worlds that must
+reconcile or diverge.
 
 Options, in increasing ambition:
-1. `sales-invoice` also creates an `Invoice` row (draft) and lets `send_invoice`
+1. `sales-invoice` also creates an `Invoice` row (draft) and lets approval
    post it — one world, chat produces invoices.
 2. Keep them separate and give chat an "invoice this" follow-up action on a
    posted sale.
 3. Leave it: chat books the sale, invoices are made in the Invoices panel.
 
 Whichever is chosen, the `sale on credit` entry must not be posted twice (once by
-the constructor, once by `send_invoice`).
+the constructor, once by invoice approval).
 
 ## Entity scoping of invoices (a prerequisite for multi-entity, not a feature)
 

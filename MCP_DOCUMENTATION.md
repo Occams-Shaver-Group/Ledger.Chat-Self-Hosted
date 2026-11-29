@@ -4,22 +4,30 @@
 **Protocol:** Model Context Protocol (MCP)  
 **Transport:** Server-Sent Events (SSE)  
 **Port:** 3200  
-**Last Updated:** 2026-06-27, reviewed against code 2026-11-28 (commit a5eb2bf)
+**Last Updated:** 2026-06-27, reviewed against code 2026-11-29 (alembic head 032)
 
 ---
 
-> ## Accuracy note (2026-11-28)
+> ## Accuracy note (2026-11-29)
 >
 > This document describes the gateway as designed. The code differs in ways
 > that matter at call time:
 >
-> - `skills/registry.yaml` lists **44** tools and **all 44 have endpoint
->   mappings** (updated 2026-11-28). Older "40 tools" counts below are stale.
+> - The gateway loads `./skills/registry.yaml` (**44** tools, via
+>   `SKILL_REGISTRY_PATH`) and its `ENDPOINT_MAP` maps all 44, so `tools/list`
+>   returns 44. The **46**-tool catalogue at `api/src/skills/registry.yaml`
+>   belongs to the chat/API path; its extras are `memory.search` and
+>   `coa.delete_account` (the API does have `DELETE /api/v1/coa/{id}`, but the
+>   gateway has no mapping for that tool). Older "45 listed, 40 mapped" counts
+>   below are stale.
 > - The gateway does **not** validate parameters — arguments are forwarded
->   as-is to the API. Eight tools fail with 422 as documented here; the
->   verified contracts are in [`SKILL.md`](SKILL.md).
-> - The `vat.*` path-substitution bug is fixed; `vat.preview_return` runs the
->   period + calculate sequence.
+>   as-is to the API. Several tool schemas omit fields the API requires, so
+>   the call fails with 422 unless they are sent; the verified contracts are
+>   in [`SKILL.md`](SKILL.md).
+> - `invoice.send` requires an approved (posted) invoice and no longer posts;
+>   there is **no `invoice.approve` tool** (approval is API/UI only).
+> - The `vat.*` path-substitution bug is fixed, and `vat.preview_return` runs
+>   the period + calculate sequence. VAT boxes now derive from the ledger.
 > - Authentication is **required**: `MCP_AUTH_TOKEN` must be set or the
 >   gateway refuses to start, and `/sse` and `/message` answer 401 without
 >   `Authorization: Bearer <token>`. `MCP_ALLOW_UNAUTHENTICATED=1` is the
@@ -44,7 +52,7 @@ Agentic Accounting is a **headless, LLM-native double-entry accounting system** 
 
 - **Claude Code**, **OpenClaw**, **Kolega Code**, or any MCP-compatible agent can act as your accounting interface.
 - The AI agent discovers tools automatically via `tools/list` and calls them via `tools/call`.
-- No API keys, no custom SDKs, no manual integration work.
+- A bearer token for the gateway and one service login for its upstream calls; no custom SDKs, no manual integration work.
 
 ### How the Gateway Bridges AI Agents to Accounting Functions
 
@@ -72,9 +80,16 @@ The gateway uses **Server-Sent Events (SSE)** for transport. The agent opens a l
 
 This transport was chosen for the MVP because it works over plain HTTP, requires no WebSocket libraries, and is supported by all major MCP client implementations.
 
-### No API Keys Required (Local Trust Model)
+### Gateway Authentication
 
-The gateway is designed for `localhost`. It has **no authentication** and `CORS: *`, so it is a local-trust component — not a security boundary. External calls do happen: the default LLM provider is `api.deepseek.com`, and HMRC MTD calls HMRC when configured.
+The gateway is **not** an open local-trust component. `MCP_AUTH_TOKEN` is
+required — it refuses to start without one — and `/sse` and `/message` answer
+**401** unless the request carries `Authorization: Bearer <token>`. CORS is
+restricted to `UI_ORIGIN`, not `*`. `MCP_ALLOW_UNAUTHENTICATED=1` is the
+explicit, warned opt-out for a single-user loopback deployment.
+
+External calls do happen: the default LLM provider is `api.deepseek.com`, and
+HMRC MTD calls HMRC when configured.
 
 ### Katra Cognitive Memory Integration
 
@@ -83,10 +98,10 @@ The Agentic Accounting system also integrates with **Katra-Agentic-Memory** (Apa
 **Two MCP servers, one system:**
 | Server | Port | Purpose |
 |--------|------|---------|
-| Accounting MCP Gateway | 3200 | 45 accounting tools listed, 40 mapped (ledger, invoicing, VAT, reports) |
+| Accounting MCP Gateway | 3200 | 44 tools, all mapped (ledger, invoicing, VAT, reports) |
 | Katra Cognitive Memory | 3113 | Episodic, semantic, knowledge graph, and temporal memory |
 
-Both speak the same MCP protocol — any MCP-compatible agent can connect to either or both. The accounting API automatically uses Katra for conversation persistence when available, falling back to Redis-only mode when unavailable.
+Both speak the same MCP protocol — any MCP-compatible agent can connect to either or both. Conversation memory is chosen by `MEMORY_BACKEND` (`postgres` by default; `agmt`, `katra` or `none`); Katra is one backend, not an automatic fallback.
 
 ---
 
@@ -135,7 +150,7 @@ event: endpoint
 data: {"uri":"/message"}
 
 event: server_info
-data: {"name":"agentic-accounting-mcp","version":"0.1.0","tools":45,"connected_at":"2026-06-27T18:00:00Z"}
+data: {"name":"agentic-accounting-mcp","version":"0.1.0","tools":44,"connected_at":"2026-06-27T18:00:00Z"}
 
 event: heartbeat
 data: {"timestamp":"2026-06-27T18:00:30Z"}
@@ -215,7 +230,7 @@ Returns all available tools with their names, descriptions, and JSON Schema inpu
 }
 ```
 
-**Response (abbreviated — 45 tools returned, 40 mapped to endpoints):**
+**Response (abbreviated — the gateway lists all 44 tools it maps):**
 ```json
 {
   "jsonrpc": "2.0",
@@ -323,7 +338,14 @@ Returns all available tools with their names, descriptions, and JSON Schema inpu
 }
 ```
 
-> **Note:** The response includes all 45 listed tools. The above shows representative examples from each category. See [Section 4](#4-tool-reference-45-tools-listed-40-mapped) for the full listing.
+> **Note:** The gateway loads 44 tools and maps all 44 (the 46-tool
+> `api/src/skills/registry.yaml` is the chat catalogue, not this surface).
+> The above shows representative examples from each category. Several
+> advertised schemas omit fields the API requires: `report.run`'s
+> `report_type` is not an API field (send `template_name` + dates), and
+> `invoice.create` advertises `issue_date`/`due_date` without marking them
+> required. See [Section 4](#4-tool-reference-44-registered-44-mapped) for
+> the full listing.
 
 ### 3.3 `tools/call`
 
@@ -442,7 +464,7 @@ The agent calls a specific tool by name with arguments. The gateway validates th
     "content": [
       {
         "type": "text",
-        "text": "{\"id\":\"inv-uuid-5678\",\"invoice_number\":\"INV-001\",\"contact_id\":\"contact-uuid-acme\",\"status\":\"draft\",\"issue_date\":\"2026-06-27\",\"due_date\":\"2026-07-27\",\"lines\":[{\"description\":\"Website design\",\"quantity\":1,\"unit_price\":250000,\"vat_rate\":\"20%\",\"line_total\":250000,\"vat_amount\":50000},{\"description\":\"Hosting setup\",\"quantity\":1,\"unit_price\":25000,\"vat_rate\":\"20%\",\"line_total\":25000,\"vat_amount\":5000}],\"net_total\":275000,\"vat_total\":55000,\"gross_total\":330000}"
+        "text": "{\"id\":\"inv-uuid-5678\",\"reference\":null,\"contact_id\":\"contact-uuid-acme\",\"status\":\"draft\",\"issue_date\":\"2026-06-27\",\"due_date\":\"2026-07-27\",\"subtotal\":275000,\"vat_total\":55000,\"total\":330000,\"currency\":\"GBP\",\"lines\":[{\"description\":\"Website design\",\"quantity\":1,\"unit_price\":250000,\"vat_rate\":\"20%\",\"vat_amount\":50000,\"line_total\":300000},{\"description\":\"Hosting setup\",\"quantity\":1,\"unit_price\":25000,\"vat_rate\":\"20%\",\"vat_amount\":5000,\"line_total\":30000}]}"
       }
     ]
   }
@@ -460,7 +482,7 @@ The agent calls a specific tool by name with arguments. The gateway validates th
   "params": {
     "name": "report.run",
     "arguments": {
-      "report_type": "profit_and_loss",
+      "template_name": "profit_and_loss",
       "start_date": "2026-04-01",
       "end_date": "2026-06-30"
     }
@@ -692,11 +714,11 @@ Reads a specific resource by URI.
 }
 ```
 
-> **Note:** In the MVP, `resources/read` returns a placeholder. Full resource content (the actual template JSON) is available through the accounting API's `/api/v1/coa/templates/{template_id}` endpoint.
+> **Note:** In the MVP, `resources/read` returns a placeholder. Full resource content (the actual template JSON) is loaded through the accounting API's only template route, `POST /api/v1/coa/templates/{template_name}/load`; there is no `GET /api/v1/coa/templates/{template_id}`.
 
 ---
 
-## 4. Tool Reference (45 Tools Listed, 40 Mapped)
+## 4. Tool Reference (44 Registered, 44 Mapped)
 
 All amounts are in **pence** (integer). All dates use **ISO 8601** format (`YYYY-MM-DD`). All IDs are **UUID v4** strings.
 
@@ -797,7 +819,7 @@ All amounts are in **pence** (integer). All dates use **ISO 8601** format (`YYYY
 #### `coa.edit_account` — Edit Account
 
 - **Category:** COA
-- **Description:** Use when the user wants to update an existing account's name, code, category, or other fields.
+- **Description:** Use when the user wants to update an existing account's name, category, type or active flag. The account `code` is not editable — it is only a lookup key in the chat handler.
 - **Endpoint:** `PATCH /api/v1/coa/{account_id}`
 - **Method:** PATCH
 
@@ -1123,6 +1145,10 @@ All amounts are in **pence** (integer). All dates use **ISO 8601** format (`YYYY
 }
 ```
 
+There is **no `contact.merge` tool**. The endpoint
+`POST /api/v1/contacts/{id}/merge` exists (owner/admin, body `source_id`);
+an agent must call it over HTTP.
+
 ---
 
 ### 4.4 Bank Statement Import
@@ -1408,14 +1434,23 @@ All amounts are in **pence** (integer). All dates use **ISO 8601** format (`YYYY
 }
 ```
 
+The advertised schema lists `issue_date` and `due_date` as properties but
+does not mark them required; the API requires both. The response is a
+**draft** with `"reference": null`;
+`INV-YYYY-NNNN` is assigned at approval, not creation.
+
 ---
 
 #### `invoice.send` — Send Invoice
 
 - **Category:** Invoice
-- **Description:** Use when the user wants to send a draft invoice to the customer.
+- **Description:** Use when the user wants to issue an approved draft invoice. It does **not** post the ledger entry: approval does that. With an unposted journal it fails **422 `invoice_not_approved`**. On success it archives the PDF and marks the invoice `sent`.
 - **Endpoint:** `POST /api/v1/invoices/{invoice_id}/send`
 - **Method:** POST
+
+There is **no `invoice.approve` tool**. Approval is
+`POST /api/v1/invoices/{id}/approve` or the chat UI's Approve button;
+`GET /api/v1/invoices/{id}/preview` shows the DR/CR first.
 
 **inputSchema:**
 ```json
@@ -1483,12 +1518,15 @@ All amounts are in **pence** (integer). All dates use **ISO 8601** format (`YYYY
   "type": "object",
   "properties": {
     "invoice_id": { "type": "string", "format": "uuid" },
-    "reason": { "type": "string" },
-    "amount": { "type": "integer", "description": "In pence" }
+    "reason": { "type": "string", "description": "Query parameter" }
   },
   "required": ["invoice_id"]
 }
 ```
+
+`amount` is **not** an API field and has no effect: the route issues a
+**full-value** credit note and marks the original cancelled. `reason` is
+passed as a query parameter, not JSON body.
 
 ---
 
@@ -1639,6 +1677,9 @@ All amounts are in **pence** (integer). All dates use **ISO 8601** format (`YYYY
 }
 ```
 
+The advertised tool schema names `report_type`; the API accepts
+`template_name`. Send the API fields.
+
 ---
 
 #### `report.list` — List Available Reports
@@ -1671,7 +1712,7 @@ All amounts are in **pence** (integer). All dates use **ISO 8601** format (`YYYY
   "type": "object",
   "properties": {
     "template_id": { "type": "string", "format": "uuid", "description": "from report.list" },
-    "schedule": { "type": "string", "description": "cron-like schedule string" },
+    "schedule": { "type": "string", "enum": ["daily","weekly","monthly","quarterly"] },
     "next_run": { "type": "string", "format": "date-time" },
     "recipient_email": { "type": "string", "format": "email" },
     "format": { "type": "string", "enum": ["json","csv","html","pdf"] }
@@ -1679,6 +1720,11 @@ All amounts are in **pence** (integer). All dates use **ISO 8601** format (`YYYY
   "required": ["template_id", "schedule", "next_run"]
 }
 ```
+
+The advertised schema uses `report_type` / `frequency` / `email_to`; the API
+needs `template_id` / `schedule` / `next_run` and takes `recipient_email`.
+The scheduler runs due schedules every 60 seconds and mails through SMTP or
+AgentMail when configured, recording `no_mailer` otherwise.
 
 ---
 
@@ -1694,8 +1740,9 @@ All amounts are in **pence** (integer). All dates use **ISO 8601** format (`YYYY
 | Invoices | 6 | `invoice.create`, `invoice.send`, `invoice.list`, `invoice.mark_paid`, `invoice.credit_note`, `invoice.overdue` |
 | VAT | 4 | `vat.preview_return`, `vat.transaction_detail`, `vat.adjustment`, `vat.audit_trail` |
 | Reports | 3 | `report.run`, `report.list`, `report.schedule` |
-| **Total mapped** | **40** | |
-| **Listed, no endpoint** | 5 | `coa.load_template`, `coa.detail`, `report.trial_balance`, `business.set_profile`, `memory.search` |
+| Other mapped | 4 | `coa.load_template`, `coa.detail`, `report.trial_balance`, `business.set_profile` |
+| **Total mapped** | **44** | |
+| **Defined, no endpoint** | 2 | `memory.search`, `coa.delete_account` |
 
 ---
 
@@ -1833,7 +1880,7 @@ When an agent that supports `SKILL.md` starts up in the project directory:
 2. It extracts the `server.url` (`http://localhost:3200/sse`) and `server.transport` (`sse`).
 3. It opens an SSE connection to `/sse` and receives the `endpoint` event.
 4. It calls `initialize` to negotiate protocol capabilities.
-5. It calls `tools/list`; 45 tools are listed with their schemas, 40 of which are mapped to endpoints.
+5. It calls `tools/list`; 44 tools are returned with their schemas, all mapped to endpoints.
 6. The agent is now ready to invoke any accounting tool.
 
 ### SKILL.md Structure
@@ -1841,10 +1888,10 @@ When an agent that supports `SKILL.md` starts up in the project directory:
 ```yaml
 ---
 name: agentic-accounting
-version: "0.1.0"
+version: "0.2.0"
 description: |
   Agentic Accounting — a headless, LLM-native double-entry accounting system 
-  for UK small businesses. Exposes 40+ MCP tools...
+  for UK small businesses. Defines 44 MCP tools, all mapped to API endpoints...
 server:
   url: http://localhost:3200/sse
   transport: sse
@@ -1896,7 +1943,7 @@ servers:
 
 ## 7. Katra Memory Protocol
 
-The Katra cognitive memory server exposes 35+ MCP tools organized across four memory modalities. These are separate from the accounting tools — they handle conversation persistence, not bookkeeping operations.
+The Katra cognitive memory server exposes its own MCP tools across four memory modalities. These are separate from the accounting tools — they handle conversation persistence, not bookkeeping operations.
 
 ### 7.1 Episodic Memory
 
@@ -1959,20 +2006,21 @@ The Katra cognitive memory server exposes 35+ MCP tools organized across four me
 
 ### 7.4 Katra Connection
 
-Katra is **not** an optional profile. `docker-compose.yml` always defines
-five services — `accounting-katra-mongo`, `accounting-katra-redis`,
-`accounting-katra-minio`, `accounting-katra-server` (MCP 3113, HTTP 9013) —
-built from the source at `../Projects/katra`. There is no `katra-memory`
-service and no `--profile memory`. Without that checkout the compose build
-fails; delete the five services if you do not want memory.
+Katra is **optional**. `docker-compose.yml` defines four services —
+`accounting-katra-mongo`, `accounting-katra-redis`, `accounting-katra-minio`
+and `accounting-katra-server` (MCP 3113, HTTP 9013) — each behind
+`profiles: ["katra"]` and built from the source at `../Projects/katra`. The
+default stack starts none of them and needs no Katra checkout; only
+`docker compose --profile katra up -d` builds them (and fails without that
+checkout). There is no `katra-memory` service and no `--profile memory`.
 
 ```bash
-curl http://localhost:9013/api/v1/health     # Katra HTTP
+curl http://localhost:9013/api/v1/health     # Katra HTTP (with the katra profile)
 ```
 
 The API points at Katra with `KATRA_MCP_URL`
-(`http://accounting-katra-server:3113/mcp`) and `KATRA_API_KEY`. The chat UI
-does **not** write to Katra.
+(`http://accounting-katra-server:3113/mcp`) and `KATRA_API_KEY`;
+`KATRA_ENABLED` defaults to false. The chat UI does **not** write to Katra.
 
 ### 7.5 Degradation
 
@@ -2081,7 +2129,7 @@ The following table shows exactly how each MCP tool maps to the internal Account
 | `invoice.mark_paid` | POST | `/api/v1/invoices/{invoice_id}/mark-paid` | `invoice_id` → path param |
 | `invoice.credit_note` | POST | `/api/v1/invoices/{invoice_id}/credit-note` | `invoice_id` → path param; `reason` → query param |
 | `invoice.overdue` | GET | `/api/v1/invoices/overdue` | — |
-| `vat.preview_return` | POST | (no such route) | **Broken mapping:** target `/api/v1/vat/preview` does not exist. Use POST `/api/v1/vat/periods` then POST `/api/v1/vat/periods/{id}/calculate`. |
+| `vat.preview_return` | POST | `POST /api/v1/vat/periods` then `POST /api/v1/vat/periods/{id}/calculate` | Gateway special flow (`special: vat_preview`); `/api/v1/vat/preview` does not exist |
 | `vat.transaction_detail` | GET | `/api/v1/vat/returns/{vat_period_id}/audit` | `vat_period_id` → `return_id` (path param) |
 | `vat.adjustment` | POST | `/api/v1/vat/returns/{vat_period_id}/adjustment` | `vat_period_id` → `return_id` (path param); rest → JSON body |
 | `vat.audit_trail` | GET | `/api/v1/vat/returns/{vat_period_id}/audit` | `vat_period_id` → `return_id` (path param) |
@@ -2089,47 +2137,55 @@ The following table shows exactly how each MCP tool maps to the internal Account
 | `report.list` | GET | `/api/v1/reports/templates` | — |
 | `report.schedule` | POST | `/api/v1/reports/schedules` | All params → JSON body |
 
+Two API capabilities have **no MCP tool**: invoice approval
+(`POST /api/v1/invoices/{id}/approve`, with `GET /{id}/preview` for the legs)
+and contact merge (`POST /api/v1/contacts/{id}/merge`, owner/admin).
+
 ---
 
 ## 9. Security
 
-### Local Trust Model (MVP)
+### Authentication (current)
 
-The MVP operates on a **local trust model**:
+- `MCP_AUTH_TOKEN` is **required**. The gateway refuses to start without it,
+  and `/sse` and `/message` answer **401** unless the request carries
+  `Authorization: Bearer <token>`. `MCP_ALLOW_UNAUTHENTICATED=1` is the
+  explicit, warned opt-out for a single-user loopback deployment.
+- The accounting API requires a JWT on every business router. The gateway
+  logs in with `API_AUTH_EMAIL` / `API_AUTH_PASSWORD` (compose maps them from
+  `OWNER_EMAIL` / `OWNER_PASSWORD`) and caches the token; without them its
+  upstream calls get 401.
+- The **gateway** restricts CORS to `UI_ORIGIN` (default
+  `http://localhost:3002`). The **accounting API** sets
+  `allow_origins=["*"]`, so keep it on loopback / behind the gateway or a
+  reverse proxy that terminates browser access. `bank.import_csv/ofx` read
+  only inside `IMPORT_DIR`.
 
-- All services run in Docker containers on a single machine.
-- The MCP Gateway binds to `0.0.0.0:3200` within the Docker network but is published only as configured in `docker-compose.yml`.
-- There is **no authentication**, **no API keys**, and **no user sessions** in the MVP.
-- The gateway trusts any request arriving on the `/message` endpoint because it is assumed to originate from a local agent on the same machine.
+A future OAuth 2.0 + PKCE flow for per-agent scopes is not implemented.
 
-### Future OAuth 2.0 + PKCE (Phase 2+)
+### Data and external calls
 
-Planned for Phase 2 and beyond:
-
-- **OAuth 2.0 Authorization Code flow with PKCE** for agent authentication.
-- Per-agent API tokens with scoped permissions (e.g., read-only, expense-only, full-access).
-- Audit logging of all tool calls with agent identity.
-- HTTPS/TLS termination for remote access scenarios.
-- Rate limiting to prevent abuse.
-
-### Data Never Leaves the Machine
-
-- All financial data is stored in a local PostgreSQL database.
-- Document storage uses local MinIO (S3-compatible object storage).
+- Financial data is stored in the deployment's PostgreSQL database.
+- Uploaded documents and issued invoice PDFs are stored in PostgreSQL
+  (`documents.content`), content-addressed by SHA-256. MinIO is used by the
+  optional Katra appliance, not by the application's documents.
 - Bank statement imports are processed locally.
-- No telemetry, no analytics, no external API calls after initial Docker image pulls.
-- VAT data is stored with full MTD digital-link audit trails locally.
+- **External calls do happen:** the default LLM is `api.deepseek.com`, HMRC
+  MTD calls HMRC when configured, and scheduled reports call SMTP or the
+  AgentMail broker when a mailer is configured. There is no telemetry.
 
 ### Port Binding
 
+Compose publishes these on loopback by default:
+
 | Service | Internal Port | Published | Notes |
 |---------|:------------:|-----------|-------|
-| MCP Gateway | 3200 | `${MCP_PORT:-3200}` | To restrict to localhost only, set `MCP_PORT=127.0.0.1:3200:3200` or omit the port mapping entirely |
-| Accounting API | 8000 | `${API_PORT:-8000}` | Internal to Docker network in production |
-| PostgreSQL | 5432 | `${DB_PORT:-5432}` | Can be omitted if only containers need access |
-| Redis | 6379 | `${REDIS_PORT:-6379}` | Can be omitted if only containers need access |
-| MinIO | 9000, 9001 | Published ports | Document storage |
-| Chat UI | 3002 | `${UI_PORT:-3002}` | Optional (enabled with `--profile ui`) |
+| MCP Gateway | 3200 | `127.0.0.1:${MCP_PORT:-3200}` | Loopback only |
+| Accounting API | 8000 | `127.0.0.1:${API_PORT:-8000}` | Loopback only |
+| PostgreSQL | 5432 | `127.0.0.1:${DB_PORT:-5432}` | Loopback only |
+| Redis | 6379 | `127.0.0.1:${REDIS_PORT:-6379}` | Loopback only |
+| MinIO | 9000, 9001 | `127.0.0.1` | Katra assets only |
+| Chat UI | 3002 | `127.0.0.1:${UI_PORT:-3002}` | Optional (`--profile ui`) |
 
 ---
 
@@ -2140,7 +2196,23 @@ Planned for Phase 2 and beyond:
 **Prerequisites:**
 - Docker and Docker Compose v2 installed
 - Claude Desktop or Claude Code CLI installed
-- Agentic Accounting services running (`docker compose up -d`)
+
+**Step 0: Fill the required variables.** A bare `docker compose up -d` fails
+before creating anything: compose interpolates these with `:?`, so all seven
+must be non-empty in `.env` (or exported):
+
+```
+DB_PASSWORD=...
+MINIO_USER=...
+MINIO_PASSWORD=...
+MCP_AUTH_TOKEN=...            # openssl rand -hex 32
+JWT_PRIVATE_KEY=...           # ./scripts/gen-jwt-keys.sh prints both
+JWT_PUBLIC_KEY=...
+KATRA_API_KEY=...             # any non-empty value if the katra profile is off
+```
+
+`.env.example` ships all of them blank, so `cp .env.example .env` and fill
+them in before the first `up`.
 
 **Step 1: Start Agentic Accounting**
 
@@ -2202,7 +2274,7 @@ Create or edit `.mcp.json` in your project root:
 
 **Step 5: Use Claude to manage your books**
 
-Once configured, restart Claude Desktop or start a new Claude Code session. Claude will discover 45 tools (40 callable). Try:
+Once configured, restart Claude Desktop or start a new Claude Code session. Claude will discover 44 tools, all callable. Try:
 
 - "Show me my chart of accounts"
 - "Record an expense for £50 office supplies"
@@ -2248,12 +2320,12 @@ OpenClaw:
 1. Reads the frontmatter.
 2. Establishes an SSE connection to `http://localhost:3200/sse`.
 3. Calls `initialize`.
-4. Calls `tools/list`; 45 tools are listed, 40 are mapped to endpoints.
+4. Calls `tools/list`; 44 tools are returned, all mapped to endpoints.
 5. The tools appear in OpenClaw's tool palette.
 
 **Step 4: Verify in OpenClaw**
 
-OpenClaw should show `agentic-accounting` as a connected MCP server listing 45 tools (40 callable). You can now ask OpenClaw natural-language questions like:
+OpenClaw should show `agentic-accounting` as a connected MCP server listing 44 tools, all callable. You can now ask OpenClaw natural-language questions like:
 
 - "Record a £1,200 payment received from Acme Ltd"
 - "What's my current bank balance?"
@@ -2288,7 +2360,7 @@ server:
 Kolega Code:
 1. Reads `SKILL.md` at project open.
 2. Connects via SSE to port 3200.
-3. Calls `initialize` → `tools/list`; 45 listed, 40 callable.
+3. Calls `initialize` → `tools/list`; 44 tools are returned, all callable.
 4. The tools are available in Kolega Code's tool registry for any sub-agent.
 
 **Step 3: Use Kolega Code for accounting**
@@ -2317,11 +2389,18 @@ Demonstrates the full MCP lifecycle: connect → initialize → tools/list → t
 """
 
 import json
+import os
 import time
 import requests
 
 GATEWAY_URL = "http://localhost:3200"
 MESSAGE_URL = f"{GATEWAY_URL}/message"
+
+# Required: /message answers 401 without `Authorization: Bearer <token>`.
+HEADERS = {
+    "Content-Type": "application/json",
+    "Authorization": f"Bearer {os.environ['MCP_AUTH_TOKEN']}",
+}
 
 
 def rpc_call(method: str, params: dict | None = None, request_id: int = 1) -> dict:
@@ -2332,7 +2411,7 @@ def rpc_call(method: str, params: dict | None = None, request_id: int = 1) -> di
         "method": method,
         "params": params or {},
     }
-    resp = requests.post(MESSAGE_URL, json=payload, timeout=30)
+    resp = requests.post(MESSAGE_URL, json=payload, headers=HEADERS, timeout=30)
     resp.raise_for_status()
     data = resp.json()
     if "error" in data:
@@ -2400,13 +2479,13 @@ Health: {'status': 'ok'}
 Server: agentic-accounting-mcp v0.1.0
 Capabilities: ['tools', 'resources']
 
-Available tools: 40
+Available tools: 44
   • coa.list: Use when the user wants to see all accounts in their chart of accounts...
   • coa.add_account: Use when the user wants to create a new account in the chart of ...
   • coa.edit_account: Use when the user wants to update an existing account's name, co...
   • coa.set_vat_rate: Use when the user wants to change the default VAT rate on an acc...
   • gl.record_expense: Use when the user has paid for something and wants to record it...
-  ... and 35 more
+  ... and 39 more
 
 Calling coa.list...
 Chart of Accounts: 25 accounts
@@ -2469,13 +2548,13 @@ Resources: 15 available
 | `API_BASE_URL` | `http://accounting-api:8000` | Gateway | Accounting API URL (internal Docker) |
 | `SKILL_REGISTRY_PATH` | `/app/skills/registry.yaml` | Gateway | Path to tool registry YAML |
 | `MCP_TRANSPORT` | `sse` | Gateway | Transport method (SSE only in MVP) |
-| `DB_USER` | `accounting` | API | PostgreSQL username |
-| `DB_PASSWORD` | `accounting` | API | PostgreSQL password |
+| `DB_USER` | *(required, no default)* | API | PostgreSQL username |
+| `DB_PASSWORD` | — (required, no default) | API | PostgreSQL password |
 | `DB_NAME` | `accounting` | API | PostgreSQL database name |
 | `DB_PORT` | `5432` | API | PostgreSQL port |
 | `REDIS_PORT` | `6379` | API | Redis port |
-| `MINIO_USER` | `minioadmin` | API + MinIO | MinIO access key |
-| `MINIO_PASSWORD` | `minioadmin` | API + MinIO | MinIO secret key |
+| `MINIO_USER` | — (required, no default) | API + MinIO | MinIO access key |
+| `MINIO_PASSWORD` | — (required, no default) | API + MinIO | MinIO secret key |
 | `MINIO_PORT` | `9000` | MinIO | MinIO API port |
 | `MINIO_CONSOLE_PORT` | `9001` | MinIO | MinIO web console port |
 | `API_PORT` | `8000` | API | Accounting API port |
@@ -2487,7 +2566,11 @@ Resources: 15 available
 ### Start the system
 
 ```bash
-cd agentic-accounting && docker compose up -d
+cd agentic-accounting
+# Precondition: every ${VAR:?} in docker-compose.yml must be set —
+# DB_PASSWORD, MINIO_USER, MINIO_PASSWORD, MCP_AUTH_TOKEN,
+# JWT_PRIVATE_KEY, JWT_PUBLIC_KEY, KATRA_API_KEY (see .env.example)
+docker compose up -d
 ```
 
 ### Stop the system

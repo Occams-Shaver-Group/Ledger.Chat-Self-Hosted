@@ -10,7 +10,7 @@ and by the posting service before insert — see
 
 ---
 
-## Project status (2026-11-28)
+## Project status (2026-11-29)
 
 This repository is **functional but not production-ready**. A full review is
 in [`docs/reviews/2026-11-28-code-review.md`](docs/reviews/2026-11-28-code-review.md).
@@ -23,10 +23,14 @@ The short version:
 | Chat UI (`chat-ui/`) | Implemented: entity switcher, COA/contacts/accounts admin, chat, plain-English books |
 | MCP gateway (`gateway/`) | 44 tools, all mapped; several schemas omit fields the API requires, so the call works only when those are sent |
 | Authentication | **Enforced everywhere.** Every business router requires a JWT; the chat UI has a session login; the MCP gateway requires `MCP_AUTH_TOKEN` and refuses to start without it; the chat socket authenticates its handshake |
-| Posting gate | **Enforced on every posting path** — REST post, orchestrator approve and the chat tools. At or above £500 a draft needs an approved request |
+| Posting gate | **Enforced on four paths, not every one** — `POST /api/v1/transactions/{id}/post` (via `ensure_approved`), the orchestrator approve, the chat `gl.*` tools and `POST /invoices/{id}/approve`. At or above £500 a draft needs an approved request. Reconciliation `create_and_match`, invoice credit notes, the invoice cancel reversal and recurring processing post directly and are **not** gated (known gap, pre-existing) |
 | VAT to the ledger | Wired: return boxes derive from the 2210/2220 and Revenue/Expense movements, so a filing reflects the ledger |
 | Reports | Reversed originals are included, so a reversal nets to zero; the Postgres balance sheet carries current-period profit and balances |
-| Document storage | Stored in Postgres with a SHA-256 content address (25 MiB cap); downloads return the bytes |
+| Invoice generation | The seller's own identity (name, address, company number, VAT number) prints on the PDF, taken from the entity; the invoice is **refused** rather than printed with a wrong company |
+| Invoice approval | An invoice's DR/CR goes through the approval gate (approve → posted → download/send); its credit note and cancel reversal do not. `send` no longer posts; it archives the copy it issues |
+| Approvals on a single-user book | A request no one else can decide is **decided and recorded** (self-authorised), instead of stranding the entry |
+| Documents | Uploaded bills are stored in Postgres with a SHA-256 content address (25 MiB cap); a bill's supplier number is kept and a second entry of the same bill is refused |
+| Document storage | Uploaded files are stored; every invoice **sent since F53** has an archived copy of the PDF it issued, and downloads return the bytes. A sent invoice with no archive answers 409 `invoice_pdf_not_archived` |
 | Schedules, email | A runner ticks every 60 s, runs due report schedules and recurring templates, and mails reports through SMTP **or AgentMail via the capability broker** (the inbox key stays in the vault) — recording `sent` / `generated` / `no_mailer` / `failed` |
 | `docker compose up` | **Does not work as-is** — see [Running with Docker](#running-with-docker) |
 
@@ -39,10 +43,10 @@ Do not put real books in this without reading the review first.
 ```
                     ┌──────────────┐        ┌──────────────┐
    MCP agent ──────►│ mcp-gateway  │───────►│              │
-   (SSE :3200)      │ 45 tools     │        │ accounting-  │      ┌──────────────┐
+   (SSE :3200)      │ 44 tools     │        │ accounting-  │      ┌──────────────┐
                     └──────────────┘        │ api          │─────►│ Formance     │
                     ┌──────────────┐        │ FastAPI      │      │ ledger :3068 │
-   Browser ────────►│ chat-ui      │───────►│ 121 ops      │      └──────────────┘
+   Browser ────────►│ chat-ui      │───────►│ 131 ops      │      └──────────────┘
    (:3002)          │ :3000        │        │ :8000        │      ┌──────────────┐
                     └──────────────┘        └──────┬───────┘─────►│ Postgres     │
                                                    │              └──────────────┘
@@ -52,8 +56,8 @@ Do not put real books in this without reading the review first.
 
 | Service | Container port | Host default | Notes |
 |---|---|---|---|
-| `accounting-api` | 8000 | `${API_PORT:-8000}` | FastAPI, 121 operations |
-| `mcp-gateway` | 3200 | `${MCP_PORT:-3200}` | SSE transport, 45 tools |
+| `accounting-api` | 8000 | `${API_PORT:-8000}` | FastAPI, 131 operations |
+| `mcp-gateway` | 3200 | `${MCP_PORT:-3200}` | SSE transport, 44 mapped tools |
 | `chat-ui` | 3000 | `${UI_PORT:-3002}` | only with `--profile ui` |
 | `postgres` | 5432 | 5432 | app database |
 | `redis` | 6379 | 6379 | chat state |
@@ -94,33 +98,56 @@ Twelve services in total in `docker-compose.yml`.
   transfer, sales/purchase invoice, payments, prepayments), preview → approve
   → post, reversal with a compensating entry, JE numbering, audit trail.
 - Contacts: customers/suppliers/both, find-or-create from a transaction,
-  AR/AP balances, archive.
-- Invoices: draft → sent → paid/overdue → cancelled, PDF generation,
-  credit notes, contact balances.
-- Bank: CSV (8 UK banks + generic) and OFX import, dedup, 96 merchant rules,
-  reconciliation sessions (1:1, 1:many, partial), open-banking provider
-  abstraction.
+  AR/AP balances, archive, **near-duplicate detection** on capture (asks
+  instead of creating "RYMAN STATIONERY" beside "Ryman"), and **merge**
+  (`POST /api/v1/contacts/{id}/merge`) which repoints every reference,
+  sums the balances and archives the source — nothing is deleted.
+- Invoices: draft → **approved (posted)** → sent → paid/overdue → cancelled;
+  per-line VAT; `INV-YYYY-NNNN` numbering on approval (gaps are normal);
+  credit notes; the DR/CR previewed in the Entry preview and posted through
+  the approval gate; a PDF that prints the seller's real identity and is
+  **archived** at send (`documents.invoice_id`, `X-Invoice-PDF-Source`); an
+  Invoices panel in the chat UI beside the preview.
+- Bank: CSV (seven UK banks — Barclays, HSBC, Lloyds, Monzo, NatWest,
+  Revolut, Starling — plus a generic layout) and OFX import, dedup, 96
+  merchant rules, reconciliation sessions (1:1, 1:many, partial), open-banking
+  provider abstraction.
 - VAT: periods, 9-box returns, three schemes, adjustments, audit trail, MTD
   connection/submission scaffolding.
 - Reports: Postgres P&L / balance sheet / trial balance / AR / AP aging, plus
   Formance report types with a cross-check. Formats: JSON, CSV, HTML, PDF.
 - Multi-entity: entities, per-entity COA/ledger, scoping on most read paths.
-- Documents: PDF/JPG upload → OCR/text extraction → draft transaction →
-  review and confirm.
+- Documents: PDF/JPG/PNG upload → OCR/text extraction → draft transaction →
+  review and confirm; the uploaded file is stored and **linked to the entry it
+  justifies**; the ledger description is composed from the facts (supplier +
+  invoice number + date), not the OCR blob; a supplier's own invoice number is
+  kept and a duplicate bill is refused with **409 `duplicate_document`**.
 - Approvals: threshold tiers and a multi-level service (see limits).
 - Recurring templates: CRUD, pause/resume, process.
-- Chat UI: 25 routes — health, entity switcher, COA/contact/account CRUD,
+- Chat UI: 40 proxy routes — health, entity switcher, COA/contact/account CRUD,
   chat (11 constructor skills + 5 query types), plain-English books, reports.
-- MCP gateway: 45 tool definitions over SSE.
+- MCP gateway: 44 tool definitions over SSE.
 - Katra memory integration (optional) and vault-backed LLM calls
   (`LLM_VAULT_URL`, contract F43).
 
-**Not implemented, despite older docs**
+**Not implemented, despite older docs / still open**
 
-- Emailing *invoices* (status changes only; the mailer exists for scheduled reports).
-- Object-store documents (bytes live in Postgres; an object store is the scale path).
-- RBAC on business routes; approval thresholds on the posting path.
-- Background mirroring/outbox for Formance.
+- Emailing *invoices*: `send` archives and marks the copy sent — nothing leaves
+  the machine. The mailer exists for scheduled reports only, and by design it
+  degrades attachments to inline text, so a PDF attachment is unproven.
+- A customer-facing link for an invoice (the `viewed_at` column is written by
+  an endpoint nothing links to yet).
+- Object-store documents: bytes live in Postgres; MinIO is the scale path.
+- Entity scoping of invoices — `invoices` has no `entity_id`, so invoicing is
+  single-entity (the seller block and the GL posting share the same
+  resolution and refuse when several entities are active).
+- RBAC beyond auth: every business router requires a JWT, but only a few
+  actions require a *role* (contact merge and approval settings require
+  owner/admin). See the review for the per-route state.
+- A background worker for the Formance outbox: a failed mirror is recorded
+  (`GET /api/v1/ledger-outbox`, `POST /api/v1/ledger-outbox/replay`).
+  Startup calls `LedgerOutboxService.replay_pending_safely()`, so replay is
+  not only operator-driven; the manual route exists for a stuck row.
 
 ---
 
@@ -129,7 +156,7 @@ Twelve services in total in `docker-compose.yml`.
 `docker compose up -d` does **not** work from a clean checkout today. The real
 preconditions are:
 
-1. **Memory is opt-in.** The default stack has no Katra: the five
+1. **Memory is opt-in.** The default stack has no Katra: the four
    `accounting-katra-*` services sit behind the `katra` profile and
    `KATRA_ENABLED` defaults to false, so `docker compose up -d` builds
    nothing from outside this repository. To run the bundled appliance:
@@ -139,7 +166,7 @@ preconditions are:
    and set `KATRA_ENABLED=true` plus `KATRA_MCP_URL` in `.env`. Pointing at
    an external Katra (or another memory service) needs only `KATRA_MCP_URL`.
 2. **Migrations.** The API container runs `alembic upgrade head` in its
-   entrypoint before serving (head `023`). Without Docker,
+   entrypoint before serving (head `032`). Without Docker,
    `alembic upgrade head` from `api/` is still the manual step.
 3. **LLM provider.** The default is DeepSeek with an empty key, so chat and
    `/api/books` return 401 until you set one:
@@ -181,27 +208,38 @@ transcripts stay in Postgres and AGMT is for distilled memory.
 
 ## API surface
 
-121 operations over 19 routers, described by the live OpenAPI schema at
+131 operations over 20 route modules, described by the live OpenAPI schema at
 `/docs` and `/openapi.json`. Groups: auth, entities, coa, contacts,
 transactions, orchestrator, chat, invoices, bank, bank rules, reconciliation,
 vat, mtd, reports, formance reports, documents, approvals, recurring,
-open banking.
+open banking, ledger outbox. (Counted from the routers on 2026-11-29; the
+OpenAPI schema is authoritative.)
 
 The chat UI and MCP gateway sit on top of these; they do not have privileged
 access to anything the API does not expose.
 
 ## MCP surface (honest count)
 
-- `skills/registry.yaml` defines **44** tools and **all 44 have an endpoint
-  mapping** (v2 of the gateway, 2026-11-28). The former "Unknown tool" five
-  are resolved: `coa.load_template`, `coa.detail`, `report.trial_balance`
-  and `business.set_profile` now map; `memory.search` was removed (Katra is
-  a separate MCP server).
-- Six tools still need arguments the advertised schema does not list
-  (`gl.*` require `postings` + `idempotency_key`; `recon.start` its five
-  fields; `invoice.create` dates; `report.run` a template name + dates;
-  `report.schedule` all three fields). Extra arguments pass through, so the
-  call works when they are sent.
+- There are **two catalogues, for two surfaces**, and they are not the same
+  list: `api/src/skills/registry.yaml` (**46** tools) is what the chat tool
+  router offers and every entry is implemented in
+  `api/src/services/tool_executor.py`; `skills/registry.yaml` (**44**) is the
+  gateway's catalogue (mounted at `/app/skills/registry.yaml`) and every entry
+  has an endpoint mapping. The two extras exist only on the chat path:
+  `memory.search` (no HTTP endpoint) and `coa.delete_account` (the API's soft
+  delete at `DELETE /api/v1/coa/{id}` exists, but the gateway does not map it).
+- `invoice.send` now **requires an approved invoice** — it refuses with 422
+  `invoice_not_approved`. There is no `invoice.approve` tool: approval is a
+  human action in the UI (or `POST /api/v1/invoices/{id}/approve`).
+- Some advertised schemas are not the API contract: a required field is
+  missing (`gl.*` need an `idempotency_key`; the `gl.record_*` tools also
+  their `postings`; `recon.start` its four date/balance fields; `report.run`
+  advertises `report_type`, which is not an API field, and omits the
+  `template_name`; `report.schedule` its `template_id`, `schedule` and
+  `next_run`), and `invoice.create` lists `issue_date`/`due_date` without
+  marking them required. Extra arguments pass through, so the call works
+  when they are sent; [`SKILL.md`](SKILL.md) records the API-verified
+  contract for all 44 tools.
 - `bank.import_csv/ofx` read inside `IMPORT_DIR` (default `/app/imports`) and
   refuse any other path.
 - [`SKILL.md`](SKILL.md) records the API-verified required parameters for
@@ -212,8 +250,8 @@ access to anything the API does not expose.
 ## Testing
 
 ```bash
-cd api      && .venv/bin/python -m pytest -q   # 1507 passed, 11 skipped
-cd chat-ui  && .venv/bin/python -m pytest -q   #   67 passed
+cd api      && .venv/bin/python -m pytest -q   # 1812 passed, 12 skipped
+cd chat-ui  && .venv/bin/python -m pytest -q   #  113 passed
 ```
 
 The suite is green, and the review documents what it does **not** cover
@@ -238,9 +276,16 @@ tool contracts, scope-mismatched approvals).
 - **Settings endpoints** are behind the session and `api_base_url` must be
   an `http(s)` URL. They still let an authenticated owner point the UI at
   another host — treat that as an admin action.
-- The approval gate is mounted on **every** posting path: the orchestrator's
-  approve, `POST /transactions/{id}/post` and the chat tools all call
-  `ensure_approved` (review findings 19 and 20).
+- The approval gate covers four posting paths: the orchestrator's approve,
+  `POST /transactions/{id}/post`, the chat `gl.*` tools and
+  `POST /invoices/{id}/approve` all call `ensure_approved` (review findings
+  19 and 20). It is **not** on every path: reconciliation
+  `create_and_match`, invoice credit notes and the invoice cancel reversal
+  call `TransactionService.post_transaction` directly, and recurring
+  processing writes its own postings and sets the entry `posted`. This is a
+  known, pre-existing gap — recorded against the approval-gate
+  finding (19/20) in
+  [`docs/reviews/2026-11-28-code-review.md`](docs/reviews/2026-11-28-code-review.md).
 - Compose binds Postgres, Redis, MinIO, Formance, the API, the gateway and
   the UI to `127.0.0.1` by default, requires every secret
   (`${VAR:?…}`, see `.env.example`) and defines API/gateway healthchecks.
@@ -253,9 +298,15 @@ tool contracts, scope-mismatched approvals).
   “unverified/aspirational” describe intended behaviour, not current code.
 - [`MCP_DOCUMENTATION.md`](MCP_DOCUMENTATION.md) — protocol detail and the
   original tool reference.
-- [`docs/contracts/`](docs/contracts/) — 30 feature contracts (F1–F43),
+- [`docs/contracts/`](docs/contracts/) — 32 feature contracts (F0–F46),
   including [`F43`](docs/contracts/F43-katra-vault-llm.md) for vault-backed
   LLM keys.
+- [`docs/loop/`](docs/loop/) — the plan and boundaries for the most recent
+  work: attachments F47–F51, invoice generation F52–F54, and the invoice
+  approval flow F55–F56.
+- [`backlog/`](backlog/) — written proposals that are **not implemented**:
+  a bespoke journal entry described in chat, and the hosted half of invoicing
+  (email, customer link, chat→invoice, entity scoping, payment links).
 - [`docs/reviews/2026-11-28-code-review.md`](docs/reviews/2026-11-28-code-review.md)
   — this review, with evidence.
 

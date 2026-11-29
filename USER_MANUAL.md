@@ -2,44 +2,44 @@
 # Agentic Accounting — User Manual
 
 **Version 0.2.0**  
-**Last reviewed against code: 2026-11-28 (commit a5eb2bf)**
+**Last reviewed against code: 2026-11-29 (alembic head 032)**
 
 ---
 
 > ## Documentation status — read this first
 >
-> This manual was written in June 2026 for the MVP and has **not** been fully
-> rewritten for the current code. It is accurate about concepts and data
-> model, and inaccurate in the places listed below. Where the two disagree,
-> the code and [`README.md`](README.md) win; the review in
+> This manual was written in June 2026 for the MVP. Concepts and the data
+> model still hold; where this text disagrees with the code, the code and
+> [`README.md`](README.md) win. The review in
 > [`docs/reviews/2026-11-28-code-review.md`](docs/reviews/2026-11-28-code-review.md)
 > carries the evidence.
 >
-> **Verified and corrected in this revision:** installation prerequisites
-> (§2b), the LLM provider requirement, the Katra service names (§2c), the
-> chat UI port (3002, §3a), the approval tiers (§6), document storage
-> (§11), and the Docker command names (§12).
+> **Verified and corrected in this revision (2026-11-29):** installation
+> (§2b), the optional Katra profile (§2c), the chat UI's Invoices panel and
+> document upload (§3a–3b), contacts, near-duplicates and merge (§3d),
+> invoicing (§3e), the invoice tool rows and posting payload (§4b–4c), roles
+> (§5), approvals (§6), and document/PDF storage (§10).
 >
-> **Still aspirational — do not rely on these:**
-> - The chat UI is **not** “the same conversational experience” as the MCP
->   tools. It supports 11 transaction skills and 5 query types; it has no
->   invoice, bank-import, reconciliation, VAT, recurring, approval or
->   transaction-list/undo commands. Admin work (COA, contacts, entities,
->   accounts, reports, books) is done through forms, not chat.
-> - Invoice email, invoice view-tracking, and “mark as paid posts income” are
->   not implemented; `mark_paid` changes status and the contact balance only.
-> - Documents are not stored in MinIO: upload extracts text and keeps
->   metadata, but the bytes are discarded and download returns zeros.
-> - Report schedules are stored but never executed or emailed.
-> - Auth is enforced on every business route and the chat UI has a session
->   login (2026-11-28). The approval *thresholds* are still not mounted on
->   the posting path (review finding 19).
+> **Not implemented — do not rely on these:**
+> - The chat itself is not the same surface as the tools. It supports 11
+>   transaction skills and 5 query types; it has no conversational
+>   bank-import, reconciliation, VAT, recurring, transaction-list or undo
+>   command, and it cannot approve an invoice. Invoices are created in the
+>   **Invoices panel**, and admin work (COA, contacts, entities, accounts,
+>   reports, books) is done through forms. Document upload is the paperclip
+>   in the chat.
+> - Invoice **email delivery** is not implemented: `send` archives the PDF
+>   and marks the invoice sent; nothing leaves the machine.
+> - There is no customer-facing invoice link. `viewed_at` is written only by
+>   `PATCH /api/v1/invoices/{id}/viewed`, which nothing links to.
+> - “Mark as paid” does not post income; `mark_paid` changes status and the
+>   contact balance only.
 > - Personas (Professional/Friendly/Minimal) do not exist; the prompt is
 >   fixed.
 >
-> Sections not listed above should still be read critically; the June 2026
-> text predates multi-entity, Formance reports, document upload, the
-> vault-backed LLM, and the chat UI admin panels.
+> The conversation examples below show the intended phrasing. When a
+> paragraph says the UI cannot do something, that is the current state, not
+> a roadmap.
 
 ---
 
@@ -123,31 +123,36 @@ Both pathways use the same MCP gateway (port 3200) and the same accounting API (
 
 ### 2b. Installation
 
-There is **no `.env.example`** and the stack does not come up from a bare
-`docker compose up -d`. The working sequence is:
+The stack does not come up from a bare `docker compose up -d`: every secret
+is required (`${VAR:?…}`), and the Katra services are behind a profile. The
+working sequence is:
 
 ```bash
 # Step 1: Clone the repository
 git clone https://github.com/kolegadev/agentic-accounting-v3.git
 cd agentic-accounting-v3
 
-# Step 2: Provide an LLM key (chat and "books in plain English" need one)
+# Step 2: Copy the variable list and fill in the secrets
+cp .env.example .env
+
+# Step 3: Provide an LLM key (chat and "books in plain English" need one)
 export LLM_API_KEY=...            # DeepSeek by default
 # ...or point at a Katra vault secret instead of holding a key:
 # export LLM_VAULT_URL=http://127.0.0.1:9012
 # export LLM_VAULT_SECRET_ID=team:my-team/DEEPSEEK_API_KEY
 
-# Step 3: The five accounting-katra-* services build from ../Projects/katra.
-# Clone Katra there, or remove those services from docker-compose.yml.
+# Step 4: JWT keys (one pair per deployment) — BEFORE the first `up`.
+# Compose interpolates ${JWT_PRIVATE_KEY:?} and ${JWT_PUBLIC_KEY:?}, so a
+# start without them fails before any container is created.
+./scripts/gen-jwt-keys.sh    # paste the two printed lines into .env
 
-# Step 4: Start the core services
+# Step 5: Start the core services (the four accounting-katra-* services
+# are optional and sit behind the `katra` profile)
 docker compose up -d postgres redis minio formance-postgres formance-ledger accounting-api
 
-# Step 5: Create the schema — the API does NOT run migrations on boot
-docker compose run --rm accounting-api alembic upgrade head   # 17 revisions
-
-# Step 6: JWT keys (one pair per deployment)
-./scripts/gen-jwt-keys.sh    # paste the two printed lines into .env
+# Step 6: The API container runs `alembic upgrade head` in its entrypoint
+# before serving (head 032). Without Docker, the manual step is:
+# docker compose run --rm accounting-api alembic upgrade head
 
 # Step 7: Gateway and UI
 docker compose up -d mcp-gateway
@@ -162,7 +167,7 @@ an HttpOnly session cookie.
 **What runs:**
 - PostgreSQL 16 (application tables) and Formance Postgres (ledger)
 - Redis 7 (chat state)
-- MinIO (object store — not used by document upload yet)
+- MinIO (object store — documents are stored in Postgres, not here)
 - Accounting API (FastAPI on port 8000)
 - MCP Gateway (port 3200, matching the compose mapping and the image)
 - Formance Ledger (v2, cross-check engine, port 3068)
@@ -171,7 +176,9 @@ an HttpOnly session cookie.
 **Verify:**
 
 ```bash
-docker compose ps                  # only 7 of 12 services define healthchecks
+docker compose ps                  # nine of the twelve services define
+                                   # healthchecks; chat-ui and two Katra
+                                   # services (server, minio) do not
 curl http://localhost:8000/health  # → {"status":"ok"}
 curl http://localhost:3200/health  # → {"status":"ok","auth":"token"} (503 degraded if the API is down)
 ```
@@ -179,14 +186,18 @@ curl http://localhost:3200/health  # → {"status":"ok","auth":"token"} (503 deg
 ### 2c. Optional: Cognitive Memory (Katra)
 
 Katra-Agentic-Memory provides persistent, searchable memory across sessions.
-In `docker-compose.yml` it is **five services that are always defined** —
-`accounting-katra-mongo`, `accounting-katra-redis`, `accounting-katra-minio`,
-`accounting-katra-server` (MCP on 3113, HTTP API on 9013) — not an optional
-profile. There is no `katra-memory` service and no `--profile memory`.
+In `docker-compose.yml` it is **four services behind the `katra` profile** —
+`accounting-katra-mongo`, `accounting-katra-redis`,
+`accounting-katra-minio` and `accounting-katra-server` (MCP on 3113, HTTP
+API on 9013). They are not started by default: `KATRA_ENABLED`
+defaults to false, so `docker compose up -d` brings up the bookkeeping stack
+with no memory appliance. Start it explicitly with
+`docker compose --profile katra up -d`, then set `KATRA_ENABLED=true` and
+`KATRA_MCP_URL` in `.env`.
 
-The Katra source is expected at `../Projects/katra` next to this repo; without
-that checkout the compose build fails, so either clone it there or delete the
-five `accounting-katra-*` services.
+The Katra source is expected at `../Projects/katra` next to this repo
+(override with `KATRA_BUILD_CONTEXT`); without that checkout the profile's
+build fails. Leaving the profile off needs no Katra checkout.
 
 The API reaches Katra through `KATRA_MCP_URL`
 (`http://accounting-katra-server:3113/mcp`) and `KATRA_API_KEY`. If Katra is
@@ -307,8 +318,9 @@ Open your browser to:
 http://localhost:3002
 ```
 
-You will see the ledger.chat interface: an entity switcher, tabs for the
-dashboard, chart of accounts, contacts, accounts, reports and a chat panel.
+You will see the ledger.chat interface: an entity switcher, panes for books,
+contacts, invoices, entry preview and Formance reports, admin forms for the
+chart of accounts and accounts, and a chat panel.
 There is **no automatic “Set Up My Business” wizard** — create the company
 with the “New company” form (or `POST /api/v1/entities/`), then initialise its
 books with `POST /api/v1/entities/{id}/setup`.
@@ -321,9 +333,21 @@ books with `POST /api/v1/entities/{id}/setup`.
   `account_balance`, `accounts`, `contacts`, `pending`)
 - It builds a **draft** which you review and approve; nothing posts until you
   approve it
-- It cannot create invoice records, import banks, run reconciliation, file
-  VAT, manage recurring templates or undo a posted entry — use the forms or
-  the API for those
+- The chat itself cannot create invoice records, import banks, run
+  reconciliation, file VAT, manage recurring templates or undo a posted
+  entry — use the forms, the Invoices panel or the API for those
+- The paperclip uploads a PDF/JPG/PNG as a bill; the extraction becomes a
+  draft in Entry preview (see §3b)
+
+**The right-hand pane.** The **Invoices** panel sits below the chat and above
+**Entry preview**; **Formance reports** follow, and **Books in plain
+English** and **Contacts** sit above the chat. The Invoices panel lists
+invoices; `+ New` opens an expandable card that creates a draft with lines in
+pounds and the four VAT rates; clicking an invoice shows its card. The
+draft's DR/CR is rendered into the shared Entry preview, where Approve and
+Reject sit. Once the journal is posted, the card offers Download PDF and
+Send. The seller's address on the printed invoice comes from 🏢 Company →
+Edit.
 
 **Keyboard shortcuts:**
 - `Enter` — send message
@@ -345,6 +369,32 @@ Everyday bookkeeping is conversational. Here are the patterns.
 - Debit: Office Supplies (Expense) £50.00
 - Debit: VAT Input (Asset) £10.00
 - Credit: Bank Current Account (Asset) £60.00
+
+#### Uploading a Bill
+
+Use the paperclip in the chat to attach a supplier invoice or receipt
+(PDF, JPG or PNG). The chat path caps the file at 10 MB; the standalone
+`POST /api/v1/documents/upload` endpoint accepts up to 25 MiB.
+
+The bytes are kept — stored in Postgres under their SHA-256 content address,
+not discarded — and linked to the draft they justify. Extraction turns the
+document into a draft in Entry preview; confirming it posts through the same
+approval gate as any other entry.
+
+Two checks apply to bills:
+
+- **The supplier's own number is kept.** If extraction reads an invoice
+  number, it is stored with the entry and a second entry for the same
+  supplier and number is refused with **409 `duplicate_document`**.
+- **A near-duplicate supplier is asked about.** If the name resembles an
+  existing contact, the preview asks which card to use instead of silently
+  creating “RYMAN STATIONERY” beside “Ryman”.
+
+The ledger description is composed from the facts — contact, document noun,
+reference and date (`Jersey Telecom invoice JT-2026-8841, 12 Nov 2026`), one
+line and at most 120 characters, never the raw OCR blob. With no contact
+known, the fallback is the first non-empty extracted line, capped at 80
+characters.
 
 #### Recording Income
 
@@ -432,6 +482,28 @@ Contacts are customers, suppliers, or both. The system tracks balances and trans
 
 Contact types: `customer`, `supplier`, `both`, `other`.
 
+#### When a Name Looks Familiar
+
+Capturing a bill runs a similarity check over the active contacts. A name
+close to an existing card (`RYMAN STATIONERY` beside `Ryman`) does not create
+a second contact: the draft asks which card the bill belongs to, with the
+closest suggestion. Answering that question is what stamps the counterparty;
+the entry cannot post until a counterparty is named.
+
+#### Merging Duplicate Contacts
+
+If two cards already exist, fold one into the other with
+`POST /api/v1/contacts/{id}/merge` and `{"source_id": "<the duplicate>"}`
+(owner or admin). The target keeps its id; every contact reference moves to
+it, the three balance counters are summed, and the source is **archived**.
+Nothing is deleted — the retired card keeps its name and archived status for
+the audit trail, but releases its `email` and `vat_number` to the target
+(both are UNIQUE across live and archived cards). A self-merge, an
+already-archived card or a cross-type merge (customer into supplier) is
+refused with 422.
+
+Merge is an API and UI action; **no MCP tool wraps it**.
+
 #### Listing Contacts
 
 > **You:** Who are my suppliers?  
@@ -455,59 +527,154 @@ Contact types: `customer`, `supplier`, `both`, `other`.
 > **You:** Archive old supplier XYZ Corp  
 > **System:** Archived. XYZ Corp moved to archive. Historical transactions preserved.
 
-Archived contacts are hidden from lists but preserved in the database. They can be unarchived if needed.
+Archived contacts are hidden from lists but preserved in the database.
+There is no unarchive endpoint; merge also uses archive to retire the
+duplicate while keeping its row.
 
 ### 3e. Invoicing
 
 #### Creating an Invoice
 
 > **You:** Create invoice for ABC Ltd: 10 hours consulting at £80/hr plus VAT  
-> **System:** Invoice INV-2026-0012 — ABC Ltd. 10 hours × £80.00 = £800.00 + £160.00 VAT (20%) = £960.00 total. Issue date today, due in 30 days. Create?  
-> **You:** Yes  
-> **System:** Created. INV-2026-0012 saved as Draft. Say "Send INV-2026-0012" when ready.
+> **System:** Draft created for ABC Ltd. 10 hours × £80.00 = £800.00 + £160.00 VAT (20%) = £960.00. Issue date today, due in 30 days. The DR/CR is in Entry preview; approve it when you are ready.
 
-Multi-line invoices:
-> **You:** Create invoice for Acme: Website design £2,500, Hosting setup £250, both at 20% VAT  
-> **System:** *[Displays line items and total. Confirm to create.]*
+In the chat UI, `+ New` in the **Invoices** panel opens a card with the
+customer, issue date and due date (defaulted from the customer's
+`payment_terms`: “Net 30” → 30 days, “Due on Receipt” → 0, anything else →
+30), plus lines in pounds and the four VAT rates (`20%`, `5%`, `0%`,
+`exempt`). Via the API the draft is
+`POST /api/v1/invoices` with `contact_id`, `issue_date`, `due_date` and at
+least one line; `unit_price` is **pence**.
 
-Invoice statuses:
-- **Draft** — editable, not yet sent
-- **Sent** — immutable (cannot be edited; corrections require credit notes)
-- **Viewed** — customer has opened/viewed the PDF
-- **Paid** — payment received in full
-- **Overdue** — past due date, not paid
-- **Cancelled** — voided
+Creating a draft assigns no invoice number and posts nothing. The number is
+assigned on approval, so `INV-YYYY-NNNN` appears only once the invoice has
+been approved. Numbering is `MAX(suffix)+1`: rejecting the highest draft
+reuses its number, while rejecting a lower draft leaves a permanent gap;
+cancelling keeps the number on the cancelled row.
+
+Invoice statuses: **Draft** (not editable — there is no invoice update
+endpoint, only `PATCH /{id}/viewed`; correct a draft by rejecting it and
+creating a new one. “Approved but unsent” is still a draft with a posted
+journal), **Sent** (immutable; corrections by credit
+note), **Viewed** (set only by `PATCH /api/v1/invoices/{id}/viewed`, which
+nothing links to), **Paid**, **Overdue**, **Cancelled**.
+
+#### Approving an Invoice
+
+Approval is the step that creates and posts the journal:
+
+1. `GET /api/v1/invoices/{id}/preview` shows the legs that would post:
+   Accounts Receivable **1100** debited with the gross, Revenue **4000**
+   credited with the net, and Output VAT **2210** credited with the VAT
+   (no VAT leg when the invoice has no VAT).
+2. `POST /api/v1/invoices/{id}/approve` assigns `INV-YYYY-NNNN`, creates the
+   journal and runs the approval gate (`ensure_approved`). Below
+   £500 the journal posts at once. At or above £500, when a decision is
+   still needed, the reply is **200** with `status: "pending_approval"` and
+   an `approval_id`; the journal stays a draft, and calling approve again
+   after the request is granted posts it.
+   Approval is idempotent: a posted journal is returned as `posted` and is
+   not posted twice.
+
+There is **no `invoice.approve` MCP tool**. Approval is the UI's Approve
+button or the API call above. `send` cannot substitute for it: see below.
+
+> **Single-user books.** At or above the threshold with no independent
+> approver, the request is decided at creation and recorded as
+> **self-authorised** (`solo_approver`, the requester as approver, a comment
+> saying it is not a second signature), rather than being left pending for a
+> person who does not exist. That shortcut is role-gated: a requester whose
+> role is not owner/admin/accountant/bookkeeper is not auto-decided. See §6.
 
 #### Sending an Invoice
 
 > **You:** Send invoice INV-2026-0012  
-> **System:** INV-2026-0012 marked as sent. PDF available at `GET /api/v1/invoices/{id}/pdf`.
+> **System:** INV-2026-0012 marked as sent. The PDF that was issued is archived.
 
-> **Important:** there is **no email delivery and no view tracking**. “Send” flips the status to `sent` and posts the GL entry; nothing leaves the machine. The PDF is only produced when you request it.
+Sending **does not touch the ledger**. It requires the journal to be
+**posted** first; otherwise the call fails with **422
+`invoice_not_approved`**. On success it renders the PDF, stores it
+(content-addressed, linked to the invoice) and marks the invoice `sent` in
+the same commit.
+
+> **Important:** there is **no email delivery and no customer-facing link**.
+> “Send” archives the document and changes the status; nothing leaves the
+> machine. `viewed_at` is written only by `PATCH /api/v1/invoices/{id}/viewed`,
+> which nothing links to.
+
+#### Seller Identity on the PDF
+
+The invoice prints the seller's real identity, taken from the active entity:
+`name`, `address_line1`, `address_line2`, `city`, `postcode`, `country`,
+`company_number`, `email`, `phone`, and the VAT number when the entity is
+VAT-registered. There is no fallback address: if `name`, `address_line1`,
+`city` or `postcode` is missing (or `vat_number` when VAT-registered),
+rendering is refused with **422 `seller_identity_incomplete`** and a
+`missing_fields` list. A refused invoice is better than a false document.
+
+Fill these in 🏢 Company → Edit (the Company modal), or via
+`PATCH /api/v1/entities/{id}`. Invoicing resolves the seller and the ledger
+posting through the same single-entity lookup, so neither guesses: the
+posting refuses with 409 `ambiguous_invoice_entity`, and the PDF is refused
+as `seller_identity_incomplete` naming the ambiguity.
+
+#### Downloading the Archived Copy
+
+`GET /api/v1/invoices/{id}/pdf`:
+
+- a **sent** invoice serves the **archived bytes** it issued
+  (`X-Invoice-PDF-Source: archived`), so later edits cannot change the copy
+  the customer received;
+- a **draft that has never been sent** is rendered on demand
+  (`X-Invoice-PDF-Source: rendered`);
+- a sent invoice with no archive is **409 `invoice_pdf_not_archived`** — a
+  deliberate dead end, because a re-render is not the document that went
+  out.
+
+#### Cancelling or Rejecting a Draft
+
+- `POST /api/v1/invoices/{id}/reject` discards a **draft**. If its journal is
+  also still a draft, that is deleted with it; nothing posted, so nothing is
+  reversed. An approved draft whose journal already posted cannot be
+  rejected (**422 `invoice_already_posted`**) — cancel it instead.
+- `POST /api/v1/invoices/{id}/cancel` is for a **draft** invoice, including
+  an approved-but-unsent one whose journal is posted. For a posted journal it
+  posts a **reversing journal** (append-only). Cancel is guarded by status,
+  so a second call is **422** (`InvoiceLifecycleError`): it cannot reverse
+  twice, but it is not idempotent either. A **sent** invoice cannot be
+  cancelled — issue a credit note instead.
 
 #### Marking an Invoice as Paid
 
 > **You:** Mark invoice INV-2026-0012 as paid  
 > **System:** INV-2026-0012 marked as Paid. Contact AR balance updated.
 
-`mark_paid` changes the invoice status and the contact's balance. It does
-**not** create a bank receipt or post an income transaction — record the
-receipt separately (review finding 28).
+`mark_paid` changes the invoice status (from `sent`, `viewed` or `overdue`)
+and the contact's balance. It does **not** create a bank receipt or post an
+income transaction — record the receipt separately.
 
 #### Credit Notes
 
-> **You:** Create a credit note for £200 against invoice INV-2026-0012 — overcharge on hosting  
-> **System:** Credit Note CN-2026-0005 created. £200.00 credited against INV-2026-0012. Total originally £960.00, net after credit £760.00.
+> **You:** Create a credit note against invoice INV-2026-0012 — overcharge on hosting  
+> **System:** Credit Note CN-2026-0005 created for the full invoice value. The original is marked cancelled.
 
-Credit notes generate CN-YYYY-NNNN references, linked to the original invoice. They offset the original amount.
+Credit notes take `CN-YYYY-NNNN` references and are linked to the original
+invoice. The route exposes `reason` only: the credit is the **full value** of
+the invoice (there is no partial-amount parameter), and the original is
+marked cancelled.
 
 #### Overdue Check
 
 > **You:** Which invoices are overdue?  
-> **System:** *[Lists all invoices past due date not in Paid/Cancelled status, with days overdue and amounts]*
+> **System:** *[Lists the `sent`/`viewed` invoices past their due date — the ones this call has just moved to `overdue` — with days overdue and amounts]*
+
+`GET /api/v1/invoices/overdue` selects only invoices with `status in
+("sent", "viewed")` and a past due date, transitions them to `overdue`, and
+returns just those newly transitioned rows. Invoices already `overdue` from
+an earlier call are **not** returned.
 
 > **You:** Send reminders for all overdue invoices  
-> **System:** *[Confirms which invoices would get reminders. Full reminder automation in Phase 2.]*
+> **System:** Not implemented — no reminder email is sent.
 
 ### 3f. Bank Import & Reconciliation
 
@@ -573,7 +740,7 @@ Agentic Accounting supports three UK VAT schemes:
 | Scheme | How VAT Is Calculated | Best For |
 |---|---|---|
 | **Standard Accrual** | VAT recognised on invoice date | Most businesses |
-| **Cash Accounting** | VAT recognised on payment date | Businesses with late-paying customers |
+| **Cash Accounting** | VAT recognised on the transaction's recorded date | Businesses with late-paying customers |
 | **Flat Rate** | Simplified % of gross turnover | Small businesses with low expenses |
 
 #### VAT Return Preview
@@ -586,14 +753,14 @@ Agentic Accounting supports three UK VAT schemes:
 | Box | Description | What It Contains |
 |---|---|---|
 | Box 1 | VAT due on sales | Output VAT from invoices and income |
-| Box 2 | VAT due on EU acquisitions | 0 for most UK businesses |
+| Box 2 | VAT due on EU acquisitions | always 0 in this implementation |
 | Box 3 | Total output VAT | Box 1 + Box 2 |
-| Box 4 | VAT reclaimed on purchases | Input VAT from expenses |
+| Box 4 | VAT reclaimed on purchases | Input VAT from expenses (account 2220) |
 | Box 5 | Net VAT | Box 3 − Box 4 |
 | Box 6 | Total sales (excl. VAT) | Net value of all sales |
 | Box 7 | Total purchases (excl. VAT) | Net value of all purchases |
-| Box 8 | EU sales | 0 for most UK businesses |
-| Box 9 | EU acquisitions | 0 for most UK businesses |
+| Box 8 | EU sales | always 0 in this implementation |
+| Box 9 | EU acquisitions | always 0 in this implementation |
 
 #### Viewing VAT Transactions
 
@@ -611,13 +778,24 @@ Agentic Accounting supports three UK VAT schemes:
 #### VAT Audit Trail
 
 > **You:** Show VAT audit trail for Q2 2026  
-> **System:** *[Displays every transaction, adjustment, and source document linked to the return — MTD digital-link compliant]*
+> **System:** *[Displays every transaction and adjustment contributing to the boxes, with the audit entries behind each figure]*
 
-The audit trail is **Making Tax Digital (MTD) compliant**: every figure in every box is traceable back to the source transaction. No cut-and-paste. HMRC can verify the full chain.
+The audit trail records each contributing transaction/posting and each
+manual adjustment, so a figure can be traced to a ledger entry or an
+adjustment. It does **not** attach the original source document to the
+return.
 
-#### MTD Submission to HMRC (Phase 2)
+#### MTD Submission to HMRC
 
-When MTD submission is enabled:
+The submission routes exist: `POST /api/v1/mtd/submit/{vat_return_id}`,
+`GET /api/v1/mtd/obligations`, `GET /api/v1/mtd/submissions/{id}` and
+`GET /api/v1/mtd/test-connection`. They call HMRC's test API
+(`https://test-api.service.hmrc.gov.uk` by default) when `HMRC_CLIENT_ID`,
+`HMRC_CLIENT_SECRET` and `HMRC_VRN` are set; with none configured they fail
+at authentication. A live filing is **not configured or proven** in this
+deployment.
+
+When those credentials are present:
 
 > **You:** Submit my Q2 VAT return to HMRC  
 > **System:** Validating digital links… All 9 boxes traceable. Submitting to HMRC… Accepted. HMRC Correlation ID: abc123-def456. Submission receipt stored.
@@ -674,11 +852,15 @@ All reports support multiple formats:
 
 Frequencies: `daily`, `weekly`, `monthly`, `quarterly`.
 
+The in-process scheduler runs due schedules every 60 seconds and mails the
+report through SMTP or AgentMail when a mailer is configured. With no mailer
+the run is still recorded, with `no_mailer`; it is not silently dropped.
+
 ---
 
 ## 4. Pathway B: AI Agent-Directed (MCP Tools)
 
-Pathway B lets an MCP-compatible AI agent invoke accounting tools directly. The agent reads `SKILL.md` from the repository root, discovers all 40+ tools, and calls them via the MCP gateway on port 3200.
+Pathway B lets an MCP-compatible AI agent invoke accounting tools directly. The agent reads `SKILL.md` from the repository root, discovers the 44 gateway tools (all mapped), and calls them via the MCP gateway on port 3200. The 46-tool catalogue in `api/src/skills/registry.yaml` belongs to the chat/API path, not this gateway.
 
 ### 4a. Setting Up Your Agent
 
@@ -711,7 +893,6 @@ The gateway requires the token: it refuses to start without `MCP_AUTH_TOKEN`
 and answers 401 without the header (review finding 11). Only a single-user
 deployment on loopback should set `MCP_ALLOW_UNAUTHENTICATED=1`, which
 accepts every client and prints a warning at startup.
-```
 
 #### OpenClaw
 
@@ -743,34 +924,47 @@ curl -X POST http://localhost:3200/message \
 
 ### 4d. Cross-Agent Memory with Katra
 
-When Katra is enabled, your accounting conversations are automatically persisted across any MCP agent you use. This means:
+Katra is one of four chat-memory backends, chosen by `MEMORY_BACKEND`:
 
-- Start setting up your business in **Claude Code** at your desk
-- Continue reconciling transactions in **OpenClaw** on your laptop
-- Check VAT returns via **Kolega Code** in the terminal
+| Value | Store |
+|---|---|
+| `postgres` (default) | `chat_memory_turns`, scoped by `user_id` |
+| `agmt` | an AGMT store (`AGMT_URL`), turns private to `user_id` unless `AGMT_SHARED_ID` is set |
+| `katra` | the Katra MCP client (`KATRA_MCP_URL`, `KATRA_API_KEY`) |
+| `none` | Redis only (1 h TTL) |
 
-No manual data export, no copy-paste, no cloud sync — Katra stores everything locally in MongoDB, Redis, and MinIO inside the Docker stack.
+The seam is two operations (`store_conversation_event`, `get_recent_events`),
+so switching backend is a deployment decision. With Katra, conversation
+turns are written to the Katra store the deployment points at; they are not
+automatically shared between different agents unless they use the same
+account and store.
 
-**How it works:**
-1. Every conversation turn is stored as an **episodic event** in Katra (tagged with session ID and agent source)
-2. The full session context (active bank account, current VAT period, open reconciliation) is stored as a **semantic fact**
-3. When you start a new session in any agent, the ChatService queries Katra for your recent events and rebuilds the conversation state
-4. The agent picks up exactly where you left off — same history, same context, same persona
-
-**Disabling cross-agent memory:** Set `KATRA_ENABLED=false` to use Redis-only persistence (1-hour TTL, no cross-agent sharing).
+**Disabling cross-agent memory:** set `KATRA_ENABLED=false` and choose
+another backend (the default `postgres` needs no appliance). Turn history is
+scoped by user id, not by agent.
 
 ### 4b. MCP Tool Reference
 
 All tools use **SSE transport** on `http://localhost:3200/sse`, authenticated
 with `Authorization: Bearer $MCP_AUTH_TOKEN`. Amounts are in **pence** (integers). IDs are **UUIDs**.
 
-> **These tables are the June 2026 design, not the current contract.** The
-> agent-verified required parameters, per-tool status and the API payload
-> shapes are in [`SKILL.md`](SKILL.md); eight tools listed here fail with 422
-> as written (`gl.record_*`, `recon.start`, `invoice.create`, `report.run`,
-> `report.schedule`), `bank.import_*` drop the required `account_id`, and the
-> four `vat.*` tools are broken by a path-substitution bug (review finding 14).
-> For `gl.*` you must send `postings` and `idempotency_key`.
+> **These tables are the advertised tool schemas, not the API contract.**
+> The gateway forwards arguments unvalidated. It loads `./skills/registry.yaml`
+> (**44** tools) and every one maps to an endpoint, so `tools/list` returns
+> 44. The **46**-tool catalogue at `api/src/skills/registry.yaml` belongs to
+> the chat/API path: its extras are `memory.search` and `coa.delete_account`
+> (the API does have `DELETE /api/v1/coa/{id}`, but the gateway has no
+> mapping for that tool).
+>
+> Several tool schemas omit fields the API requires, so the call works only
+> when they are sent: `gl.*` need `idempotency_key` (the `gl.record_*` tools
+> also `postings`); `recon.start` needs four more date/balance fields;
+> `report.run` advertises `report_type`, which is not an API field, and
+> needs `template_name`; `report.schedule` needs `template_id`, `schedule`
+> and `next_run`. `invoice.create` advertises `issue_date`/`due_date` but
+> does not mark them required. The `vat.*` path bug is fixed, and
+> `bank.import_*` map the required `account_id`. [`SKILL.md`](SKILL.md)
+> carries the verified per-tool contract.
 
 ---
 
@@ -780,7 +974,7 @@ with `Authorization: Bearer $MCP_AUTH_TOKEN`. Amounts are in **pence** (integers
 |---|---|---|---|
 | `coa.list` | List all accounts in the chart of accounts | _(none)_ | `include_inactive` (bool) |
 | `coa.add_account` | Create a new account | `code`, `name`, `category`, `type` | `vat_rate`, `parent_id` |
-| `coa.edit_account` | Update an existing account | `account_id` | `code`, `name`, `category`, `type`, `is_active` |
+| `coa.edit_account` | Update an existing account | `account_id` | `name`, `category`, `type`, `is_active`; `code` is only a lookup key, not an editable field |
 | `coa.set_vat_rate` | Set/update the default VAT rate | `account_id`, `vat_rate` | — |
 
 **Categories:** `Asset`, `Liability`, `Equity`, `Revenue`, `Expense`  
@@ -806,29 +1000,36 @@ with `Authorization: Bearer $MCP_AUTH_TOKEN`. Amounts are in **pence** (integers
 
 | Tool ID | Description | Required | Optional |
 |---|---|---|---|
-| `gl.record_expense` | Record a business expense with VAT | `description`, `amount` | `vat_rate`, `contact`, `date` |
-| `gl.record_income` | Record revenue/income received | `description`, `amount` | `vat_rate`, `contact`, `date` |
-| `gl.record_transfer` | Transfer between bank accounts | `from_account`, `to_account`, `amount` | `date`, `description` |
-| `gl.journal_entry` | Create a manual journal entry | `date`, `postings` | `reference`, `description` |
-| `gl.list_transactions` | Browse/search recent transactions | _(none)_ | `start_date`, `end_date`, `account_id`, `contact_id`, `limit` |
+| `gl.record_expense` | Record a business expense with VAT | `description`, `postings`, `idempotency_key` | `effective_date`, `contact_id`, `vat_rate` (tool only) |
+| `gl.record_income` | Record revenue/income received | `description`, `postings`, `idempotency_key` | `effective_date`, `contact_id`, `vat_rate` (tool only) |
+| `gl.record_transfer` | Transfer between bank accounts | `description`, `postings`, `idempotency_key` | `effective_date` |
+| `gl.journal_entry` | Create a manual journal entry | `description`, `postings`, `idempotency_key` | `effective_date`, `contact_id` |
+| `gl.list_transactions` | Browse/search recent transactions | _(none)_ | `start_date`, `end_date`, `contact_id`, `limit`; `account_id` is passed but is not a filter on this route |
 | `gl.transaction_detail` | Get full detail of a transaction | `transaction_id` | — |
 | `gl.undo_transaction` | Reverse a previously recorded transaction | `transaction_id` | — |
 
-**Postings format (journal_entry):**
+The tool's own `amount` / `vat_rate` / `from_account` fields are **not** the
+API contract: the API creates a transaction from explicit posting legs and
+ignores the rest. Build the legs yourself.
+
+**Postings format (all `gl.*` writes):**
 
 ```json
 {
-  "date": "2026-06-15",
-  "reference": "JE-2026-001",
+  "effective_date": "2026-06-15",
   "description": "Correct depreciation for Q2",
   "postings": [
-    {"account_id": "5500-uuid", "amount": 50000, "side": "debit"},
-    {"account_id": "1600-uuid", "amount": 50000, "side": "credit"}
-  ]
+    {"account_id": "5500-uuid", "debit_amount": 50000},
+    {"account_id": "1600-uuid", "credit_amount": 50000}
+  ],
+  "idempotency_key": "a-uuid-you-generate"
 }
 ```
 
-> Amounts in pence. £500.00 = `50000`.
+Each leg has **exactly one** of `debit_amount` or `credit_amount`, both in
+pence, and the legs must balance. `idempotency_key` is a UUID; a retry with
+the same key returns **409** and the existing transaction id, not a second
+posting. `date` is not a field — use `effective_date`.
 
 ---
 
@@ -841,6 +1042,10 @@ with `Authorization: Bearer $MCP_AUTH_TOKEN`. Amounts are in **pence** (integers
 | `contact.list` | List all contacts | _(none)_ | `type`, `search` |
 | `contact.detail` | Get full details of a contact | `contact_id` | — |
 | `contact.archive` | Archive (soft-delete) a contact | `contact_id` | — |
+
+There is **no `contact.merge` tool**. The endpoint
+`POST /api/v1/contacts/{id}/merge` exists (owner/admin) and is what §3d uses;
+an agent must call it over HTTP.
 
 **Contact Types:** `customer`, `supplier`, `both`, `other`
 
@@ -878,14 +1083,24 @@ with `Authorization: Bearer $MCP_AUTH_TOKEN`. Amounts are in **pence** (integers
 
 | Tool ID | Description | Required | Optional |
 |---|---|---|---|
-| `invoice.create` | Create a new sales invoice | `contact_id`, `lines` | `issue_date`, `due_date`, `notes` |
-| `invoice.send` | Send a draft invoice to customer | `invoice_id` | — |
+| `invoice.create` | Create a new sales invoice **draft** | `contact_id`, `issue_date`, `due_date`, `lines` | `notes`, `currency` |
+| `invoice.send` | Issue an **approved** draft: archive the PDF, mark `sent` | `invoice_id` | — |
 | `invoice.list` | List invoices | _(none)_ | `status`, `contact_id` |
-| `invoice.mark_paid` | Mark an invoice as paid | `invoice_id` | — |
-| `invoice.credit_note` | Issue a credit note | `invoice_id` | `reason`, `amount` |
+| `invoice.mark_paid` | Mark an invoice as paid (no GL posting) | `invoice_id` | — |
+| `invoice.credit_note` | Issue a **full-value** credit note | `invoice_id` | `reason` (query); `amount` is not accepted |
 | `invoice.overdue` | List all overdue invoices | _(none)_ | — |
 
 **Invoice Statuses:** `draft`, `sent`, `viewed`, `paid`, `overdue`, `all`
+(the stored statuses also include `cancelled`)
+
+`invoice.send` refuses with **422 `invoice_not_approved`** unless the
+invoice's journal is already posted. There is **no `invoice.approve` tool**:
+approval is `POST /api/v1/invoices/{id}/approve` or the UI's Approve button.
+The PDF prints the entity's real seller identity and is archived at send; a
+missing address is 422 `seller_identity_incomplete`, not a fallback company.
+
+`invoice.create` assigns **no reference** — `INV-YYYY-NNNN` is assigned at
+approval. A response with `"reference": null, "status": "draft"` is normal.
 
 **Line items format:**
 
@@ -921,12 +1136,19 @@ with `Authorization: Bearer $MCP_AUTH_TOKEN`. Amounts are in **pence** (integers
 
 | Tool ID | Description | Required | Optional |
 |---|---|---|---|
-| `report.run` | Generate a financial report | `report_type` | `start_date`, `end_date`, `as_at_date` |
+| `report.run` | Generate a financial report | `template_name`, `start_date`, `end_date` | `format`, `comparison`, `entity_id` |
 | `report.list` | List available report types | _(none)_ | — |
-| `report.schedule` | Schedule a recurring report | `report_type`, `frequency` | `email_to` |
+| `report.schedule` | Schedule a recurring report | `template_id`, `schedule`, `next_run` | `recipient_email`, `format` |
 
-**Report Types:** `profit_and_loss`, `balance_sheet`, `trial_balance`, `aged_receivables`, `aged_payables`  
+**Report templates:** returned by `report.list` (e.g. `profit_and_loss`,
+`balance_sheet`, `trial_balance`, `aged_ar`, `aged_ap`)
 **Frequencies:** `daily`, `weekly`, `monthly`, `quarterly`
+
+The scheduler ticks every 60 seconds and runs due schedules and recurring
+templates. A report is mailed through SMTP or AgentMail when one is
+configured; otherwise the run is recorded with `no_mailer`. The `email_to`
+field in the tool's advertised schema is not an API field — use
+`recipient_email`.
 
 ---
 
@@ -962,14 +1184,19 @@ args: {"type": "customer", "search": "ABC"}
 tool: invoice.create
 args: {
   "contact_id": "abc-uuid",
+  "issue_date": "2026-11-29",
+  "due_date": "2026-12-29",
   "lines": [
     {"description": "Consulting services", "quantity": 10, "unit_price": 8000, "vat_rate": "20%"}
   ]
 }
-→ returns invoice_id, reference INV-2026-0014
+→ returns invoice_id, status "draft", reference null
 ```
 
-Agent response: "Created INV-2026-0014 for ABC Ltd — £800.00 + £160.00 VAT = £960.00. Due in 30 days."
+Agent response: "Created a draft for ABC Ltd — £800.00 + £160.00 VAT =
+£960.00. No number is assigned yet and nothing has posted. Approve it in the
+Invoices panel (the DR/CR is in Entry preview) or with
+`POST /api/v1/invoices/{id}/approve`; there is no invoice-approval tool."
 
 #### Bank Reconciliation (Agent)
 
@@ -1029,34 +1256,41 @@ POST /api/v1/auth/register
 
 ### Role Descriptions
 
-| Role | Privileges | Can Manage Users? | Best For |
-|---|---|---|---|
-| **Owner** | Full system access, all modules, all actions | ✅ Yes — create, edit, delete any user | Business owner, sole practitioner |
-| **Admin** | Full operational access, all modules | ✅ Partial — create & edit users; cannot delete | Practice manager, senior accountant |
-| **Accountant** | Transactions, reports, VAT, reconciliation, contacts, invoices | ❌ No | Qualified accountant managing books |
-| **Bookkeeper** | Transactions, reconciliation, bank imports, contacts | ❌ No | Day-to-day bookkeeping staff |
-| **Viewer** | Read-only across all modules | ❌ No | Auditor, investor, external advisor |
+The role is recorded on the user and governs the few actions listed under
+“Permission Matrix”. It does **not** restrict the books: every authenticated
+user can call the transaction, invoice, bank, VAT and report routes.
+
+| Role | Intended responsibility | Can manage users? |
+|---|---|---|
+| **Owner** | Business owner, sole practitioner; the only role that can deactivate a user | ✅ Yes — create, edit, deactivate |
+| **Admin** | Practice manager, senior accountant | ✅ Partial — create & edit; cannot deactivate |
+| **Accountant** | Qualified accountant managing books | ❌ No |
+| **Bookkeeper** | Day-to-day bookkeeping staff | ❌ No |
+| **Viewer** | Auditor, investor, external advisor | ❌ No |
 
 ### Permission Matrix
 
-| Module | Owner | Admin | Accountant | Bookkeeper | Viewer |
-|---|---|---|---|---|---|
-| **Chart of Accounts** | CRUD | CRUD | CRUD | Read | Read |
-| **General Ledger — Read** | ✅ | ✅ | ✅ | ✅ | ✅ |
-| **General Ledger — Write** | ✅ | ✅ | ✅ | ✅ | ❌ |
-| **General Ledger — Undo** | ✅ | ✅ | ✅ | ❌ | ❌ |
-| **Contacts** | CRUD | CRUD | CRUD | CRUD | Read |
-| **Bank Import** | ✅ | ✅ | ✅ | ✅ | Read |
-| **Reconciliation** | ✅ | ✅ | ✅ | ✅ | Read |
-| **Invoices — Create/Send** | ✅ | ✅ | ✅ | ✅ | ❌ |
-| **Invoices — Mark Paid** | ✅ | ✅ | ✅ | ❌ | ❌ |
-| **VAT Returns** | ✅ | ✅ | ✅ | ❌ | Read |
-| **MTD Submission** | ✅ | ✅ | ✅ | ❌ | Read |
-| **Reports** | ✅ | ✅ | ✅ | ✅ | ✅ |
-| **User Management** | Full | Partial | ❌ | ❌ | ❌ |
-| **Approval Workflows** | Full | Full | Approve | Request | View |
+This is what the code checks. Everything else is behind authentication only,
+whatever the role.
 
-> **Tip for Practitioners:** Create an Owner account for yourself and Admin accounts for senior staff. Use Accountant roles for qualified staff and Bookkeeper roles for data-entry staff. Give your client a Viewer role so they can see reports without accidentally changing anything.
+| Action | Who may do it |
+|---|---|
+| Any business API call (COA, transactions, invoices, bank, VAT, reports, documents) | Any authenticated user |
+| Create/edit a user, list users | Owner or admin |
+| Deactivate a user | Owner only |
+| Merge contacts (`POST /contacts/{id}/merge`) | Owner or admin |
+| Read/change approval settings | Owner or admin |
+| Create an entity | Any authenticated user |
+| Update an entity (`PATCH /entities/{id}`), run setup (`POST /entities/{id}/setup`) | Owner or admin |
+
+> **Not enforced:** the older per-module matrix (viewer read-only, bookkeeper
+> cannot undo, accountant-only VAT, and so on) described an intention that
+> is not in the routes. A viewer token can post a transaction today. Do not
+> give a role you would not give the books to.
+
+> **Tip for Practitioners:** create an Owner account for yourself and Admin
+> accounts for senior staff. Until per-module RBAC exists, treat every user
+> you create as having write access to the books.
 
 ### Managing Users
 
@@ -1074,30 +1308,56 @@ For businesses that need internal controls, approval workflows add a review step
 
 ### How Approvals Work
 
-1. A user requests an action that exceeds a threshold (e.g., expense > £500)
-2. The system creates an approval request with automatic level assignments
-3. Designated approvers review and either approve or reject
-4. If approved at all levels, the action executes
-5. If rejected at any level, the action is cancelled
+The gate covers four posting paths (`ensure_approved`): the orchestrator's
+approve, `POST /api/v1/transactions/{id}/post`, the chat `gl.*` tools and an
+invoice's approval. It is **not** on every path: reconciliation
+`create_and_match`, invoice credit notes and the invoice cancel reversal call
+`TransactionService.post_transaction` directly, and recurring processing
+writes its own postings and sets the entry `posted`. That is a known,
+pre-existing gap, recorded against the approval-gate finding (19/20) in
+[`docs/reviews/2026-11-28-code-review.md`](docs/reviews/2026-11-28-code-review.md).
+
+1. **Below £500** the gate returns before creating anything. There is no
+   approval request for a small entry.
+2. **At or above £500** it creates one request. Its level count is
+   `min(tier, max(independent_approvers, 1))` — the policy never asks for
+   more distinct decisions than the account can produce.
+3. A real second approver decides the open level. When the grant is in,
+   retrying the post succeeds.
+4. A rejection cancels the request; the entry stays unposted.
+
+**A request nobody can decide is not left waiting.** When there is no
+independent approver (a single-user book), the request is decided at
+creation and recorded as **self-authorised**: `solo_approver` is true, the
+requester is the approver, and the step comment says it is not a second
+signature. Migration 032 corrected the rows the old code had stranded. The
+shortcut is **role-gated** — a requester whose role is not
+owner/admin/accountant/bookkeeper is not auto-decided; the request stays
+pending, because that role could not approve a level anyway.
 
 ### Threshold Levels
 
-| Transaction Amount | Approval Levels |
-|---|---|
-| **< £500** | Auto-approved (1 level) |
-| **£500 – £2,000** | 2 levels: level 1 bookkeeper/accountant, level 2 accountant/admin |
-| **> £2,000** | 3 levels: + level 3 admin/owner |
+| Transaction Amount | Tier the policy asks for | What happens in practice |
+|---|---|---|
+| **< £500** | 1 (auto) | No request is created; the entry posts |
+| **£500 – £2,000** | 2 levels | Capped by approvers: with one independent approver the request is 1 level; with two it is 2 |
+| **> £2,000** | 3 levels | Capped the same way; three levels need three independent approvers |
 
-> **Reality check.** This is the *service* rule
-> (`ApprovalService.calculate_levels`). The gate is **not mounted** on the
-> posting path: `/orchestrator/approve` posts without consulting an approval
-> request, the routes are unauthenticated, and self-approval is possible. See
-> review findings 7 and 19. There is no £10,000 tier.
+With **dual approval off** — the default — the tier is 1 at every amount.
+At or above £500 that still means one decision, and on a single-user book it
+is the self-authorised decision above. The admin threshold in Settings sets
+where dual control starts.
+
+There is no £10,000 tier.
 
 ### Approving or Rejecting
 
-**Via Chat UI:** not available. The chat UI has no approvals screen; approval
-requests are a pure API surface today.
+**Via Chat UI:** the draft's Approve button posts through the gate. If the
+API answers `409` with an `approval_id`, the UI approves that request as the
+signed-in user and retries once; the API refuses when an independent
+approver exists, and the UI then reports “Needs another approver”. There is
+no approvals inbox — the Settings dialog carries the dual-approval switch
+and threshold, not a list of requests.
 
 **Via API/Agent:**
 
@@ -1109,6 +1369,10 @@ POST /api/v1/approvals/{approval_id}/reject
 {"comment": "Duplicate request — already paid"}
 ```
 
+A requester cannot approve their own request while another approver exists
+(403). On a single-user book their own decision is the only one available,
+and it is recorded rather than refused.
+
 ### Viewing Pending Approvals
 
 > **You:** What's waiting for my approval?  
@@ -1119,15 +1383,23 @@ POST /api/v1/approvals/{approval_id}/reject
 
 ### Approval Statuses
 
-- **pending** — awaiting approvals at current level
-- **approved** — all levels approved, action executed
+- **pending** — awaiting a decision at the current level (including a
+  role-gated requester who cannot be auto-decided)
+- **approved** — all required levels approved; a `solo_approver` request is
+  approved at creation
 - **rejected** — rejected at some level, action cancelled
+
+Two flags matter on a request: `solo_approver` (the only possible decision
+was the requester's own) and `total_levels` (what it actually requires after
+the approver cap).
 
 ---
 
 ## 7. Recurring Transactions
 
-Set up templates for transactions or invoices that repeat on a schedule. Templates are stored; processing is a manual call to `POST /api/v1/recurring/process` — nothing schedules it.
+Set up templates for transactions or invoices that repeat on a schedule. The
+scheduler ticks every 60 seconds and processes due templates; the manual
+trigger `POST /api/v1/recurring/process` does the same pass on demand.
 
 ### Setting Up a Recurring Template
 
@@ -1139,15 +1411,16 @@ the UI has no recurring screen. Use the API.
 ```
 POST /api/v1/recurring/templates
 {
+  "name": "Adobe Creative Cloud",
   "template_type": "transaction",
   "frequency": "monthly",
-  "start_date": "2026-07-01",
   "next_run_date": "2026-07-01",
   "transaction_detail": {
     "description": "Adobe Creative Cloud",
-    "amount": 2999,
-    "vat_rate": "20%",
-    "account_id": "subscriptions-uuid"
+    "debit_account_id": "subscriptions-uuid",
+    "credit_account_id": "bank-uuid",
+    "amount_pence": 2999,
+    "vat_rate": "20%"
   }
 }
 ```
@@ -1175,7 +1448,9 @@ Templates are processed when `next_run_date <= today`.
 > **You:** Process all due recurring items  
 > **System:** Processed 3 due templates. 2 transactions and 1 invoice created.
 
-**Automated:** You can set up a cron job or scheduled task to call `POST /api/v1/recurring/process` daily.
+**Automated:** the API's in-process scheduler runs this pass every 60 seconds
+(`SCHEDULER_INTERVAL_SECONDS`, default 60). An external cron is not needed;
+`POST /api/v1/recurring/process` remains for an on-demand run.
 
 ### Managing Templates
 
@@ -1363,8 +1638,8 @@ docker compose restart accounting-api
 
 ### Docker Health Checks
 
-Seven of the twelve services define health checks; the API, gateway, chat UI
-and Katra server do not:
+Nine of the twelve services define health checks; `chat-ui`,
+`accounting-katra-server` and `accounting-katra-minio` do not:
 
 | Service | Health Check |
 |---|---|
@@ -1372,7 +1647,9 @@ and Katra server do not:
 | Redis | `redis-cli ping` every 5s |
 | MinIO | HTTP health endpoint every 10s |
 | Formance Ledger | `/_info` endpoint every 10s |
-| MCP Gateway | `/health` endpoint (passive) |
+| Accounting API | `/health` endpoint |
+| MCP Gateway | `/health` endpoint (503 `degraded` when the API is down) |
+| Katra MongoDB / Redis | service probes |
 
 ```bash
 # Check all service health statuses
@@ -1393,9 +1670,16 @@ watch -n 5 'docker compose ps'
   `https://api.deepseek.com`, and the chat/plain-English features send
   accounting context to it. Set `LLM_VAULT_URL` (F43) or a local provider if
   that is not acceptable.
-- **HMRC MTD** calls HMRC when you submit; nothing else uses the network.
-- **Documents are not stored**: upload extracts text and keeps metadata, but
-  the bytes are discarded and download returns zeros (review finding 29).
+- **HMRC MTD** calls HMRC when you submit and credentials are configured;
+  **scheduled reports** call SMTP or the AgentMail broker when a mailer is
+  configured. Nothing else uses the network.
+- **Documents are stored in PostgreSQL**: an uploaded bill's bytes are kept
+  in `documents.content` under a SHA-256 content address (25 MiB cap; the
+  chat upload path caps at 10 MB), linked to the draft it justifies.
+  Download returns those bytes.
+- **Invoice PDFs are stored too**: sending archives the exact copy that was
+  issued (`documents.invoice_id`), and a later download serves the archive,
+  not a re-render.
 - **Session data and caches** are stored in Redis
 - The system runs offline only if you also point the LLM at a local model.
 
@@ -1410,9 +1694,9 @@ watch -n 5 'docker compose ps'
 | Invoices & Credit Notes | PostgreSQL (`invoices`, `invoice_lines`, `credit_notes` tables) | SQL |
 | VAT Returns & Audit Trail | PostgreSQL (`vat_periods`, `vat_returns` tables) | SQL |
 | Users & Permissions | PostgreSQL (`users` table) | SQL |
-| Uploaded CSVs/OFX/PDFs | not persisted (metadata only) | — |
-| Conversation History | Redis (session store) | Key-Value |
-| Generated PDFs (invoices) | generated on request, not stored | Binary |
+| Uploaded bills (PDF/JPG/PNG) | PostgreSQL (`documents.content`), content-addressed | Binary |
+| Invoice PDFs | PostgreSQL (`documents`), linked by `invoice_id`; the sent copy is archived | Binary |
+| Conversation History | Redis session (1 h TTL), plus `chat_memory_turns` / AGMT / Katra according to `MEMORY_BACKEND` | Key-Value / SQL |
 
 ### Backup Procedure
 
@@ -1420,7 +1704,8 @@ watch -n 5 'docker compose ps'
 # 1. Backup PostgreSQL database
 docker compose exec postgres pg_dump -U accounting accounting > backup_$(date +%Y%m%d).sql
 
-# 2. Backup MinIO documents (optional — large)
+# 2. MinIO (optional — Katra memory assets only; application documents
+#    and invoice PDFs are in the Postgres dump above)
 docker compose exec minio mc mirror local/data /backup/minio/
 
 # 3. Backup the entire docker-compose and your .env
@@ -1462,8 +1747,9 @@ Katra stores conversation data in:
 **Backup Katra data:**
 ```bash
 # MongoDB dump
-docker exec accounting-katra mongodump --out /data/backup
-docker cp accounting-katra:/data/backup ./katra-backup
+docker exec accounting-katra-mongo mongodump -u katra_admin \
+  -p "$KATRA_MONGO_PASS" --authenticationDatabase admin --out /data/backup
+docker cp accounting-katra-mongo:/data/backup ./katra-backup
 
 # Or just back up the Docker volume
 docker run --rm -v accounting_katra_data:/data -v $(pwd):/backup alpine tar czf /backup/katra-data.tar.gz -C /data .
@@ -1472,7 +1758,7 @@ docker run --rm -v accounting_katra_data:/data -v $(pwd):/backup alpine tar czf 
 **Restore Katra data:**
 ```bash
 docker run --rm -v accounting_katra_data:/data -v $(pwd):/backup alpine tar xzf /backup/katra-data.tar.gz -C /data
-docker compose --profile memory restart katra-memory
+docker compose --profile katra restart accounting-katra-server
 ```
 
 ---
@@ -1575,6 +1861,6 @@ docker compose down -v && docker compose up -d
 
 ---
 
-*Agentic Accounting v0.1.0 (MVP)*  
+*Agentic Accounting v0.2.0*  
 *For issues, feature requests, or contributions, visit the repository.*  
-*License: See LICENSE file in repository root.*
+*License: no LICENSE file is included in this repository; terms are undecided.*

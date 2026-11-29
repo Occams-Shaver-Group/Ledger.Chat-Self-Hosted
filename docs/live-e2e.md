@@ -255,9 +255,10 @@ cd api && .venv/bin/python -m pytest tests/ -q --no-header -p no:cacheprovider -
 
 → 0 failed, 1171 passed, live tests skipped.
 
-> **Stale number.** At commit `a5eb2bf` (2026-11-28) the same command reports
-> `1507 passed, 11 skipped` (chat-ui: 67 passed). Treat this section as the
-> record of the F15 run, not as the current figure.
+> **Current numbers (2026-11-29, head `032`).** The same command reports
+> `1812 passed, 12 skipped` (chat-ui: `113 passed`). The F15 run's `1171`
+> below and the 2026-11-28 commit's `1507 passed, 11 skipped` are the
+> historical record, not the current figure.
 
 ```
 cd formance-mcp && .venv/bin/python -m pytest -q

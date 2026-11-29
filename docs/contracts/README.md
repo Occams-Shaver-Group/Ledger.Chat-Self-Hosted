@@ -36,12 +36,17 @@ the code and `README.md` describe what exists now.
 | [F38](F38-document-upload.md) | Document upload |
 | [F42](F42-counterparty-contacts.md) | Counterparty contacts |
 | [F43](F43-katra-vault-llm.md) | LLM key in the Katra Vault |
+| [F45](F45-approval-policy.md) | Approval policy that is always satisfiable |
+| [F46](F46-counterparty.md) | A purchase always names its counterparty |
 
 ## Gap
 
-The code references contract numbers that have **no document in this
-directory**: F39 (COA entity scoping, `api/src/routes/coa.py`), F40 (balance
-sheet prior-period profit, `api/src/services/report_service.py`) and F41
-(Postgres retained earnings, `api/src/services/report_service.py`). F17, F21,
-F22, F25, F26, F28, F31–F36a were either folded into later contracts or never
-written. The numbered commits on `main` are the record of those features.
+**32 contract files exist** (F0–F46; the table above lists all of them).
+The code references numbers that have **no document here**: F39 (COA entity
+scoping, `api/src/routes/coa.py`), F40 (balance sheet prior-period profit,
+`api/src/services/report_service.py`) and F41 (Postgres retained earnings,
+`api/src/services/report_service.py`). F17, F21, F22, F25, F26, F28 and
+F31–F36a were either folded into later contracts or never written, and
+F47–F56 are specified in `docs/loop/` instead (attachments, invoice
+generation, the invoice approval flow). The numbered commits on `main` are
+the record for anything without a contract.

@@ -425,8 +425,8 @@
 
 - id: "invoice.send"
   category: "Invoice"
-  name: "Send / Post Invoice"
-  description: "Use when the user wants to send, post, or finalise a draft invoice. This changes the status to Sent AND posts the double-entry journal to the General Ledger (debit AR, credit Revenue + VAT)."
+  name: "Send / Issue Invoice"
+  description: "Use when the user wants to issue a draft invoice whose journal is ALREADY POSTED (approve first: POST /api/v1/invoices/{id}/approve). This archives the PDF and marks the invoice Sent; it does NOT post the journal and refuses with 422 invoice_not_approved until the journal is posted."
   inputSchema:
     type: object
     properties:

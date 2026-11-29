@@ -2,7 +2,8 @@
 
 What actually runs, where its credentials live, and how to change it without
 breaking it. Written 2026-11-28 after moving every credential out of the
-checkout; the file describes the running system, not an aspiration.
+checkout; the migrations section was reviewed on 2026-11-29 (head `032`).
+The file describes the running system, not an aspiration.
 
 ## What runs
 
@@ -17,7 +18,8 @@ checkout; the file describes the running system, not an aspiration.
 The code lives in `/home/johnpellew/aa-run`, which is a **git checkout** (not a
 copy) — but its git metadata is not the source of truth. On 2026-11-28 its HEAD
 was `1a2956f` (F42) while `main` was `7bec67f`, with 100 files differing and
-migrations `018`–`024` untracked: deploys are `rsync`, so **the working tree,
+migrations `018`–`024` untracked at the time (`025`–`032` have since been
+added; see [Migrations](#migrations)): deploys are `rsync`, so **the working tree,
 not HEAD, is what runs**. Never `git clean -xdf` there — it would delete those
 migrations and both launchers. The launchers are untracked and *not*
 gitignored; this document is their record.
@@ -70,6 +72,49 @@ sudo docker compose --env-file /etc/ledger-chat/compose.env -f /home/johnpellew/
 
 Omitting it fails loudly — every required variable uses `${VAR:?…}`.
 
+## Migrations
+
+The live schema head is **032** (`032_approve_stranded_solo_approvals`). The
+API runs from a systemd launcher, not the Docker entrypoint, so it does
+**not** migrate itself; run alembic by hand after an rsync that adds a
+revision.
+
+`023` was the head when this document was first written. `024`–`032` have
+been added since:
+
+| Revision | What it adds |
+|---|---|
+| `024_chat_memory_turns` | `chat_memory_turns`, the Postgres memory backend |
+| `025_approval_policy` | `approval_settings` (the singleton policy row) plus `approval_mode` and `solo_approver` on `approval_requests` |
+| `026_counterparty_required` | `transactions.counterparty_required` |
+| `027_document_link` | `documents.transaction_id` |
+| `028_document_reference` | `transactions.document_reference` |
+| `029_entity_seller_identity` | seller address, company number, email, phone on `entities` |
+| `030_document_invoice_link` | `documents.invoice_id` (the archived sent copy) |
+| `031_invoice_transaction_link` | `invoices.transaction_id` |
+| `032_approve_stranded_solo_approvals` | decides the solo requests the old code left pending |
+
+`/etc/ledger-chat/api.env` is `0600 root:root`, and the shell user cannot read
+it, so source it under `sudo` — the alembic environment needs `DATABASE_URL`
+from it:
+
+```bash
+ssh thebrick 'sudo -n bash -c "
+  set -a
+  . /etc/ledger-chat/api.env
+  set +a
+  cd /home/johnpellew/aa-run/api
+  .venv/bin/python -m alembic current
+  .venv/bin/python -m alembic upgrade head
+  .venv/bin/python -m alembic current
+"'
+```
+
+`psql` is **not** installed on the host, so do not plan to inspect the schema
+with it; run alembic (as above) or ask the API. The health path is `/health`
+on the API (port 8000) and `/health` on the gateway (port 3200) — there is no
+`/api/v1/health`.
+
 ## The chat-memory store (AGMT, one per account)
 
 `MEMORY_BACKEND=agmt` with `AGMT_URL=http://127.0.0.1:9120`, set in
@@ -115,6 +160,7 @@ per store process (3 rows), 56 KB on disk.
 ```bash
 rsync -azR --exclude=.venv --exclude=.env --exclude='*.pem' \
   <files> thebrick:/home/johnpellew/aa-run/
+ssh thebrick 'sudo -n bash -c ". /etc/ledger-chat/api.env; cd /home/johnpellew/aa-run/api && .venv/bin/python -m alembic upgrade head"'   # when a revision is new
 ssh thebrick 'sudo -n systemctl restart aa-api'   # add aa-ui when chat-ui/ changed
 ```
 

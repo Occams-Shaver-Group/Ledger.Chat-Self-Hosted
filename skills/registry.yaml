@@ -401,8 +401,8 @@
 
 - id: "invoice.send"
   category: "Invoice"
-  name: "Send Invoice"
-  description: "Use when the user wants to send a draft invoice to the customer."
+  name: "Send / Issue Invoice"
+  description: "Use when the user wants to issue a draft invoice whose journal is ALREADY POSTED (approve first via POST /api/v1/invoices/{id}/approve). Archives the PDF and marks it Sent; it does not post the journal, and refuses with 422 invoice_not_approved until the journal is posted."
   inputSchema:
     type: object
     properties:
