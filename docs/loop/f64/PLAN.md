@@ -10,7 +10,7 @@ VIES, MTD ITSA, 1099 and i18n.
 
 | Iteration | Capability | Why here in the order |
 |---|---|---|
-| **F64-1** | **Cash-basis recognition** | Smallest of the three, unblocks the US audience, and the setting + refusal already exist — this replaces a 409 with a number |
+| **F64-1** | **Cash-basis recognition** — done (`42bd492`); evidence: [`TESTING-EVIDENCE-F64-1.md`](TESTING-EVIDENCE-F64-1.md) | Smallest of the three, unblocks the US audience, and the setting + refusal already exist — this replaces a 409 with a number |
 | **F64-2** | **EU e-invoicing output** (UBL + Factur-X generation, import of a supplier e-invoice) | A legal blocker in mandated EU markets; self-hosted scope is generation/export and import, **not** a Peppol access point (that is a hosted service) |
 | **F64-3** | **Transaction-level FX** | The largest: rates, foreign-currency invoices/bills, settlement gain/loss, revaluation. Done last so the two smaller compliance changes land without waiting for it |
 
