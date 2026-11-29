@@ -135,7 +135,10 @@ _SQLITE_SCHEMA = [
         contact_id CHAR(36) NOT NULL,
         transaction_id CHAR(36),
         entity_id CHAR(36),
-        updated_at DATETIME
+        updated_at DATETIME,
+        buyer_reference VARCHAR(100),
+        payment_means_code VARCHAR(3),
+        vat_exemption_reason VARCHAR(500)
     )
     """,
     """

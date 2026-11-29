@@ -95,7 +95,12 @@ class DocumentContentUnavailableError(DocumentServiceError):
 class DocumentService:
     """Stateless service for document ingestion and simulated OCR extraction."""
 
-    SUPPORTED_TYPES = {"image/jpeg", "image/png", "application/pdf"}
+    SUPPORTED_TYPES = {
+        "image/jpeg",
+        "image/png",
+        "application/pdf",
+        "application/xml",
+    }
     MAX_DOCUMENT_BYTES = 25 * 1024 * 1024  # 25 MiB
 
     # ------------------------------------------------------------------

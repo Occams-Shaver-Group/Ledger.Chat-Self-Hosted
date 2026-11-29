@@ -7,12 +7,13 @@ from datetime import date
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.config.database import get_db
 from src.middleware.auth import get_current_user
 from src.models.user import User
+from src.services.e_invoice import EInvoiceError, EInvoiceService
 from src.services.invoice_service import (
     ContactNotFoundError,
     InvoiceLifecycleError,
@@ -553,5 +554,108 @@ async def generate_pdf(
         headers={
             "Content-Disposition": f'attachment; filename="invoice-{ref}.pdf"',
             "X-Invoice-PDF-Source": source,
+        },
+    )
+
+
+# ---------------------------------------------------------------------------
+# GET /{invoice_id}/e-invoice — EN 16931 output (F64-2a)
+# ---------------------------------------------------------------------------
+
+
+def _einvoice_error(exc: EInvoiceError) -> HTTPException:
+    """A refusal that names the rule and the business term it breaks.
+
+    ``type`` is the house-style key (routes/reports.py uses it); ``code`` is
+    the contract's name for the same value, so a client written to either
+    dispatch works.
+    """
+    return HTTPException(
+        status_code=exc.status_code,
+        detail={
+            "type": exc.code,
+            "code": exc.code,
+            "message": exc.message,
+            "violations": exc.violations,
+        },
+    )
+
+
+@router.get(
+    "/{invoice_id}/e-invoice",
+    summary="Download the invoice as an EN 16931 e-invoice (UBL or CII)",
+    status_code=status.HTTP_200_OK,
+    responses={
+        200: {
+            "content": {"application/xml": {}, "application/json": {}},
+            "description": (
+                "The e-invoice XML, or the validation report when dry_run=true"
+            ),
+        },
+        404: {"description": "Invoice not found"},
+        409: {"description": "Invoice is not issued (draft/cancelled, or no number)"},
+        422: {"description": "The invoice is not a valid EN 16931 document"},
+    },
+)
+async def generate_e_invoice(
+    invoice_id: uuid.UUID,
+    format: str = Query("ubl", pattern="^(ubl|cii)$", description="Syntax"),
+    profile: str = Query(
+        "en16931",
+        pattern="^(en16931|facturx)$",
+        description="EN 16931 core, or the Factur-X profile (requires BT-10)",
+    ),
+    pretty: bool = Query(False, description="Human-readable XML (never archived)"),
+    dry_run: bool = Query(
+        False, description="Return the validation report instead of the document"
+    ),
+    db: AsyncSession = Depends(get_db),
+) -> Response:
+    """Generate the e-invoice, or validate without generating it.
+
+    ``dry_run=true`` answers JSON — ``{valid, violations[], totals}`` — so a UI
+    can show every rule the invoice breaks before anything is produced.
+    """
+    try:
+        if dry_run:
+            document, violations = await EInvoiceService.validate_only(
+                db, invoice_id, profile=profile
+            )
+            return JSONResponse(
+                status_code=200,
+                content={
+                    "valid": not violations,
+                    "profile": profile,
+                    "syntax": format,
+                    "violations": violations,
+                    "number": document.number,
+                    "totals": {
+                        "line_total": document.line_total,
+                        "tax_total": document.tax_total,
+                        "grand_total": document.grand_total,
+                    },
+                },
+            )
+        payload, document = await EInvoiceService.generate(
+            db,
+            invoice_id,
+            syntax=format,
+            profile=profile,
+            pretty=pretty,
+        )
+    except EInvoiceError as exc:
+        raise _einvoice_error(exc) from exc
+
+    return Response(
+        content=payload,
+        media_type="application/xml",
+        headers={
+            "Content-Disposition": (
+                "attachment; filename="
+                f'"{"".join(c for c in document.number if c.isalnum() or c in "-_")}'
+                f'-{format}.xml"'
+            ),
+            "X-EInvoice-Profile": profile,
+            "X-EInvoice-Syntax": format,
         },
     )

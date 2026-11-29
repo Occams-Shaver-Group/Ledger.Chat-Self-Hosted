@@ -163,6 +163,21 @@ class InvoiceCreate(BaseModel):
             "entity, and 409 when several are active."
         ),
     )
+    buyer_reference: Optional[str] = Field(
+        default=None,
+        max_length=100,
+        description="BT-10 buyer reference (F64-2a); required for Factur-X",
+    )
+    payment_means_code: Optional[str] = Field(
+        default=None,
+        max_length=3,
+        description="BT-81 payment means, UNTIDD 4461 (e.g. 30 credit transfer)",
+    )
+    vat_exemption_reason: Optional[str] = Field(
+        default=None,
+        max_length=500,
+        description="BT-120 exemption reason; required when a line is exempt",
+    )
 
 
 class InvoiceUpdate(BaseModel):
@@ -197,6 +212,21 @@ class InvoiceUpdate(BaseModel):
         default=None,
         description="Optional invoice notes / payment instructions",
     )
+    buyer_reference: Optional[str] = Field(
+        default=None,
+        max_length=100,
+        description="BT-10 buyer reference (F64-2a)",
+    )
+    payment_means_code: Optional[str] = Field(
+        default=None,
+        max_length=3,
+        description="BT-81 payment means, UNTIDD 4461",
+    )
+    vat_exemption_reason: Optional[str] = Field(
+        default=None,
+        max_length=500,
+        description="BT-120 exemption reason",
+    )
 
     @model_validator(mode="after")
     def _at_least_one_field(self) -> "InvoiceUpdate":
@@ -225,6 +255,10 @@ class InvoiceResponse(BaseModel):
     total: int
     currency: str
     notes: Optional[str] = None
+    # F64-2a — the e-invoice fields, so a client can complete them.
+    buyer_reference: Optional[str] = None
+    payment_means_code: Optional[str] = None
+    vat_exemption_reason: Optional[str] = None
     sent_at: Optional[datetime] = None
     viewed_at: Optional[datetime] = None
     paid_at: Optional[datetime] = None

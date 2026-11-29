@@ -830,6 +830,9 @@ class InvoiceService:
             total=total,
             currency=invoice_currency,
             notes=data.notes,
+            buyer_reference=data.buyer_reference,
+            payment_means_code=data.payment_means_code,
+            vat_exemption_reason=data.vat_exemption_reason,
             lines=lines_orm,
         )
         db.add(invoice)
@@ -968,6 +971,13 @@ class InvoiceService:
         if "notes" in data.model_fields_set:
             # Present-but-null clears the notes; absent leaves them alone.
             invoice.notes = data.notes
+        for field in (
+            "buyer_reference",
+            "payment_means_code",
+            "vat_exemption_reason",
+        ):
+            if field in data.model_fields_set:
+                setattr(invoice, field, getattr(data, field))
         invoice.updated_at = datetime.now(timezone.utc)
 
         await db.commit()

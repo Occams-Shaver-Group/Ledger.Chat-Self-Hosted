@@ -135,6 +135,22 @@ class Invoice(Base):
         nullable=True,
         comment="When the invoice was marked as paid",
     )
+    # F64-2a — the three fields an EN 16931 e-invoice needs.
+    buyer_reference: Mapped[Optional[str]] = mapped_column(
+        String(100),
+        nullable=True,
+        comment="BT-10 buyer reference; required for a Factur-X document",
+    )
+    payment_means_code: Mapped[Optional[str]] = mapped_column(
+        String(3),
+        nullable=True,
+        comment="BT-81 payment means, UNTIDD 4461 (e.g. '30')",
+    )
+    vat_exemption_reason: Mapped[Optional[str]] = mapped_column(
+        String(500),
+        nullable=True,
+        comment="BT-120 exemption reason, required for a VAT category E line",
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         nullable=False,

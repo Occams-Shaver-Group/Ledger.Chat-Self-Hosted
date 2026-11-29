@@ -142,7 +142,10 @@ _SQLITE_SCHEMA = [
         viewed_at DATETIME,
         paid_at DATETIME,
         created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
-        updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+        updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        buyer_reference VARCHAR(100),
+        payment_means_code VARCHAR(3),
+        vat_exemption_reason VARCHAR(500)
     )
     """,
     """
