@@ -273,7 +273,14 @@ class RecurringTemplateListResponse(BaseModel):
 
 
 class RecurringProcessResponse(BaseModel):
-    """Response after processing due templates."""
+    """Response after processing due templates.
+
+    ``failed``/``failures`` are additive: a pass that refused a template
+    (F63-4: a US template with no jurisdiction) must say so rather than
+    answer "Processed 0" while the template stays due.
+    """
 
     processed: int
     message: str
+    failed: int = 0
+    failures: list[str] = []

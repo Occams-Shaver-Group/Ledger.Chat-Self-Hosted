@@ -577,6 +577,25 @@ async def entities():
     return JSONResponse(status_code=resp.status_code, content=payload)
 
 
+@app.get("/api/entities/{entity_id}/tax-registrations")
+async def entity_tax_registrations(entity_id: str):
+    """GET → /api/v1/entities/{entity_id}/tax-registrations (F63-4).
+
+    Feeds the invoice line's sales-tax jurisdiction <select>. The upstream
+    route is guarded, so the browser's session token rides along — the owner
+    service account is only the fallback the other admin-proxied entity
+    calls already use.
+    """
+    url = f"{API_BASE_URL}/api/v1/entities/{entity_id}/tax-registrations"
+    headers = await _admin_auth_headers()
+    try:
+        client = _get_upstream_client()
+        resp = await client.get(url, headers=headers)
+    except httpx.HTTPError as exc:
+        return _admin_unreachable(exc)
+    return _admin_passthrough(resp)
+
+
 # ---------------------------------------------------------------------------
 # Admin forwarding (Contract F27) — owner-token injection + proxies for
 # entity creation/update, the global contacts list and the users list.

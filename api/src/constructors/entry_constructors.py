@@ -6,11 +6,13 @@ plus a ``codes`` resolver (account code -> canonical class string, built by
 Formance postings come from the REAL ``build_formance_postings`` (F1) with
 deterministic UUIDs keyed by account code.
 
-Amounts are integer pence throughout. VAT arithmetic per SKILL.md:
-20% -> ``net // 5``, 5% -> ``net // 20``, 0%/exempt -> 0;
-gross = net + vat. The company-level schemes (cash / flat-rate) change
-only VAT-return timing and are out of scope here — the ledger entry per
-``vat_rate`` is identical, as each SKILL.md states.
+Amounts are integer pence throughout. VAT arithmetic comes from the ONE
+helper in :mod:`src.services.vat_math` (integer basis points): net × bp
+floored per line, gross = net + vat — so a 20%/5% purchase produces the same
+pence it always did while 19%/8.25% are expressible. The company-level
+schemes (cash / flat-rate) change only VAT-return timing and are out of
+scope here — the ledger entry per ``vat_rate`` is identical, as each SKILL.md
+states.
 """
 
 from __future__ import annotations
@@ -19,6 +21,7 @@ import uuid
 from typing import Literal, Mapping
 
 from src.services.transaction_service import build_formance_postings
+from src.services.vat_math import vat_from_gross, vat_from_net
 from src.validators.transaction import PostingCreate
 
 from . import ConstructorError, ConstructedEntry, Leg
@@ -153,24 +156,14 @@ def _round_half_up(numerator: int, denominator: int) -> int:
     return (2 * numerator + denominator) // (2 * denominator)
 
 
-def _vat_for_line(net_pence: int, vat_rate: str) -> int:
-    """VAT per line: 20% -> net // 5, 5% -> net // 20, 0%/exempt -> 0."""
-    if vat_rate == "20%":
-        return net_pence // 5
-    if vat_rate == "5%":
-        return net_pence // 20
-    return 0
-
-
 def _gross_split(total_pence: int, vat_rate: str | None) -> tuple[int, int]:
     """Split a VAT-inclusive gross into (net, vat) for the rated rates.
 
-    For 20%: vat = total // 6; for 5%: vat = total // 21 — the gross-up
-    conventions that satisfy ``vat == net // 5`` (resp. ``net // 20``)
-    exactly in integer pence. 0% / exempt / no VAT invoice: (total, 0).
+    Delegates to :func:`src.services.vat_math.vat_from_gross` — the ONE
+    integer convention (basis points). The gross-up conventions that satisfy
+    ``vat == net // 5`` (resp. ``net // 20``) exactly in integer pence are
+    what that helper computes; 0% / exempt / no VAT invoice: (total, 0).
     """
-    from src.services.vat_math import vat_from_gross
-
     return vat_from_gross(total_pence, vat_rate)
 
 
@@ -246,7 +239,7 @@ def card_purchase(facts: CardPurchaseFacts, codes: Mapping[str, str]) -> Constru
         {"Expense (Expense)", "Expense (DirectCost)", "Asset (FixedAsset)"},
         "card-purchase expense or asset",
     )
-    vat = _vat_for_line(facts.net_pence, facts.vat_rate) if facts.vat_rate else 0
+    vat = vat_from_net(facts.net_pence, facts.vat_rate.value) if facts.vat_rate else 0
     gross = facts.net_pence + vat
     checks.append(
         f"gross {gross} == net {facts.net_pence} + VAT {vat} (rate "
@@ -753,7 +746,7 @@ def sales_invoice(
             raise ConstructorError(
                 f"sales-invoice: line net_pence must be > 0, got {line.net_pence}"
             )
-        vat = _vat_for_line(line.net_pence, line.vat_rate)
+        vat = vat_from_net(line.net_pence, line.vat_rate.value)
         checks.append(
             f"line {line.description!r}: gross {line.net_pence + vat} == net "
             f"{line.net_pence} + VAT {vat}"
@@ -813,7 +806,7 @@ def supplier_invoice(
             raise ConstructorError(
                 f"supplier-invoice: line net_pence must be > 0, got {line.net_pence}"
             )
-        vat = _vat_for_line(line.net_pence, line.vat_rate)
+        vat = vat_from_net(line.net_pence, line.vat_rate.value)
         checks.append(
             f"line {line.description!r}: gross {line.net_pence + vat} == net "
             f"{line.net_pence} + VAT {vat}"

@@ -20,6 +20,7 @@ from src.index import app
 from src.services.recurring_service import (
     AccountNotFoundError,
     ContactNotFoundError,
+    RecurringProcessResult,
     TemplateNotFoundError,
     TemplateNotActiveError,
 )
@@ -428,12 +429,35 @@ async def test_process_due_success(client: TestClient) -> None:
         "src.routes.recurring.RecurringService.process_due_templates",
         new_callable=AsyncMock,
     ) as mock_process:
-        mock_process.return_value = 3
+        mock_process.return_value = RecurringProcessResult(processed=3)
         response = client.post("/api/v1/recurring/process")
     assert response.status_code == 200
     data = response.json()
     assert data["processed"] == 3
     assert "3 due template" in data["message"]
+
+
+@pytest.mark.asyncio
+async def test_process_due_reports_failures(client: TestClient) -> None:
+    """A refused template is visible in the response, not hidden behind 200."""
+    with patch(
+        "src.routes.recurring.RecurringService.process_due_templates",
+        new_callable=AsyncMock,
+    ) as mock_process:
+        mock_process.return_value = RecurringProcessResult(
+            processed=1,
+            failures=[
+                ("tpl-us", "a sales_tax line must name the tax_jurisdiction_id")
+            ],
+        )
+        response = client.post("/api/v1/recurring/process")
+    assert response.status_code == 200
+    data = response.json()
+    assert data["processed"] == 1
+    assert data["failed"] == 1
+    assert len(data["failures"]) == 1
+    assert data["failures"][0].startswith("tpl-us:")
+    assert "1 failed" in data["message"]
 
 
 @pytest.mark.asyncio
@@ -443,7 +467,7 @@ async def test_process_due_none(client: TestClient) -> None:
         "src.routes.recurring.RecurringService.process_due_templates",
         new_callable=AsyncMock,
     ) as mock_process:
-        mock_process.return_value = 0
+        mock_process.return_value = RecurringProcessResult(processed=0)
         response = client.post("/api/v1/recurring/process")
     assert response.status_code == 200
     data = response.json()

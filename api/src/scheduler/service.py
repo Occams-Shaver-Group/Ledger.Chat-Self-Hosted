@@ -240,7 +240,14 @@ class SchedulerService:
         try:
             from src.services.recurring_service import RecurringService
 
-            recurring = await RecurringService.process_due_templates(db)
+            recurring_result = await RecurringService.process_due_templates(db)
+            recurring = recurring_result.processed
+            for template_id, reason in recurring_result.failures:
+                # A refused template stays due; the tick must say so, not
+                # report a clean pass over a book that is silently stalled.
+                logger.warning(
+                    "Recurring template %s failed: %s", template_id, reason
+                )
         except Exception:  # noqa: BLE001 — logged, the tick continues
             logger.exception("Recurring-template pass failed")
 

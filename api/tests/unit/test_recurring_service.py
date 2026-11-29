@@ -14,6 +14,7 @@ from src.models.recurring import RecurringInvoice, RecurringTemplate, RecurringT
 from src.services.recurring_service import (
     AccountNotFoundError,
     ContactNotFoundError,
+    RecurringProcessResult,
     RecurringService,
     TemplateNotFoundError,
     TemplateNotActiveError,
@@ -545,8 +546,9 @@ async def test_process_due_templates_no_templates(mock_db: AsyncMock) -> None:
     """Should return 0 when no templates are due."""
     mock_db.execute = AsyncMock(return_value=_mock_result([]))
 
-    count = await RecurringService.process_due_templates(mock_db)
-    assert count == 0
+    result = await RecurringService.process_due_templates(mock_db)
+    assert result.processed == 0
+    assert result.failures == []
 
 
 @pytest.mark.asyncio

@@ -34,6 +34,7 @@ from src.scheduler.service import (
     STATUS_SENT,
     SchedulerService,
 )
+from src.services.recurring_service import RecurringProcessResult
 
 NOW = datetime(2026, 11, 28, 12, 0, 0, tzinfo=timezone.utc)
 
@@ -334,7 +335,7 @@ async def test_a_tick_runs_reports_and_recurring_templates() -> None:
         patch(
             "src.services.recurring_service.RecurringService.process_due_templates",
             new_callable=AsyncMock,
-            return_value=2,
+            return_value=RecurringProcessResult(processed=2),
         ) as recurring,
     ):
         result = await SchedulerService.run_tick(db)

@@ -6,9 +6,9 @@ import uuid
 from datetime import date, datetime
 from typing import Optional
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
-VatRate = str  # "20%", "5%", "0%", "exempt"
+VatRate = str  # a LABEL: "20%", "8.25%", "0%", "exempt" — never basis points
 
 
 class InvoiceLineCreate(BaseModel):
@@ -32,11 +32,32 @@ class InvoiceLineCreate(BaseModel):
         description="Unit price in pence",
         examples=[8500],
     )
-    vat_rate: str = Field(
-        ...,
-        pattern=r"^(20%|5%|0%|exempt)$",
-        description="VAT rate: 20%, 5%, 0%, or exempt",
+    vat_rate: Optional[str] = Field(
+        default=None,
+        pattern=r"^(\d+(\.\d{1,2})?%|exempt)$",
+        description=(
+            "Rate LABEL as printed: '20%', '8.25%', '0%', 'exempt'. Parsed "
+            "server-side into basis points — the client never sends basis "
+            "points. A 'vat' line must carry one; a 'sales_tax' line takes "
+            "the jurisdiction row's own label when it carries none; a 'none' "
+            "entity's line may leave it out."
+        ),
         examples=["20%"],
+    )
+    tax_jurisdiction_id: Optional[uuid.UUID] = Field(
+        default=None,
+        description=(
+            "F63-4 — for a 'sales_tax' entity, the ACTIVE US registration "
+            "this line is taxed under. Its rate_bp and label are used; the "
+            "client cannot name a rate the registration does not have."
+        ),
+    )
+    reverse_charge: bool = Field(
+        default=False,
+        description=(
+            "F63-4 — VAT reverse charge: the recipient accounts for the tax. "
+            "Legal only under a 'vat' entity and only at a 0 rate."
+        ),
     )
     revenue_account_code: Optional[str] = Field(
         default=None,
@@ -61,8 +82,22 @@ class InvoiceLineResponse(BaseModel):
     vat_amount: int
     line_total: int
     sort_order: int
+    # F63-4 — the parsed rate, the nexus row, and the reverse-charge flag.
+    vat_rate_bp: Optional[int] = None
+    tax_jurisdiction_id: Optional[uuid.UUID] = None
+    reverse_charge: bool = False
     # F57 — the account this line credits; NULL falls back to 4000.
     revenue_account_code: Optional[str] = None
+
+    @field_validator("reverse_charge", mode="before")
+    @classmethod
+    def _absent_reverse_charge_is_false(cls, value: object) -> bool:
+        """A row that has never been flushed carries None, not False.
+
+        The column is NOT NULL DEFAULT false, so None here means "not
+        reverse charged" — the same fact before the default is applied.
+        """
+        return bool(value)
 
     model_config = {"from_attributes": True}
 

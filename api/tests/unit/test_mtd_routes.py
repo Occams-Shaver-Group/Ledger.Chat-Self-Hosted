@@ -90,8 +90,33 @@ SAMPLE_CONNECTION_FAIL: dict = {
 
 @pytest.fixture
 def client() -> TestClient:
-    """Return a FastAPI TestClient."""
-    return TestClient(app)
+    """Return a FastAPI TestClient.
+
+    F63-4: every MTD route now resolves the active entity (MTD is a UK
+    service). The session is overridden with a fake whose entity query is
+    empty — the legacy global book, the only mode these tests exercise.
+    """
+    from src.config.database import get_db
+
+    class _EmptyResult:
+        def scalars(self) -> "_EmptyResult":
+            return self
+
+        def all(self) -> list:
+            return []
+
+    class _EmptyDb:
+        async def execute(self, *args, **kwargs) -> _EmptyResult:
+            return _EmptyResult()
+
+    async def fake_db():
+        yield _EmptyDb()
+
+    app.dependency_overrides[get_db] = fake_db
+    try:
+        yield TestClient(app)
+    finally:
+        app.dependency_overrides.pop(get_db, None)
 
 
 # ---------------------------------------------------------------------------

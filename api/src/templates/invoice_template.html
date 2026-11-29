@@ -178,6 +178,10 @@
             color: #4b5563;
             letter-spacing: 0.5px;
         }
+        .reverse-charge {
+            font-weight: 700;
+            color: #111827;
+        }
 
         /* ---- Footer ---- */
         .footer {
@@ -303,6 +307,13 @@
             </tr>
         </table>
     </div>
+
+    <!-- Reverse charge (F63-4): a reverse-charged supply must say so. -->
+    {% if has_reverse_charge %}
+    <div class="notes">
+        <p class="reverse-charge">Reverse charge: VAT to be accounted for by the recipient.</p>
+    </div>
+    {% endif %}
 
     <!-- Notes -->
     {% if invoice.notes %}

@@ -898,6 +898,9 @@
             <div>
               <label>Lines <span style="text-transform:none;letter-spacing:0;color:var(--text-dim4)">description · qty · unit price £ · VAT</span></label>
               <div class="invoice-lines" id="invoice-lines"></div>
+              <!-- F63-4: a sales-tax company with no registrations cannot
+                   tax a line, so the card says so here, not at submit time. -->
+              <div id="invoice-lines-hint" style="display:none;font-size:10.5px;color:var(--accent);margin-top:6px"></div>
               <button class="modal-btn-secondary" id="invoice-add-line" type="button" onclick="addInvoiceLine()" style="padding:6px 10px;font-size:11.5px;margin-top:6px">+ Add line</button>
             </div>
             <div class="invoice-totals" id="invoice-totals"></div>
@@ -4022,7 +4025,65 @@ document.getElementById('contact-add').addEventListener('click', addContact);
 //  integer pence, then total = subtotal + vat_total.
 // ═══════════════════════════════════════════
 var invoiceCache = [];
-var INVOICE_VAT_PERCENT = { '20%': 20, '5%': 5, '0%': 0, 'exempt': 0 };
+
+// ── F63-4 — a rate is a LABEL; the arithmetic is integer basis points ──
+// "8.25%" → 825, "20%" → 2000, exempt/0%/blank → 0, and tax is
+// floor(net × bp / 10000) — the same floor the API stores. The removed
+// four-entry percent lookup turned every fractional rate into 0 (£0 VAT on
+// an 8.25% line) and disagreed with the server by a penny wherever a rate
+// was not the same in both tables.
+function invoiceVatBp(label) {
+  var text = String(label == null ? '' : label).trim();
+  if (!text || /^exempt$/i.test(text)) return 0;
+  var num = parseFloat(text);
+  if (!isFinite(num)) return 0;
+  return Math.round(num * 100);
+}
+
+function invoiceVatOn(net, bp) {
+  return Math.floor((net || 0) * (bp || 0) / 10000);
+}
+
+// Per-entity cache of GET /api/entities/{id}/tax-registrations:
+// undefined = never fetched, [] = fetched and the entity has none.
+var taxRegistrationsCache = {};
+
+async function loadEntityTaxRegistrations(entityId) {
+  var id = entityId || AppState.entityId;
+  if (!id) return [];
+  if (taxRegistrationsCache[id] !== undefined) return taxRegistrationsCache[id];
+  var rows = [];
+  try {
+    var resp = await fetch('/api/entities/' + encodeURIComponent(id) + '/tax-registrations');
+    var data = await resp.json().catch(function() { return null; });
+    if (resp.ok && Array.isArray(data)) rows = data;
+  } catch (e) {
+    rows = [];
+  }
+  taxRegistrationsCache[id] = rows;
+  return rows;
+}
+
+function currentEntityTaxRegistrations() {
+  var entity = currentEntity();
+  return entity ? (taxRegistrationsCache[entity.id] || []) : [];
+}
+
+function invoiceRegistrationBp(jurisdictionId) {
+  var regs = currentEntityTaxRegistrations();
+  for (var i = 0; i < regs.length; i++) {
+    if (String(regs[i].tax_jurisdiction_id) === String(jurisdictionId)) {
+      return regs[i].rate_bp;
+    }
+  }
+  return 0;
+}
+
+// A US entity prices each line by JURISDICTION, never by a VAT label.
+function invoiceUsesSalesTax() {
+  var entity = currentEntity();
+  return !!entity && entity.tax_system === 'sales_tax';
+}
 
 // "85.50" → 8550. String math, never a float multiply: 85.5 * 100 is
 // 8549.999999999999 in JavaScript, which truncates to 8549 — a penny short
@@ -4450,6 +4511,7 @@ async function openInvoiceNew() {
   if (status) status.textContent = '';
   if (!Object.keys(contactCache).length) await loadContacts();
   await loadInvoiceAccounts();
+  await loadEntityTaxRegistrations();
   var sel = document.getElementById('invoice-contact');
   if (!sel) return;
   InvoiceState.cardInvoiceId = null;
@@ -4500,6 +4562,7 @@ async function openInvoiceCard(invoiceId) {
   // contact (F58).
   await loadContacts();
   await loadInvoiceAccounts();
+  await loadEntityTaxRegistrations();
   InvoiceState.cardInvoiceId = String(inv.id);
   InvoiceState.cardStatus = inv.status || 'draft';
   InvoiceState.transactionStatus = inv.transaction_status || null;
@@ -4525,6 +4588,40 @@ async function openInvoiceCard(invoiceId) {
 
 // Fill the one form in the card from a stored invoice. The price field is
 // the pounds string poundsToPence() reads back to the same integer pence.
+// Put a stored rate back into the line's control. A label with no matching
+// <option> (a European 19%, a US 7.25%, any rate outside the four UK ones)
+// would leave the select blank — and a blank select posts vat_rate: "", a
+// 422. So the option is INSERTED: the form must be able to tell the truth
+// about a rate it did not offer.
+function setInvoiceLineRate(row, line) {
+  var vat = row.querySelector('.inv-line-vat');
+  if (vat) {
+    var label = line.vat_rate || '20%';
+    vat.value = label;
+    if (vat.value !== label) {
+      vat.insertAdjacentHTML('beforeend',
+        '<option value="' + esc(label) + '" selected>' + esc(label) + '</option>');
+      vat.value = label;
+    }
+    return;
+  }
+  var jur = row.querySelector('.inv-line-jurisdiction');
+  if (!jur) return;
+  var want = line.tax_jurisdiction_id ? String(line.tax_jurisdiction_id) : '';
+  jur.value = want;
+  if (want && jur.value !== want) {
+    var regs = currentEntityTaxRegistrations();
+    var reg = null;
+    for (var i = 0; i < regs.length; i++) {
+      if (String(regs[i].tax_jurisdiction_id) === want) { reg = regs[i]; break; }
+    }
+    var text = reg ? reg.label + ' (' + (reg.rate_bp / 100) + '%)' : want;
+    jur.insertAdjacentHTML('beforeend',
+      '<option value="' + esc(want) + '" selected>' + esc(text) + '</option>');
+    jur.value = want;
+  }
+}
+
 function fillInvoiceForm(inv) {
   populateInvoiceContactSelect(inv.contact_id, inv.contact_name);
   var issue = document.getElementById('invoice-issue-date');
@@ -4548,7 +4645,7 @@ function fillInvoiceForm(inv) {
       row.querySelector('.inv-line-desc').value = line.description || '';
       row.querySelector('.inv-line-qty').value = line.quantity || 1;
       row.querySelector('.inv-line-price').value = (Number(line.unit_price || 0) / 100).toFixed(2);
-      row.querySelector('.inv-line-vat').value = line.vat_rate || '20%';
+      setInvoiceLineRate(row, line);
       var acct = row.querySelector('.inv-line-account');
       if (acct) {
         var wantCode = line.revenue_account_code || '';
@@ -4664,6 +4761,11 @@ function cancelInvoiceEdit() {
 function invoiceLinesPayload(errEl) {
   var raw = readInvoiceLines();
   if (!raw.length) { errEl.textContent = 'Add at least one line.'; return null; }
+  if (invoiceUsesSalesTax() && !currentEntityTaxRegistrations().length) {
+    errEl.textContent = 'Register the company in at least one state first — ' +
+      'a sales-tax invoice needs a jurisdiction to tax each line under.';
+    return null;
+  }
   var lines = [];
   for (var i = 0; i < raw.length; i++) {
     if (!raw[i].description) {
@@ -4674,13 +4776,24 @@ function invoiceLinesPayload(errEl) {
       errEl.textContent = 'Line ' + (i + 1) + ': enter the unit price in pounds, e.g. 85.50.';
       return null;
     }
-    lines.push({
+    if (raw[i].tax_jurisdiction_id !== undefined && !raw[i].tax_jurisdiction_id) {
+      errEl.textContent = 'Line ' + (i + 1) + ': choose the state this line is taxed in.';
+      return null;
+    }
+    var line = {
       description: raw[i].description,
       quantity: raw[i].quantity,
       unit_price: raw[i].unit_price,
-      vat_rate: raw[i].vat_rate,
       revenue_account_code: raw[i].revenue_account_code
-    });
+    };
+    if (raw[i].tax_jurisdiction_id !== undefined) {
+      // Key order matches invoiceLinesJson(): the edit path compares the two
+      // as strings, and a reordered untouched list must still read equal.
+      line.tax_jurisdiction_id = raw[i].tax_jurisdiction_id;
+    } else {
+      line.vat_rate = raw[i].vat_rate;
+    }
+    lines.push(line);
   }
   return lines;
 }
@@ -4690,13 +4803,18 @@ function invoiceLinesPayload(errEl) {
 // not be re-sent — a date or customer correction does not re-price anything).
 function invoiceLinesJson(inv) {
   return JSON.stringify((inv.lines || []).map(function(l) {
-    return {
+    var out = {
       description: l.description || '',
       quantity: l.quantity || 1,
       unit_price: Number(l.unit_price || 0),
-      vat_rate: l.vat_rate || '20%',
       revenue_account_code: l.revenue_account_code || null
     };
+    if (l.tax_jurisdiction_id) {
+      out.tax_jurisdiction_id = String(l.tax_jurisdiction_id);
+    } else {
+      out.vat_rate = l.vat_rate || '20%';
+    }
+    return out;
   }));
 }
 
@@ -5171,9 +5289,42 @@ function invoiceAccountOptions(selected) {
   return out;
 }
 
+// A US entity's per-line rate control: the jurisdictions it is REGISTERED in.
+// Value = tax_jurisdiction_id (the only thing the API accepts for a
+// sales_tax line); text = the row's label and rate.
+function invoiceRegistrationOptions(selectedId) {
+  var regs = currentEntityTaxRegistrations();
+  var out = '<option value="">— jurisdiction —</option>';
+  regs.forEach(function(r) {
+    out += '<option value="' + esc(r.tax_jurisdiction_id) + '"' +
+      (String(selectedId || '') === String(r.tax_jurisdiction_id) ? ' selected' : '') + '>' +
+      esc(r.label) + ' (' + esc(String(r.rate_bp / 100)) + '%)</option>';
+  });
+  return out;
+}
+
+// Say it in the line area when a sales-tax entity has nowhere to tax.
+function renderInvoiceRegistrationHint() {
+  var hint = document.getElementById('invoice-lines-hint');
+  if (!hint) return;
+  var show = invoiceUsesSalesTax() && !currentEntityTaxRegistrations().length;
+  hint.style.display = show ? '' : 'none';
+  hint.textContent = show
+    ? 'This company has no sales-tax registrations — register it in at least one state before invoicing.'
+    : '';
+}
+
 function addInvoiceLine(readOnly) {
   var wrap = document.getElementById('invoice-lines');
   if (!wrap) return;
+  var salesTax = invoiceUsesSalesTax();
+  var rateControl = salesTax
+    ? '<select class="admin-select inv-line-jurisdiction" title="Sales-tax jurisdiction" style="flex:none;width:150px">' +
+      invoiceRegistrationOptions('') + '</select>'
+    : '<select class="admin-select inv-line-vat" title="VAT rate" style="flex:none;width:84px">' +
+      '<option value="20%">20%</option><option value="5%">5%</option>' +
+      '<option value="0%">0%</option><option value="exempt">exempt</option>' +
+      '</select>';
   var row = document.createElement('div');
   row.className = 'invoice-line';
   row.innerHTML =
@@ -5183,10 +5334,7 @@ function addInvoiceLine(readOnly) {
     '<div class="invoice-line-grid">' +
     '<input class="admin-input inv-line-qty" type="number" min="1" step="1" value="1" title="Quantity" style="flex:none;width:56px" />' +
     '<input class="admin-input inv-line-price" type="text" inputmode="decimal" placeholder="Unit price £" title="Unit price in pounds, e.g. 85.50" style="flex:1;min-width:0" />' +
-    '<select class="admin-select inv-line-vat" title="VAT rate" style="flex:none;width:84px">' +
-    '<option value="20%">20%</option><option value="5%">5%</option>' +
-    '<option value="0%">0%</option><option value="exempt">exempt</option>' +
-    '</select>' +
+    rateControl +
     '<button class="contact-edit-btn" type="button" onclick="removeInvoiceLine(this)" title="Remove line">✕</button>' +
     '</div>' +
     '<div class="invoice-line-hint"><span>Net <span class="inv-line-net">£0.00</span></span>' +
@@ -5196,7 +5344,9 @@ function addInvoiceLine(readOnly) {
   if (price && !readOnly) price.focus();
   if (price) price.addEventListener('input', recalcInvoiceTotals);
   row.querySelector('.inv-line-qty').addEventListener('input', recalcInvoiceTotals);
-  row.querySelector('.inv-line-vat').addEventListener('change', recalcInvoiceTotals);
+  row.querySelector(salesTax ? '.inv-line-jurisdiction' : '.inv-line-vat')
+    .addEventListener('change', recalcInvoiceTotals);
+  renderInvoiceRegistrationHint();
 }
 
 function removeInvoiceLine(btn) {
@@ -5212,18 +5362,28 @@ function readInvoiceLines() {
   if (!wrap) return [];
   return Array.prototype.slice.call(wrap.querySelectorAll('.invoice-line')).map(function(row) {
     var qty = parseInt(row.querySelector('.inv-line-qty').value, 10);
-    return {
+    var line = {
       description: row.querySelector('.inv-line-desc').value.trim(),
       quantity: isNaN(qty) || qty < 1 ? 1 : qty,
       unit_price: poundsToPence(row.querySelector('.inv-line-price').value),
-      vat_rate: row.querySelector('.inv-line-vat').value,
       revenue_account_code: (row.querySelector('.inv-line-account') || {}).value || null
     };
+    var jur = row.querySelector('.inv-line-jurisdiction');
+    if (jur) {
+      // A sales_tax line names its jurisdiction and NO rate label: the
+      // server uses the registration's own basis points (F63-4).
+      line.tax_jurisdiction_id = jur.value || null;
+    } else {
+      line.vat_rate = row.querySelector('.inv-line-vat').value;
+    }
+    return line;
   });
 }
 
 // Running totals, computed the API's way (integer pence, VAT floored per
-// line) so what the modal shows is what POST /invoices will store.
+// line) so what the card shows is what POST /invoices will store. A
+// jurisdiction line uses its registration's rate_bp; a VAT line parses its
+// label into basis points — never a percent lookup.
 function recalcInvoiceTotals() {
   var lines = readInvoiceLines();
   var wrap = document.getElementById('invoice-lines');
@@ -5232,7 +5392,10 @@ function recalcInvoiceTotals() {
   var vatTotal = 0;
   lines.forEach(function(line, i) {
     var net = (line.unit_price || 0) * line.quantity;
-    var vat = Math.floor(net * (INVOICE_VAT_PERCENT[line.vat_rate] || 0) / 100);
+    var bp = line.tax_jurisdiction_id !== undefined
+      ? invoiceRegistrationBp(line.tax_jurisdiction_id)
+      : invoiceVatBp(line.vat_rate);
+    var vat = invoiceVatOn(net, bp);
     subtotal += net;
     vatTotal += vat;
     if (rows[i]) {
@@ -5261,26 +5424,8 @@ async function submitInvoice() {
   var due = document.getElementById('invoice-due-date').value;
   if (!issue || !due) { errEl.textContent = 'Issue and due dates are required.'; return; }
   if (due < issue) { errEl.textContent = 'The due date cannot be before the issue date.'; return; }
-  var raw = readInvoiceLines();
-  if (!raw.length) { errEl.textContent = 'Add at least one line.'; return; }
-  var lines = [];
-  for (var i = 0; i < raw.length; i++) {
-    if (!raw[i].description) {
-      errEl.textContent = 'Line ' + (i + 1) + ' needs a description.';
-      return;
-    }
-    if (raw[i].unit_price === null) {
-      errEl.textContent = 'Line ' + (i + 1) + ': enter the unit price in pounds, e.g. 85.50.';
-      return;
-    }
-    lines.push({
-      description: raw[i].description,
-      quantity: raw[i].quantity,
-      unit_price: raw[i].unit_price,
-      vat_rate: raw[i].vat_rate,
-      revenue_account_code: raw[i].revenue_account_code
-    });
-  }
+  var lines = invoiceLinesPayload(errEl);
+  if (!lines) return;
   var notes = document.getElementById('invoice-notes').value.trim();
   errEl.textContent = '';
   if (btn) btn.disabled = true;

@@ -833,7 +833,17 @@ class TestInvoiceLedgerPosting:
         )
 
         db = AsyncMock()
-        db.get = AsyncMock(return_value=invoice)
+
+        async def fake_get(model, pk, **kwargs):
+            # F63-4: the posting builder also loads the ENTITY, to read its
+            # tax system. This invoice's entity is a UK VAT one.
+            if getattr(model, "__name__", "") == "Entity":
+                return SimpleNamespace(
+                    id=entity_id, tax_system="vat", jurisdiction="GB"
+                )
+            return invoice
+
+        db.get = fake_get
         result = await InvoiceService.approve_invoice(
             db, invoice.id, uuid.uuid4()
         )

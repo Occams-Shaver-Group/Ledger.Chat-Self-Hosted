@@ -7,6 +7,7 @@ from datetime import date, datetime
 from typing import Optional
 
 from sqlalchemy import (
+    Boolean,
     CheckConstraint,
     Date,
     DateTime,
@@ -26,7 +27,6 @@ from src.models.document import Document
 from src.models.transaction import Transaction
 
 VALID_INVOICE_STATUSES = ("draft", "sent", "viewed", "paid", "overdue", "cancelled")
-VALID_VAT_RATES = ("20%", "5%", "0%", "exempt")
 
 
 class Invoice(Base):
@@ -259,9 +259,33 @@ class InvoiceLine(Base):
         comment="Unit price in pence",
     )
     vat_rate: Mapped[str] = mapped_column(
-        String(10),
+        String(120),
         nullable=False,
-        comment="VAT rate: 20%|5%|0%|exempt",
+        comment=(
+            "Rate label: a percentage ('20%', '8.25%') or 'exempt'; for a "
+            "US line, the tax_jurisdiction row's own label"
+        ),
+    )
+    vat_rate_bp: Mapped[Optional[int]] = mapped_column(
+        Integer,
+        nullable=True,
+        comment="The parsed rate in basis points (F63-4); NULL on pre-038 rows",
+    )
+    tax_jurisdiction_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("tax_jurisdictions.id", ondelete="RESTRICT"),
+        nullable=True,
+        comment=(
+            "The sales-tax nexus row this line was taxed under (F63-4); "
+            "NULL for a VAT or untaxed line"
+        ),
+    )
+    reverse_charge: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        default=False,
+        server_default=text("false"),
+        comment="VAT reverse charge: the recipient accounts for the tax (F63-4)",
     )
     vat_amount: Mapped[int] = mapped_column(
         Integer,
@@ -295,10 +319,6 @@ class InvoiceLine(Base):
     )
 
     __table_args__ = (
-        CheckConstraint(
-            f"vat_rate = ANY(ARRAY[{', '.join(repr(r) for r in VALID_VAT_RATES)}])",
-            name="ck_invoice_lines_vat_rate",
-        ),
         CheckConstraint("quantity > 0", name="ck_invoice_lines_quantity_positive"),
         CheckConstraint("unit_price >= 0", name="ck_invoice_lines_unit_price_non_negative"),
         CheckConstraint("vat_amount >= 0", name="ck_invoice_lines_vat_amount_non_negative"),

@@ -1,9 +1,10 @@
 """Tax rate arithmetic in integer basis points, and jurisdiction lookup.
 
-The UK VAT engine keeps its own four-label map (``20%``, ``5%``, ``0%``,
-``exempt``) — see :mod:`src.services.vat_math`. That map cannot express 8.25%,
-which a US state + local blended rate needs, so this module is the general
-one:
+The UK VAT engine keeps its own four labels (``20%``, ``5%``, ``0%``,
+``exempt``) as :data:`UK_LABEL_BP`, but every amount calculation goes through
+the basis points here — see :mod:`src.services.vat_math`. A four-entry map
+cannot express 8.25%, which a US state + local blended rate needs, so this
+module is the general one:
 
 * a rate is an integer number of **basis points** — 2000 = 20%, 825 = 8.25%,
   so no float ever decides a penny;
@@ -20,6 +21,7 @@ exception.
 
 from __future__ import annotations
 
+import re
 from decimal import ROUND_HALF_UP, Decimal
 
 from sqlalchemy import select
@@ -36,6 +38,62 @@ UK_LABEL_BP: dict[str, int] = {
 }
 
 _BP_PER_UNIT = 10_000
+
+#: ``20%``, ``8.25%``, ``0%`` — at most two decimal places, and ``exempt``.
+#: The same shape ``InvoiceLineCreate.vat_rate`` accepts (Contract F63-4 C).
+_RATE_LABEL_RE = re.compile(r"^(\d+)(?:\.(\d{1,2}))?%$")
+
+
+class UnknownTaxRateError(ValueError):
+    """A rate label that is not a percentage and not ``exempt``.
+
+    Raised instead of quietly charging nothing: F63-4 defect 1 was that
+    ``19%`` and ``8.25%`` became 0% without a word.
+    """
+
+
+def parse_rate_label(label: str) -> int:
+    """Basis points for a rate LABEL: ``'8.25%' -> 825``, ``'exempt' -> 0``.
+
+    The label is the only thing a client sends; basis points are derived
+    here, in integer arithmetic (no float ever touches the rate): the two
+    decimal places are padded to hundredths and added to whole × 100.
+    Anything that is not ``<number>[.<1-2 dp>]%`` or ``exempt`` raises
+    :class:`UnknownTaxRateError` — a guess is worse than a refusal.
+    """
+    text = (label or "").strip()
+    if text.lower() == "exempt":
+        return 0
+    match = _RATE_LABEL_RE.match(text)
+    if match is None:
+        raise UnknownTaxRateError(
+            f"unknown tax rate label {label!r}: expected a percentage such as "
+            "'20%' or '8.25%', or 'exempt'"
+        )
+    whole, fraction = match.group(1), match.group(2) or ""
+    return int(whole) * 100 + int(fraction.ljust(2, "0") or 0)
+
+
+#: Where each tax system's collected liability lives in its chart.
+TAX_LIABILITY_CODES: dict[str, str] = {"vat": "2210", "sales_tax": "2200"}
+
+#: Where recoverable tax paid lives; only a VAT chart has the account.
+INPUT_TAX_CODES: dict[str, str] = {"vat": "2220"}
+
+
+def tax_liability_code(tax_system: str | None) -> str | None:
+    """The account a sale's collected tax credits, per tax system (F63-4 D).
+
+    ``vat -> '2210'``, ``sales_tax -> '2200'`` (``Sales Tax Payable``),
+    ``none -> None``. One table, so an invoice builder cannot hard-code a UK
+    code for a US entity.
+    """
+    return TAX_LIABILITY_CODES.get((tax_system or "").strip().lower())
+
+
+def input_tax_code(tax_system: str | None) -> str | None:
+    """The account recoverable tax paid debits; only VAT has one (``2220``)."""
+    return INPUT_TAX_CODES.get((tax_system or "").strip().lower())
 
 
 def rate_bp(rate: float | None) -> int:

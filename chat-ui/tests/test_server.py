@@ -714,6 +714,30 @@ def test_patch_entities_forwards_body_and_admin_header(
     assert req.headers.get("authorization") == "Bearer test-token"
 
 
+def test_tax_registrations_forwards_with_the_session_token(
+    client: TestClient, admin_upstream
+) -> None:
+    """F63-4 — the invoice line's jurisdiction list comes through the proxy.
+
+    The upstream route is guarded, so the browser's own session token must
+    ride along; the proxy may not answer the UI with a 401 it could have
+    avoided.
+    """
+    entity_id = "8f0b3c9a-6666-4a2b-9c3d-000000000006"
+
+    resp = client.get(f"/api/entities/{entity_id}/tax-registrations")
+
+    assert resp.status_code == 200
+    reqs = [
+        r
+        for r in admin_upstream
+        if r.url.path == f"/api/v1/entities/{entity_id}/tax-registrations"
+    ]
+    assert len(reqs) == 1
+    assert reqs[0].method == "GET"
+    assert reqs[0].headers.get("authorization") == "Bearer test-token"
+
+
 def test_post_entities_forwards_query_string(
     client: TestClient, admin_upstream
 ) -> None:
@@ -1926,8 +1950,19 @@ def test_f54_invoices_panel_and_new_invoice_contract() -> None:
     # Exactly the API's four VAT rates in the line select.
     assert '<option value="20%">20%</option><option value="5%">5%</option>' in html
     assert '<option value="0%">0%</option><option value="exempt">exempt</option>' in html
-    # The running total uses the API's integer, floored-VAT arithmetic.
-    assert "Math.floor(net * (INVOICE_VAT_PERCENT[line.vat_rate] || 0) / 100)" in html
+    # F63-4: the running total parses the LABEL into basis points and floors
+    # per line exactly as the API does. The removed four-entry percent
+    # lookup booked £0 on 8.25% and disagreed with the stored pence.
+    assert "function invoiceVatBp(label)" in html
+    assert "Math.round(num * 100)" in html
+    assert "Math.floor((net || 0) * (bp || 0) / 10000)" in html
+    assert "var vat = invoiceVatOn(net, bp);" in html
+    # F63-4: a US line's control is its jurisdictions, and a stored label
+    # with no option is INSERTED rather than left blank ("" was a 422).
+    assert "inv-line-jurisdiction" in html
+    assert "'/api/entities/' + encodeURIComponent(id) + '/tax-registrations'" in html
+    assert "Register the company in at least one state first" in html
+    assert "vat.insertAdjacentHTML('beforeend'," in html
 
     # A seller-identity 422 names the missing fields readably.
     assert "seller_identity_incomplete" in html
@@ -1972,10 +2007,47 @@ def test_f54_pounds_to_pence_rounds_on_strings() -> None:
     assert result.stdout.strip() == "ok"
 
 
+def test_f63_4_invoice_vat_is_basis_points_not_a_percent_lookup() -> None:
+    """Execute the page's OWN rate helpers under node (F63-4).
+
+    A 20% line and an 8.25% line must price the same here as the API stores
+    them: bp = round(percent × 100) and vat = floor(net × bp / 10000). The
+    removed lookup answered 0 for every label outside its four entries.
+    """
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node not installed")
+
+    html = CHATUI_INDEX.read_text(encoding="utf-8")
+    start = html.index("var invoiceCache = [];")
+    end = html.index("var SELLER_FIELD_LABELS")
+    body = (
+        "const f = new Function(" + json.dumps(html[start:end])
+        + " + '\\nreturn [invoiceVatBp, invoiceVatOn];')();\n"
+        + "const [bp, vat] = f;\n"
+        + "const rates = [['8.25%', 825], ['7.25%', 725], ['20%', 2000],"
+        + " ['5%', 500], ['0%', 0], ['exempt', 0], ['', 0], [null, 0]];\n"
+        + "for (const [label, want] of rates) {\n"
+        + "  if (bp(label) !== want) throw new Error("
+        + "String(label) + ' => ' + bp(label) + ' want ' + want);\n"
+        + "}\n"
+        + "const amounts = [[10000, 825, 825], [121, 825, 9], [1, 825, 0],"
+        + " [10000, 2000, 2000], [333, 500, 16]];\n"
+        + "for (const [net, b, want] of amounts) {\n"
+        + "  if (vat(net, b) !== want) throw new Error("
+        + "net + '@' + b + ' => ' + vat(net, b) + ' want ' + want);\n"
+        + "}\nconsole.log('ok');\n"
+    )
+    result = subprocess.run(
+        [node, "-e", body], capture_output=True, text=True, timeout=30
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "ok"
+
+
 # ---------------------------------------------------------------------------
 # Contract F56 — the invoice card above Entry preview, and the shared area
 # ---------------------------------------------------------------------------
-
 
 def test_f56_invoices_panel_moved_into_the_preview_column() -> None:
     """The panel lives in the right column, ABOVE the Entry preview header.

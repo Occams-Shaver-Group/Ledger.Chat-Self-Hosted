@@ -11,7 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.config.database import get_db
 from src.middleware.auth import get_current_user, require_role
-from src.models.tax import TaxJurisdiction
+from src.models.tax import EntityTaxRegistration, TaxJurisdiction
 from src.models.user import User
 from src.services.coa_service import CoaService, CoaServiceError, TemplateNotFoundError
 from src.services.entity_service import (
@@ -309,6 +309,59 @@ async def get_entity_route(
     if entity is None:
         raise HTTPException(status_code=404, detail=f"Entity '{entity_id}' not found")
     return EntityResponse.model_validate(entity)
+
+
+# ---------------------------------------------------------------------------
+# GET /{entity_id}/tax-registrations — where the entity may charge tax (F63-4)
+# ---------------------------------------------------------------------------
+@router.get(
+    "/{entity_id}/tax-registrations",
+    response_model=list[dict],
+    summary="List an entity's active tax registrations",
+    status_code=status.HTTP_200_OK,
+    responses={404: {"description": "Entity not found"}},
+)
+async def entity_tax_registrations_route(
+    entity_id: uuid.UUID,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> list[dict]:
+    """The ACTIVE nexus rows of one entity, joined to their rates.
+
+    F63-4: the invoice line's sales-tax control is a jurisdiction <select>,
+    and a UI that cannot read the entity's registrations cannot offer one.
+    Read-only — registrations are written by the create/setup path, never
+    here. Ordered by country then state so the option list is stable.
+    """
+    entity = await EntityService.get_entity(db, entity_id)
+    if entity is None:
+        raise HTTPException(status_code=404, detail=f"Entity '{entity_id}' not found")
+
+    result = await db.execute(
+        select(EntityTaxRegistration, TaxJurisdiction)
+        .join(
+            TaxJurisdiction,
+            EntityTaxRegistration.tax_jurisdiction_id == TaxJurisdiction.id,
+        )
+        .where(
+            EntityTaxRegistration.entity_id == entity_id,
+            EntityTaxRegistration.is_active.is_(True),
+        )
+        .order_by(TaxJurisdiction.country, TaxJurisdiction.state)
+    )
+    return [
+        {
+            "id": registration.id,
+            "tax_jurisdiction_id": jurisdiction.id,
+            "country": jurisdiction.country,
+            "state": jurisdiction.state,
+            "label": jurisdiction.label,
+            "rate_bp": jurisdiction.rate_bp,
+            "registration_number": registration.registration_number,
+            "is_active": registration.is_active,
+        }
+        for registration, jurisdiction in result.all()
+    ]
 
 
 # ---------------------------------------------------------------------------

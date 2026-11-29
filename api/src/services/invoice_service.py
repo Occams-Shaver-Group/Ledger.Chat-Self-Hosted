@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import uuid
+from dataclasses import dataclass
 from datetime import date, datetime, timezone, timedelta
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Optional
@@ -203,7 +204,9 @@ def _calculate_vat(unit_price: int, quantity: int, vat_rate: str) -> tuple[int, 
     """Calculate vat_amount and line_total for a line item.
 
     Uses the same integer helper as the constructors and the VAT engine
-    (review finding 22): no float rounding, no per-path disagreement.
+    (review finding 22): no float rounding, no per-path disagreement. The
+    label is parsed by :mod:`src.services.vat_math`, which raises on an
+    unknown one instead of silently booking zero (F63-4 defect 1).
     """
     from src.services.vat_math import vat_from_net
 
@@ -211,6 +214,53 @@ def _calculate_vat(unit_price: int, quantity: int, vat_rate: str) -> tuple[int, 
     vat_amount = vat_from_net(net, vat_rate)
     line_total = net + vat_amount
     return vat_amount, line_total
+
+
+# ---------------------------------------------------------------------------
+# The per-tax-system line rule (F63-4 C) — ONE table, ONE place
+# ---------------------------------------------------------------------------
+
+#: What a line may say under each tax system (the contract's table):
+#:
+#: * ``vat``       — a parseable label, no jurisdiction, reverse charge only at 0;
+#: * ``sales_tax`` — an ACTIVE US registration id, rate/label from that row,
+#:                   a stated label must agree with it, no reverse charge;
+#: * ``none``      — nothing: no rate above 0, no jurisdiction, no reverse charge.
+TAX_SYSTEM_VAT = "vat"
+TAX_SYSTEM_SALES_TAX = "sales_tax"
+TAX_SYSTEM_NONE = "none"
+
+
+@dataclass(frozen=True)
+class LineTax:
+    """How one invoice line is taxed — the resolver's whole answer.
+
+    ``vat_rate`` is what gets stored and printed; ``vat_rate_bp`` is what the
+    arithmetic uses, so the text is parsed exactly once.
+    """
+
+    vat_rate_bp: int
+    vat_rate: str
+    tax_jurisdiction_id: Optional[uuid.UUID] = None
+    reverse_charge: bool = False
+
+
+def _tax_refusal(message: str, error_type: str) -> InvoiceServiceError:
+    """A 422 for a line the entity's tax system does not allow."""
+    return InvoiceServiceError(message, status_code=422, error_type=error_type)
+
+
+def _rate_label(rate_bp: int) -> str:
+    """A stored basis-point rate as a parseable label: ``725 -> '7.25%'``.
+
+    ``700 -> '7%'``, ``2000 -> '20%'``, ``0 -> '0%'``. ``Decimal`` keeps the
+    spelling exact and shortest, so the text the line stores is always one
+    ``InvoiceLineCreate.vat_rate`` accepts (F63-4: a US line's stored label
+    must round-trip; the descriptive jurisdiction label stays on its row).
+    """
+    from src.services.tax_rate_service import bp_percent
+
+    return f"{format(bp_percent(rate_bp), 'f')}%"
 
 
 # ---------------------------------------------------------------------------
@@ -308,6 +358,284 @@ class InvoiceService:
         return f"{prefix}{count:04d}"
 
     # ------------------------------------------------------------------
+    # Tax system: which rate a line carries (F63-4 C)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    async def _entity_tax_system(
+        db: AsyncSession,
+        entity_id: Optional[uuid.UUID],
+    ) -> str:
+        """The tax system this entity's invoice lines are priced under.
+
+        The entity's own ``tax_system`` column is the fact (an unregistered
+        company is legitimately ``none``); ``profile_for`` supplies the
+        jurisdiction's default when the column is somehow empty. No entity
+        is the legacy global book — a UK one — so it stays ``vat`` (F63-4 F).
+        """
+        if entity_id is None:
+            return TAX_SYSTEM_VAT
+
+        from src.models.entity import Entity
+        from src.services.jurisdiction_profiles import (
+            JurisdictionProfileError,
+            profile_for,
+        )
+
+        entity = await db.get(Entity, entity_id)
+        if entity is None:
+            return TAX_SYSTEM_VAT
+        if entity.tax_system:
+            return entity.tax_system
+        try:
+            return profile_for(entity.jurisdiction).tax_system
+        except JurisdictionProfileError:
+            return TAX_SYSTEM_VAT
+
+    @staticmethod
+    async def _active_sales_tax_jurisdiction(
+        db: AsyncSession,
+        entity_id: Optional[uuid.UUID],
+        jurisdiction_id: uuid.UUID,
+    ):
+        """The ACTIVE US registration row a line names, or ``None``.
+
+        "Registered in Ohio" is a row in ``entity_tax_registrations``; the
+        rate the line is taxed at is THAT row's, never the client's text and
+        never another entity's nexus.
+        """
+        if entity_id is None:
+            return None
+
+        from src.models.tax import EntityTaxRegistration, TaxJurisdiction
+
+        stmt = (
+            select(TaxJurisdiction)
+            .join(
+                EntityTaxRegistration,
+                EntityTaxRegistration.tax_jurisdiction_id == TaxJurisdiction.id,
+            )
+            .where(
+                EntityTaxRegistration.entity_id == entity_id,
+                EntityTaxRegistration.is_active.is_(True),
+                TaxJurisdiction.id == jurisdiction_id,
+                TaxJurisdiction.country == "US",
+            )
+        )
+        result = await db.execute(stmt)
+        return result.scalars().first()
+
+    @staticmethod
+    async def _active_sales_tax_jurisdictions(
+        db: AsyncSession,
+        entity_id: Optional[uuid.UUID],
+    ) -> list:
+        """Every ACTIVE US registration the entity holds, ordered by state.
+
+        The caller uses this when a line names NO jurisdiction: the answer is
+        a fact when there is exactly one row, and a question when there is
+        more than one.
+        """
+        if entity_id is None:
+            return []
+
+        from src.models.tax import EntityTaxRegistration, TaxJurisdiction
+
+        stmt = (
+            select(TaxJurisdiction)
+            .join(
+                EntityTaxRegistration,
+                EntityTaxRegistration.tax_jurisdiction_id == TaxJurisdiction.id,
+            )
+            .where(
+                EntityTaxRegistration.entity_id == entity_id,
+                EntityTaxRegistration.is_active.is_(True),
+                TaxJurisdiction.country == "US",
+            )
+            .order_by(TaxJurisdiction.state, TaxJurisdiction.label)
+        )
+        result = await db.execute(stmt)
+        return list(result.scalars().all())
+
+    @staticmethod
+    async def _resolve_line_tax(
+        db: AsyncSession,
+        tax_system: str,
+        line: "InvoiceLineCreate",
+        entity_id: Optional[uuid.UUID],
+    ) -> LineTax:
+        """What this line may say under this entity's tax system — one table.
+
+        Used by create, re-price and credit-note, so the three paths cannot
+        disagree. A refusal is always a 422 with the reason in the message:
+        a silent 0 is exactly the defect F63-4 removes.
+        """
+        from src.services.tax_rate_service import (
+            UnknownTaxRateError,
+            parse_rate_label,
+        )
+
+        label = getattr(line, "vat_rate", None)
+        jurisdiction_id = getattr(line, "tax_jurisdiction_id", None)
+        reverse_charge = bool(getattr(line, "reverse_charge", False))
+        where = f"invoice line {line.description!r}"
+
+        def parse(text: str) -> int:
+            try:
+                return parse_rate_label(text)
+            except UnknownTaxRateError as exc:
+                raise _tax_refusal(
+                    f"{where}: {exc}",
+                    "invoice_line_tax_rate_invalid",
+                ) from None
+
+        # ── Sales tax: the nexus row decides, the client only names it ──
+        if tax_system == TAX_SYSTEM_SALES_TAX:
+            if reverse_charge:
+                raise _tax_refusal(
+                    f"{where}: reverse charge is a VAT concept; this entity's "
+                    "tax system is 'sales_tax'.",
+                    "invoice_line_reverse_charge_not_allowed",
+                )
+            derived = jurisdiction_id is None
+            if derived:
+                # With one registration there is exactly one possible
+                # answer; that is a fact, not a guess — the same rule as a
+                # single active entity. Zero registrations stay a refusal
+                # (there is nothing to tax under), and several stay a
+                # refusal (the caller must say WHICH state this customer is
+                # in; picking one would be inventing a nexus fact).
+                rows = await InvoiceService._active_sales_tax_jurisdictions(
+                    db, entity_id
+                )
+                if not rows:
+                    raise _tax_refusal(
+                        f"{where}: a sales_tax line must name the "
+                        "tax_jurisdiction_id it is taxed under, and this "
+                        "entity has no active US sales-tax registration — "
+                        "register the entity first.",
+                        "invoice_line_tax_jurisdiction_required",
+                    )
+                if len(rows) > 1:
+                    states = ", ".join(
+                        row.state or row.label for row in rows
+                    )
+                    raise _tax_refusal(
+                        f"{where}: this entity collects sales tax in "
+                        f"{len(rows)} states ({states}); the line must name "
+                        "the tax_jurisdiction_id it is taxed under.",
+                        "invoice_line_tax_jurisdiction_required",
+                    )
+                # The single row supplies all three facts. A caller that
+                # cannot name a state (chat, MCP) sends a generic label —
+                # its rate text is not a claim about WHICH registration
+                # applies, and refusing it would block every US invoice.
+                row = rows[0]
+                # A stated ZERO is different: it is a claim that this sale is
+                # exempt (resale certificate, exempt goods), not a
+                # placeholder. Honouring it is the only reading that does not
+                # book tax the seller never charged. Naming a jurisdiction AND
+                # stating zero stays a 422 — that pair contradicts itself.
+                if label is not None and parse(label) == 0:
+                    return LineTax(
+                        vat_rate_bp=0,
+                        vat_rate=label,
+                        tax_jurisdiction_id=None,
+                        reverse_charge=False,
+                    )
+            else:
+                row = await InvoiceService._active_sales_tax_jurisdiction(
+                    db, entity_id, jurisdiction_id
+                )
+                if row is None:
+                    raise _tax_refusal(
+                        f"{where}: tax jurisdiction {jurisdiction_id} is not an "
+                        "active US sales-tax registration of this entity — "
+                        "register the entity in that jurisdiction first.",
+                        "invoice_line_tax_jurisdiction_not_registered",
+                    )
+            # A line that NAMED a jurisdiction also named a rate; it must be
+            # that row's. (The derived case above has no such claim.)
+            if label is not None and not derived:
+                stated = parse(label)
+                if stated != row.rate_bp:
+                    raise _tax_refusal(
+                        f"{where}: the line states {label!r} "
+                        f"({stated} bp) but jurisdiction {row.id} "
+                        f"is {row.rate_bp} bp — a line cannot name a rate its "
+                        "registration does not have.",
+                        "invoice_line_tax_rate_mismatch",
+                    )
+            return LineTax(
+                vat_rate_bp=row.rate_bp,
+                # The STORED label must be a rate the line schema accepts, so
+                # a GET→PATCH echo of an unchanged line is not a 422. The
+                # descriptive text ("Ohio (state + local, blended)") belongs
+                # to the jurisdiction row, which the id still names.
+                vat_rate=_rate_label(row.rate_bp),
+                tax_jurisdiction_id=row.id,
+            )
+
+        # ── Nothing is taxed at all ─────────────────────────────────────
+        if tax_system == TAX_SYSTEM_NONE:
+            if jurisdiction_id is not None:
+                raise _tax_refusal(
+                    f"{where}: this entity's tax system is 'none', so the line "
+                    "cannot name a tax jurisdiction.",
+                    "invoice_line_tax_jurisdiction_not_allowed",
+                )
+            if reverse_charge:
+                raise _tax_refusal(
+                    f"{where}: this entity's tax system is 'none', so there is "
+                    "no reverse charge to account for.",
+                    "invoice_line_reverse_charge_not_allowed",
+                )
+            bp = parse(label) if label else 0
+            if bp > 0:
+                raise _tax_refusal(
+                    f"{where}: this entity's tax system is 'none', so it "
+                    f"cannot charge {label!r} — every line is untaxed.",
+                    "invoice_line_tax_rate_not_allowed",
+                )
+            return LineTax(vat_rate_bp=0, vat_rate=label or "0%")
+
+        # ── VAT: the label is the rate, the client parses nothing ───────
+        if jurisdiction_id is not None:
+            raise _tax_refusal(
+                f"{where}: a VAT line cannot name a tax_jurisdiction_id "
+                f"({jurisdiction_id}); jurisdiction-scoped rates are a "
+                "sales_tax fact.",
+                "invoice_line_tax_jurisdiction_not_allowed",
+            )
+        if not label:
+            raise _tax_refusal(
+                f"{where}: a VAT line must carry a rate label such as '20%', "
+                "'5%' or 'exempt'.",
+                "invoice_line_tax_rate_required",
+            )
+        bp = parse(label)
+        if reverse_charge and bp != 0:
+            raise _tax_refusal(
+                f"{where}: reverse charge forces a 0 rate, but the line "
+                f"carries {label!r}.",
+                "invoice_line_reverse_charge_rated",
+            )
+        return LineTax(
+            vat_rate_bp=bp,
+            vat_rate=label,
+            reverse_charge=reverse_charge,
+        )
+
+    @staticmethod
+    def _line_amounts(unit_price: int, quantity: int, bp: int) -> tuple[int, int]:
+        """(vat_amount, line_total) at a stored basis-point rate, floored."""
+        from src.services.vat_math import vat_from_net_bp
+
+        net = unit_price * quantity
+        vat_amount = vat_from_net_bp(net, bp)
+        return vat_amount, net + vat_amount
+
+    # ------------------------------------------------------------------
     # Create invoice (Draft)
     # ------------------------------------------------------------------
 
@@ -331,6 +659,7 @@ class InvoiceService:
             raise ContactNotFoundError(data.contact_id)
 
         entity_id = await InvoiceService._entity_scope_for(db, data.entity_id)
+        tax_system = await InvoiceService._entity_tax_system(db, entity_id)
 
         # Calculate line totals
         lines_orm: list[InvoiceLine] = []
@@ -338,16 +667,22 @@ class InvoiceService:
         vat_total = 0
 
         for i, line_data in enumerate(data.lines):
-            vat_amount, line_total = _calculate_vat(
+            line_tax = await InvoiceService._resolve_line_tax(
+                db, tax_system, line_data, entity_id
+            )
+            vat_amount, line_total = InvoiceService._line_amounts(
                 line_data.unit_price,
                 line_data.quantity,
-                line_data.vat_rate,
+                line_tax.vat_rate_bp,
             )
             line = InvoiceLine(
                 description=line_data.description,
                 quantity=line_data.quantity,
                 unit_price=line_data.unit_price,
-                vat_rate=line_data.vat_rate,
+                vat_rate=line_tax.vat_rate,
+                vat_rate_bp=line_tax.vat_rate_bp,
+                tax_jurisdiction_id=line_tax.tax_jurisdiction_id,
+                reverse_charge=line_tax.reverse_charge,
                 vat_amount=vat_amount,
                 line_total=line_total,
                 sort_order=i,
@@ -460,21 +795,29 @@ class InvoiceService:
 
         # ── Replace-all lines, priced by the create path's own helper ──
         if data.lines is not None:
+            entity_id = await InvoiceService._invoice_entity_scope(db, invoice)
+            tax_system = await InvoiceService._entity_tax_system(db, entity_id)
             replacement: list[InvoiceLine] = []
             subtotal = 0
             vat_total = 0
             for i, line_data in enumerate(data.lines):
-                vat_amount, line_total = _calculate_vat(
+                line_tax = await InvoiceService._resolve_line_tax(
+                    db, tax_system, line_data, entity_id
+                )
+                vat_amount, line_total = InvoiceService._line_amounts(
                     line_data.unit_price,
                     line_data.quantity,
-                    line_data.vat_rate,
+                    line_tax.vat_rate_bp,
                 )
                 replacement.append(
                     InvoiceLine(
                         description=line_data.description,
                         quantity=line_data.quantity,
                         unit_price=line_data.unit_price,
-                        vat_rate=line_data.vat_rate,
+                        vat_rate=line_tax.vat_rate,
+                        vat_rate_bp=line_tax.vat_rate_bp,
+                        tax_jurisdiction_id=line_tax.tax_jurisdiction_id,
+                        reverse_charge=line_tax.reverse_charge,
                         vat_amount=vat_amount,
                         line_total=line_total,
                         sort_order=i,
@@ -650,16 +993,19 @@ class InvoiceService:
         Debits Accounts Receivable (1100) for the gross amount, credits the
         line's revenue account for each line's net — ONE credit leg per
         distinct account, the line's ``revenue_account_code`` or 4000 when it
-        names none — and credits Output VAT (2210) for the VAT portion.
-        2210, not 2100: 2100 is a long-term liability in every shipped COA
+        names none — and credits the tax liability account. That account is
+        the ENTITY's, not a literal (F63-4): ``2210 Output VAT`` for a VAT
+        entity, ``2200 Sales Tax Payable`` for a ``sales_tax`` one, so a US
+        invoice stops failing on a chart that has no 2210. 2210, not 2100, is
+        the UK code: 2100 is a long-term liability in every shipped COA
         (review finding 2).
 
         This is the ONE builder: the preview, the draft creation, the
         approval posting, the cancellation reversal and the credit-note
         reversal all call it, so what a human is shown cannot drift from
         what posts. Amounts come from the stored line nets and the stored
-        ``vat_total`` — never a recomputed VAT, because ``_calculate_vat``
-        floors VAT per line and a recomputation would disagree by pennies
+        ``vat_total`` — never a recomputed VAT, because the per-line
+        arithmetic floors VAT and a recomputation would disagree by pennies
         with the invoice the customer was given.
 
         F57: every account is resolved with the INVOICE's entity; a code
@@ -668,17 +1014,69 @@ class InvoiceService:
         """
         from src.validators.transaction import PostingCreate
         from src.services.coa_service import CoaService
+        from src.services.tax_rate_service import tax_liability_code
 
         gross = invoice.subtotal + invoice.vat_total
         entity_id = await InvoiceService._invoice_entity_scope(db, invoice)
+        tax_system = await InvoiceService._entity_tax_system(db, entity_id)
+        liability_code = tax_liability_code(tax_system)
+
+        if tax_system == TAX_SYSTEM_NONE and invoice.vat_total > 0:
+            # C refuses a rated line under 'none', so this is a row written
+            # outside the service (or an entity switched to 'none' after the
+            # fact). Posting it would invent a liability account that does
+            # not exist; refuse by name.
+            raise InvoiceServiceError(
+                f"invoice {invoice.id} posting: its entity's tax system is "
+                f"'none' but the invoice carries {invoice.vat_total} pence of "
+                "tax — an untaxed entity cannot post a tax liability.",
+                status_code=422,
+                error_type="invoice_tax_system_conflict",
+            )
+        if invoice.vat_total > 0 and liability_code is None:
+            raise InvoiceServiceError(
+                f"invoice {invoice.id} posting: tax system {tax_system!r} has "
+                "no tax liability account, so its tax cannot be posted.",
+                status_code=422,
+                error_type="invoice_tax_system_unknown",
+            )
 
         # Net per revenue account, from the lines themselves. A legacy row
         # with no lines (only possible for rows written outside the service)
         # falls back to the stored subtotal on 4000, so it still balances.
+        from src.services.vat_math import vat_from_net_bp
+
         net_by_code: dict[str, int] = {}
         line_net_total = 0
         for line in invoice.lines:
             line_net = line.unit_price * line.quantity
+            # F63-4: the stored basis points are a consumer's fact, not a
+            # decoration. A line whose stored vat_amount falls outside the
+            # band the rate supports was edited outside the service; posting
+            # it would credit a tax figure the rate does not support.
+            if line.vat_rate_bp is not None:
+                expected_vat = vat_from_net_bp(line_net, line.vat_rate_bp)
+                stored_vat = getattr(line, "vat_amount", None)
+                # ONE arithmetic now (floor), but two earlier ones rounded:
+                # ``_calculate_vat`` used ``round()`` until commit 0258ecd
+                # (2026-11-28) and the recurring path rounded until F63-4.
+                # Either could leave a stored vat_amount exactly ONE penny
+                # above floor(net × bp), never more. So the band
+                # [expected, expected + 1] vouches for the row to within the
+                # old convention; a stored value below the floor or 2+ above
+                # it is an edit the rate does not support and is still a 422.
+                if stored_vat is not None and not (
+                    expected_vat <= stored_vat <= expected_vat + 1
+                ):
+                    raise InvoiceServiceError(
+                        f"invoice {invoice.id} posting: line "
+                        f"{line.description!r} stores {stored_vat} pence of "
+                        f"tax, but its rate {line.vat_rate_bp} bp on net "
+                        f"{line_net} pence is {expected_vat} pence — the "
+                        "line is inconsistent and cannot be posted.",
+                        status_code=422,
+                        error_type="invoice_line_tax_inconsistent",
+                    )
             line_net_total += line_net
             code = line.revenue_account_code or DEFAULT_REVENUE_ACCOUNT_CODE
             net_by_code[code] = net_by_code.get(code, 0) + line_net
@@ -699,13 +1097,19 @@ class InvoiceService:
             )
 
         ar_acct = await CoaService.get_account_by_code(db, "1100", entity_id=entity_id)
-        vat_acct = await CoaService.get_account_by_code(db, "2210", entity_id=entity_id)
+        vat_acct = (
+            await CoaService.get_account_by_code(
+                db, liability_code, entity_id=entity_id
+            )
+            if liability_code is not None
+            else None
+        )
 
         missing: list[str] = []
         if ar_acct is None:
             missing.append("1100")
-        if invoice.vat_total > 0 and vat_acct is None:
-            missing.append("2210")
+        if invoice.vat_total > 0 and liability_code is not None and vat_acct is None:
+            missing.append(liability_code)
 
         revenue_accounts: dict[str, Any] = {}
         for code in net_by_code:
@@ -753,10 +1157,15 @@ class InvoiceService:
                 description=f"{ref} — Revenue {code}",
             ))
         if invoice.vat_total > 0:
+            tax_label = (
+                "Sales tax"
+                if tax_system == TAX_SYSTEM_SALES_TAX
+                else "Output VAT"
+            )
             postings.append(PostingCreate(
                 account_id=vat_acct.id, debit_amount=0,
                 credit_amount=invoice.vat_total,
-                description=f"{ref} — Output VAT",
+                description=f"{ref} — {tax_label}",
             ))
         return postings
 
@@ -1472,13 +1881,19 @@ class InvoiceService:
 
         # Calculate credit note total (negative)
         if lines:
-            # Compute from provided lines (all negative)
+            # The same per-tax-system rule the create/re-price paths use:
+            # a credit note cannot be priced by a looser one.
+            entity_id = await InvoiceService._invoice_entity_scope(db, invoice)
+            tax_system = await InvoiceService._entity_tax_system(db, entity_id)
             cn_total = 0
             for line_data in lines:
-                _, line_total = _calculate_vat(
+                line_tax = await InvoiceService._resolve_line_tax(
+                    db, tax_system, line_data, entity_id
+                )
+                _, line_total = InvoiceService._line_amounts(
                     line_data.unit_price,
                     line_data.quantity,
-                    line_data.vat_rate,
+                    line_tax.vat_rate_bp,
                 )
                 cn_total -= line_total
         else:
@@ -1562,6 +1977,11 @@ class InvoiceService:
             seller=seller_view,
             pence_to_pounds=pence_to_pounds,
             now=datetime.now(timezone.utc),
+            # F63-4 E: a reverse-charged invoice must SAY so — the note is
+            # the legal reason the flag exists.
+            has_reverse_charge=any(
+                getattr(line, "reverse_charge", False) for line in invoice.lines
+            ),
         )
 
     @staticmethod

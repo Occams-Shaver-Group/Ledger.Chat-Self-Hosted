@@ -262,8 +262,17 @@ async def process_due(
     Creates transactions or invoices for every active template with
     next_run_date <= today, then advances their schedule.
     """
-    count = await RecurringService.process_due_templates(db)
+    result = await RecurringService.process_due_templates(db)
+    failed = len(result.failures)
+    message = f"Processed {result.processed} due template(s)"
+    if failed:
+        message += f"; {failed} failed"
     return RecurringProcessResponse(
-        processed=count,
-        message=f"Processed {count} due template(s)",
+        processed=result.processed,
+        failed=failed,
+        failures=[
+            f"{template_id}: {reason}"
+            for template_id, reason in result.failures
+        ],
+        message=message,
     )

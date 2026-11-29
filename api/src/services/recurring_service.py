@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import logging
 import uuid
+from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 from datetime import timedelta
 from typing import Optional
@@ -26,6 +28,8 @@ from src.validators.recurring import (
     RecurringTemplateListResponse,
     RecurringTemplateResponse,
 )
+
+logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
 # Custom exceptions
@@ -71,31 +75,18 @@ class TemplateNotActiveError(RecurringServiceError):
         )
 
 
-# ---------------------------------------------------------------------------
-# VAT calculation
-# ---------------------------------------------------------------------------
+@dataclass
+class RecurringProcessResult:
+    """What one processing pass did — including what it could not do.
 
-VAT_MULTIPLIERS: dict[str, float] = {
-    "20%": 0.20,
-    "5%": 0.05,
-    "0%": 0.00,
-    "exempt": 0.00,
-}
-
-
-def _calculate_vat(unit_price: int, quantity: int, vat_rate: str) -> tuple[int, int]:
-    """Calculate vat_amount and line_total for a line item.
-
-    Returns (vat_amount, line_total) both in pence.
+    The F63-4 refusals (a US template with no jurisdiction, an ambiguous
+    entity) must not vanish: a swallowed exception left the endpoint saying
+    "Processed 0" while the template stayed due forever. Every failure is a
+    ``(template_id, reason)`` pair, and the caller reports it.
     """
-    net = unit_price * quantity
-    multiplier = VAT_MULTIPLIERS.get(vat_rate, 0.0)
-    if multiplier == 0.0:
-        vat_amount = 0
-    else:
-        vat_amount = round(net * multiplier)
-    line_total = net + vat_amount
-    return vat_amount, line_total
+
+    processed: int = 0
+    failures: list[tuple[str, str]] = field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------
@@ -278,7 +269,7 @@ class RecurringService:
     # ------------------------------------------------------------------
 
     @staticmethod
-    async def process_due_templates(db: AsyncSession) -> int:
+    async def process_due_templates(db: AsyncSession) -> RecurringProcessResult:
         """Process all active templates whose next_run_date <= today.
 
         For each due template:
@@ -287,7 +278,11 @@ class RecurringService:
           3. Update run_count and last_run_date
           4. Handle end conditions (deactivate if expired)
 
-        Returns the number of templates processed.
+        Returns the pass's :class:`RecurringProcessResult`: how many templates
+        were processed and, for every template that failed, its id and the
+        reason. A failure is logged and left DUE (``next_run_date`` is not
+        advanced), so the next pass tries again instead of the book silently
+        dropping the series.
         """
         today = date.today()
 
@@ -308,6 +303,7 @@ class RecurringService:
         templates = list(result.scalars().all())
 
         processed = 0
+        failures: list[tuple[str, str]] = []
 
         for template in templates:
             try:
@@ -352,15 +348,20 @@ class RecurringService:
 
                 processed += 1
 
-            except Exception:
-                # Log and skip on failure — don't block other templates
-                template.updated_at = datetime.now(timezone.utc)
+            except Exception as exc:  # noqa: BLE001 — logged and reported
+                # Do NOT advance next_run_date: a template that failed is
+                # still due, and the next pass must try it again. The
+                # exception is a fact of the pass, not something to swallow.
+                logger.warning(
+                    "recurring template %s failed: %s", template.id, exc
+                )
+                failures.append((str(template.id), str(exc)))
                 continue
 
         if processed > 0:
             await db.commit()
 
-        return processed
+        return RecurringProcessResult(processed=processed, failures=failures)
 
     # ------------------------------------------------------------------
     # Skip next occurrence
@@ -707,7 +708,28 @@ class RecurringService:
         template: RecurringTemplate,
         ri: RecurringInvoice,
     ) -> None:
-        """Create a draft invoice from a recurring template."""
+        """Create a draft invoice from a recurring template.
+
+        F63-4: this path prices its lines through the SAME tax rules every
+        other invoice path uses — the active entity's tax system, its integer
+        basis points and, for a US entity, its sales-tax jurisdiction. It does
+        NOT call ``InvoiceService.create_invoice``: that would add reference
+        numbering and change what this endpoint has always returned. The
+        arithmetic and the rule table are what must not differ.
+
+        No active entity keeps the legacy behaviour exactly — a GBP book
+        under the VAT system, unscoped and unnumbered. Guessing an entity
+        would be worse than the legacy row: the company a recurring invoice
+        books to has to be a fact, not a default.
+        """
+        from src.services.entity_service import (
+            AmbiguousEntityError,
+            get_active_entity,
+        )
+        from src.services.invoice_service import InvoiceService
+        from src.services.vat_math import vat_from_net, vat_from_net_bp
+        from src.validators.invoice import InvoiceLineCreate
+
         today = template.next_run_date
 
         # Calculate payment terms: parse "Net X" to get due_date
@@ -722,41 +744,66 @@ class RecurringService:
 
         due_date = today + timedelta(days=due_days)
 
+        # ── Which entity, and therefore which tax rules (F63-4) ──
+        try:
+            entity = await get_active_entity(db)
+        except AmbiguousEntityError as exc:
+            raise RecurringServiceError(exc.message, status_code=409) from exc
+
+        entity_id = None
+        currency = "GBP"
+        tax_system = "vat"
+        if entity is not None:
+            entity_id = entity.id
+            currency = entity.currency
+            tax_system = await InvoiceService._entity_tax_system(db, entity.id)
+
         # Calculate totals from items
         lines_orm: list[InvoiceLine] = []
         subtotal = 0
         vat_total = 0
 
         for i, item in enumerate(ri.items):
-            vat_amount, line_total = _calculate_vat(
-                item["unit_price"],
-                item["quantity"],
-                item["vat_rate"],
+            # Pydantic is the label's first gate: it validates the shape and
+            # names ``vat_rate`` if the template holds something unparseable.
+            line_data = InvoiceLineCreate(**item)
+            line_tax = await InvoiceService._resolve_line_tax(
+                db, tax_system, line_data, entity_id
             )
+            net = line_data.unit_price * line_data.quantity
+            if line_tax.vat_rate_bp is not None:
+                vat_amount = vat_from_net_bp(net, line_tax.vat_rate_bp)
+            else:
+                vat_amount = vat_from_net(net, line_tax.vat_rate)
+            line_total = net + vat_amount
             line = InvoiceLine(
-                description=item["description"],
-                quantity=item["quantity"],
-                unit_price=item["unit_price"],
-                vat_rate=item["vat_rate"],
+                description=line_data.description,
+                quantity=line_data.quantity,
+                unit_price=line_data.unit_price,
+                vat_rate=line_tax.vat_rate,
+                vat_rate_bp=line_tax.vat_rate_bp,
+                tax_jurisdiction_id=line_tax.tax_jurisdiction_id,
+                reverse_charge=line_tax.reverse_charge,
                 vat_amount=vat_amount,
                 line_total=line_total,
                 sort_order=i,
             )
             lines_orm.append(line)
-            subtotal += item["unit_price"] * item["quantity"]
+            subtotal += net
             vat_total += vat_amount
 
         total = subtotal + vat_total
 
         invoice = Invoice(
             contact_id=ri.contact_id,
+            entity_id=entity_id,
             status="draft",
             issue_date=today,
             due_date=due_date,
             subtotal=subtotal,
             vat_total=vat_total,
             total=total,
-            currency="GBP",
+            currency=currency,
             notes=ri.notes,
             lines=lines_orm,
         )
