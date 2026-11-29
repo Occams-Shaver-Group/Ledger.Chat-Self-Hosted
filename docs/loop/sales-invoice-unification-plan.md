@@ -1,7 +1,8 @@
 # Sales invoices: one sale, one document, one number
 
-**Investigation and plan, 2026-11-29.** F57 is approved for build;
-F58 (retrospective adoption) is dropped.
+**Investigation and plan, 2026-11-29.** F57 is **delivered** (`beb34b3`, migrations
+033–034, api 1830 / chat-ui 116 at the time). F58 (retrospective adoption) is
+dropped by the owner.
 
 ## Decisions (owner, 2026-11-29)
 
