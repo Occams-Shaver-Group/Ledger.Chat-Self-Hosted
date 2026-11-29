@@ -118,16 +118,53 @@ realised/unrealised FX and revaluation* (a separate, much larger feature with
 its own GL accounts). The system currently stores a currency on every record
 and converts nothing, which is the former.
 
-## Decisions needed before Phase 0
+## Decisions taken (owner, 2026-11-29)
 
-1. **Currency scope:** one currency per entity (recommended first) or true
-   multi-currency with FX?
-2. **US tax depth:** a single blended sales-tax rate per entity, or per-state
-   lines from day one?
-3. **EU breadth:** which countries get a chart of accounts first (DE/FR/IE/NL?),
-   and is OSS/reverse-charge (cross-border B2B) in scope at launch?
-4. **Accounting basis:** a report-level toggle (accrual ↔ cash) or a stored
-   entity setting that changes what reports show?
+| Question | Decision | Consequence for the build |
+|---|---|---|
+| Currency scope | **One currency per company** | No FX, no revaluation, no rate table. `entities.currency` becomes authoritative and every formatter/mirror follows it. Keeps Phase 3 small |
+| US sales tax | **State and local from day one** | Phase 0 needs a *table*, not a column: `tax_jurisdictions` (country, state, locality, rate_bp) and `entity_tax_registrations` (which jurisdictions this company collects for, i.e. nexus). Phase 2 grows the most: per-state lines on lines/documents, a tax-collected-by-jurisdiction report, and a liability account per registration |
+| EU breadth | **One generic EU chart** | One IFRS chart (`eu_generic`) with configurable VAT rates, no country-specific legal types. Phase 0 keeps `legal_type` a free string validated per jurisdiction; Phase 1 ships two EU legal forms (`gmbh`-style limited, sole trader) rather than twenty |
+| Accounting basis | **Company setting** | Stored on the entity at setup; Phase 4 makes reports read it. Not a per-report toggle, so one book has one truth |
+
+These four answers are the contract for F63. Anything not listed here (FX,
+per-country EU charts, OSS/reverse charge) is explicitly **out of scope** until
+asked for again.
+
+## Revised phase plan against those decisions
+
+**Phase 0 — schema (migration 036).**
+`entities`: `jurisdiction` (country code), `tax_system`
+(`sales_tax|vat|none`), `accounting_basis` (`accrual|cash`); widen the
+framework CHECK to include `us-gaap`; per-jurisdiction validation of
+`legal_type` in the validator rather than the database. New tables:
+`tax_jurisdictions` (country, state, locality, label, rate_bp, recoverable) and
+`entity_tax_registrations` (entity, jurisdiction, registration number, active).
+`tax_rates` seeded for the states the owner trades into, UK VAT, and a generic
+EU set.
+
+**Phase 1 — setup.**
+Country → legal types → framework (from the catalogue) → currency → tax
+registration (US: pick states; UK: VAT number; EU: VAT ID) → accounting basis →
+fiscal year defaulted per jurisdiction. Template resolution moves server-side;
+a missing chart is a 422 before the entity is committed. New charts:
+`us_llc_accrual`, `us_c_corp_accrual`, `eu_generic_ifrs`.
+
+**Phase 2 — tax engine (the bulk).**
+Rate lookup replaces `RATE_PERCENT` (integer basis points, not a four-key map).
+US: a line carries a jurisdiction; sales tax is a liability, never recoverable;
+a return is "tax collected by jurisdiction, for a period" plus a remittance
+entry. UK: the existing 9-box VAT return, unchanged. EU: VAT inclusive,
+reverse-charge flag, no MTD. MTD routes answer 409 outside the UK instead of
+pretending.
+
+**Phase 3 — presentation.** Currency symbol/locale from the entity in the UI,
+`render.py` and the PDF; Formance postings take the entity's currency.
+
+**Phase 4 — reports and documents.** Accrual/cash from the entity setting;
+report presentation per framework (the catalogue already carries the content);
+invoice identity fields per jurisdiction (EIN + state, company number + VAT
+number, EU VAT ID).
 
 ## What this document is not
 
