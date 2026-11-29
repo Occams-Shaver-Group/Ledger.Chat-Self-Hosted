@@ -580,6 +580,21 @@ async def run_once(*, dry_run: bool, only: Optional[int]) -> int:
 
     issues = await broker.open_issues()
     print(f"{len(issues)} issue(s) carry {fix_label()!r}", flush=True)
+
+    # The timer runs ONE instance, so any `in-progress` claim found at the start
+    # of a pass is a leftover from a run that was killed (a reboot, Ctrl-C, a
+    # systemd stop). Clearing it here means a crash cannot block an issue
+    # forever — observed live when the first timer tick was stopped mid-run.
+    for issue in issues:
+        number = int(issue["number"])
+        if IN_PROGRESS in labels_of(issue) and not dry_run:
+            await broker.remove_label(number, IN_PROGRESS)
+            labels = labels_of(issue)
+            labels.discard(IN_PROGRESS)
+            issue["labels"] = [label for label in issue.get("labels") or []
+                               if label.get("name") != IN_PROGRESS]
+            print(f"#{number}: cleared a stale {IN_PROGRESS!r} claim", flush=True)
+
     acted = 0
     for issue in issues:
         if only is not None and int(issue["number"]) != only:

@@ -271,3 +271,27 @@ def test_a_needs_human_issue_is_not_picked_up_again() -> None:
     )
     assert ok is False
     assert "needs-human" in reason
+
+
+def test_a_stale_in_progress_claim_is_cleared_at_the_start_of_a_pass() -> None:
+    """A killed worker (reboot, Ctrl-C, systemctl stop) leaves `in-progress`
+    behind and that would block the issue forever. The timer runs one instance,
+    so any claim seen at the start of a pass is stale by definition."""
+    source = (REPO_ROOT / "scripts" / "bugfix_worker.py").read_text()
+    sweep = source.split("for issue in issues:\n        number = int(issue[\"number\"])", 1)[1].split(
+        "    acted = 0", 1
+    )[0]
+
+    assert "remove_label(number, IN_PROGRESS)" in sweep
+    assert "cleared a stale" in sweep
+    # And it must not run in dry-run, which changes nothing by contract.
+    assert "and not dry_run" in sweep
+
+
+def test_in_progress_still_blocks_until_the_sweep_runs() -> None:
+    ok, reason = worker.eligibility(
+        issue(labels=[{"name": "auto-fix"}, {"name": "in-progress"}]),
+        allowed={"Occams-shaver"},
+        max_tries=2,
+    )
+    assert ok is False and "in progress" in reason
