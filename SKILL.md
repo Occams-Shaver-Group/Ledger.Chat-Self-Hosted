@@ -20,7 +20,7 @@ server:
 ## Overview
 
 Agentic Accounting is a double-entry accounting backend for UK small
-businesses. The API is FastAPI (131 operations); `mcp-gateway` defines 44
+businesses. The API is FastAPI (133 operations); `mcp-gateway` defines 44
 tools over the Model Context Protocol (SSE transport) and maps all of them to
 API endpoints. All money is **integer pence**.
 
@@ -43,7 +43,7 @@ cp .env.example .env      # every secret is required (`${VAR:?…}`)
 # from ../Projects/katra; leave the profile off if you do not want memory.
 
 docker compose up -d postgres redis minio formance-postgres formance-ledger accounting-api
-# The API entrypoint runs `alembic upgrade head` (head 032) before serving.
+# The API entrypoint runs `alembic upgrade head` (head 035) before serving.
 docker compose up -d mcp-gateway
 
 curl http://localhost:3200/health        # → {"status":"ok","auth":"token"}

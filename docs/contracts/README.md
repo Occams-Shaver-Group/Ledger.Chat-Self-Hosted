@@ -38,10 +38,11 @@ the code and `README.md` describe what exists now.
 | [F43](F43-katra-vault-llm.md) | LLM key in the Katra Vault |
 | [F45](F45-approval-policy.md) | Approval policy that is always satisfiable |
 | [F46](F46-counterparty.md) | A purchase always names its counterparty |
+| [F62](F62-bug-reporting.md) | Bug reporting, triage before publication, and the fixing worker |
 
 ## Gap
 
-**32 contract files exist** (F0–F46; the table above lists all of them).
+**33 contract files exist** (F0–F62 — the notation skips numbers that were merged or dropped; the table above lists every file).
 The code references numbers that have **no document here**: F39 (COA entity
 scoping, `api/src/routes/coa.py`), F40 (balance sheet prior-period profit,
 `api/src/services/report_service.py`) and F41 (Postgres retained earnings,

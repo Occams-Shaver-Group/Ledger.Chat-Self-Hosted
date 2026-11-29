@@ -2,7 +2,7 @@
 
 What actually runs, where its credentials live, and how to change it without
 breaking it. Written 2026-11-28 after moving every credential out of the
-checkout; the migrations section was reviewed on 2026-11-29 (head `032`).
+checkout; the migrations section was reviewed on 2026-11-29 (head `035`).
 The file describes the running system, not an aspiration.
 
 ## What runs
@@ -10,7 +10,8 @@ The file describes the running system, not an aspiration.
 | Unit | Process | Port | Started by |
 |---|---|---|---|
 | `aa-api.service` | `api/.venv/bin/python -m uvicorn src.index:app` | 8000 | `/home/johnpellew/aa-run/start-api.sh` |
-| `aa-ui.service` | `chat-ui/.venv/bin/python -m uvicorn server:app` | 3000 | `/home/johnpellew/aa-run/start-ui.sh` |
+| `aa-ui.service` | `chat-ui/.venv/bin/python -m uvicorn server:app` | 3000, published as HTTPS `:4443` | `/home/johnpellew/aa-run/start-ui.sh` |
+| `aa-bugfix-worker.service` / `.timer` | `scripts/bugfix_worker.py --once` every 30 min | — | systemd timer |
 | `aa-agmt@<account>.service` | AGMT `python -m server --store …` | 9120 + | `/home/johnpellew/agmt-trial/venv/bin/python` |
 | `accounting-postgres` / `-redis` / `-formance` / `-formance-pg` | containers | 5432 / 6379 / 3068 (loopback) | `docker compose`, project dir `/home/johnpellew/aa-run` |
 | `agmt-service.service` | the agent's own AGMT store (47k rows, affect lane) | tailnet :9110 | unrelated to ledger.chat |
@@ -18,7 +19,7 @@ The file describes the running system, not an aspiration.
 The code lives in `/home/johnpellew/aa-run`, which is a **git checkout** (not a
 copy) — but its git metadata is not the source of truth. On 2026-11-28 its HEAD
 was `1a2956f` (F42) while `main` was `7bec67f`, with 100 files differing and
-migrations `018`–`024` untracked at the time (`025`–`032` have since been
+migrations `018`–`024` untracked at the time (`025`–`035` have since been
 added; see [Migrations](#migrations)): deploys are `rsync`, so **the working tree,
 not HEAD, is what runs**. Never `git clean -xdf` there — it would delete those
 migrations and both launchers. The launchers are untracked and *not*
@@ -74,12 +75,12 @@ Omitting it fails loudly — every required variable uses `${VAR:?…}`.
 
 ## Migrations
 
-The live schema head is **032** (`032_approve_stranded_solo_approvals`). The
+The live schema head is **035** (`035_bug_reports`). The
 API runs from a systemd launcher, not the Docker entrypoint, so it does
 **not** migrate itself; run alembic by hand after an rsync that adds a
 revision.
 
-`023` was the head when this document was first written. `024`–`032` have
+`023` was the head when this document was first written. `024`–`035` have
 been added since:
 
 | Revision | What it adds |
@@ -93,6 +94,9 @@ been added since:
 | `030_document_invoice_link` | `documents.invoice_id` (the archived sent copy) |
 | `031_invoice_transaction_link` | `invoices.transaction_id` |
 | `032_approve_stranded_solo_approvals` | decides the solo requests the old code left pending |
+| `033_invoice_line_revenue_account` | `invoice_lines.revenue_account_code` per line |
+| `034_invoice_entity_scope` | `invoices.entity_id` (+ backfill where one active entity) |
+| `035_bug_reports` | `bug_reports`: the report row, its triage verdict, screenshot and issue link |
 
 `/etc/ledger-chat/api.env` is `0600 root:root`, and the shell user cannot read
 it, so source it under `sudo` — the alembic environment needs `DATABASE_URL`
@@ -197,6 +201,57 @@ Rendering check (the report emails and the UI): drive Chrome with Playwright and
 **look at the PNG** — `google-chrome --screenshot` returned no file on this box,
 while `playwright` with `executable_path="/usr/bin/google-chrome"` did, and gave
 the console errors alongside.
+
+## The UI over TLS (why the PDF download warned)
+
+The UI binds `0.0.0.0:3000`, which is plain HTTP. tailscale's `:443` and
+`:9443` belong to other apps, so the ledger is published on a free port:
+
+```bash
+sudo tailscale serve --bg --https=4443 http://127.0.0.1:3000
+# → https://thebrick.tail7c7eef.ts.net:4443  (Let's Encrypt cert for the ts.net name)
+```
+
+This is not only about the padlock. **Chrome warns "insecure download" on the
+invoice PDF when the page is plain HTTP**, because the download is a blob that
+inherits an http origin — there is no separate PDF URL to fix, so TLS on the
+page is the fix. `tailscale serve status` audits the mapping; it lives in
+tailscaled state and survives restarts.
+
+`AA_BUILD` names the commit the page serves. It is **not** the checkout HEAD
+(`~/aa-run` stays on an old commit forever): the deploy writes the sha to
+`~/aa-run/BUILD` and `start-ui.sh` reads it. `server.py` injects it into the
+page by replacing the `"__AA_BUILD__"` literal.
+
+## The bug reporter and the fix worker (F62)
+
+The reporter is `POST /api/v1/bug-reports`. `api.env` carries its wiring:
+
+| Variable | Value |
+|---|---|
+| `JEV_VAULT_URL` / `_SECRET_ID` / `_SERVICE` / `_KEY_FILE` | the triage gate through the capability broker (`JEV API`) |
+| `GITHUB_VAULT_*` | issue creation through the same broker, service `GITHUB` |
+| `AGENTMAIL_INBOX` | `support@ledger-chat.com`, the address the copy is mailed from and to |
+| `BUG_REPORT_GITHUB_REPO` / `BUG_REPORT_EMAIL` | target repo and recipient |
+
+**`JEV_VAULT_SERVICE="JEV API"` must keep its quotes.** systemd's
+EnvironmentFile parses the space fine either way, but `set -a; . api.env` in a
+probe script does not — it ran the word `API` as a command and silently
+dropped the rest of the file.
+
+The worker has its own env file and **its own clone**:
+
+| Path | What |
+|---|---|
+| `/etc/ledger-chat/bugfix.env` | `0640 root:johnpellew`; `GITHUB_VAULT_*`, `BUGFIX_*`, `BUGFIX_TEST_PYTHON` |
+| `/home/johnpellew/aa-work/agentic-accounting-v3` | the clone it fixes in — **never `~/aa-run`**, whose untracked launchers a `reset --hard` would destroy. `core.sshCommand` names the deploy key |
+| `/home/johnpellew/aa-work/test-venv` | the interpreter the goal names for `pytest` |
+| `/home/johnpellew/.bugfix-briefs/` | one evidence file per attempt |
+
+The agent runs with `--permission-mode auto` inside that clone and gets **no
+credentials**: the worker pushes the branch and opens the PR. There is no merge
+call in the script. A pull request is the terminal state — the issue is then
+labelled `needs-human`, which means "waiting on a person".
 
 ## Traps
 

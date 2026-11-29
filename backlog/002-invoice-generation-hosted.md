@@ -1,3 +1,11 @@
+> **Status 2026-11-29 — partly shipped, keep the rest as a proposal.**
+> Since this was written: the correct PDF (F52), the archived sent copy
+> (F53), chat → invoice (F57) and **entity scoping of invoices**
+> (`invoices.entity_id`, migration 034) are built and in `docs/loop/` as
+> contracts. Still open here: emailing the invoice, the customer-facing
+> link, and payment links. The original text below is unchanged on purpose —
+> it records what was true when the proposal was made.
+
 # 002 — Invoice generation, the hosted half
 
 **Status:** proposed, not scheduled. A and B are being built now

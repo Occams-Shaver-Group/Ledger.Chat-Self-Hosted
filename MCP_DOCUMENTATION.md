@@ -4,7 +4,7 @@
 **Protocol:** Model Context Protocol (MCP)  
 **Transport:** Server-Sent Events (SSE)  
 **Port:** 3200  
-**Last Updated:** 2026-06-27, reviewed against code 2026-11-29 (alembic head 032)
+**Last Updated:** 2026-06-27, reviewed against code 2026-11-29 (alembic head 035)
 
 ---
 

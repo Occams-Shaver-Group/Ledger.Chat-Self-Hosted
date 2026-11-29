@@ -2,7 +2,7 @@
 # Agentic Accounting — User Manual
 
 **Version 0.2.0**  
-**Last reviewed against code: 2026-11-29 (alembic head 032)**
+**Last reviewed against code: 2026-11-29 (alembic head 035)**
 
 ---
 
@@ -60,6 +60,7 @@
    - [3f. Bank Import & Reconciliation](#3f-bank-import--reconciliation)
    - [3g. VAT & MTD](#3g-vat--mtd)
    - [3h. Reports](#3h-reports)
+   - [3i. Reporting a Bug](#3i-reporting-a-bug)
 4. [Pathway B: AI Agent-Directed (MCP Tools)](#4-pathway-b-ai-agent-directed-mcp-tools)
    - [4a. Setting Up Your Agent](#4a-setting-up-your-agent)
    - [4b. MCP Tool Reference](#4b-mcp-tool-reference)
@@ -129,7 +130,7 @@ working sequence is:
 
 ```bash
 # Step 1: Clone the repository
-git clone https://github.com/kolegadev/agentic-accounting-v3.git
+git clone https://github.com/Occams-Shaver-Group/Ledger.Chat-Self-Hosted.git
 cd agentic-accounting-v3
 
 # Step 2: Copy the variable list and fill in the secrets
@@ -151,7 +152,7 @@ export LLM_API_KEY=...            # DeepSeek by default
 docker compose up -d postgres redis minio formance-postgres formance-ledger accounting-api
 
 # Step 6: The API container runs `alembic upgrade head` in its entrypoint
-# before serving (head 032). Without Docker, the manual step is:
+# before serving (head 035). Without Docker, the manual step is:
 # docker compose run --rm accounting-api alembic upgrade head
 
 # Step 7: Gateway and UI
@@ -348,6 +349,17 @@ draft's DR/CR is rendered into the shared Entry preview, where Approve and
 Reject sit. Once the journal is posted, the card offers Download PDF and
 Send. The seller's address on the printed invoice comes from 🏢 Company →
 Edit.
+
+**Reading the screen.** Every pane has a chevron (▾) in its header: click it
+and the pane collapses to its header, hiding the detail but keeping the title —
+useful when the screen is visible to other people. The collapsed state is
+remembered per pane across reloads. The Invoices list is filtered by **issue
+date** (`Issued` → *This month*, *Last 30 days*, *Last 90 days*, *This year*,
+*All time*, or a custom range); the number beside the title is how many
+invoices matched, and `showing 50 of N` appears when more matched than fit.
+A draft opens **already in edit mode**, because a draft with no journal is
+meant to be corrected; a draft that has an approval pending opens read-only
+and says why.
 
 **Keyboard shortcuts:**
 - `Enter` — send message
@@ -548,7 +560,9 @@ least one line; `unit_price` is **pence**.
 
 Creating a draft assigns no invoice number and posts nothing. The number is
 assigned on approval, so `INV-YYYY-NNNN` appears only once the invoice has
-been approved. Numbering is `MAX(suffix)+1`: rejecting the highest draft
+been approved. The card shows the number it *would* receive —
+“Will be issued as INV-2026-0007 on approval” — and says plainly that the
+number is taken at approval, so another draft approved first would take it. Numbering is `MAX(suffix)+1`: rejecting the highest draft
 reuses its number, while rejecting a lower draft leaves a permanent gap;
 cancelling keeps the number on the cancelled row.
 
@@ -615,10 +629,12 @@ rendering is refused with **422 `seller_identity_incomplete`** and a
 `missing_fields` list. A refused invoice is better than a false document.
 
 Fill these in 🏢 Company → Edit (the Company modal), or via
-`PATCH /api/v1/entities/{id}`. Invoicing resolves the seller and the ledger
-posting through the same single-entity lookup, so neither guesses: the
-posting refuses with 409 `ambiguous_invoice_entity`, and the PDF is refused
-as `seller_identity_incomplete` naming the ambiguity.
+`PATCH /api/v1/entities/{id}`. An invoice stores the entity it books to
+(`invoices.entity_id`, migration 034), so the seller block and the ledger
+posting read the same scope and cannot disagree. Only a legacy row with no
+stored entity falls back to "the single active entity" — and that fallback
+refuses with 409 `ambiguous_invoice_entity` when several are active, rather
+than guessing.
 
 #### Downloading the Archived Copy
 
@@ -857,6 +873,37 @@ Frequencies: `daily`, `weekly`, `monthly`, `quarterly`.
 The in-process scheduler runs due schedules every 60 seconds and mails the
 report through SMTP or AgentMail when a mailer is configured. With no mailer
 the run is still recorded, with `no_mailer`; it is not silently dropped.
+
+---
+
+### 3i. Reporting a Bug
+
+The 🐞 button in the topbar files a bug report without leaving the app.
+
+1. Click 🐞, describe what you did, what you expected and what happened.
+2. Leave “Include console errors and a screenshot” ticked unless the screen
+   contains something you would rather not send — the screenshot is of the
+   view *behind* the dialog, and console lines are included.
+3. Send.
+
+What happens next is deliberate:
+
+- **The report is checked before it goes anywhere.** Every report passes a
+  check for text that tries to instruct an AI agent rather than describe a
+  defect. A report that fails is **held** (`Your report was held for a human to
+  review`) and is published nowhere; a report that cannot be checked is held
+  too. Only a report that passes becomes a GitHub issue, labelled `auto-fix`,
+  with a copy emailed to support.
+- **Credentials are stripped.** Tokens, cookies and `api_key=`-shaped text are
+  removed from the notes, the console lines and the screenshot metadata before
+  anything is stored or sent.
+- **A fixing agent may pick it up.** A worker checks every 30 minutes, and for
+  one issue at a time it reproduces the defect, fixes it, runs both test suites
+  and opens a **pull request**. It never merges and it never pushes to `main` —
+  a person reviews the PR.
+
+Repeat reports of the same failure point at the existing issue instead of
+opening another, and an account may file ten reports an hour.
 
 ---
 
