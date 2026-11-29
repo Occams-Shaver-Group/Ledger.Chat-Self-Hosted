@@ -131,8 +131,11 @@ async def root():
         )
     content = index_path.read_text()
     # F62: the page reports the commit that rendered it. A bug report whose
-    # version is "unknown" sends the fixing agent looking at the wrong tree.
-    build = (os.getenv("AA_BUILD") or "").strip() or "unknown"
+    # version is "unknown" sends the fixing agent looking at the wrong tree, so
+    # when the build was never recorded the page reports nothing at all: the
+    # API prints a null app_version as "not captured", and a word invented here
+    # would be the same lie one layer earlier.
+    build = (os.getenv("AA_BUILD") or "").strip() or None
     content = content.replace('"__AA_BUILD__"', json.dumps(build))
     # The page IS the app, so it must revalidate on every load: no-cache
     # (not no-store) still permits a cached copy, but never one shown

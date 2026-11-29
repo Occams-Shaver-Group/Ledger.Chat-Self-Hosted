@@ -144,6 +144,59 @@ def test_issue_body_is_redacted_before_it_leaves() -> None:
     assert "<redacted" in body
 
 
+def _meta_block(body: str) -> dict:
+    return json.loads(body.split("```json katra-bug-report-meta", 1)[1].split("```", 1)[0])
+
+
+def _where_block(body: str) -> str:
+    return body.split("## Where", 1)[1].split("## ", 1)[0]
+
+
+def test_a_missing_api_version_says_not_captured_instead_of_inventing_one() -> None:
+    """The prose must not assert a version nobody captured.
+
+    The fenced metadata block is the data of record: when it says
+    ``"api_version": null`` the prose beneath it cannot say ``unknown``, or a
+    reader learns that neither is worth believing. Say what happened —
+    nothing was captured — instead of inventing a value.
+    """
+    report = _report()
+    report.context = {**report.context, "api_version": None}
+
+    body = svc.build_issue(report, _verdict())["body"]
+
+    assert "api version: `unknown`" not in body
+    assert "api version: `not captured`" in body
+    assert _meta_block(body)["api_version"] is None
+
+
+def test_a_captured_version_is_still_printed_verbatim() -> None:
+    """Honesty about absence is not a licence to drop the value."""
+    body = svc.build_issue(_report(), _verdict())["body"]
+
+    assert "api version: `0.1.0`" in body
+    assert _meta_block(body)["api_version"] == "0.1.0"
+
+
+def test_a_report_without_context_never_invents_a_where_value() -> None:
+    """No context means every Where field was not captured — say so once, per field."""
+    report = _report()
+    report.context = {}
+
+    body = svc.build_issue(report, _verdict())["body"]
+    where = _where_block(body)
+
+    assert "unknown" not in where
+    for line in ("view", "app version", "api version", "browser"):
+        assert f"- {line}: `not captured`" in where, line
+    # The data block is null for the same fields, so prose and data agree.
+    meta = _meta_block(body)
+    assert meta["route"] is None
+    assert meta["app_version"] is None
+    assert meta["api_version"] is None
+    assert meta["user_agent"] is None
+
+
 # ---------------------------------------------------------------------------
 # The order of effects
 # ---------------------------------------------------------------------------
