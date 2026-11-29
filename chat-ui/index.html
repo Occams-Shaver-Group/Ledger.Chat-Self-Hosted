@@ -543,6 +543,39 @@
     flex:0 0 auto; min-height:0; max-height:132px; overflow-y:auto;
     padding:8px 12px; display:flex; flex-direction:column; gap:5px;
   }
+  /* F60 — the list is a window on a growing table: collapse it, and let a
+     date range decide what the window shows. Collapsed hides the filter too
+     (the header alone is the "space saving"), and the choice is remembered. */
+  .invoices-panel.collapsed .invoices-list,
+  .invoices-panel.collapsed .invoices-filter-row { display:none; }
+  .invoice-toggle-btn {
+    font-size:11px; line-height:1; padding:5px 7px; margin-left:6px;
+    background:transparent; border:1px solid var(--border4); border-radius:6px;
+    color:var(--text-dim2); cursor:pointer; font-family:inherit;
+  }
+  .invoice-toggle-btn:hover { border-color:var(--accent); color:var(--accent); }
+  .invoice-count {
+    font-size:10.5px; font-weight:600; color:var(--text-dim3);
+    background:var(--surface2); border:1px solid var(--border4);
+    border-radius:999px; padding:1px 7px; margin-left:6px;
+  }
+  .invoices-filter-row {
+    flex:none; display:flex; align-items:center; gap:6px; flex-wrap:wrap;
+    padding:7px 12px 4px; border-bottom:1px solid var(--border2);
+  }
+  .invoices-filter-row select, .invoices-filter-row input[type=date] {
+    background:var(--surface2); border:1px solid var(--border4); color:var(--text2);
+    border-radius:6px; padding:3px 6px; font-size:11px; font-family:inherit;
+  }
+  .invoices-filter-row select:focus, .invoices-filter-row input[type=date]:focus {
+    outline:none; border-color:var(--accent);
+  }
+  .invoices-filter-label { font-size:10.5px; color:var(--text-dim3); }
+  .invoices-filter-truncated { font-size:10.5px; color:var(--text-dim3); }
+  .invoices-filter-all {
+    font-size:10.5px; color:var(--accent); background:none; border:none;
+    cursor:pointer; padding:0; font-family:inherit; text-decoration:underline;
+  }
   .invoice-item {
     background:var(--surface2); border:1px solid var(--border4);
     border-radius:8px; padding:7px 9px; cursor:pointer;
@@ -781,10 +814,29 @@
         <div class="pane-header" style="padding:10px 14px">
           <div class="pane-avatar" style="width:26px;height:26px;font-size:13px">📄</div>
           <div>
-            <div class="pane-header-title">Invoices</div>
+            <div class="pane-header-title">Invoices<span class="invoice-count" id="invoice-count"></span></div>
             <div class="pane-header-sub">Draft → approve → download or send</div>
           </div>
           <button class="contact-edit-btn" id="invoice-new-btn" style="margin-left:auto" onclick="openInvoiceNew()">+ New</button>
+          <button class="invoice-toggle-btn" id="invoices-toggle" aria-expanded="true"
+                  title="Hide or show the invoice list" onclick="toggleInvoiceList()">▾</button>
+        </div>
+        <!-- F60 — what the list shows is a window on a growing table: a date
+             range decides it, and the count says how many matched in total. -->
+        <div class="invoices-filter-row" id="invoices-filter-row">
+          <span class="invoices-filter-label">Issued</span>
+          <select id="invoices-range" onchange="onInvoiceRangeChange(this.value)"
+                  title="Which issue dates the list shows">
+            <option value="month">This month</option>
+            <option value="30">Last 30 days</option>
+            <option value="90">Last 90 days</option>
+            <option value="year">This year</option>
+            <option value="all">All time</option>
+            <option value="custom">Custom…</option>
+          </select>
+          <input type="date" id="invoices-from" style="display:none" onchange="onInvoiceRangeChange('custom')" title="Issue date from" />
+          <input type="date" id="invoices-to" style="display:none" onchange="onInvoiceRangeChange('custom')" title="Issue date to" />
+          <span class="invoices-filter-truncated" id="invoices-truncated"></span>
         </div>
         <div class="invoices-list sb" id="invoices-list">
           <div class="contacts-empty">Loading…</div>
@@ -3787,21 +3839,132 @@ function populateInvoiceContactSelect(selectedId, selectedName) {
   if (selectedId) sel.value = String(selectedId);
 }
 
+// ── F60: the invoice list is a WINDOW on a growing table ──
+// Two knobs, both remembered: whether the list is open, and which issue
+// dates it shows. The range is applied by the API (`date_from`/`date_to` on
+// `issue_date`), so the count beside the title is the true count of what
+// matched — not merely what fitted in one page.
+var INVOICE_FILTER_KEY = 'aa.invoices.filter';
+var InvoiceFilter = { preset: 'month', from: '', to: '', collapsed: false };
+
+function isoDay(d) {
+  return d.getFullYear() + '-' +
+    (d.getMonth() + 1 < 10 ? '0' : '') + (d.getMonth() + 1) + '-' +
+    (d.getDate() < 10 ? '0' : '') + d.getDate();
+}
+
+// A preset is a whole period, not "up to today": an invoice dated later in
+// the month must not fall out of "this month".
+function invoiceRangeFor(preset, from, to) {
+  var now = new Date();
+  var y = now.getFullYear(), m = now.getMonth();
+  if (preset === 'month') return { from: isoDay(new Date(y, m, 1)), to: isoDay(new Date(y, m + 1, 0)) };
+  if (preset === '30' || preset === '90') {
+    var start = new Date(now);
+    start.setDate(start.getDate() - (preset === '30' ? 29 : 89));
+    return { from: isoDay(start), to: isoDay(now) };
+  }
+  if (preset === 'year') return { from: y + '-01-01', to: y + '-12-31' };
+  if (preset === 'custom') return { from: from || '', to: to || '' };
+  return { from: '', to: '' };
+}
+
+function invoiceFilterQuery() {
+  var b = invoiceRangeFor(InvoiceFilter.preset, InvoiceFilter.from, InvoiceFilter.to);
+  var q = '';
+  if (b.from) q += '&date_from=' + encodeURIComponent(b.from);
+  if (b.to) q += '&date_to=' + encodeURIComponent(b.to);
+  return q;
+}
+
+function loadInvoiceFilter() {
+  try {
+    var raw = localStorage.getItem(INVOICE_FILTER_KEY);
+    if (!raw) return;
+    var s = JSON.parse(raw);
+    if (!s || typeof s !== 'object') return;
+    if (['month', '30', '90', 'year', 'all', 'custom'].indexOf(s.preset) >= 0) InvoiceFilter.preset = s.preset;
+    if (typeof s.from === 'string') InvoiceFilter.from = s.from;
+    if (typeof s.to === 'string') InvoiceFilter.to = s.to;
+    InvoiceFilter.collapsed = !!s.collapsed;
+  } catch (e) { /* a corrupt preference must not break the panel */ }
+}
+
+function saveInvoiceFilter() {
+  try { localStorage.setItem(INVOICE_FILTER_KEY, JSON.stringify(InvoiceFilter)); } catch (e) {}
+}
+
+function applyInvoiceFilterUi() {
+  var sel = document.getElementById('invoices-range');
+  if (sel) sel.value = InvoiceFilter.preset;
+  var custom = InvoiceFilter.preset === 'custom';
+  var fromEl = document.getElementById('invoices-from');
+  var toEl = document.getElementById('invoices-to');
+  if (fromEl) { fromEl.style.display = custom ? '' : 'none'; fromEl.value = InvoiceFilter.from || ''; }
+  if (toEl) { toEl.style.display = custom ? '' : 'none'; toEl.value = InvoiceFilter.to || ''; }
+  var panel = document.getElementById('invoices-panel');
+  if (panel) panel.classList.toggle('collapsed', InvoiceFilter.collapsed);
+  var btn = document.getElementById('invoices-toggle');
+  if (btn) {
+    btn.textContent = InvoiceFilter.collapsed ? '▸' : '▾';
+    btn.setAttribute('aria-expanded', String(!InvoiceFilter.collapsed));
+    btn.title = InvoiceFilter.collapsed ? 'Show the invoice list' : 'Hide the invoice list';
+  }
+}
+
+function toggleInvoiceList() {
+  InvoiceFilter.collapsed = !InvoiceFilter.collapsed;
+  applyInvoiceFilterUi();
+  saveInvoiceFilter();
+}
+
+function onInvoiceRangeChange(preset) {
+  InvoiceFilter.preset = preset || 'month';
+  if (InvoiceFilter.preset === 'custom') {
+    var f = document.getElementById('invoices-from');
+    var t = document.getElementById('invoices-to');
+    InvoiceFilter.from = f ? f.value : '';
+    InvoiceFilter.to = t ? t.value : '';
+  }
+  applyInvoiceFilterUi();
+  saveInvoiceFilter();
+  loadInvoices();
+}
+
+function setInvoiceRange(preset) { onInvoiceRangeChange(preset); }
+
+function renderInvoiceCount(total, shown) {
+  var badge = document.getElementById('invoice-count');
+  if (badge) badge.textContent = (total === null || total === undefined) ? '' : String(total);
+  var trunc = document.getElementById('invoices-truncated');
+  if (trunc) {
+    trunc.textContent = (total !== null && total !== undefined && total > shown)
+      ? 'showing ' + shown + ' of ' + total
+      : '';
+  }
+}
+
 async function loadInvoices(contactsReady) {
   var list = document.getElementById('invoices-list');
   if (!list) return;
   var err = document.getElementById('invoices-error');
   if (err) err.textContent = '';
   try {
-    var resp = await fetch('/api/invoices?limit=50');
+    var resp = await fetch('/api/invoices?limit=50' + invoiceFilterQuery());
     var data = await resp.json().catch(function() { return null; });
     if (!resp.ok) throw new Error(invoiceApiError(data, resp.status));
     // Customer names come from the global contact cards; on first paint the
     // contacts fetch is still in flight, so wait for it before rendering.
     if (contactsReady) await contactsReady;
     invoiceCache = (data && data.invoices) || [];
+    renderInvoiceCount(data && data.total, invoiceCache.length);
     if (!invoiceCache.length) {
-      list.innerHTML = '<div class="contacts-empty">No invoices yet. Click “+ New” to draft one for a customer; approving posts the DR/CR, then you can download or send it.</div>';
+      // "Nothing here" and "nothing in this range" are different answers: say
+      // which one it is, and offer the way back out of the filter.
+      list.innerHTML = InvoiceFilter.preset === 'all'
+        ? '<div class="contacts-empty">No invoices yet. Click “+ New” to draft one for a customer; approving posts the DR/CR, then you can download or send it.</div>'
+        : '<div class="contacts-empty">No invoices issued in this range.' +
+          '<button class="invoices-filter-all" onclick="setInvoiceRange(\'all\')">Show all time</button></div>';
       return;
     }
     list.innerHTML = invoiceCache.map(function(inv) {
@@ -4771,6 +4934,8 @@ document.getElementById('invoice-reject').addEventListener('click', rejectInvoic
 //  each successful add.
 // ═══════════════════════════════════════════
 (async function init() {
+  loadInvoiceFilter();
+  applyInvoiceFilterUi();
   await loadEntitiesFromAPI();
   loadInvoices(loadContacts());
   loadPendingDrafts();

@@ -1904,7 +1904,7 @@ def test_f54_invoices_panel_and_new_invoice_contract() -> None:
     assert 'id="invoice-totals"' in html
     assert 'id="invoice-create-submit"' in html
     # The four proxy calls (list, create, send, PDF).
-    assert "fetch('/api/invoices?limit=50')" in html
+    assert "fetch('/api/invoices?limit=50' + invoiceFilterQuery())" in html
     assert "fetch('/api/invoices', {" in html
     assert "'/api/invoices/' + encodeURIComponent(invoiceId) + '/send'" in html
     assert "'/api/invoices/' + encodeURIComponent(invoiceId) + '/pdf'" in html
@@ -2774,3 +2774,79 @@ def test_f59_a_draft_preview_names_the_number_approval_would_issue() -> None:
     # And the chat taking the shared preview area clears the line.
     owner = html.split("function previewOwnerChat() {", 1)[1].split("\n}", 1)[0]
     assert "setProposedReference('');" in owner
+
+
+# ---------------------------------------------------------------------------
+# Contract F60 — the invoice list is a window on a growing table.
+# It collapses, and a date range decides what it shows. Both are remembered,
+# and the range is applied by the API, so the count is the true count.
+# ---------------------------------------------------------------------------
+
+
+def test_f60_the_invoice_list_collapses_and_the_state_is_remembered() -> None:
+    html = CHATUI_INDEX.read_text(encoding="utf-8")
+
+    # The toggle lives in the panel header and starts expanded.
+    assert 'id="invoices-toggle"' in html
+    assert 'aria-expanded="true"' in html
+    assert "function toggleInvoiceList()" in html
+    assert "InvoiceFilter.collapsed = !InvoiceFilter.collapsed;" in html
+
+    # Collapsed hides the rows AND the filter — the header alone is the saving.
+    assert ".invoices-panel.collapsed .invoices-list," in html
+    assert ".invoices-panel.collapsed .invoices-filter-row { display:none; }" in html
+
+    # Remembered across reloads, and a corrupt preference must not break it.
+    assert "var INVOICE_FILTER_KEY = 'aa.invoices.filter';" in html
+    load = html.split("function loadInvoiceFilter() {", 1)[1].split("\n}", 1)[0]
+    assert "localStorage.getItem(INVOICE_FILTER_KEY)" in load
+    assert "catch (e) {" in load
+    assert "localStorage.setItem(INVOICE_FILTER_KEY" in html.split(
+        "function saveInvoiceFilter() {", 1
+    )[1].split("\n}", 1)[0]
+
+
+def test_f60_the_range_is_sent_to_the_api_not_applied_to_one_page() -> None:
+    html = CHATUI_INDEX.read_text(encoding="utf-8")
+
+    fetch_line = html.split("async function loadInvoices(contactsReady) {", 1)[1]
+    fetch_line = fetch_line.split("\n", 3)[3]
+    assert "fetch('/api/invoices?limit=50' + invoiceFilterQuery())" in fetch_line
+
+    query = html.split("function invoiceFilterQuery() {", 1)[1].split("\n}", 1)[0]
+    assert "'&date_from='" in query
+    assert "'&date_to='" in query
+    assert "encodeURIComponent(b.from)" in query
+    assert "encodeURIComponent(b.to)" in query
+
+
+def test_f60_a_preset_is_a_whole_period_and_every_preset_is_offered() -> None:
+    html = CHATUI_INDEX.read_text(encoding="utf-8")
+
+    for value in ("month", "30", "90", "year", "all", "custom"):
+        assert '<option value="%s">' % value in html, value
+
+    # "This month" must cover the whole month: a later-dated invoice belongs.
+    rng = html.split("function invoiceRangeFor(preset, from, to) {", 1)[1].split(
+        "\n}", 1
+    )[0]
+    assert "new Date(y, m, 1)" in rng
+    assert "new Date(y, m + 1, 0)" in rng
+    assert "y + '-01-01', to: y + '-12-31'" in rng
+
+
+def test_f60_the_count_is_the_matched_total_and_an_empty_range_says_so() -> None:
+    html = CHATUI_INDEX.read_text(encoding="utf-8")
+
+    assert 'id="invoice-count"' in html
+    assert 'id="invoices-truncated"' in html
+    assert "renderInvoiceCount(data && data.total, invoiceCache.length);" in html
+
+    count = html.split("function renderInvoiceCount(total, shown) {", 1)[1].split(
+        "\n}", 1
+    )[0]
+    assert "total > shown" in count
+    # A filtered-empty list is not the same answer as an empty ledger.
+    assert "No invoices issued in this range." in html
+    assert "Show all time" in html
+    assert 'onclick="setInvoiceRange(' in html
