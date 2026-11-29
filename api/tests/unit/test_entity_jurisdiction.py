@@ -25,7 +25,7 @@ from src.models.entity import (
     Entity,
 )
 from src.models.tax import EntityTaxRegistration, TaxJurisdiction
-from src.services.entity_service import EntityService
+from src.services.entity_service import EntityService, EntityServiceError
 from src.validators.entity import EntityCreate, EntityResponse, EntityUpdate
 from tests.conftest import NOW
 
@@ -119,6 +119,9 @@ async def test_us_gaap_and_us_fields_round_trip_through_create(
 ) -> None:
     data = EntityCreate(
         name="Buckeye Widgets LLC",
+        # F63-3: a US legal type is required — the UK default
+        # "limited_company" is refused for a US jurisdiction.
+        legal_type="llc",
         framework="us-gaap",
         jurisdiction="us",
         tax_system="sales_tax",
@@ -154,6 +157,9 @@ async def test_update_passes_the_new_fields_through_and_obeys_country(
         fiscal_year_start="04-06",
         vat_registered=False,
         currency="GBP",
+        jurisdiction="GB",
+        tax_system="vat",
+        accounting_basis="accrual",
         ledger_name="entity-acme",
         country="United Kingdom",
         created_by=owner_id,
@@ -163,13 +169,19 @@ async def test_update_passes_the_new_fields_through_and_obeys_country(
     result.scalar_one_or_none.return_value = entity
     mock_db.execute = AsyncMock(return_value=result)
 
+    # F63-3: a jurisdiction move is only valid with the whole new profile —
+    # the effective-value check (below) refuses a half-moved entity.
     updated = await EntityService.update_entity(
         mock_db,
         entity.id,
         EntityUpdate(
             jurisdiction="US",
+            legal_type="llc",
+            framework="us-gaap",
+            currency="USD",
             tax_system="sales_tax",
             accounting_basis="cash",
+            fiscal_year_start="01-01",
             country="United States",
         ),
     )
@@ -191,6 +203,9 @@ async def test_update_omitting_country_leaves_the_stored_value(
         fiscal_year_start="04-06",
         vat_registered=False,
         currency="GBP",
+        jurisdiction="GB",
+        tax_system="vat",
+        accounting_basis="accrual",
         ledger_name="entity-acme",
         country="Ireland",
         created_by=owner_id,
@@ -201,10 +216,102 @@ async def test_update_omitting_country_leaves_the_stored_value(
     mock_db.execute = AsyncMock(return_value=result)
 
     updated = await EntityService.update_entity(
-        mock_db, entity.id, EntityUpdate(tax_system="none")
+        mock_db, entity.id, EntityUpdate(tax_system="vat")
     )
     assert updated.country == "Ireland"
-    assert updated.tax_system == "none"
+    assert updated.tax_system == "vat"
+
+
+# ---------------------------------------------------------------------------
+# F63-3 — PATCH validates the EFFECTIVE values, not just the sent ones
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def stored_gb_entity() -> Entity:
+    """A GB row exactly as the database returns one after migration 036."""
+    return Entity(
+        id=uuid.uuid4(),
+        name="Acme Holdings Ltd",
+        legal_type="limited_company",
+        framework="uk-gaap",
+        fiscal_year_start="04-06",
+        vat_registered=False,
+        currency="GBP",
+        jurisdiction="GB",
+        tax_system="vat",
+        accounting_basis="accrual",
+        ledger_name="entity-acme",
+        country="United Kingdom",
+        created_by=uuid.uuid4(),
+        is_active=True,
+    )
+
+
+def _stored(mock_db: AsyncMock, entity: Entity) -> Entity:
+    result = MagicMock()
+    result.scalar_one_or_none.return_value = entity
+    mock_db.execute = AsyncMock(return_value=result)
+    return entity
+
+
+async def test_patch_with_an_invalid_legal_type_is_422_and_changes_nothing(
+    mock_db: AsyncMock, stored_gb_entity: Entity
+) -> None:
+    """Migration 037 dropped the CHECK; the service must refuse instead."""
+    entity = _stored(mock_db, stored_gb_entity)
+
+    with pytest.raises(EntityServiceError) as excinfo:
+        await EntityService.update_entity(
+            mock_db, entity.id, EntityUpdate(legal_type="nonsense")
+        )
+
+    assert excinfo.value.status_code == 422
+    assert "legal_type" in excinfo.value.message
+    # The row is untouched: nothing was setattr'd and nothing was committed.
+    assert entity.legal_type == "limited_company"
+    assert mock_db.commit.await_count == 0
+
+
+async def test_patch_to_us_with_gbp_currency_is_422(
+    mock_db: AsyncMock, stored_gb_entity: Entity
+) -> None:
+    """A half-moved entity: US jurisdiction and legal type, UK currency."""
+    entity = _stored(mock_db, stored_gb_entity)
+
+    with pytest.raises(EntityServiceError) as excinfo:
+        await EntityService.update_entity(
+            mock_db,
+            entity.id,
+            EntityUpdate(
+                jurisdiction="US", legal_type="llc", framework="us-gaap"
+            ),
+        )
+
+    assert excinfo.value.status_code == 422
+    assert "currency" in excinfo.value.message
+    assert entity.jurisdiction == "GB"
+    assert entity.currency == "GBP"
+    assert mock_db.commit.await_count == 0
+
+
+async def test_patch_of_a_valid_uk_legal_type_still_passes(
+    mock_db: AsyncMock, stored_gb_entity: Entity
+) -> None:
+    """The existing PATCH contract survives: a valid GB change is a 200."""
+    entity = _stored(mock_db, stored_gb_entity)
+
+    updated = await EntityService.update_entity(
+        mock_db, entity.id, EntityUpdate(legal_type="partnership")
+    )
+
+    assert updated.legal_type == "partnership"
+    assert mock_db.commit.await_count == 1
+
+
+def test_patch_with_an_impossible_fiscal_year_is_refused() -> None:
+    with pytest.raises(ValidationError):
+        EntityUpdate(fiscal_year_start="99-99")
 
 
 # ---------------------------------------------------------------------------

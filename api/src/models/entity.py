@@ -21,14 +21,10 @@ from sqlalchemy.orm import Mapped, mapped_column
 
 from src.config.database import Base
 
-VALID_LEGAL_TYPES = (
-    "sole_trader",
-    "limited_company",
-    "partnership",
-    "micro_entity",
-    "property_landlord",
-    "other",
-)
+# Legal types are per jurisdiction now (F63-3): the profile table in
+# ``services/jurisdiction_profiles.py`` owns the lists, and the database CHECK
+# that used to pin the six UK values is gone (migration 037) so a US or EU
+# legal form can be stored at all.
 VALID_FRAMEWORKS = ("uk-gaap", "ifrs", "us-gaap")
 VALID_VAT_SCHEMES = ("standard", "cash", "flat_rate")
 VALID_SETUP_STATES = ("none", "in_progress", "complete")
@@ -63,7 +59,7 @@ class Entity(Base):
         nullable=False,
         default="limited_company",
         server_default=text("'limited_company'"),
-        comment="Legal form: sole_trader|limited_company|partnership|micro_entity|property_landlord|other",
+        comment="Legal form as validated by the entity's jurisdiction profile",
     )
     framework: Mapped[str] = mapped_column(
         String(20),
@@ -210,10 +206,6 @@ class Entity(Base):
     )
 
     __table_args__ = (
-        CheckConstraint(
-            f"legal_type = ANY(ARRAY[{', '.join(repr(v) for v in VALID_LEGAL_TYPES)}])",
-            name="ck_entities_legal_type",
-        ),
         CheckConstraint(
             f"framework = ANY(ARRAY[{', '.join(repr(v) for v in VALID_FRAMEWORKS)}])",
             name="ck_entities_framework",

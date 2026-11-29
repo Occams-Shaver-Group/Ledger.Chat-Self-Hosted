@@ -2,16 +2,25 @@
 
 from __future__ import annotations
 
+import re
 import uuid
 from datetime import date, datetime
 from typing import Optional
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from src.models.entity import (
     VALID_ACCOUNTING_BASES,
     VALID_FRAMEWORKS,
     VALID_TAX_SYSTEMS,
+)
+from src.services.jurisdiction_profiles import (
+    JurisdictionProfile,
+    JurisdictionProfileError,
+    profile_for,
+    validate_currency,
+    validate_framework,
+    validate_legal_type,
 )
 from src.validators.bank import BankAccountResponse
 from src.validators.transaction import TransactionResponse
@@ -33,6 +42,38 @@ def _choice(value: str, field_name: str) -> str:
     return normalized
 
 
+#: ``MM-DD``; a real calendar date is not required (29 February is a valid
+#: fiscal-year start in a leap year and the parser downstream only needs MM-DD).
+_FISCAL_YEAR_RE = re.compile(r"^(\d{2})-(\d{2})$")
+
+
+def _fiscal_year_format(value: str) -> str:
+    """Return a validated ``MM-DD`` or raise.
+
+    The single format rule, shared by CREATE (through :func:`_fiscal_year`)
+    and by PATCH: nothing validated fiscal_year_start before F63-3, so an
+    impossible month reached the report-period parser.
+    """
+    normalized = (value or "").strip()
+    match = _FISCAL_YEAR_RE.match(normalized)
+    if (
+        match is None
+        or not 1 <= int(match.group(1)) <= 12
+        or not 1 <= int(match.group(2)) <= 31
+    ):
+        raise ValueError(
+            "fiscal_year_start must be MM-DD with month 01-12 and day 01-31"
+        )
+    return normalized
+
+
+def _fiscal_year(value: Optional[str], profile: JurisdictionProfile) -> str:
+    """Return a validated ``MM-DD`` or the jurisdiction's default."""
+    if value is None or not value.strip():
+        return profile.fiscal_year_default
+    return _fiscal_year_format(value)
+
+
 def _jurisdiction(value: str) -> str:
     """Normalise to upper case and require exactly two letters (ISO 3166-1)."""
     normalized = value.strip().upper()
@@ -49,11 +90,14 @@ class EntityCreate(BaseModel):
     name: str = Field(..., min_length=1, max_length=255)
     legal_type: str = Field(default="limited_company")
     framework: str = Field(default="uk-gaap")
-    fiscal_year_start: str = Field(default="04-06", max_length=5)
+    # F63-3 — None means "the jurisdiction's default", applied below. Before
+    # this every entity got the UK tax year even when it was a US LLC.
+    fiscal_year_start: Optional[str] = Field(default=None, max_length=5)
     vat_registered: bool = False
     vat_number: Optional[str] = Field(default=None, max_length=20)
     vat_scheme: Optional[str] = Field(default=None, max_length=10)
-    currency: str = Field(default="GBP", min_length=3, max_length=3)
+    # None means "the jurisdiction's currency"; a provided value must match it.
+    currency: Optional[str] = Field(default=None, min_length=3, max_length=3)
     ledger_name: Optional[str] = Field(default=None, max_length=64)
     # F63 — where and how the entity is taxed. UK defaults keep an old
     # client working unchanged.
@@ -79,6 +123,42 @@ class EntityCreate(BaseModel):
     @classmethod
     def _valid_jurisdiction(cls, v: str) -> str:
         return _jurisdiction(v)
+
+    @model_validator(mode="after")
+    def _apply_jurisdiction_profile(self) -> EntityCreate:
+        """Make every jurisdiction-dependent field agree, or raise a 422.
+
+        The profile is the single source of truth: it supplies the currency,
+        the fiscal year and the tax system when omitted, and it refuses a
+        legal type, framework or currency that belongs to another country.
+        An unknown jurisdiction lists the supported codes in the message.
+        """
+        try:
+            profile = profile_for(self.jurisdiction)
+            self.legal_type = validate_legal_type(
+                self.jurisdiction, self.legal_type
+            )
+            self.framework = validate_framework(self.jurisdiction, self.framework)
+            if self.currency is None or not self.currency.strip():
+                self.currency = profile.currency
+            else:
+                self.currency = validate_currency(self.jurisdiction, self.currency)
+            self.fiscal_year_start = _fiscal_year(self.fiscal_year_start, profile)
+        except JurisdictionProfileError as exc:
+            raise ValueError(str(exc)) from exc
+
+        # Only an EXPLICIT tax_system is checked: omitting it (the old client)
+        # means the profile decides. A US company must never land on UK VAT
+        # just because the field had a "vat" default.
+        if "tax_system" in self.model_fields_set:
+            if self.tax_system != profile.tax_system:
+                raise ValueError(
+                    f"tax_system must be '{profile.tax_system}' for "
+                    f"jurisdiction {profile.code}; got '{self.tax_system}'"
+                )
+        else:
+            self.tax_system = profile.tax_system
+        return self
 
 
 class EntityUpdate(BaseModel):
@@ -125,6 +205,15 @@ class EntityUpdate(BaseModel):
         if v is None:
             raise ValueError("jurisdiction cannot be null")
         return _jurisdiction(v)
+
+    @field_validator("fiscal_year_start", mode="after")
+    @classmethod
+    def _valid_fiscal_year(cls, v: Optional[str]) -> Optional[str]:
+        # NOT NULL column: an explicit null would escape as a 500. The
+        # format rule is the same one CREATE applies (_fiscal_year_format).
+        if v is None:
+            raise ValueError("fiscal_year_start cannot be null")
+        return _fiscal_year_format(v)
 
 
 class EntityResponse(BaseModel):
@@ -200,9 +289,19 @@ class SetupOpeningBalances(BaseModel):
 
 
 class SetupRequest(BaseModel):
-    """Body for POST /entities/{id}/setup (or the `setup` field on create)."""
+    """Body for POST /entities/{id}/setup (or the `setup` field on create).
 
-    template_name: str = Field(..., min_length=1)
+    ``template_name`` is optional: on CREATE the server resolves it from the
+    entity's jurisdiction/legal type/VAT flag (F63-3), so the browser never
+    builds a template name. A client that does send one is overriding that
+    decision explicitly — and the name must still exist.
+    """
+
+    template_name: Optional[str] = Field(default=None, min_length=1)
+    #: For a ``states`` jurisdiction (US): the state codes to register in,
+    #: e.g. ``["OH", "CA"]``. Ignored where the VAT number already lives on
+    #: the entity (GB ``vat_number``, EU ``vat_id``).
+    tax_registrations: Optional[list[str]] = None
     bank_accounts: Optional[list[SetupBankAccount]] = None
     opening_balances: Optional[SetupOpeningBalances | list[SetupOpeningBalances]] = None
 
@@ -225,10 +324,17 @@ class SetupResult(BaseModel):
 
 
 class EntitySetupResponse(BaseModel):
-    """POST /entities response: the entity plus optional setup result."""
+    """POST /entities response: the entity plus optional setup result.
+
+    ``resolved_template`` is the COA template the server chose (or the
+    client's explicit override). It is None when no setup was requested, and
+    it exists so the UI and the tests can see the decision instead of
+    re-deriving it from the legal type.
+    """
 
     entity: EntityResponse
     setup: Optional[SetupResult] = None
+    resolved_template: Optional[str] = None
 
 
 class EntityStatus(BaseModel):

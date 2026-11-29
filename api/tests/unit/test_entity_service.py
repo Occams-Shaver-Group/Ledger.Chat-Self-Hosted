@@ -63,6 +63,11 @@ def make_entity(**overrides) -> Entity:
         "vat_number": None,
         "vat_scheme": None,
         "currency": "GBP",
+        # F63 — a real row always carries these (NOT NULL, server defaults);
+        # PATCH validates the effective values, so the fixture must too.
+        "jurisdiction": "GB",
+        "tax_system": "vat",
+        "accounting_basis": "accrual",
         "ledger_name": "entity-deadbeef",
         "created_by": uuid.uuid4(),
         "is_active": True,

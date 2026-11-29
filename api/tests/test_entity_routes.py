@@ -42,6 +42,10 @@ def make_entity(**overrides) -> Entity:
         "vat_number": "GB123456789",
         "vat_scheme": "standard",
         "currency": "GBP",
+        # F63 — NOT NULL columns; a row returned by the database has them.
+        "jurisdiction": "GB",
+        "tax_system": "vat",
+        "accounting_basis": "accrual",
         "ledger_name": "entity-acme123",
         "created_by": USER_ID,
         "is_active": True,
@@ -172,7 +176,10 @@ def test_create_entity_with_setup_runs_setup(client: TestClient) -> None:
     ) as mock_create, patch(
         "src.routes.entities.setup_entity",
         new_callable=AsyncMock,
-    ) as mock_setup:
+    ) as mock_setup, patch(
+        "src.routes.entities.register_tax",
+        new_callable=AsyncMock,
+    ):
         mock_create.return_value = make_entity()
         mock_setup.return_value = make_setup_result()
         resp = client.post(
@@ -201,11 +208,15 @@ def test_create_entity_with_setup_runs_setup(client: TestClient) -> None:
     assert mock_setup.await_args.args[2] == "uk_limited_company_vat"
 
 
-def test_create_with_setup_template_not_found_returns_404(
+def test_create_with_missing_template_is_422_and_writes_no_entity(
     client: TestClient,
 ) -> None:
-    """F12 regression: a setup failure inside POST / must surface the mapped
-    404 {type:'coa_error'} — never a 500 pydantic ValidationError."""
+    """F63-3 — a missing template refuses the CREATE, before any row exists.
+
+    The F12 behaviour (403/404 mapped after the entity was committed) is
+    gone from this route on purpose: it left a company with no books. The
+    dedicated POST /{id}/setup route keeps the 404 mapping.
+    """
     _override_auth(make_user("owner"))
     with patch(
         "src.routes.entities.EntityService.create_entity",
@@ -215,7 +226,6 @@ def test_create_with_setup_template_not_found_returns_404(
         new_callable=AsyncMock,
     ) as mock_setup:
         mock_create.return_value = make_entity()
-        mock_setup.side_effect = TemplateNotFoundError("nonexistent")
         resp = client.post(
             "/api/v1/entities",
             json={
@@ -224,12 +234,13 @@ def test_create_with_setup_template_not_found_returns_404(
             },
         )
 
-    assert resp.status_code == 404
+    assert resp.status_code == 422
     body = resp.json()
     assert body["type"] == "coa_error"
     assert "nonexistent" in body["message"]
-    # The entity row was committed before setup ran — it remains created.
-    assert mock_create.await_count == 1
+    # The whole point: nothing was created and setup never ran.
+    assert mock_create.await_count == 0
+    assert mock_setup.await_count == 0
 
 
 def test_create_with_setup_setup_error_returns_409(client: TestClient) -> None:
@@ -270,7 +281,10 @@ def test_create_with_setup_success_still_201(client: TestClient) -> None:
     ) as mock_create, patch(
         "src.routes.entities.setup_entity",
         new_callable=AsyncMock,
-    ) as mock_setup:
+    ) as mock_setup, patch(
+        "src.routes.entities.register_tax",
+        new_callable=AsyncMock,
+    ):
         mock_create.return_value = make_entity()
         mock_setup.return_value = make_setup_result()
         resp = client.post(
@@ -427,6 +441,29 @@ def test_update_entity_duplicate_name_409(client: TestClient) -> None:
         )
 
     assert resp.status_code == 409
+
+
+def test_patch_with_an_invalid_legal_type_is_422(client: TestClient) -> None:
+    """The reported defect: PATCH {"legal_type": "nonsense"} was a 200.
+
+    The real service runs (only the row load is patched): migration 037
+    dropped the database CHECK, so the service's effective-value validation
+    must refuse it before anything is written.
+    """
+    _override_auth(make_user("owner"))
+    entity = make_entity()
+    with patch(
+        "src.routes.entities.EntityService.get_entity",
+        new_callable=AsyncMock,
+        return_value=entity,
+    ):
+        resp = client.patch(
+            f"/api/v1/entities/{ENTITY_ID}", json={"legal_type": "nonsense"}
+        )
+
+    assert resp.status_code == 422
+    assert "legal_type" in resp.json()["detail"]
+    assert entity.legal_type == "limited_company"
 
 
 # ---------------------------------------------------------------------------

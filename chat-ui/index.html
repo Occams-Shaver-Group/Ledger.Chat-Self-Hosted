@@ -1128,6 +1128,12 @@
       </div>
       <div class="admin-row">
         <div>
+          <label>Country</label>
+          <select class="admin-select" id="add-company-jurisdiction" onchange="applyJurisdiction()">
+            <option value="GB">United Kingdom</option>
+          </select>
+        </div>
+        <div>
           <label>Legal type</label>
           <select class="admin-select" id="add-company-legal-type">
             <option value="limited_company">limited_company</option>
@@ -1138,12 +1144,18 @@
             <option value="other">other</option>
           </select>
         </div>
+      </div>
+      <div class="admin-row">
         <div>
           <label>Framework</label>
           <select class="admin-select" id="add-company-framework">
             <option value="uk-gaap">uk-gaap</option>
             <option value="ifrs">ifrs</option>
           </select>
+        </div>
+        <div>
+          <label>Currency</label>
+          <input class="admin-input" id="add-company-currency" type="text" value="GBP" readonly />
         </div>
       </div>
       <div class="admin-row">
@@ -1152,19 +1164,39 @@
           <input class="admin-input" id="add-company-fys" type="text" placeholder="04-06" maxlength="5" />
         </div>
         <div>
-          <label>VAT scheme</label>
-          <select class="admin-select" id="add-company-vat-scheme">
-            <option value="">none</option>
-            <option value="standard">standard</option>
+          <label>Accounting basis</label>
+          <select class="admin-select" id="add-company-accounting-basis">
+            <option value="accrual">accrual</option>
             <option value="cash">cash</option>
-            <option value="flat_rate">flat_rate</option>
           </select>
         </div>
       </div>
-      <label class="admin-check" style="margin:0;text-transform:none"><input type="checkbox" id="add-company-vat" /> VAT registered</label>
-      <div>
-        <label>VAT number</label>
-        <input class="admin-input" id="add-company-vat-number" type="text" placeholder="GB… (if VAT registered)" />
+      <div id="add-company-tax-vat">
+        <div class="admin-row">
+          <div>
+            <label>VAT scheme</label>
+            <select class="admin-select" id="add-company-vat-scheme">
+              <option value="">none</option>
+              <option value="standard">standard</option>
+              <option value="cash">cash</option>
+              <option value="flat_rate">flat_rate</option>
+            </select>
+          </div>
+          <div>
+            <label>VAT number</label>
+            <input class="admin-input" id="add-company-vat-number" type="text" placeholder="GB… (if VAT registered)" />
+          </div>
+        </div>
+        <label class="admin-check" style="margin:0;text-transform:none"><input type="checkbox" id="add-company-vat" /> VAT registered</label>
+      </div>
+      <div id="add-company-tax-states" style="display:none">
+        <label>State sales-tax registrations</label>
+        <select class="admin-select" id="add-company-states" multiple size="5"></select>
+        <div class="settings-hint">Each selected state is registered at the seeded blended rate.</div>
+      </div>
+      <div id="add-company-tax-vatid" style="display:none">
+        <label>VAT ID</label>
+        <input class="admin-input" id="add-company-vat-id" type="text" placeholder="e.g. DE123456789" />
       </div>
       <div class="admin-row">
         <div>
@@ -1172,7 +1204,7 @@
           <input class="admin-input" id="add-company-bank-name" type="text" placeholder="e.g. Barclays business" />
         </div>
         <div>
-          <label>Opening balance £ (optional)</label>
+          <label id="add-company-opening-label">Opening balance £ (optional)</label>
           <input class="admin-input" id="add-company-opening" type="number" min="0" step="0.01" placeholder="0.00" />
         </div>
       </div>
@@ -3309,16 +3341,122 @@ document.getElementById('modal-overlay').addEventListener('click', function(e) {
 
 function adminErrorMessage(data, status) {
   var detail = data && data.detail;
+  // FastAPI 422: {"detail":[{"loc":["body","legal_type"],"msg":"..."}]}.
+  // Without this the modal said only "HTTP 422" and named no field.
+  if (Array.isArray(detail)) {
+    var parts = [];
+    for (var i = 0; i < detail.length; i++) {
+      var entry = detail[i] || {};
+      var loc = entry.loc || [];
+      var field = loc.length ? String(loc[loc.length - 1]) : '';
+      var text = entry.msg || '';
+      parts.push(field ? field + ': ' + text : text);
+    }
+    var joined = parts.filter(function(part) { return part; }).join('; ');
+    if (joined) return joined;
+  }
   if (typeof detail === 'string' && detail) return detail;
   var msg = data && (data.message || data.type);
   return msg || ('HTTP ' + status);
 }
 
 // ── Add company (entity + COA + bank + opening balances) ──
-window.openAddCompany = function() {
+var ADD_COMPANY_OPTIONS = null;   // GET /api/entities/setup-options, fetched once
+var ADD_COMPANY_PROFILE = null;   // the profile currently driving the form
+var CURRENCY_SYMBOLS = { GBP: '£', USD: '$', EUR: '€' };
+
+function addCompanyProfile(code) {
+  if (!ADD_COMPANY_OPTIONS) return null;
+  for (var i = 0; i < ADD_COMPANY_OPTIONS.length; i++) {
+    if (ADD_COMPANY_OPTIONS[i].code === code) return ADD_COMPANY_OPTIONS[i];
+  }
+  return null;
+}
+
+async function fetchSetupOptions() {
+  if (ADD_COMPANY_OPTIONS) return ADD_COMPANY_OPTIONS;
+  var resp = await fetch('/api/entities/setup-options');
+  if (!resp.ok) throw new Error('HTTP ' + resp.status);
+  var data = await resp.json();
+  if (!Array.isArray(data) || !data.length) throw new Error('empty setup options');
+  ADD_COMPANY_OPTIONS = data;
+  return data;
+}
+
+function fillSelect(id, values) {
+  var select = document.getElementById(id);
+  select.innerHTML = '';
+  for (var i = 0; i < values.length; i++) {
+    var option = document.createElement('option');
+    option.value = values[i];
+    option.textContent = values[i];
+    select.appendChild(option);
+  }
+}
+
+// F63-3 — country decides legal types, framework, currency, fiscal year and
+// which tax-registration block is shown. The legal-type options are built with
+// createElement/textContent, so a profile value is never interpolated as HTML.
+window.applyJurisdiction = function() {
+  var code = document.getElementById('add-company-jurisdiction').value;
+  var profile = addCompanyProfile(code);
+  if (!profile) return;
+  ADD_COMPANY_PROFILE = profile;
+
+  fillSelect('add-company-legal-type', profile.legal_types);
+  fillSelect('add-company-framework', profile.frameworks);
+  document.getElementById('add-company-currency').value = profile.currency;
+
+  var fys = document.getElementById('add-company-fys');
+  fys.placeholder = profile.fiscal_year_default;
+  fys.value = profile.fiscal_year_default;
+
+  var isVat = profile.tax_registration === 'vat_number';
+  var isStates = profile.tax_registration === 'states';
+  var isVatId = profile.tax_registration === 'vat_id';
+  document.getElementById('add-company-tax-vat').style.display = isVat ? '' : 'none';
+  document.getElementById('add-company-tax-states').style.display = isStates ? '' : 'none';
+  document.getElementById('add-company-tax-vatid').style.display = isVatId ? '' : 'none';
+
+  if (isStates) {
+    var states = document.getElementById('add-company-states');
+    states.innerHTML = '';
+    var rows = profile.states || [];
+    for (var i = 0; i < rows.length; i++) {
+      var option = document.createElement('option');
+      option.value = rows[i].state;
+      option.textContent = rows[i].state + ' — ' + rows[i].label +
+        ' (' + (rows[i].rate_bp / 100).toFixed(2) + '%)';
+      states.appendChild(option);
+    }
+  }
+
+  var symbol = CURRENCY_SYMBOLS[profile.currency] || profile.currency;
+  document.getElementById('add-company-opening-label').textContent =
+    'Opening balance ' + symbol + ' (optional)';
+};
+
+window.openAddCompany = async function() {
   var err = document.getElementById('add-company-error');
   if (err) err.textContent = '';
   document.getElementById('add-company-overlay').classList.add('open');
+  try {
+    var options = await fetchSetupOptions();
+    var country = document.getElementById('add-company-jurisdiction');
+    if (country.options.length !== options.length) {
+      country.innerHTML = '';
+      for (var i = 0; i < options.length; i++) {
+        var option = document.createElement('option');
+        option.value = options[i].code;
+        option.textContent = options[i].name;
+        country.appendChild(option);
+      }
+    }
+    country.value = 'GB';
+    applyJurisdiction();
+  } catch (e) {
+    if (err) err.textContent = 'Could not load company setup options: ' + e.message;
+  }
 };
 
 window.closeAddCompany = function() {
@@ -3327,14 +3465,17 @@ window.closeAddCompany = function() {
 
 function resetAddCompanyForm() {
   document.getElementById('add-company-name').value = '';
-  document.getElementById('add-company-legal-type').value = 'limited_company';
-  document.getElementById('add-company-framework').value = 'uk-gaap';
-  document.getElementById('add-company-fys').value = '';
+  document.getElementById('add-company-jurisdiction').value = 'GB';
+  document.getElementById('add-company-accounting-basis').value = 'accrual';
   document.getElementById('add-company-vat').checked = false;
   document.getElementById('add-company-vat-number').value = '';
   document.getElementById('add-company-vat-scheme').value = '';
+  document.getElementById('add-company-vat-id').value = '';
+  var states = document.getElementById('add-company-states');
+  for (var i = 0; i < states.options.length; i++) states.options[i].selected = false;
   document.getElementById('add-company-bank-name').value = '';
   document.getElementById('add-company-opening').value = '';
+  applyJurisdiction();
 }
 
 window.submitAddCompany = async function() {
@@ -3343,37 +3484,69 @@ window.submitAddCompany = async function() {
   err.textContent = '';
   var name = document.getElementById('add-company-name').value.trim();
   if (!name) { err.textContent = 'Company name is required.'; return; }
+
+  var jurisdiction = document.getElementById('add-company-jurisdiction').value;
+  var profile = ADD_COMPANY_PROFILE || addCompanyProfile(jurisdiction);
+  if (!profile) { err.textContent = 'Company setup options are still loading.'; return; }
+
   var legalType = document.getElementById('add-company-legal-type').value;
   var framework = document.getElementById('add-company-framework').value;
+  var currency = document.getElementById('add-company-currency').value.trim();
   var fys = document.getElementById('add-company-fys').value.trim();
-  var vatRegistered = document.getElementById('add-company-vat').checked;
-  var vatNumber = document.getElementById('add-company-vat-number').value.trim();
-  var vatScheme = document.getElementById('add-company-vat-scheme').value;
+  var accountingBasis = document.getElementById('add-company-accounting-basis').value;
   var bankName = document.getElementById('add-company-bank-name').value.trim();
   var openingStr = document.getElementById('add-company-opening').value.trim();
   var openingPence = Math.round(parseFloat(openingStr || '0') * 100);
   if (isNaN(openingPence) || openingPence < 0) {
-    err.textContent = 'Opening balance must be a positive amount in pounds.';
+    err.textContent = 'Opening balance must be a positive amount.';
     return;
   }
 
-  // The setup payload is built client-side: the COA template name is
-  // derived from the legal type + VAT flag (uk_<type>_vat / _no_vat, the
-  // same names the fuzzy template loader resolves), the optional opening
-  // balance becomes one bank asset (code 1000) balanced by equity 3000,
-  // in pence, and the optional bank name creates the bank account.
+  // F63-3 — the tax-registration block is whichever the profile named:
+  // GB asks for a VAT number, US for the states, EU for a VAT ID (sent as
+  // vat_number, because that is where the entity stores it).
+  var vatRegistered = false;
+  var vatNumber = null;
+  var vatScheme = null;
+  var taxRegistrations = null;
+  if (profile.tax_registration === 'vat_number') {
+    vatRegistered = document.getElementById('add-company-vat').checked;
+    vatNumber = document.getElementById('add-company-vat-number').value.trim() || null;
+    vatScheme = document.getElementById('add-company-vat-scheme').value || null;
+  } else if (profile.tax_registration === 'vat_id') {
+    vatNumber = document.getElementById('add-company-vat-id').value.trim() || null;
+    vatRegistered = !!vatNumber;
+  } else if (profile.tax_registration === 'states') {
+    var selected = document.getElementById('add-company-states');
+    taxRegistrations = [];
+    for (var i = 0; i < selected.options.length; i++) {
+      if (selected.options[i].selected) taxRegistrations.push(selected.options[i].value);
+    }
+  }
+
+  // The setup payload names no COA template: the server resolves it from
+  // jurisdiction + legal type + VAT flag (the old client-side
+  // 'uk_<type>_<vat>' formula is what made every new country a bookless
+  // company). The optional opening balance becomes one bank asset
+  // (code 1000) balanced by equity 3000, in pence, and the optional bank
+  // name creates the bank account.
   var body = {
     name: name,
+    jurisdiction: jurisdiction,
     legal_type: legalType,
     framework: framework,
-    fiscal_year_start: fys || '04-06',
+    currency: currency,
+    fiscal_year_start: fys || profile.fiscal_year_default,
     vat_registered: vatRegistered,
-    vat_number: vatNumber || null,
-    vat_scheme: vatScheme || null,
-    setup: {
-      template_name: 'uk_' + legalType + (vatRegistered ? '_vat' : '_no_vat')
-    }
+    vat_number: vatNumber,
+    vat_scheme: vatScheme,
+    tax_system: profile.tax_system,
+    accounting_basis: accountingBasis,
+    setup: {}
   };
+  if (taxRegistrations && taxRegistrations.length) {
+    body.setup.tax_registrations = taxRegistrations;
+  }
   if (bankName || openingPence > 0) {
     body.setup.bank_accounts = [{
       name: bankName || 'Business bank account',
@@ -3398,6 +3571,7 @@ window.submitAddCompany = async function() {
     });
     var data = await resp.json().catch(function() { return null; });
     if (!resp.ok) {
+      // 422 names the field; the modal stays open so it can be corrected.
       err.textContent = 'Could not create the company: ' + adminErrorMessage(data, resp.status);
       return;
     }

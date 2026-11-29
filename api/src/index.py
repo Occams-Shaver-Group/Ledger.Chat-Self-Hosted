@@ -23,6 +23,7 @@ from src.routes.chat import router as chat_router, ws_router as chat_ws_router
 from src.routes.coa import router as coa_router
 from src.routes.contacts import router as contacts_router
 from src.routes.documents import router as documents_router
+from src.routes.entities import public_router as entities_public_router
 from src.routes.entities import router as entities_router
 from src.routes.formance_reports import router as formance_reports_router
 from src.routes.invoices import router as invoices_router
@@ -109,6 +110,11 @@ app.include_router(chat_ws_router)
 app.include_router(coa_router, dependencies=_AUTH)
 app.include_router(contacts_router, dependencies=_AUTH)
 app.include_router(documents_router, dependencies=_AUTH)
+# setup-options is the ONE public route in the entities module (D.1: the Add
+# Company form loads it before any other call). It is included FIRST and with
+# no dependency: registered second, the UUID-typed GET /{entity_id} would try
+# to parse "setup-options" and answer 422.
+app.include_router(entities_public_router)
 app.include_router(entities_router, dependencies=_AUTH)
 app.include_router(formance_reports_router, dependencies=_AUTH)
 app.include_router(invoices_router, dependencies=_AUTH)

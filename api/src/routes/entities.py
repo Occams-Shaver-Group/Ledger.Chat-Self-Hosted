@@ -6,21 +6,35 @@ import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fastapi.responses import JSONResponse
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.config.database import get_db
 from src.middleware.auth import get_current_user, require_role
+from src.models.tax import TaxJurisdiction
 from src.models.user import User
-from src.services.coa_service import CoaServiceError
+from src.services.coa_service import CoaService, CoaServiceError, TemplateNotFoundError
 from src.services.entity_service import (
     EntityNotFoundError,
     EntityService,
     EntityServiceError,
 )
+from src.services.jurisdiction_profiles import (
+    profile_for,
+    resolve_template_name,
+    setup_options,
+)
 from src.services.setup_service import (
     SetupError,
     get_entity_status,
     setup_entity,
+)
+from src.services.tax_registration_service import (
+    TaxRegistrationError,
+    resolve_state_jurisdictions,
+)
+from src.services.tax_registration_service import (
+    register as register_tax,
 )
 from src.validators.entity import (
     EntityCreateWithSetup,
@@ -33,24 +47,40 @@ from src.validators.entity import (
 )
 
 router = APIRouter(prefix="/api/v1/entities", tags=["Entities"])
+#: The only genuinely public route in this module. It lives on its own router
+#: so the module can stay behind the router-level auth guard: GET / was never
+#: actually public (the guard 401'd it), and F23's docstring notwithstanding,
+#: making it public would hand seller identity — address, email, phone, VAT
+#: number (F52) — to an unauthenticated caller on a publicly reachable host.
+public_router = APIRouter(prefix="/api/v1/entities", tags=["Entities"])
 
 
 async def _run_setup(
     db: AsyncSession,
     entity_id: uuid.UUID,
     setup: SetupRequest,
+    *,
+    template_name: str | None = None,
 ) -> SetupResult | JSONResponse:
     """Execute setup_entity and translate service errors into HTTP errors.
 
     CoaServiceError (incl. TemplateNotFoundError) → 404 {type:"coa_error"};
     SetupError → 409 {type:"setup_error"}; EntityServiceError → its status
     code (404 as today).  No uncaught escape.
+
+    ``template_name`` overrides ``setup.template_name``: on CREATE the name was
+    already resolved and existence-checked by the caller. On the dedicated
+    setup route nothing resolves it, and an omitted name is a missing
+    template (404) — never the empty glob that would load an arbitrary chart.
     """
+    name = template_name if template_name is not None else setup.template_name
     try:
+        if not name:
+            raise TemplateNotFoundError(name or "")
         return await setup_entity(
             db,
             entity_id,
-            setup.template_name,
+            name,
             bank_accounts=setup.bank_accounts,
             opening_balances=setup.opening_balances,
         )
@@ -83,6 +113,7 @@ async def _run_setup(
         400: {"description": "Entity name is required"},
         409: {"description": "Duplicate entity name or already set up"},
         404: {"description": "COA template or account not found"},
+        422: {"description": "COA template unavailable, or an unknown tax registration"},
     },
 )
 async def create_entity(
@@ -91,7 +122,43 @@ async def create_entity(
     db: AsyncSession = Depends(get_db),
 ) -> EntitySetupResponse | JSONResponse:
     """Create the entity (created_by = current user) and, when `setup` is
-    provided, run the initial-ledger setup immediately."""
+    provided, run the initial-ledger setup immediately.
+
+    F63-3 — everything that can refuse the setup is checked BEFORE the entity
+    row exists: the template is resolved server-side from the jurisdiction
+    profile, its existence is checked against CoaService, and any requested
+    US state must be a seeded tax jurisdiction. A failure here writes
+    nothing, so the old defect (a committed company with no books, 404 after
+    the fact) cannot recur.
+    """
+    resolved_template: str | None = None
+    if data.setup is not None:
+        resolved_template = data.setup.template_name or resolve_template_name(
+            data.jurisdiction, data.legal_type, data.vat_registered
+        )
+        if resolved_template not in CoaService.list_available_templates():
+            return JSONResponse(
+                status_code=422,
+                content={
+                    "type": "coa_error",
+                    "message": f"COA template '{resolved_template}' is not available",
+                },
+            )
+        profile = profile_for(data.jurisdiction)
+        if profile.tax_registration == "states" and data.setup.tax_registrations:
+            try:
+                await resolve_state_jurisdictions(
+                    db, profile.code, data.setup.tax_registrations
+                )
+            except TaxRegistrationError as exc:
+                return JSONResponse(
+                    status_code=422,
+                    content={
+                        "type": "tax_registration_error",
+                        "message": exc.message,
+                    },
+                )
+
     try:
         entity = await EntityService.create_entity(
             db, data, created_by=current_user.id
@@ -106,17 +173,48 @@ async def create_entity(
 
     setup_result: SetupResult | None = None
     if data.setup is not None:
-        setup_result = await _run_setup(db, entity.id, data.setup)
+        setup_result = await _run_setup(
+            db, entity.id, data.setup, template_name=resolved_template
+        )
         if isinstance(setup_result, JSONResponse):
             # The entity row was committed by create_entity above, before
             # setup ran. On setup failure it remains created — a documented,
             # acceptable consequence: the client receives the mapped error
             # (404/409) and can re-run setup via POST /{entity_id}/setup.
             return setup_result
+        # Registrations are the entity's own fact, written only once it has
+        # books. Idempotent on (entity_id, tax_jurisdiction_id).
+        #
+        # C.6: state codes belong to a ``states`` jurisdiction. A GB/EU
+        # create that sends them must ignore them — forwarding "OH" to the
+        # GB registrar raised after the entity was committed (a 500 for a
+        # field the contract says is ignored).
+        profile = profile_for(data.jurisdiction)
+        registration_states = (
+            data.setup.tax_registrations
+            if profile.tax_registration == "states"
+            else None
+        )
+        try:
+            await register_tax(
+                db, entity, profile.code, registration_states
+            )
+        except TaxRegistrationError as exc:
+            # Belt and braces: the codes were pre-flight-checked before the
+            # entity was written, so this should be unreachable — but an
+            # error here must never escape as a 500 on a created entity.
+            return JSONResponse(
+                status_code=422,
+                content={
+                    "type": "tax_registration_error",
+                    "message": exc.message,
+                },
+            )
 
     return EntitySetupResponse(
         entity=EntityResponse.model_validate(entity),
         setup=setup_result,
+        resolved_template=resolved_template,
     )
 
 
@@ -143,6 +241,52 @@ async def list_entities(
     """
     entities = await EntityService.list_entities(db, include_inactive=include_inactive)
     return [EntityResponse.model_validate(e) for e in entities]
+
+
+# ---------------------------------------------------------------------------
+# GET /setup-options — what the Add Company form may offer (F63-3)
+# ---------------------------------------------------------------------------
+@public_router.get(
+    "/setup-options",
+    response_model=list[dict],
+    summary="Jurisdictions, legal types and tax registrations for Add Company",
+    status_code=status.HTTP_200_OK,
+)
+async def setup_options_route(db: AsyncSession = Depends(get_db)) -> list[dict]:
+    """The profile table plus the seeded state rates for a ``states`` system.
+
+    Public by contract D.1 — the Add Company form must load its options before
+    any other entity call. It is on ``public_router``, NOT ``router``: the
+    module's other routes keep the router-level guard, and GET / in particular
+    must not become public, because its payload carries seller identity.
+    Included before the entity router in ``index.py`` so the literal path wins
+    over the UUID path parameter.
+
+    States come from ``tax_jurisdictions`` (the profile has no database), are
+    attached only where ``tax_registration == "states"``, and are ordered by
+    state code so the list is stable.
+    """
+    result = await db.execute(
+        select(
+            TaxJurisdiction.country,
+            TaxJurisdiction.state,
+            TaxJurisdiction.label,
+            TaxJurisdiction.rate_bp,
+        )
+        .where(TaxJurisdiction.state.is_not(None))
+        .order_by(TaxJurisdiction.country, TaxJurisdiction.state)
+    )
+    states_by_country: dict[str, list[dict]] = {}
+    for country, state, label, rate_bp in result.all():
+        states_by_country.setdefault(country, []).append(
+            {"state": state, "label": label, "rate_bp": rate_bp}
+        )
+
+    options = setup_options()
+    for option in options:
+        if option["tax_registration"] == "states":
+            option["states"] = states_by_country.get(option["code"], [])
+    return options
 
 
 # ---------------------------------------------------------------------------

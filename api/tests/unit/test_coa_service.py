@@ -360,10 +360,11 @@ async def test_load_template_not_found(mock_db: AsyncMock) -> None:
 def test_list_available_templates() -> None:
     """Should return template names."""
     templates = CoaService.list_available_templates()
-    # The directory should contain 8 template files
-    assert len(templates) == 8
+    # 8 UK charts + the 3 F63-3 charts (US LLC / US C-corp / EU IFRS).
+    assert len(templates) == 11
     assert "uk_sole_trader_no_vat" in templates
     assert "uk_limited_company_vat" in templates
+    assert {"us_llc_accrual", "us_c_corp_accrual", "eu_generic_ifrs"} <= set(templates)
 
 
 # ---------------------------------------------------------------------------

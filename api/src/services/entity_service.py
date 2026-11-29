@@ -11,7 +11,13 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.models.entity import Entity
-from src.validators.entity import EntityCreate, EntityUpdate
+from src.services.jurisdiction_profiles import (
+    profile_for,
+    validate_currency,
+    validate_framework,
+    validate_legal_type,
+)
+from src.validators.entity import EntityCreate, EntityUpdate, _fiscal_year_format
 
 logger = logging.getLogger(__name__)
 
@@ -194,6 +200,42 @@ class EntityService:
             raise EntityNotFoundError(entity_id)
 
         update_data = data.model_dump(exclude_unset=True)
+
+        # PATCH is partial, so validating only the sent fields would let
+        # ``{"jurisdiction": "US"}`` leave a GB legal type, framework and
+        # currency behind — and migration 037 dropped the database CHECK, so
+        # nothing else refuses the combination. Validate the values the row
+        # will actually hold after the update.
+        try:
+            profile = profile_for(update_data.get("jurisdiction", entity.jurisdiction))
+            validate_legal_type(
+                profile.code, update_data.get("legal_type", entity.legal_type)
+            )
+            validate_framework(
+                profile.code, update_data.get("framework", entity.framework)
+            )
+            validate_currency(
+                profile.code, update_data.get("currency", entity.currency)
+            )
+            tax_system = update_data.get("tax_system", entity.tax_system) or ""
+            if tax_system.strip().lower() != profile.tax_system:
+                raise ValueError(
+                    f"tax_system must be '{profile.tax_system}' for "
+                    f"jurisdiction {profile.code}; got '{tax_system}'"
+                )
+            fiscal_year_start = update_data.get(
+                "fiscal_year_start", entity.fiscal_year_start
+            )
+            if fiscal_year_start is not None:
+                _fiscal_year_format(fiscal_year_start)
+        except ValueError as exc:
+            # ValueError covers JurisdictionProfileError and the fiscal-year
+            # format rule; the route maps EntityServiceError to its status.
+            raise EntityServiceError(
+                str(exc),
+                status_code=422,
+                error_type="entity_validation_error",
+            ) from exc
 
         if "name" in update_data:
             new_name = (update_data["name"] or "").strip()

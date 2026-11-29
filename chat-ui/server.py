@@ -534,6 +534,26 @@ async def orchestrator_pending(request: Request):
 # ---------------------------------------------------------------------------
 
 
+@app.get("/api/entities/setup-options")
+async def entity_setup_options():
+    """GET → /api/v1/entities/setup-options (F63-3: public, no token).
+
+    The Add Company form asks what the chosen jurisdiction offers before a
+    company exists, so this forwards without the owner header — the upstream
+    route is public for the same reason.
+
+    Declared before /api/entities/{entity_id}-style paths would ever be
+    added; FastAPI matches in declaration order and this literal wins.
+    """
+    url = f"{API_BASE_URL}/api/v1/entities/setup-options"
+    try:
+        client = _get_upstream_client()
+        resp = await client.get(url)
+    except httpx.HTTPError as exc:
+        return _admin_unreachable(exc)
+    return _admin_passthrough(resp)
+
+
 @app.get("/api/entities")
 async def entities():
     """GET → /api/v1/entities/ (list accounting entities for the switcher)."""
