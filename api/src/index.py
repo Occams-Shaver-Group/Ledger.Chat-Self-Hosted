@@ -37,9 +37,11 @@ from src.routes.reconciliation import router as reconciliation_router
 from src.routes.recurring import router as recurring_router
 from src.routes.reports import router as reports_router
 from src.routes.tax import router as tax_return_router
+from src.routes.tools import router as tools_router
 from src.routes.transactions import router as transactions_router
 from src.routes.vat import router as vat_router
 from src.services.ledger_outbox import LedgerOutboxService
+from src.services.tax_jurisdiction_seed import seed_tax_jurisdictions_safely
 from src.scheduler.service import (
     run_forever as run_scheduled_reports,
     scheduler_enabled,
@@ -60,6 +62,10 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     """
     if os.getenv("FORNANCE_LEDGER_URL"):
         await LedgerOutboxService.replay_pending_safely()
+    # The default tax rates are a service, not a migration. Seed them on boot
+    # so a fresh install can create a US/EU company without a manual step;
+    # idempotent, never overwrites an edited row, never blocks startup.
+    await seed_tax_jurisdictions_safely()
     # Review finding 30: a schedule stored a next_run nobody compared to a
     # clock. The runner ticks in-process; SCHEDULER_ENABLED=0 turns it off
     # for tests and for a deployment that runs the loop on a timer instead.
@@ -107,7 +113,10 @@ app.include_router(auth_router)
 app.include_router(bank_router, dependencies=_AUTH)
 app.include_router(bank_rules_router, dependencies=_AUTH)
 app.include_router(bills_router, dependencies=_AUTH)
-app.include_router(bug_reports_router, dependencies=_AUTH)
+# No blanket _AUTH: the POST declares get_current_user itself, and the two
+# read routes also accept the fix worker's service token. A router-level
+# get_current_user here would reject the worker before its own dependency ran.
+app.include_router(bug_reports_router)
 app.include_router(chat_router, dependencies=_AUTH)
 # No HTTP dependency here: the socket authenticates its own handshake.
 app.include_router(chat_ws_router)
@@ -134,6 +143,7 @@ app.include_router(reports_router, dependencies=_AUTH)
 # sales and its collected tax.
 app.include_router(tax_return_router, dependencies=_AUTH)
 app.include_router(transactions_router, dependencies=_AUTH)
+app.include_router(tools_router, dependencies=_AUTH)
 app.include_router(vat_router, dependencies=_AUTH)
 
 

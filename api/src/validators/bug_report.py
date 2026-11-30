@@ -63,3 +63,27 @@ class BugReportResponse(BaseModel):
     issue_url: Optional[str] = None
     message: str
     created_at: Optional[datetime] = None
+
+
+class BugReportDetail(BaseModel):
+    """The stored report, for its owner and for the fix worker.
+
+    This is the unredacted record: it never leaves the deployment — the
+    public issue carries only the capped, redacted excerpt. The screenshot
+    bytes are served separately so a JSON reader is not handed megabytes.
+    """
+
+    id: uuid.UUID
+    status: str
+    notes: str
+    context: Optional[dict[str, Any]] = None
+    screenshot_present: bool = False
+    screenshot_type: Optional[str] = None
+    risk_score: Optional[float] = None
+    triage_layer: Optional[str] = None
+    triage_note: Optional[str] = None
+    fingerprint: Optional[str] = None
+    issue_number: Optional[int] = None
+    issue_url: Optional[str] = None
+    transport_error: Optional[str] = None
+    created_at: Optional[datetime] = None

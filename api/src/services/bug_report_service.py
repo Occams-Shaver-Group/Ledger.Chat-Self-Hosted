@@ -215,12 +215,15 @@ def build_issue(
         lines += ["", "## Failed requests", "", "```text"]
         for item in requests[:20]:
             if isinstance(item, dict):
-                lines.append(
-                    redact(
-                        f"{item.get('method', '?')} {item.get('url', '?')} "
-                        f"→ {item.get('status', '?')} {item.get('error', '')}".strip()
-                    )[:400]
-                )
+                line = (
+                    f"{item.get('method', '?')} {item.get('url', '?')} "
+                    f"→ {item.get('status', '?')} {item.get('error', '')}"
+                ).strip()
+                # The browser also keeps a bounded, already-redacted copy of the
+                # error text; without it a public issue says "→ 422" and no why.
+                if item.get("detail"):
+                    line += f" — {item['detail']}"
+                lines.append(redact(line)[:600])
             else:
                 lines.append(redact(str(item))[:400])
         lines += ["```"]
@@ -317,6 +320,11 @@ async def _recent_duplicate(
         .limit(1)
     )
     return result.scalars().first()
+
+
+async def load_report(db: AsyncSession, report_id: Any) -> Optional[BugReport]:
+    """One stored report, or None. The read seam for the owner and the worker."""
+    return await db.get(BugReport, report_id)
 
 
 async def submit(

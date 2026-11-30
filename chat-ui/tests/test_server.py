@@ -464,11 +464,26 @@ BS_BODY = {
 }
 
 
-def _books_handler(captured: list) -> callable:
-    """MockTransport handler serving the pl + balance-sheet reports."""
+def _books_handler(
+    captured: list, *, currency: str = "GBP", symbol: str = "£"
+) -> callable:
+    """MockTransport handler serving the entity + pl + balance-sheet reads."""
 
     def handler(request: httpx.Request) -> httpx.Response:
         captured.append(request)
+        if request.url.path == "/api/v1/entities/":
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "id": BOOKS_ENTITY_ID,
+                        "name": "Trufland",
+                        "currency": currency,
+                        "currency_symbol": symbol,
+                        "currency_locale": "en-GB",
+                    }
+                ],
+            )
         if request.url.path.endswith("/pl"):
             return httpx.Response(200, json=PL_BODY)
         if request.url.path.endswith("/balance-sheet"):
@@ -499,10 +514,16 @@ def test_books_forwards_entity_id_and_returns_llm_markdown(
     assert "balance_sheet" in body["sources"]
 
     paths = [r.url.path for r in captured]
+    assert "/api/v1/entities/" in paths
     assert "/api/v1/reports/formance/pl" in paths
     assert "/api/v1/reports/formance/balance-sheet" in paths
-    assert len(captured) == 2
-    for req in captured:
+    # Only the two report reads are scoped by entity_id; the entity list
+    # (public, issue #11's currency source) takes no parameter.
+    report_requests = [
+        r for r in captured if r.url.path.startswith("/api/v1/reports/")
+    ]
+    assert len(report_requests) == 2
+    for req in report_requests:
         assert req.url.params.get("entity_id") == BOOKS_ENTITY_ID
 
 
@@ -517,9 +538,11 @@ def test_books_llm_receives_the_real_report_bodies(
 
     assert resp.status_code == 200
     assert mock_llm.await_count == 1
-    pl_arg, bs_arg = mock_llm.await_args.args
+    pl_arg, bs_arg, currency_arg = mock_llm.await_args.args
     assert pl_arg == PL_BODY
     assert bs_arg == BS_BODY
+    # The mock entity list is a GBP company: the currency rides along.
+    assert currency_arg == "GBP"
 
 
 def test_books_upstream_unreachable_returns_502(
@@ -584,6 +607,166 @@ def test_books_missing_entity_id_returns_422(client: TestClient) -> None:
     body = resp.json()
     assert body["status"] == "error"
     assert body["type"] == "missing_entity_id"
+
+
+def _capture_llm_payloads(monkeypatch, payloads: list[dict]) -> None:
+    """Patch the LLM call to record the payload and answer a fixed markdown."""
+
+    async def fake_post_chat(api_url, payload, *, timeout, api_key=""):
+        payloads.append(payload)
+        return server.llm_vault.LLMResult(
+            200, json.dumps({"choices": [{"message": {"content": "ok"}}]})
+        )
+
+    monkeypatch.setattr(server.llm_vault, "post_chat", fake_post_chat)
+
+
+def test_books_usd_entity_is_explained_in_dollars_not_pounds(
+    client: TestClient, monkeypatch
+) -> None:
+    """Issue #11 — a $50 expense was narrated as £50.00.
+
+    The pane told the LLM that every figure was "pounds sterling", whatever
+    the company's currency was, so a USD company's own books came back in
+    GBP. The entity's currency must reach the model and every amount must
+    already be formatted in it (symbol and sign included), leaving the model
+    nothing to guess.
+    """
+    _set_transport(monkeypatch, _books_handler([], currency="USD", symbol="$"))
+    payloads: list[dict] = []
+    _capture_llm_payloads(monkeypatch, payloads)
+
+    resp = client.get("/api/books", params={"entity_id": BOOKS_ENTITY_ID})
+
+    assert resp.status_code == 200
+    assert len(payloads) == 1
+    system_prompt = payloads[0]["messages"][0]["content"]
+    user_message = payloads[0]["messages"][1]["content"]
+
+    assert "USD" in system_prompt
+    assert "$" in system_prompt
+    assert "£" not in system_prompt
+    assert "pound" not in system_prompt.lower()
+    # 120000 minor units, pre-formatted: 1,200 dollars, not 1,200 pounds.
+    assert "$1,200.00" in user_message
+    assert "£" not in user_message
+
+
+def test_books_gbp_entity_still_reads_in_pounds(
+    client: TestClient, monkeypatch
+) -> None:
+    """The default company keeps its pounds — the fix is not "always $", and
+    the prompt no longer says "UK", so the currency must come from the entity.
+    """
+    _set_transport(monkeypatch, _books_handler([], currency="GBP", symbol="£"))
+    payloads: list[dict] = []
+    _capture_llm_payloads(monkeypatch, payloads)
+
+    resp = client.get("/api/books", params={"entity_id": BOOKS_ENTITY_ID})
+
+    assert resp.status_code == 200
+    system_prompt = payloads[0]["messages"][0]["content"]
+    user_message = payloads[0]["messages"][1]["content"]
+    assert "GBP" in system_prompt
+    assert "£" in system_prompt
+    assert "£1,200.00" in user_message
+    assert "$" not in user_message
+
+
+def test_books_summary_formats_every_amount_in_the_entity_currency() -> None:
+    """The summary carries the entity's currency, never an assumed GBP."""
+    pl = {
+        "report": {
+            "period": {"start": "2026-01-01", "end": "2026-11-30"},
+            "profit": -5000,
+            "totals": {"revenue": 0, "expenses": 5000},
+            "sections": {"expenses": [{"name": "Office Supplies", "amount": 5000}]},
+        }
+    }
+    bs = {
+        "report": {
+            "as_at": "2026-11-30",
+            "vat_net": -1000,
+            "totals": {"assets": 1000000, "liabilities_and_equity": 1000000},
+            "sections": {
+                "bank": [
+                    {"name": "Bank Current Account", "code": "1000", "amount": -5000}
+                ]
+            },
+        }
+    }
+
+    summary = server._books_summary(pl, bs, "USD")
+
+    assert summary["currency"] == "USD"
+    assert summary["profit_or_loss"] == "-$50.00"
+    assert summary["revenue_total"] == "$0.00"
+    assert summary["expenses_total"] == "$50.00"
+    assert summary["vat_net"] == "-$10.00"
+    assert summary["pl_lines"][0]["amount"] == "$50.00"
+    # The sign comes before the symbol: an overdrawn bank reads -$50.00.
+    assert summary["bs_lines"][0]["amount"] == "-$50.00"
+    assert summary["bs_totals"]["assets"] == "$10,000.00"
+
+
+def test_books_unresolvable_currency_is_an_upstream_error_not_pounds(
+    client: TestClient, monkeypatch
+) -> None:
+    """No currency answer must never become a fabricated GBP.
+
+    Printing pounds for a company whose currency cannot be read is the very
+    lie issue #11 reported, so the pane fails visibly instead.
+    """
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/v1/entities/":
+            return httpx.Response(503, json={"detail": "database unavailable"})
+        if request.url.path.endswith("/pl"):
+            return httpx.Response(200, json=PL_BODY)
+        if request.url.path.endswith("/balance-sheet"):
+            return httpx.Response(200, json=BS_BODY)
+        return httpx.Response(404, json={"detail": "not found"})
+
+    _set_transport(monkeypatch, handler)
+
+    resp = client.get("/api/books", params={"entity_id": BOOKS_ENTITY_ID})
+
+    assert resp.status_code == 502
+    body = resp.json()
+    assert body["status"] == "error"
+    assert body["type"] == "upstream_unreachable"
+    assert "currency" in body["message"]
+    assert "markdown" not in body
+
+
+def test_books_entity_missing_from_the_list_is_not_assumed_to_be_gbp(
+    client: TestClient, monkeypatch
+) -> None:
+    """The entity's currency comes from the API's entity list, by id."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/v1/entities/":
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "id": "8f0b3c9a-4444-4a2b-9c3d-0000000000ff",
+                        "currency": "EUR",
+                    }
+                ],
+            )
+        if request.url.path.endswith("/pl"):
+            return httpx.Response(200, json=PL_BODY)
+        if request.url.path.endswith("/balance-sheet"):
+            return httpx.Response(200, json=BS_BODY)
+        return httpx.Response(404, json={"detail": "not found"})
+
+    _set_transport(monkeypatch, handler)
+
+    resp = client.get("/api/books", params={"entity_id": BOOKS_ENTITY_ID})
+
+    assert resp.status_code == 502
+    assert resp.json()["type"] == "upstream_unreachable"
 
 
 # ---------------------------------------------------------------------------
@@ -1151,9 +1334,10 @@ def test_admin_proxy_upstream_error_passthrough(
     assert resp.json() == {"type": "duplicate_name", "message": "already exists"}
 
 
-def test_books_pounds_summary_converts_pence_to_pounds_exactly() -> None:
-    """The books LLM must never see pence: every amount becomes a
-    two-decimal pounds string (the pence-as-pounds display bug)."""
+def test_books_summary_converts_minor_units_exactly() -> None:
+    """The books LLM must never see minor units: every amount becomes a
+    two-decimal money string in the entity's currency (the pence-as-pounds
+    display bug, F63-5's one formatter)."""
     pl = {
         "report": {
             "period": {"start": "2026-04-06", "end": "2026-10-11"},
@@ -1179,28 +1363,29 @@ def test_books_pounds_summary_converts_pence_to_pounds_exactly() -> None:
             },
         }
     }
-    summary = server._books_pounds_summary(pl, bs)
-    assert summary["profit_or_loss_pounds"] == "-50.00"
-    assert summary["revenue_total_pounds"] == "0.00"
-    assert summary["expenses_total_pounds"] == "50.00"
-    assert summary["vat_net_pounds"] == "-10.00"
-    assert summary["bs_totals_pounds"] == {
-        "assets": "10000.00",
-        "liabilities": "50.00",
-        "equity": "9950.00",
-        "liabilities_and_equity": "10000.00",
+    summary = server._books_summary(pl, bs, "GBP")
+    assert summary["currency"] == "GBP"
+    assert summary["profit_or_loss"] == "-£50.00"
+    assert summary["revenue_total"] == "£0.00"
+    assert summary["expenses_total"] == "£50.00"
+    assert summary["vat_net"] == "-£10.00"
+    assert summary["bs_totals"] == {
+        "assets": "£10,000.00",
+        "liabilities": "£50.00",
+        "equity": "£9,950.00",
+        "liabilities_and_equity": "£10,000.00",
     }
-    assert summary["pl_lines"][0]["amount_pounds"] == "50.00"
-    assert summary["bs_lines"][0]["amount_pounds"] == "10000.00"
+    assert summary["pl_lines"][0]["amount"] == "£50.00"
+    assert summary["bs_lines"][0]["amount"] == "£10,000.00"
 
 
-def test_books_pounds_summary_degrades_to_zero_on_garbage() -> None:
-    """Unparseable amounts degrade to '0.00' — never crash the books pane."""
-    summary = server._books_pounds_summary(
-        {"report": {"profit": "not-a-number"}}, {"report": {"vat_net": None}}
+def test_books_summary_degrades_to_zero_on_garbage() -> None:
+    """Unparseable amounts degrade to 0.00 — never crash the books pane."""
+    summary = server._books_summary(
+        {"report": {"profit": "not-a-number"}}, {"report": {"vat_net": None}}, "GBP"
     )
-    assert summary["profit_or_loss_pounds"] == "0.00"
-    assert summary["vat_net_pounds"] == "0.00"
+    assert summary["profit_or_loss"] == "£0.00"
+    assert summary["vat_net"] == "£0.00"
 
 
 # ---------------------------------------------------------------------------
@@ -3435,3 +3620,78 @@ def test_f62_the_screenshot_shows_the_view_not_the_dialog() -> None:
     assert "overlay.style.visibility = '';" in shot
     # The dialog is hidden BEFORE the canvas is taken, and restored after.
     assert shot.index("visibility = 'hidden'") < shot.index("html2canvas(document.body")
+
+
+def test_f62_a_failed_xhr_is_captured_like_a_failed_fetch() -> None:
+    """A second transport must not be a blind spot: XMLHttpRequest has its own
+    wrapper, opened at the same place as fetch, and it records on loadend —
+    both an HTTP failure and a network error (status 0)."""
+    html = CHATUI_INDEX.read_text(encoding="utf-8")
+    xhr = html.split("(function installXhrCapture() {", 1)[1].split("\n})();", 1)[0]
+
+    assert "XHR.prototype.open" in xhr
+    assert "XHR.prototype.send" in xhr
+    assert "this.__bugMethod" in xhr and "this.__bugUrl" in xhr
+    assert "addEventListener('loadend'" in xhr
+    assert "status >= 400" in xhr
+    assert "status === 0" in xhr
+    assert "recordBugRequest(" in xhr
+    # The request body is never read; only the response text of a failure is.
+    assert "responseText" in xhr
+    assert "requestBody" not in xhr and "init.body" not in xhr
+
+
+def test_f62_a_failed_request_keeps_a_bounded_redacted_detail() -> None:
+    """Status alone says that it failed, not why. The error text is kept —
+    redacted, whitespace-collapsed and capped — and only for a failure."""
+    html = CHATUI_INDEX.read_text(encoding="utf-8")
+
+    detail = html.split("function attachBugDetail(item, text) {", 1)[1].split("\n}", 1)[0]
+    assert "redactClient(" in detail
+    assert ".replace(/\\s+/g, ' ')" in detail
+    assert ".slice(0, 200)" in detail
+    assert "item.detail = detail" in detail
+    assert "persistBugCapture();" in detail
+
+    reader = html.split("function recordBugResponseDetail(item, resp) {", 1)[1].split(
+        "\n}", 1
+    )[0]
+    assert "/json|text/i.test(type)" in reader  # never reads a PDF or image
+    assert "length > 100000" in reader
+    assert "resp.clone().text()" in reader  # the caller's body stays unread
+
+    wrapper = html.split("window.fetch = function(input, init) {", 1)[1].split("\n    };", 1)[0]
+    failure = wrapper.split("if (!resp.ok) {", 1)[1].split("}\n        return resp;", 1)[0]
+    assert "recordBugRequest(item)" in failure
+    assert "recordBugResponseDetail(item, resp)" in failure
+
+
+def test_f62_capture_survives_a_reload_until_the_report_is_filed() -> None:
+    """A reporter who reloads the broken view must not lose the evidence:
+    the buffer is per tab, hydrated before any handler is installed, and
+    cleared only when the report is actually filed."""
+    html = CHATUI_INDEX.read_text(encoding="utf-8")
+
+    assert "var BUG_CAPTURE_KEY = 'aa.bugcapture.v1';" in html
+    persist = html.split("function persistBugCapture() {", 1)[1].split("\n}", 1)[0]
+    assert "sessionStorage.setItem(BUG_CAPTURE_KEY" in persist
+    hydrate = html.split("function hydrateBugCapture() {", 1)[1].split("\n}", 1)[0]
+    assert "sessionStorage.getItem(BUG_CAPTURE_KEY)" in hydrate
+    assert "slice(-BugCapture.max)" in hydrate
+    assert "slice(-20)" in hydrate
+
+    install = html.split("(function installBugCapture() {", 1)[1].split("\n", 2)
+    assert install[1].strip() == "hydrateBugCapture();"
+
+    line = html.split("function recordBugLine(line) {", 1)[1].split("\n}", 1)[0]
+    req = html.split("function recordBugRequest(item) {", 1)[1].split("\n}", 1)[0]
+    assert "persistBugCapture();" in line
+    assert "persistBugCapture();" in req
+
+    clear = html.split("function clearBugCapture() {", 1)[1].split("\n}", 1)[0]
+    assert "BugCapture.console.length = 0" in clear
+    assert "BugCapture.requests.length = 0" in clear
+    assert "sessionStorage.removeItem(BUG_CAPTURE_KEY)" in clear
+
+    filed = html.split("if (data.status === 'filed') {", 1)[1].split("}\n  } catch", 1)[0]
+    assert "clearBugCapture();" in filed

@@ -364,3 +364,27 @@ async def test_the_notes_are_redacted_before_they_are_stored(no_rate_limit, no_d
         )
 
     assert "abcdef1234567890abcdef" not in report.notes
+
+
+def test_the_failed_request_keeps_the_reason_the_browser_captured() -> None:
+    """A public issue that says '→ 422' and stops makes the fixer re-derive the
+    reason. The browser's bounded, redacted error text is carried through."""
+    report = _report()
+    report.context = {
+        **report.context,
+        "requests": [
+            {
+                "method": "GET",
+                "url": "/api/invoices/9/pdf",
+                "status": 422,
+                "detail": '{"detail":"the seller has no address; password=hunter2secret"}',
+            }
+        ],
+    }
+
+    body = svc.build_issue(report, _verdict())["body"]
+
+    assert "GET /api/invoices/9/pdf → 422 —" in body
+    assert "the seller has no address" in body
+    assert "hunter2secret" not in body
+    assert "password=<redacted>" in body

@@ -1,319 +1,151 @@
 ---
 name: agentic-accounting
-version: "0.2.0"
+version: "0.3.0"
 description: |
   Agentic Accounting — a self-hosted, LLM-native double-entry accounting
-  backend for UK small businesses. Defines 44 MCP tools, all mapped to API
-  endpoints, over SSE for chart of accounts, general ledger, contacts, bank
-  statement import, reconciliation, invoicing, VAT, and reports. Some
-  schemas omit fields the API requires — see "Tool catalogue".
+  backend for GB, US and EU small businesses (44 MCP tools over SSE:
+  chart of accounts, general ledger, contacts, bank import, reconciliation,
+  invoicing, VAT, reports). Every tool runs the same implementation the chat
+  uses; `tools/list` is the authoritative schema.
 server:
   url: http://localhost:3200/sse
   transport: sse
-  headers:
-    Content-Type: application/json
-    Authorization: Bearer ${MCP_AUTH_TOKEN}
 ---
 
-# Agentic Accounting — MCP SKILL.md
+# Agentic Accounting — agent skill
 
-## Overview
+> Generated from [`skills/registry.yaml`](skills/registry.yaml) by
+> `scripts/gen_mcp_docs.py`. Do not edit by hand.
 
-Agentic Accounting is a double-entry accounting backend for UK small
-businesses. The API is FastAPI (133 operations); `mcp-gateway` defines 44
-tools over the Model Context Protocol (SSE transport) and maps all of them to
-API endpoints. All money is **integer pence**.
+## Before you call anything
 
-**Read this before relying on a tool.** The gateway forwards arguments to the
-API unvalidated: a tool's advertised schema is not the API contract.
-Where this document says "also send", the call fails with 422 unless you do.
-Unknown arguments are passed through, so sending the API fields is enough —
-you do not need the schema to list them.
+1. **Read `tools/list`.** It is the contract this file renders; if an argument
+   is not in the schema, the tool will not accept it.
+2. **Authenticate:** every request carries
+   `Authorization: Bearer <MCP_AUTH_TOKEN>`.
+3. **Money tools need a counterparty.** `gl.record_expense` and
+   `gl.record_income` refuse without `contact` — ask the user who was paid
+   (use `"cash"` for a private seller or a cash purchase) rather than inventing
+   one.
+4. **Money moves through the gate.** A draft at or above 500 minor units needs
+   an approved request; on a single-user book the approval is recorded as
+   self-authorised. The tool result tells you which happened.
+5. **A refusal is data.** `success: false` with an `error` is the book saying
+   no; do not retry the same call with the same arguments.
 
-The full review of what works and why is in
-[`docs/reviews/2026-11-28-code-review.md`](docs/reviews/2026-11-28-code-review.md).
+## Common sequences
 
-## Quick start (true preconditions)
+- **Expense:** `gl.record_expense` (description, amount in minor units,
+  vat_rate, contact) → the result carries the draft; `gl.transaction_detail`
+  to show it.
+- **Invoice:** `contact.list` (find the customer) → `invoice.create` (lines,
+  `contact_id`) → `invoice.send` → the PDF via the UI or REST (no MCP tool
+  for the PDF bytes).
+- **VAT preview:** `vat.preview_return` with the period `start_date` and
+  `end_date`; adjustments with `vat.adjustment`; the stored audit with
+  `vat.audit_trail` (manual adjustments only — contributing postings are
+  computed at calculation time, not stored).
+- **Bank:** `bank.import_csv` (file inside `IMPORT_DIR`, `account_id`) →
+  `bank.transactions` → `recon.start` → `recon.match` /
+  `recon.create_and_match` → `recon.status`.
+- **Reports:** `report.run` with `report_type` and dates; `report.trial_balance`
+  for the trial balance from the mirror.
 
-```bash
-git clone <repo-url> && cd agentic-accounting-v3
-cp .env.example .env      # every secret is required (`${VAR:?…}`)
+## Tool catalogue
 
-# The Katra services are optional, behind the `katra` profile. They build
-# from ../Projects/katra; leave the profile off if you do not want memory.
+### Business
 
-docker compose up -d postgres redis minio formance-postgres formance-ledger accounting-api
-# The API entrypoint runs `alembic upgrade head` (head 035) before serving.
-docker compose up -d mcp-gateway
+| Tool | Use when | Required arguments | Example |
+|---|---|---|---|
+| `business.set_profile` | Store or update the company's own business details — name, registered address, VAT status. Use this when the user provides their business address or company name. NOT for customer/supplier contacts. | `company_name` | Set my business address to Villa Camellia, La Rue Des Murs, St Lawrence, Jersey JE3 1EB |
 
-curl http://localhost:3200/health        # → {"status":"ok","auth":"token"}
-curl -X POST http://localhost:3200/message \
-  -H "Content-Type: application/json" \
-  -H "Authorization: Bearer $MCP_AUTH_TOKEN" \
-  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}'
-```
+### COA
 
-`MCP_AUTH_TOKEN` is required — the gateway refuses to start without it.
-The LLM-backed features (chat, `/api/books`) need `LLM_API_URL` +
-`LLM_API_KEY`, or `LLM_VAULT_URL` for a Katra-vault key (contract F43); the
-compose default is DeepSeek with an empty key.
+| Tool | Use when | Required arguments | Example |
+|---|---|---|---|
+| `coa.list` | Use when the user wants to see all accounts in their chart of accounts, or asks 'what accounts do I have'. | — | Show me my chart of accounts |
+| `coa.add_account` | Use when the user wants to create a new account in the chart of accounts. | `code`, `name`, `category`, `type` | Add a new expense account 5210 for Marketing |
+| `coa.edit_account` | Use when the user wants to rename an account, change its type or category, or update any field. Provide the account code and the new values. This preserves immutable transaction provenance. | `code` | Rename account 1010 to 'Revolut EUR' and change type to Bank |
+| `coa.set_vat_rate` | Use when the user wants to change the default VAT rate on an account. | `account_id`, `vat_rate` | Set VAT rate to 20% on the marketing account |
+| `coa.load_template` | Load a pre-built chart of accounts template. Use when setting up a new company — DO NOT create accounts individually. Templates available: uk_sole_trader, uk_limited_company, uk_partnership, uk_micro_entity, uk_property_landlord. | `template_name` | Load the UK limited company chart of accounts template |
+| `coa.detail` | Show details and transactions for a specific account by its code. Use when the user asks about a specific account or its transactions. | `code` | Show me details for account 1000 |
 
-## Connection
+### Contact
 
-```
-URL:       http://localhost:3200/sse
-Transport: SSE
-```
+| Tool | Use when | Required arguments | Example |
+|---|---|---|---|
+| `contact.create` | Use when the user wants to add a new customer, supplier, or other contact. | `name`, `type` | Add a new supplier called 'Office Supplies Ltd' |
+| `contact.edit` | Use when the user wants to update an existing contact's details. | `contact_id` | Update Acme Ltd's phone number to 020 7946 0000 |
+| `contact.list` | Use when the user wants to see all contacts or filter by type. | — |  |
+| `contact.detail` | Use when the user wants full details about a specific contact. | `contact_id` | Tell me about Acme Ltd |
+| `contact.archive` | Use when the user wants to archive (soft-delete) a contact. | `contact_id` | Archive the old supplier XYZ Corp |
 
-```json
-{
-  "mcpServers": {
-    "agentic-accounting": {
-      "url": "http://localhost:3200/sse",
-      "transport": "sse"
-    }
-  }
-}
-```
+### GL
 
-Port 3200 is what `docker-compose.yml` publishes and what
-`gateway/Dockerfile` starts uvicorn on. (Images built before 2026-11-28
-listened on 3112; rebuild if port 3200 refuses.)
+| Tool | Use when | Required arguments | Example |
+|---|---|---|---|
+| `gl.record_expense` | Use when the user has paid for something and wants to record it as a business expense. | `description`, `amount`, `contact` | Paid £50 for office supplies at Tesco |
+| `gl.record_income` | Use when the user received payment from a client or recorded revenue. | `description`, `amount`, `contact` | Received £1,200 from Acme Ltd for consulting |
+| `gl.record_transfer` | Use when the user wants to record a transfer between bank accounts. | `from_account`, `to_account`, `amount` | Transfer £500 from current account to savings |
+| `gl.journal_entry` | Use when the user wants to record a manual journal entry with debits and credits. | `date`, `postings` | Create a journal entry to correct depreciation |
+| `gl.list_transactions` | Use when the user wants to browse or search recent transactions. | — |  |
+| `gl.transaction_detail` | Use when the user asks to see a specific GL transaction, journal entry, or double-entry postings. Shows debits and credits per account. IMPORTANT: This is for GENERAL LEDGER transactions ONLY — NOT for invoices. If the user asks about 'invoices', use invoice.list instead. Invoices and GL transactions are DIFFERENT things. | `transaction_id` | Show me the details of transaction TXN-001 |
+| `gl.undo_transaction` | Use when the user wants to reverse or delete a previously recorded transaction. | `transaction_id` | Undo the last expense I recorded |
 
-## Tool catalogue (verified 2026-11-29)
+### Bank
 
-Legend:
-**✓** works as described ·
-**⚠** works only if you also send the API fields listed ·
-**✗** broken (reason given) — do not promise the user it will work.
+| Tool | Use when | Required arguments | Example |
+|---|---|---|---|
+| `bank.import_csv` | Use when the user wants to import a CSV bank statement. | `bank_account_id` | Import my Monzo bank statement CSV |
+| `bank.import_ofx` | Use when the user wants to import an OFX/QFX bank statement. | `bank_account_id` | Import my HSBC OFX statement |
+| `bank.list_accounts` | Use when the user wants to see their connected bank accounts. | — | Show me my bank accounts |
+| `bank.add_account` | Use when the user wants to add a new bank account to track. | `name` | Add a new bank account for my savings |
+| `bank.transactions` | Use when the user wants to list imported bank transactions. | `bank_account_id` | Show unmatched transactions from my current account |
+| `bank.categorize` | Use when the user wants to assign a bank transaction to an account/category. | `bank_transaction_id`, `account_id` | Categorize this transaction as marketing expense |
 
-The gateway loads `./skills/registry.yaml` (**44** tools, path overridable
-with `SKILL_REGISTRY_PATH`) and all 44 map to an endpoint, so `tools/list`
-returns 44. The longer catalogue at `api/src/skills/registry.yaml` (**46**)
-belongs to the chat/API path, not the gateway: its two extras are
-`memory.search` (a separate Katra MCP server) and `coa.delete_account` (the
-API does expose `DELETE /api/v1/coa/{id}`, but the gateway has no mapping for
-that tool).
+### Reconciliation
 
-### Chart of accounts — 4 tools
+| Tool | Use when | Required arguments | Example |
+|---|---|---|---|
+| `recon.start` | Use when the user wants to start a new bank reconciliation session. | `bank_account_id` | Start a bank reconciliation for my current account |
+| `recon.match` | Use when the user wants to match a bank transaction to a GL transaction. | `reconciliation_id`, `bank_transaction_id`, `transaction_id` | Match this bank transaction to the recorded expense |
+| `recon.create_and_match` | Use when the user wants to create a new GL transaction AND match it to a bank transaction in one step. | `reconciliation_id`, `bank_transaction_id` | Create an expense for this bank transaction and match it |
+| `recon.status` | Use when the user wants to check the status of an ongoing reconciliation. | `reconciliation_id` | How's my reconciliation going? |
+| `recon.report` | Use when the user wants a summary report of a completed reconciliation. | `reconciliation_id` | Show me the reconciliation report |
 
-| Tool | Status | Required arguments |
-|---|---|---|
-| `coa.list` | ✓ | — |
-| `coa.add_account` | ✓ | `code`, `name`, `category`, `type` |
-| `coa.edit_account` | ✓ | `account_id` (path) + any of name/category/type (a `code` is a lookup key, not an editable field) |
-| `coa.set_vat_rate` | ✓ | `account_id`, `vat_rate` |
+### Invoice
 
-Categories: `Asset`, `Liability`, `Equity`, `Revenue`, `Expense`.
-VAT rates: `20%`, `5%`, `0%`, `exempt`.
+| Tool | Use when | Required arguments | Example |
+|---|---|---|---|
+| `invoice.create` | Use when the user wants to create a new sales invoice for a customer. Provide the contact name and line items. | `lines` | Create an invoice for CSFI Inc for £550 for consulting |
+| `invoice.send` | Use when the user wants to issue a draft invoice whose journal is ALREADY POSTED (approve first: POST /api/v1/invoices/{id}/approve). This archives the PDF and marks the invoice Sent; it does NOT post the journal and refuses with 422 invoice_not_approved until the journal is posted. | `invoice_id` | Send invoice INV-001 to the customer |
+| `invoice.list` | Use when the user asks about INVOICES specifically — 'show me invoices', 'do I have any invoices', 'list unpaid invoices'. This returns SALES INVOICES (customer billing documents), NOT general ledger transactions. If the user asks about 'transactions', 'entries', or 'all activity', use gl.list_transactions instead. These are DIFFERENT domains. DO NOT call gl.transaction_detail when the user says 'invoices'. | — |  |
+| `invoice.mark_paid` | Use when the user has received payment for an invoice. | `invoice_id` | Mark invoice INV-001 as paid |
+| `invoice.credit_note` | Use when the user wants to issue a credit note against an invoice. | `invoice_id` | Issue a credit note for £100 on INV-001 due to overcharge |
+| `invoice.overdue` | Use when the user asks about overdue or late payments. | — | Which invoices are overdue? |
 
-### General ledger — 7 tools
+### VAT
 
-| Tool | Status | Required arguments |
-|---|---|---|
-| `gl.record_expense` | ⚠ | also `postings`, `idempotency_key` |
-| `gl.record_income` | ⚠ | also `postings`, `idempotency_key` |
-| `gl.record_transfer` | ⚠ | also `postings`, `idempotency_key` |
-| `gl.journal_entry` | ⚠ | also `postings`, `idempotency_key` |
-| `gl.list_transactions` | ✓ | date filters work; `account_id` is not a filter on this route (use `coa.detail`) |
-| `gl.transaction_detail` | ✓ | `transaction_id` |
-| `gl.undo_transaction` | ✓ | `transaction_id` (posts a reversal) |
+| Tool | Use when | Required arguments | Example |
+|---|---|---|---|
+| `vat.preview_return` | Use when the user wants to see their VAT return before filing. | `start_date`, `end_date` | Show me my VAT return for Q2 2025 |
+| `vat.transaction_detail` | Use when the user wants to see which transactions are included in a VAT return. | `vat_period_id` | What transactions are in my Q2 VAT return? |
+| `vat.adjustment` | Use when the user needs to make a manual adjustment to their VAT return. | `vat_period_id`, `amount`, `reason` | Add a £50 adjustment for fuel scale charge on my VAT return |
+| `vat.audit_trail` | Use when the user wants to see the audit trail or history of VAT changes. | `vat_period_id` | Show me the audit trail for my VAT return |
 
-**Posting shape** (the only shape the API accepts; amounts are pence):
+### Report
 
-```json
-{
-  "effective_date": "2025-06-15",
-  "description": "Office supplies",
-  "postings": [
-    {"account_id": "uuid", "debit_amount": 5000},
-    {"account_id": "uuid", "credit_amount": 5000}
-  ],
-  "idempotency_key": "a-uuid-you-generate"
-}
-```
+| Tool | Use when | Required arguments | Example |
+|---|---|---|---|
+| `report.run` | Use when the user wants to generate a financial report (P&L, balance sheet, trial balance, aged receivables/payables). | `report_type` | Run a Profit & Loss for last month |
+| `report.list` | Use when the user wants to see what reports are available. | — | What reports can I run? |
+| `report.schedule` | Use when the user wants to schedule a recurring report. | `report_type`, `frequency` | Send me a P&L report every month |
+| `report.trial_balance` | Generate a trial balance showing all accounts with their debit and credit balances. Use this when the user asks for account balances, trial balance, or a summary of all accounts with their current values. | — | Show me the trial balance |
 
-Each leg carries **exactly one** of `debit_amount` / `credit_amount`, and the
-legs must balance. `idempotency_key` must be a UUID. `date` and the tool's
-own `amount` / `vat_rate` / `from_account` fields are not API fields — they
-are ignored; build the legs. A retried call with the same `idempotency_key`
-returns **409** and the existing transaction id (not a second posting).
+## What this skill does not cover
 
-### Contacts — 5 tools
-
-| Tool | Status | Required arguments |
-|---|---|---|
-| `contact.create` | ✓ | `name`, `type` (`customer`/`supplier`/`both`/`other`) |
-| `contact.edit` | ✓ | `contact_id` + fields |
-| `contact.list` | ✓ | — |
-| `contact.detail` | ✓ | `contact_id` |
-| `contact.archive` | ✓ | `contact_id` |
-
-There is **no `contact.merge` tool**. The endpoint
-`POST /api/v1/contacts/{id}/merge` exists (owner/admin, body `source_id`);
-an agent must call it over HTTP.
-
-### Bank import and reconciliation — 11 tools
-
-| Tool | Status | Required arguments |
-|---|---|---|
-| `bank.import_csv` | ⚠ | `file_path` (inside `IMPORT_DIR`), `account_id` |
-| `bank.import_ofx` | ⚠ | same |
-| `bank.list_accounts` | ✓ | — |
-| `bank.add_account` | ✓ | `name` |
-| `bank.transactions` | ✓ | `account_id` (query) |
-| `bank.categorize` | ⚠ | only `category`/`contact_id` take effect; `account_id`/`vat_rate` are ignored by the API |
-| `recon.start` | ⚠ | also `start_date`, `end_date`, `opening_balance`, `closing_balance` |
-| `recon.match` | ⚠ | also `bank_transaction_id`, `transaction_ids` |
-| `recon.create_and_match` | ⚠ | also `bank_transaction_id`, `description`, `debit_account_id`, `credit_account_id`, `amount` |
-| `recon.status` | ✓ | `session_id` |
-| `recon.report` | ✓ | `session_id` |
-
-CSV import recognises Monzo, Revolut, Starling, HSBC, Barclays, Lloyds,
-NatWest and a generic layout; OFX 1.02/2.1/2.2.
-
-### Invoices — 6 tools
-
-| Tool | Status | Required arguments |
-|---|---|---|
-| `invoice.create` | ⚠ | also `issue_date`, `due_date`; creates a **draft**, reference `null` |
-| `invoice.send` | ✓ | `invoice_id`; refuses with 422 `invoice_not_approved` unless the journal is posted; archives the PDF and marks `sent` — it does **not** post |
-| `invoice.list` | ✓ | — |
-| `invoice.mark_paid` | ✓ | `invoice_id` (status + contact balance; **no GL posting**) |
-| `invoice.credit_note` | ⚠ | `invoice_id`; `reason` is an optional **query** param; `amount` is not accepted — full-value credit only |
-| `invoice.overdue` | ✓ | — |
-
-```json
-{
-  "contact_id": "uuid",
-  "issue_date": "2025-06-15",
-  "due_date": "2025-07-15",
-  "lines": [
-    {"description": "Website design", "quantity": 1, "unit_price": 250000, "vat_rate": "20%"}
-  ]
-}
-```
-
-Invoice statuses: `draft`, `sent`, `viewed`, `paid`, `overdue`, `cancelled`.
-
-**There is no `invoice.approve` tool.** Approval is a human action:
-`POST /api/v1/invoices/{id}/approve` or the UI's Approve button. It assigns
-`INV-YYYY-NNNN`, creates the journal (AR 1100 Dr gross, Revenue 4000 Cr net,
-Output VAT 2210 Cr VAT) and runs the same approval gate as every entry:
-below £500 it posts at once; at/above, when a decision is still needed, it
-returns **200** `status: "pending_approval"` with an `approval_id`, and
-calling approve again after the grant posts it. On a single-user book with no
-independent approver the request is decided at creation and recorded as
-`self-authorised` (`solo_approver`). `GET /api/v1/invoices/{id}/preview`
-shows the legs first.
-
-The PDF prints the seller's real identity from the entity; a missing `name`,
-`address_line1`, `city` or `postcode` (or `vat_number` when VAT-registered)
-is **422 `seller_identity_incomplete`**. The sent copy is archived
-(`documents.invoice_id`); `GET /{id}/pdf` serves it with
-`X-Invoice-PDF-Source: archived`, renders only a never-sent draft
-(`rendered`), and returns **409 `invoice_pdf_not_archived`** for a sent
-invoice with no archive.
-
-### VAT — 4 tools
-
-| Tool | Status | Required arguments |
-|---|---|---|
-| `vat.preview_return` | ⚠ | creates a period for the dates you pass, then calculates it |
-| `vat.transaction_detail` | ✓ | `vat_period_id` |
-| `vat.adjustment` | ✓ | `vat_period_id`, `box_number`, `amount`, `reason` |
-| `vat.audit_trail` | ✓ | `vat_period_id` |
-
-The boxes derive from **ledger movements**, not from `VATLine` rows: box 1 is
-the net credit on Output VAT **2210**, box 4 the net debit on Input VAT
-**2220**, box 6 Revenue and box 7 Expense postings. A posted invoice with VAT
-therefore shows in the return; reversed originals are included so their
-compensating entry nets them to zero. The `vat.*` gateway path substitution
-is fixed — no literal `{vat_period_id}` remains.
-
-### Reports — 3 tools
-
-| Tool | Status | Required arguments |
-|---|---|---|
-| `report.run` | ⚠ | also `template_name`, `start_date`, `end_date` |
-| `report.list` | ✓ | — |
-| `report.schedule` | ⚠ | also `template_id`, `schedule`, `next_run`; `recipient_email` optional |
-
-Report template names come from `report.list` (e.g. `profit_and_loss`,
-`balance_sheet`, `trial_balance`, `aged_ar`, `aged_ap`). Formats: `json`,
-`csv`, `html`, `pdf`.
-
-The scheduler ticks every 60 seconds and runs due schedules and recurring
-templates. A scheduled report is mailed through SMTP or AgentMail when one is
-configured, and the run records `sent` / `generated` / `no_mailer` /
-`failed`.
-
-### Mapped but uncounted in the old list
-
-`coa.load_template` (POST template load), `coa.detail` (ledger-derived account
-detail), `report.trial_balance` (Formance trial balance) and
-`business.set_profile` (entity patch) complete the 44, alongside the 40 in
-the tables above.
-
-`memory.search` and `coa.delete_account` are not gateway tools at all: they
-exist only in the 46-tool chat catalogue (`api/src/skills/registry.yaml`).
-`coa.delete_account` takes an account `code` for the chat handler, but the
-API's soft delete is `DELETE /api/v1/coa/{id}` by UUID; Katra's memory search
-is a separate MCP server, not this gateway.
-
-## Environment variables
-
-| Variable | Read by | Notes |
-|---|---|---|
-| `API_BASE_URL` | gateway | upstream API, default `http://accounting-api:8000` |
-| `SKILL_REGISTRY_PATH` | gateway | default `/app/skills/registry.yaml` |
-| `LLM_API_URL` / `LLM_API_KEY` / `LLM_MODEL` | API + chat-ui | provider config |
-| `LLM_VAULT_URL` (+ `LLM_VAULT_KEY_FILE`, `LLM_VAULT_SECRET_ID`, `LLM_VAULT_SERVICE`) | API + chat-ui | vault mode; the process never holds the key (F43) |
-
-`MCP_PORT` is set in compose but the server does not read it; the port comes
-from the uvicorn CMD.
-
-## Health verification
-
-```bash
-curl http://localhost:3200/health          # {"status":"ok"} — reports the gateway, not the API
-curl http://localhost:3200/                 # service info + tool count
-curl -N http://localhost:3200/sse \
-  -H "Authorization: Bearer $MCP_AUTH_TOKEN"   # SSE stream (heartbeat every 30 s)
-
-curl -X POST http://localhost:3200/message \
-  -H 'Content-Type: application/json' \
-  -H "Authorization: Bearer $MCP_AUTH_TOKEN" \
-  -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}'
-```
-
-`/sse` and `/message` answer **401** without the bearer token; `/health`
-does not require it.
-
-## Troubleshooting
-
-| Symptom | Cause |
-|---|---|
-| `422` on `gl.*` | missing `postings` / `idempotency_key` |
-| `422` on `recon.start` | missing dates or opening/closing balances |
-| `422` on `report.run` | `report_type` is not a field; send `template_name` + dates |
-| `Unknown tool` | `memory.search` or `coa.delete_account` — not in this gateway's 44-tool catalogue (they are chat/API extras) |
-| `422 invoice_not_approved` on `invoice.send` | approve the invoice first; send does not post |
-| Connection refused on 3200 | image predates the 2026-11-28 port fix (was 3112) — rebuild |
-| `401` from the LLM | no `LLM_API_KEY` and no `LLM_VAULT_URL` |
-
-## Security
-
-The accounting API requires a JWT on every business router, so the gateway
-needs both a client credential and an upstream one:
-
-- `MCP_AUTH_TOKEN` is **required**. The gateway refuses to start without it,
-  and `/sse` and `/message` answer 401 without
-  `Authorization: Bearer <token>`. `MCP_ALLOW_UNAUTHENTICATED=1` is the
-  explicit, warned opt-out for a single-user loopback deployment.
-- `API_AUTH_EMAIL` / `API_AUTH_PASSWORD` give the gateway its own login for
-  upstream calls (`OWNER_EMAIL` / `OWNER_PASSWORD` in compose). Without them
-  its calls get 401 from the API.
-
-CORS is restricted to `UI_ORIGIN` (default `http://localhost:3002`).
-`bank.import_csv/ofx` read only inside `IMPORT_DIR` (default `/app/imports`).
+Company creation/editing beyond the active profile, document upload,
+approvals (an agent cannot approve a request), sales-tax returns, FX
+settlement/revaluation, e-invoices, user management and bug reports. Use the
+REST API or the UI for those; see `MCP_DOCUMENTATION.md` for the boundary
+list.

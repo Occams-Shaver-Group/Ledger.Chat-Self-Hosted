@@ -187,3 +187,56 @@ def test_the_module_says_the_rates_are_approximate() -> None:
 @pytest.mark.parametrize("row", SEED)
 def test_no_seed_row_uses_a_lower_case_scope(row: dict) -> None:
     assert row["state"] is None or row["state"] == row["state"].upper()
+
+
+# ---------------------------------------------------------------------------
+# Boot seeding — a fresh install must not need a command nobody documented
+# ---------------------------------------------------------------------------
+
+
+async def test_boot_seeding_uses_a_session_and_reports_what_it_inserted(monkeypatch) -> None:
+    from src.services import tax_jurisdiction_seed as module
+
+    seen = {}
+
+    class _Session:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+    monkeypatch.setattr(
+        "src.config.database.get_session_factory", lambda: (lambda: _Session())
+    )
+
+    async def fake_seed(db):
+        seen["db"] = db
+        return (14, 0)
+
+    monkeypatch.setattr(module, "seed_tax_jurisdictions", fake_seed)
+
+    assert await module.seed_tax_jurisdictions_safely() == (14, 0)
+    assert isinstance(seen["db"], _Session)
+
+
+async def test_a_seed_failure_does_not_stop_boot(monkeypatch) -> None:
+    from src.services import tax_jurisdiction_seed as module
+
+    class _Session:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+    monkeypatch.setattr(
+        "src.config.database.get_session_factory", lambda: (lambda: _Session())
+    )
+
+    async def boom(db):
+        raise RuntimeError("database down")
+
+    monkeypatch.setattr(module, "seed_tax_jurisdictions", boom)
+
+    assert await module.seed_tax_jurisdictions_safely() == (0, 0)

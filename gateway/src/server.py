@@ -244,9 +244,15 @@ async def handle_tools_call(
     try:
         result = await proxy_to_api(tool_name, endpoint_info, arguments)
         content_text = json.dumps(result, default=str) if not isinstance(result, str) else result
-        return jsonrpc_response(request_id, {
+        payload: Dict[str, Any] = {
             "content": [{"type": "text", "text": content_text}]
-        })
+        }
+        # A tool-level refusal (missing counterparty, an unbalanced journal)
+        # is an answer with a reason, not a transport failure. MCP clients
+        # still need to see that the call did not succeed.
+        if isinstance(result, dict) and result.get("success") is False:
+            payload["isError"] = True
+        return jsonrpc_response(request_id, payload)
     except Exception as exc:
         return jsonrpc_error(request_id, -32000, f"Tool execution failed: {exc}")
 
@@ -291,12 +297,18 @@ _API_TOKEN: str | None = None
 async def _api_auth_headers() -> Dict[str, str]:
     """Service credential for the accounting API.
 
-    The API requires a JWT on every business route, so the gateway logs in
-    with API_AUTH_EMAIL/API_AUTH_PASSWORD (set in compose) and caches the
-    token. No credentials configured -> no header (local-trust deployments).
+    The API requires a JWT on every business route. Prefer a pre-minted
+    service token (``API_TOKEN``) — the gateway is a long-running service and
+    the owner's password is not stored where it could read it. Otherwise log
+    in with ``API_AUTH_EMAIL``/``API_AUTH_PASSWORD`` and cache the result.
+    No credentials configured -> no header (local-trust deployments).
     """
     global _API_TOKEN
     if _API_TOKEN:
+        return {"Authorization": f"Bearer {_API_TOKEN}"}
+    static = os.getenv("API_TOKEN", "").strip()
+    if static:
+        _API_TOKEN = static
         return {"Authorization": f"Bearer {_API_TOKEN}"}
     email = os.getenv("API_AUTH_EMAIL", "")
     password = os.getenv("API_AUTH_PASSWORD", "")
@@ -315,30 +327,6 @@ async def _api_auth_headers() -> Dict[str, str]:
     return {"Authorization": f"Bearer {_API_TOKEN}"} if _API_TOKEN else {}
 
 
-def _build_path(
-    path_template: str,
-    arguments: Dict[str, Any],
-    param_map: Dict[str, str],
-) -> tuple[str, Dict[str, Any]]:
-    """Substitute path placeholders before applying param_map names.
-
-    Applying param_map first left a literal ``{vat_period_id}`` in the URL
-    (review finding 14). Returns the path and the arguments still unused.
-    """
-    remaining: Dict[str, Any] = dict(arguments)
-    path = path_template
-    for key in list(remaining):
-        placeholder = f"{{{key}}}"
-        if placeholder in path:
-            path = path.replace(placeholder, str(remaining.pop(key)))
-    for key in list(remaining):
-        api_key = param_map.get(key, key)
-        placeholder = f"{{{api_key}}}"
-        if placeholder in path:
-            path = path.replace(placeholder, str(remaining.pop(key)))
-    return path, remaining
-
-
 async def proxy_to_api(
     tool_name: str,
     endpoint_info: Dict[str, Any],
@@ -352,13 +340,15 @@ async def proxy_to_api(
     body_as = endpoint_info.get("body_as", {})
     special = endpoint_info.get("special")
 
-    # Handle special multi-step flows
-    if special == "vat_preview":
-        return await _handle_vat_preview(arguments)
+    # Handle special flows. The executor path is the normal one: the API
+    # owns the tool semantics and the gateway must not re-describe them.
+    if special == "tool_executor":
+        return await _execute_tool(tool_name, arguments)
 
     # 1) Substitute path placeholders before renaming arguments, then map
     #    the remaining names into the API's vocabulary (review finding 14).
-    path, remaining = _build_path(path_template, arguments, param_map)
+    path = path_template
+    remaining = dict(arguments)
     mapped_args: Dict[str, Any] = {
         param_map.get(k, k): v for k, v in remaining.items()
     }
@@ -456,44 +446,26 @@ async def _proxy_file_upload(
             return resp.text
 
 
-async def _handle_vat_preview(arguments: Dict[str, Any]) -> Dict[str, Any]:
-    """Handle VAT preview: create period + calculate return."""
-    start_date = arguments.get("start_date", "")
-    end_date = arguments.get("end_date", "")
+async def _execute_tool(tool_name: str, arguments: Dict[str, Any]) -> Any:
+    """Run one tool through the API's ToolExecutor.
 
-    if not start_date or not end_date:
-        raise RuntimeError("start_date and end_date are required for VAT preview")
-
-    auth = await _api_auth_headers()
+    The API route is the single implementation of the tool semantics (chat
+    and MCP both call it), and it applies the same approval gate: the gateway
+    authenticates as its own user, so a money tool is decided as that user.
+    """
+    url = f"{API_BASE_URL}{get_registry().EXECUTOR_PATH}"
     async with httpx.AsyncClient(timeout=60.0) as client:
-        # Step 1: Create VAT period
-        create_url = f"{API_BASE_URL}/api/v1/vat/periods"
-        create_resp = await client.post(create_url, json={
-            "start_date": start_date,
-            "end_date": end_date,
-            "scheme": "standard",
-        }, headers=auth)
-
-        if create_resp.status_code >= 400:
-            raise RuntimeError(f"Failed to create VAT period: {create_resp.text[:300]}")
-
-        period = create_resp.json()
-        period_id = period.get("id")
-
-        if not period_id:
-            raise RuntimeError("VAT period created but no ID returned")
-
-        # Step 2: Calculate the return
-        calc_url = f"{API_BASE_URL}/api/v1/vat/periods/{period_id}/calculate"
-        calc_resp = await client.post(calc_url, headers=auth)
-
-        if calc_resp.status_code >= 400:
-            raise RuntimeError(f"Failed to calculate VAT return: {calc_resp.text[:300]}")
-
-        result = calc_resp.json()
-        result["period_id"] = period_id
-        result["period"] = period
-        return result
+        resp = await client.post(
+            url,
+            json={"tool": tool_name, "arguments": arguments},
+            headers=await _api_auth_headers(),
+        )
+    if resp.status_code >= 400:
+        raise RuntimeError(f"API returned {resp.status_code}: {resp.text[:500]}")
+    try:
+        return resp.json()
+    except Exception:
+        return resp.text
 
 
 # ── Route Handlers ─────────────────────────────────────────────────────────

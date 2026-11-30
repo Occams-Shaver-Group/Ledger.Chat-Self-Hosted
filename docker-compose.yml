@@ -142,6 +142,8 @@ services:
       # one-line values into .env (\n escapes are expanded by the app).
       JWT_PRIVATE_KEY: ${JWT_PRIVATE_KEY:?JWT_PRIVATE_KEY is required (run scripts/gen-jwt-keys.sh; see .env.example)}
       JWT_PUBLIC_KEY: ${JWT_PUBLIC_KEY:?JWT_PUBLIC_KEY is required (run scripts/gen-jwt-keys.sh; see .env.example)}
+      # Read access for the fix worker (X-Bugfix-Worker-Token). Unset closes it.
+      BUGFIX_WORKER_TOKEN: ${BUGFIX_WORKER_TOKEN:-}
       LLM_TIMEOUT: ${LLM_TIMEOUT:-60}
     volumes:
       - ./api:/app
@@ -177,8 +179,10 @@ services:
       # Bearer token every MCP client must present (review finding 11).
       # Required: the gateway refuses to start without it.
       MCP_AUTH_TOKEN: ${MCP_AUTH_TOKEN:?MCP_AUTH_TOKEN is required (openssl rand -hex 32; see .env.example)}
-      # Service credential for the protected accounting API (the first
-      # registered owner). Empty = unauthenticated upstream calls.
+      # Service credential for the protected accounting API. Prefer API_TOKEN
+      # (a pre-minted JWT for the owner's user id); the login pair is the
+      # fallback. Empty = unauthenticated upstream calls.
+      API_TOKEN: ${API_TOKEN:-}
       API_AUTH_EMAIL: ${OWNER_EMAIL:-}
       API_AUTH_PASSWORD: ${OWNER_PASSWORD:-}
     volumes:

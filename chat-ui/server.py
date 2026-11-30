@@ -14,7 +14,6 @@ import json
 import logging
 import os
 import sys
-from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from contextvars import ContextVar
 
@@ -23,15 +22,17 @@ from fastapi import FastAPI, Request, Response
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 import uvicorn
 
-# The LLM transport is shared with the API service so there is exactly ONE
-# implementation of the Katra-vault path (api/src/services/llm_vault.py).
-# It is loaded as a plain module — importing the `src.services` package would
-# drag SQLAlchemy/Pydantic into this process, which does not need them.
+# The LLM transport and the money formatter are shared with the API service so
+# there is exactly ONE implementation of each (api/src/services/llm_vault.py,
+# api/src/services/currency.py). They are loaded as plain modules — importing
+# the `src.services` package would drag SQLAlchemy/Pydantic into this process,
+# which does not need them.
 _API_SERVICES_DIR = Path(__file__).resolve().parent.parent / "api" / "src" / "services"
 if str(_API_SERVICES_DIR) not in sys.path:
     sys.path.insert(0, str(_API_SERVICES_DIR))
 
 import llm_vault  # noqa: E402
+from currency import currency_for, format_money  # noqa: E402
 
 API_BASE_URL = os.getenv("API_BASE_URL", "http://accounting-api:8000")
 
@@ -1282,6 +1283,12 @@ async def forward_account_delete(account_id: str):
 # LLM_CONFIG) for a plain-English explanation.  Upstream or LLM failure is a
 # 502 {status:"error", type:"upstream_unreachable"|"llm_error"} — there is
 # no fabricated fallback data anywhere in this server.
+#
+# Every figure is narrated in the ENTITY's currency (F63-5): the entity list
+# names the code, ``src.services.currency`` formats each amount, and the
+# prompt states the code and symbol.  A books pane that assumed pounds is
+# exactly what issue #11 reported ($50 read as £50.00), so a currency the
+# API cannot name is a 502, never a silent GBP.
 # ---------------------------------------------------------------------------
 
 
@@ -1289,20 +1296,28 @@ class _BooksLLMError(Exception):
     """The LLM explanation call failed (transport or response shape)."""
 
 
-def _pounds(pence) -> str:
-    """Exact pence -> pounds string (integer pence in, two-decimal string out)."""
-    try:
-        return str((Decimal(int(pence)) / 100).quantize(Decimal("0.01")))
-    except (ValueError, TypeError, InvalidOperation, ArithmeticError):
-        return "0.00"
+def _display_amount(amount, currency: str) -> str:
+    """One report amount as money in the entity's currency.
 
-
-def _books_pounds_summary(pl: dict, bs: dict) -> dict:
-    """Deterministic pence->pounds summary of the two raw reports.
-
-    The LLM NEVER does money math: every amount it sees is already in
-    pounds sterling with two decimals.
+    Integer minor units in, display string out (``-5000`` in a USD book is
+    ``-$50.00``). An unreadable amount degrades to zero rather than crashing
+    the pane. Formatting goes through ``src.services.currency`` — the ONE
+    money formatter (F63-5) — so this pane cannot invent its own symbol table.
     """
+    try:
+        return format_money(int(amount), currency)
+    except (ValueError, TypeError, ArithmeticError):
+        return format_money(0, currency)
+
+
+def _books_summary(pl: dict, bs: dict, currency: str) -> dict:
+    """Deterministic summary of the two raw reports, in the entity's currency.
+
+    The LLM NEVER does money math or currency selection: every amount it sees
+    is already formatted in ``currency`` with two decimals, its symbol and its
+    sign, so a USD company's books read ``$50.00`` and never ``£50.00``.
+    """
+    resolved = currency_for(currency)
     pl_r = pl.get("report", {}) if isinstance(pl, dict) else {}
     bs_r = bs.get("report", {}) if isinstance(bs, dict) else {}
 
@@ -1313,7 +1328,7 @@ def _books_pounds_summary(pl: dict, bs: dict) -> dict:
                 out.append({
                     "section": sec,
                     "name": line.get("name"),
-                    "amount_pounds": _pounds(line.get("amount", 0)),
+                    "amount": _display_amount(line.get("amount", 0), currency),
                 })
         return out
 
@@ -1325,29 +1340,69 @@ def _books_pounds_summary(pl: dict, bs: dict) -> dict:
                     "section": sec,
                     "name": line.get("name"),
                     "code": line.get("code"),
-                    "amount_pounds": _pounds(line.get("amount", 0)),
+                    "amount": _display_amount(line.get("amount", 0), currency),
                 })
         return out
 
     totals = bs_r.get("totals") or {}
     pl_totals = pl_r.get("totals") or {}
     return {
+        "currency": resolved.code,
+        "currency_symbol": resolved.symbol,
         "period": pl_r.get("period"),
         "as_at": bs_r.get("as_at"),
-        "profit_or_loss_pounds": _pounds(pl_r.get("profit", 0)),
-        "revenue_total_pounds": _pounds(pl_totals.get("revenue", 0)),
-        "expenses_total_pounds": _pounds(
-            pl_totals.get("expenses", pl_totals.get("direct_costs", 0))
+        "profit_or_loss": _display_amount(pl_r.get("profit", 0), currency),
+        "revenue_total": _display_amount(pl_totals.get("revenue", 0), currency),
+        "expenses_total": _display_amount(
+            pl_totals.get("expenses", pl_totals.get("direct_costs", 0)), currency
         ),
         "pl_lines": pl_lines(),
         "bs_lines": bs_lines(),
-        "bs_totals_pounds": {k: _pounds(v) for k, v in totals.items()},
-        "vat_net_pounds": _pounds(bs_r.get("vat_net", 0)),
+        "bs_totals": {k: _display_amount(v, currency) for k, v in totals.items()},
+        "vat_net": _display_amount(bs_r.get("vat_net", 0), currency),
     }
 
 
-async def _llm_explain_books(pl: dict, bs: dict) -> str:
+async def _entity_currency(
+    client: httpx.AsyncClient, entity_id: str
+) -> str | None:
+    """The entity's ISO currency code — the only thing an amount can mean.
+
+    ``entities.currency`` is authoritative (F63-5: one currency per company,
+    nothing converts), and the entity list already carries it. Asking is not
+    optional: assuming pounds is exactly what made issue #11's $50 expense
+    read £50.00. ``None`` means the API could not answer — the caller turns
+    that into an upstream error rather than a fabricated GBP.
+    """
+    resp = await client.get(f"{API_BASE_URL}/api/v1/entities/")
+    if resp.status_code != 200:
+        return None
+    try:
+        entities = resp.json()
+    except ValueError:
+        return None
+    if not isinstance(entities, list):
+        return None
+    wanted = entity_id.strip().lower()
+    for entity in entities:
+        if not isinstance(entity, dict):
+            continue
+        if str(entity.get("id", "")).lower() != wanted:
+            continue
+        stored = entity.get("currency")
+        if isinstance(stored, str) and stored.strip():
+            return stored.strip()
+        return None
+    return None
+
+
+async def _llm_explain_books(pl: dict, bs: dict, currency: str) -> str:
     """Ask the configured LLM to explain the entity's books in plain English.
+
+    ``currency`` is the entity's own code (F63-5) — the prompt names it and
+    every amount arrives pre-formatted in it, so the explanation cannot come
+    back in a currency the company does not keep its books in (issue #11:
+    a $50 expense was narrated as £50.00).
 
     LLM_CONFIG is initialized from env at import; the settings modal updates
     it at runtime, so the SAVED config wins here (Contract F33 — the old
@@ -1358,19 +1413,28 @@ async def _llm_explain_books(pl: dict, bs: dict) -> str:
     llm_key = LLM_CONFIG["api_key"] if llm_vault.key_source() != "katra-vault" else ""
     llm_model = LLM_CONFIG["model"]
 
+    resolved = currency_for(currency)
+    # An unknown code's "symbol" IS the code plus a space (currency.py), so
+    # strip it for the prose: "with its symbol (JPY)".
+    symbol = resolved.symbol.strip() or resolved.code
     system_prompt = (
-        "You explain the books of a UK small business in plain English for "
+        "You explain the books of a small business in plain English for "
         "a non-accountant owner. Use ONLY the figures supplied — never "
         "invent numbers. IMPORTANT: every amount in the supplied summary is "
-        "ALREADY in pounds sterling (GBP) with two decimals — do not "
-        "multiply, divide, or convert any figure. Keep it short: a 2-3 "
-        "sentence summary, then 3-5 '- ' bullets with the key figures "
-        "(**bold**), then one sentence of practical advice."
+        f"ALREADY formatted in the company's currency ({resolved.code}), "
+        f"with its symbol ({symbol}) and two decimals — copy each "
+        "amount exactly as written, symbol and sign included; do not "
+        "multiply, divide, convert, or re-symbol any figure, and never write "
+        "an amount in a different currency. Keep it short: a 2-3 sentence "
+        "summary, then 3-5 '- ' bullets with the key figures (**bold**), then "
+        "one sentence of practical advice."
     )
-    summary = _books_pounds_summary(pl, bs)
+    summary = _books_summary(pl, bs, currency)
     user_message = (
-        "Books summary (all amounts already in pounds sterling):\n"
-        + json.dumps(summary, indent=2)
+        f"Books summary (all amounts already formatted in {resolved.code}):\n"
+        # ensure_ascii=False: the symbol and any accented account name reach
+        # the model as themselves rather than as \uXXXX escapes.
+        + json.dumps(summary, indent=2, ensure_ascii=False)
     )
     payload = {
         "model": llm_model,
@@ -1403,9 +1467,10 @@ async def books(entity_id: str = ""):
 
     Fetches `/api/v1/reports/formance/pl` and
     `/api/v1/reports/formance/balance-sheet` for the entity from the
-    accounting API, then asks the LLM to explain them.  No mock fallback:
-    upstream failure → 502 upstream_unreachable, LLM failure → 502
-    llm_error.
+    accounting API, reads the entity's currency from the public entity list,
+    then asks the LLM to explain them in that currency.  No mock fallback:
+    upstream failure (including a currency the API cannot name) → 502
+    upstream_unreachable, LLM failure → 502 llm_error.
     """
     entity_id = (entity_id or "").strip()
     if not entity_id:
@@ -1459,8 +1524,36 @@ async def books(entity_id: str = ""):
             },
         )
 
+    # The entity's own currency — never an assumed GBP (issue #11). Read
+    # after the reports so an unknown entity still fails the way it did;
+    # a valid, reportable entity always has a currency (NOT NULL, GBP
+    # default), so an answer of None is an upstream fault, not a fact.
     try:
-        markdown = await _llm_explain_books(pl, bs)
+        currency = await _entity_currency(client, entity_id)
+    except httpx.HTTPError as exc:
+        return JSONResponse(
+            status_code=502,
+            content={
+                "status": "error",
+                "type": "upstream_unreachable",
+                "message": f"Accounting API unreachable: {exc}",
+            },
+        )
+    if currency is None:
+        return JSONResponse(
+            status_code=502,
+            content={
+                "status": "error",
+                "type": "upstream_unreachable",
+                "message": (
+                    "Accounting API did not report a currency for entity "
+                    f"{entity_id}"
+                ),
+            },
+        )
+
+    try:
+        markdown = await _llm_explain_books(pl, bs, currency)
     except _BooksLLMError as exc:
         return JSONResponse(
             status_code=502,
