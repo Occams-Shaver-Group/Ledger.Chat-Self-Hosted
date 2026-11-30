@@ -32,6 +32,7 @@ pytestmark = pytest.mark.skipif(
 NOW = datetime(2026, 11, 30, 12, 0, 0, tzinfo=timezone.utc)
 
 _TABLES = (
+    "fx_revaluations",
     "invoice_settlements",
     "postings",
     "invoice_lines",

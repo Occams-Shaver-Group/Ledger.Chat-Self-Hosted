@@ -269,6 +269,26 @@ _SQLITE_SCHEMA = [
         created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
     )
     """,
+    """
+    CREATE TABLE IF NOT EXISTS fx_revaluations (
+        id CHAR(36) PRIMARY KEY NOT NULL DEFAULT (gen_random_uuid()),
+        invoice_id CHAR(36) NOT NULL
+            REFERENCES invoices(id) ON DELETE CASCADE,
+        entity_id CHAR(36) REFERENCES entities(id) ON DELETE SET NULL,
+        period_end DATE NOT NULL,
+        currency VARCHAR(3) NOT NULL,
+        closing_rate_e8 BIGINT NOT NULL,
+        carrying_base INTEGER NOT NULL,
+        revalued_base INTEGER NOT NULL,
+        fx_difference INTEGER NOT NULL,
+        revaluation_transaction_id CHAR(36) NOT NULL UNIQUE
+            REFERENCES transactions(id) ON DELETE RESTRICT,
+        reversal_transaction_id CHAR(36) NOT NULL UNIQUE
+            REFERENCES transactions(id) ON DELETE RESTRICT,
+        created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        UNIQUE (invoice_id, period_end)
+    )
+    """,
 ]
 
 #: The chat's single-line sale, exactly as the F57 prompt asks for it.

@@ -32,3 +32,14 @@ def test_every_template_has_the_realised_fx_pair(path: Path) -> None:
     # No VAT: an exchange difference is not a taxable supply.
     assert gain.get("vat_rate") is None
     assert loss.get("vat_rate") is None
+
+
+@pytest.mark.parametrize("path", TEMPLATES, ids=lambda p: p.stem)
+def test_every_template_has_the_unrealised_fx_pair(path: Path) -> None:
+    accounts = _accounts(path)
+    gain = accounts["4910"]
+    loss = accounts["5910"]
+    assert gain["category"] == "Revenue" and gain["type"] == "Revenue"
+    assert loss["category"] == "Expense" and loss["type"] == "Expense"
+    assert gain.get("vat_rate") is None
+    assert loss.get("vat_rate") is None

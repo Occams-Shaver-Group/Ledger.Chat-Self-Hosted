@@ -55,7 +55,7 @@ Existing entities do not get them silently; the run refuses by name
 (`fx_revaluation_account_missing`) until the codes exist with the right
 category/type. (A zero-difference item needs neither account.)
 
-### A.2 Schema (migration 043, `down_revision = "042"`)
+### A.2 Schema (migration 044, `down_revision = "042"`)
 
 `fx_revaluations` — one row per invoice per period end:
 
@@ -103,6 +103,14 @@ re-run is idempotent. Index `(entity_id, period_end)`.
    - Already revalued for this period → skip (do not re-post).
 5. Response: the created rows, the skipped invoices, and per-currency totals
    of the differences. A re-run over the same period creates nothing.
+
+Crash window (implementation note): `create_transaction` commits each journal
+before the row is inserted, so a crash between them leaves the pair on the
+books without its `fx_revaluations` row. The next run reuses both journals by
+their deterministic keys, validates their date and total, and inserts the row;
+until that run the pair is merely two AR/P&L entries with no cash leg, which
+the cash-basis view classifies as documents (never as recognised income) and
+which no 3b receipt can absorb (those are pinned). A re-run is the repair.
 
 Route: `POST /api/v1/fx/revaluations` body
 `{period_end: date, rates: {currency: decimal-string}, entity_id?: UUID}`
@@ -163,13 +171,13 @@ Baseline: api **2655 passed / 39 skipped**, chat-ui **153**.
 1. Contract committed first; one atomic implementation commit.
 2. `pytest api` green plus the new tests; `pytest chat-ui` 153.
 3. **Independent verifier**, every finding fixed or answered.
-4. **Real Postgres scratch database** (038 → 043), created and dropped,
+4. **Real Postgres scratch database** (038 → 044), created and dropped,
    confirmed gone; 043 downgrade/upgrade exercised.
 5. **The GBP book is unchanged**: accrual P&L, balance sheet and trial
    balance byte-identical to `HEAD` (no foreign invoices exist there; the
    new table stays empty).
 6. Diff: `docs/loop/f64/CONTRACT-F64-3c.md`,
-   `api/alembic/versions/043_fx_revaluations.py`,
+   `api/alembic/versions/044_fx_revaluations.py`,
    `api/src/models/fx_revaluation.py`, `api/src/services/fx_revaluation.py`,
    `api/src/services/{invoice_service,cash_basis}.py`,
    `api/src/routes/fx.py`, `api/src/index.py`,

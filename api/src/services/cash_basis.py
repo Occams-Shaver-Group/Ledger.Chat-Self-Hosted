@@ -90,7 +90,9 @@ LIMITS = [
     "A foreign invoice settled through the settlement endpoint is recognised "
     "at its receipt, with the realised exchange gain/loss on that date. "
     "Supplier bills settled at a later rate are not allocated yet (F64-3b-2), "
-    "so their difference is not recognised here.",
+    "so their difference is not recognised here. Unrealised period-end "
+    "revaluations (F64-3c) and their reversals have no cash effect and are "
+    "ignored by this view.",
     "Cash received beyond every document for a contact is recognised as income "
     "at the receipt date on the 'Unapplied customer receipts' line; a later "
     "document absorbs the same amount on the same date, moving the line but "
@@ -606,6 +608,11 @@ class CashBasisService:
         invoices = await cls._load_invoices(db, entity.id)
         contact_names = await cls._load_contact_names(db)
         allocations = await cls._load_settlement_allocations(db, entity.id)
+        ignored = await cls._load_revaluation_transaction_ids(db, entity.id)
+        # Drop the unrealised pair from the rows the report carries too: the
+        # disclosure's accrual column must not add an unrealised gain that
+        # the cash recognitions deliberately exclude.
+        transactions = [t for t in transactions if t.id not in ignored]
         return cls.derive(
             transactions=transactions,
             invoices=invoices,
@@ -614,7 +621,28 @@ class CashBasisService:
             ap_id=ap.id if ap is not None else None,
             entity_currency=(getattr(entity, "currency", None) or "GBP").upper(),
             allocations=allocations,
+            ignored_transaction_ids=ignored,
         )
+
+    @staticmethod
+    async def _load_revaluation_transaction_ids(
+        db: AsyncSession, entity_id: uuid.UUID
+    ) -> set[uuid.UUID]:
+        """F64-3c — the revaluation pairs have no cash effect (skip both)."""
+        from src.models.fx_revaluation import FxRevaluation
+
+        rows = (
+            await db.execute(
+                select(FxRevaluation).where(
+                    FxRevaluation.entity_id == entity_id
+                )
+            )
+        ).scalars().all()
+        ignored: set[uuid.UUID] = set()
+        for row in rows:
+            ignored.add(row.revaluation_transaction_id)
+            ignored.add(row.reversal_transaction_id)
+        return ignored
 
     @staticmethod
     async def _load_settlement_allocations(
@@ -643,12 +671,15 @@ class CashBasisService:
         ap_id: Optional[uuid.UUID],
         entity_currency: str,
         allocations: Optional[dict[uuid.UUID, uuid.UUID]] = None,
+        ignored_transaction_ids: Optional[set[uuid.UUID]] = None,
     ) -> CashBasisResult:
         """The derivation itself — a pure function of rows (Contract F64-1 A).
 
         ``allocations`` (F64-3b) maps a receipt transaction to the invoice it
         explicitly settles; those receipts are pinned to that invoice instead
-        of the contact/amount FIFO.
+        of the contact/amount FIFO. ``ignored_transaction_ids`` (F64-3c) are
+        entries with no cash effect at all — a period-end revaluation and its
+        reversal — which a timing view neither recognises nor reports.
         """
         entity_currency = (entity_currency or "GBP").upper()
         fx_excluded: list[CashBasisFxExcluded] = []
@@ -660,6 +691,10 @@ class CashBasisService:
         unclassified: list[Unclassified] = []
 
         for txn in transactions:
+            if ignored_transaction_ids and txn.id in ignored_transaction_ids:
+                # An unrealised revaluation (and its reversal) moved AR
+                # against P&L with no cash: outside a settlement view.
+                continue
             # F64-3: a foreign row is recognised when it carries a rate —
             # its postings are base, so the settlement view can read them.
             # Only a foreign row with NO rate (pre-FX legacy, or a document

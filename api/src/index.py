@@ -26,6 +26,7 @@ from src.routes.documents import router as documents_router
 from src.routes.entities import public_router as entities_public_router
 from src.routes.entities import router as entities_router
 from src.routes.formance_reports import router as formance_reports_router
+from src.routes.fx import router as fx_router
 from src.routes.invoices import router as invoices_router
 from src.routes.ledger_outbox import router as ledger_outbox_router
 from src.routes.open_banking import router as open_banking_router
@@ -118,6 +119,7 @@ app.include_router(documents_router, dependencies=_AUTH)
 app.include_router(entities_public_router)
 app.include_router(entities_router, dependencies=_AUTH)
 app.include_router(formance_reports_router, dependencies=_AUTH)
+app.include_router(fx_router, dependencies=_AUTH)
 app.include_router(invoices_router, dependencies=_AUTH)
 app.include_router(ledger_outbox_router, dependencies=_AUTH)
 app.include_router(mtd_router, dependencies=_AUTH)

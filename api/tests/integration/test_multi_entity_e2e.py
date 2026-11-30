@@ -13,7 +13,7 @@ entity-aware in F19).
 Flow:
   create user → two entities (limited company + sole trader) → setup each
   with its own template/bank/opening balance → each COA loaded with the
-  SAME codes but OWN rows (67 vs 57) → scoped listings see only their
+  SAME codes but OWN rows (69 vs 59) → scoped listings see only their
   entity → each opening draft stamped with its entity → posting each draft
   WITHOUT a ledger arg mirrors to the TRANSACTION's own entity ledger
   (never "main", never the other entity's) → per-ledger parity ok → cross
@@ -481,7 +481,7 @@ async def test_multi_entity_e2e(monkeypatch) -> None:
                 ],
                 opening_balances=_opening(1000000),
             )
-            assert res_a.coa_count == 67
+            assert res_a.coa_count == 69
             assert len(res_a.bank_account_ids) == 1
             assert len(res_a.opening_transaction_ids) == 1
 
@@ -521,7 +521,7 @@ async def test_multi_entity_e2e(monkeypatch) -> None:
                 ],
                 opening_balances=_opening(500000, day=7),
             )
-            assert res_b.coa_count == 57
+            assert res_b.coa_count == 59
             assert len(res_b.bank_account_ids) == 1
             assert len(res_b.opening_transaction_ids) == 1
 
@@ -529,15 +529,15 @@ async def test_multi_entity_e2e(monkeypatch) -> None:
             global_count = (
                 await db.execute(select(func.count()).select_from(Account))
             ).scalar_one()
-            assert global_count == 67 + 57
+            assert global_count == 69 + 59
 
             accounts_a = await CoaService.list_accounts(db, entity_id=entity_a.id)
             accounts_b = await CoaService.list_accounts(db, entity_id=entity_b.id)
-            assert len(accounts_a) == 67
-            assert len(accounts_b) == 57
+            assert len(accounts_a) == 69
+            assert len(accounts_b) == 59
             # legacy listing (no entity_id) still returns EVERY row — no filter
             legacy_accounts = await CoaService.list_accounts(db)
-            assert len(legacy_accounts) == 124
+            assert len(legacy_accounts) == 128
 
             # the same code exists in BOTH entities but resolves per entity
             acc_a = await CoaService.get_account_by_code(
@@ -707,7 +707,7 @@ async def test_entity_b_per_row_ledger_parity(monkeypatch) -> None:
                 ],
                 opening_balances=_opening(500000, day=7),
             )
-            assert res_b.coa_count == 57
+            assert res_b.coa_count == 59
 
             draft_b = await TransactionService.get_transaction(
                 db, res_b.opening_transaction_ids[0]
@@ -789,11 +789,11 @@ async def test_null_scope_backward_compat_probe(monkeypatch) -> None:
 
             # ---- NULL-scope COA load: global, all rows unstamped ----
             created = await CoaService.load_template(db, "uk_limited_company_vat")
-            assert len(created) == 67
+            assert len(created) == 69
             all_accounts = (
                 await db.execute(select(Account))
             ).scalars().all()
-            assert len(all_accounts) == 67
+            assert len(all_accounts) == 69
             assert all(a.entity_id is None for a in all_accounts)
 
             # ---- NULL-scope bank account ----

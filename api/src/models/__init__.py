@@ -14,6 +14,7 @@ from src.models.invoice import (
     InvoiceLine,
     InvoiceSettlement,
 )
+from src.models.fx_revaluation import FxRevaluation
 from src.models.reconciliation import ReconciliationMatch, ReconciliationSession
 from src.models.report import ReportTemplate, ScheduledReport
 from src.models.tax import EntityTaxRegistration, TaxJurisdiction
@@ -36,6 +37,7 @@ __all__ = [
     "Document",
     "Entity",
     "EntityTaxRegistration",
+    "FxRevaluation",
     "Invoice",
     "InvoiceLine",
     "InvoiceSettlement",

@@ -395,12 +395,12 @@ async def test_load_template_stamps_every_account(mock_db: AsyncMock) -> None:
     created = await CoaService.load_template(
         mock_db, "uk_limited_company_vat", entity_id=ENTITY_ID
     )
-    assert len(created) == 67
+    assert len(created) == 69
     assert "entity_id = :entity_id" in captured["stmt"]  # dedup query scoped
     added_accounts = [
         call.args[0] for call in mock_db.add.call_args_list
     ]
-    assert len(added_accounts) == 67
+    assert len(added_accounts) == 69
     assert all(a.entity_id == ENTITY_ID for a in added_accounts)
 
 
@@ -417,10 +417,10 @@ async def test_load_template_legacy_null_stamps_and_global_dedup(
 
     mock_db.execute.side_effect = _execute
     created = await CoaService.load_template(mock_db, "uk_limited_company_vat")
-    assert len(created) == 67
+    assert len(created) == 69
     assert "entity_id = :entity_id" not in captured["stmt"]
     added_accounts = [call.args[0] for call in mock_db.add.call_args_list]
-    assert len(added_accounts) == 67
+    assert len(added_accounts) == 69
     assert all(a.entity_id is None for a in added_accounts)
 
 

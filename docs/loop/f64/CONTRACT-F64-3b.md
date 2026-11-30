@@ -56,7 +56,7 @@ someone's chart is not additive): the settlement service refuses by name
 (`invoice_fx_account_missing`) until the code exists in the entity's COA.
 The refusal names the code and says why.
 
-### A.2 Schema (migration 042, `down_revision = "041"`)
+### A.2 Schema (migration 043, `down_revision = "041"`)
 
 `invoice_settlements` — the allocation:
 
@@ -188,13 +188,13 @@ Baseline: api **2623 passed / 35 skipped**, chat-ui **153**.
 1. Contract committed first; one atomic implementation commit.
 2. `pytest api` green plus the new tests; `pytest chat-ui` 153.
 3. **Independent verifier**, every finding fixed or answered.
-4. **Real Postgres scratch database** (038 → 039 → 040 → 041 → 042), created
+4. **Real Postgres scratch database** (038 → 039 → 040 → 041 → 042 → 043), created
    and dropped, confirmed gone; migration downgrade/upgrade exercised.
 5. **The GBP book is unchanged**: accrual P&L, balance sheet and trial
    balance byte-identical to `HEAD` on the live book (the F64-1/3a proof,
    repeated; the new table is empty there).
 6. Diff: `docs/loop/f64/CONTRACT-F64-3b.md`,
-   `api/alembic/versions/042_invoice_settlements.py`,
+   `api/alembic/versions/043_invoice_settlements.py`,
    `api/src/models/invoice.py`, `api/src/services/{invoice_service,cash_basis}.py`,
    `api/src/validators/invoice.py`, `api/src/routes/invoices.py`,
    `api/src/coa_templates/*.json`, `api/tests/**`. **No deploy.**

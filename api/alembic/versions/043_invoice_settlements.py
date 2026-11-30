@@ -1,7 +1,7 @@
-"""042_invoice_settlements — the explicit payment → invoice allocation.
+"""043_invoice_settlements — the explicit payment → invoice allocation.
 
-Revision ID: 042
-Revises: 041 (the FX base ledger)
+Revision ID: 043
+Revises: 042 (the entity delete/name reuse)
 Create Date: 2026-11-30
 
 F64-3b, Contract ``docs/loop/f64/CONTRACT-F64-3b.md``. One row per fully
@@ -23,8 +23,8 @@ import sqlalchemy as sa
 from alembic import op
 
 # revision identifiers
-revision: str = "042"
-down_revision: Union[str, None] = "041"
+revision: str = "043"
+down_revision: Union[str, None] = "042"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 

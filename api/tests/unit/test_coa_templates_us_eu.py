@@ -34,7 +34,7 @@ def load(name: str) -> list[dict]:
 def test_template_parses_and_has_the_contract_account_count(name: str) -> None:
     accounts = load(name)
     assert isinstance(accounts, list)
-    assert 45 <= len(accounts) <= 57  # F64-3b added the realised-FX pair (+2)
+    assert 45 <= len(accounts) <= 59  # F64-3b added the realised-FX pair (+2)
 
 
 @pytest.mark.parametrize("name", NEW_TEMPLATES)

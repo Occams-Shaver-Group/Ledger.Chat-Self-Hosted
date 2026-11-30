@@ -12,14 +12,14 @@ COA_TEMPLATES_DIR = Path(__file__).resolve().parent.parent.parent / "src" / "coa
 # Expected account counts per template (from the CONTRACT; F64-3b added
 # the realised-FX pair 4900/5900 to every chart, +2)
 EXPECTED_COUNTS: dict[str, int] = {
-    "uk_sole_trader_no_vat": 42,
-    "uk_sole_trader_vat": 57,
-    "uk_limited_company_no_vat": 52,
-    "uk_limited_company_vat": 67,
-    "uk_partnership_no_vat": 47,
-    "uk_partnership_vat": 62,
-    "micro_entity_simplified": 32,
-    "property_landlord_vat": 47,
+    "uk_sole_trader_no_vat": 44,
+    "uk_sole_trader_vat": 59,
+    "uk_limited_company_no_vat": 54,
+    "uk_limited_company_vat": 69,
+    "uk_partnership_no_vat": 49,
+    "uk_partnership_vat": 64,
+    "micro_entity_simplified": 34,
+    "property_landlord_vat": 49,
 }
 
 VALID_CATEGORIES = {"Asset", "Liability", "Equity", "Revenue", "Expense"}

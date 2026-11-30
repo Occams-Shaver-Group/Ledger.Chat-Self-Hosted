@@ -18,7 +18,7 @@ from sqlalchemy.orm import selectinload
 def _settlement_lookup_unavailable(exc: BaseException) -> bool:
     """True only for the benign cases an invoice READ may tolerate.
 
-    The settlement is an enrichment: a database that predates migration 042
+    The settlement is an enrichment: a database that predates migration 043
     has no table, and a stubbed session in a unit test may have no result.
     Anything else (a real database error) surfaces — a settled invoice must
     never silently read as unsettled.
@@ -2279,6 +2279,34 @@ class InvoiceService:
                 "after it has been issued (send it first).",
                 status_code=422,
                 error_type="invoice_not_issued",
+            )
+
+        # F64-3c — a revaluation at a period end on/after this cash date
+        # means the period's postings were not final; settling inside it
+        # would double-count against the reversal.
+        from src.models.fx_revaluation import FxRevaluation
+
+        revalued_rows = (
+            await db.execute(
+                select(FxRevaluation).where(
+                    FxRevaluation.invoice_id == invoice.id,
+                    FxRevaluation.period_end >= data.settled_on,
+                )
+            )
+        ).scalars().all()
+        revalued = next(
+            (row for row in revalued_rows if isinstance(row, FxRevaluation)),
+            None,
+        )
+        if revalued is not None:
+            raise InvoiceServiceError(
+                f"Invoice {invoice_id} was revalued at "
+                f"{revalued.period_end.isoformat()}; settling on "
+                f"{data.settled_on.isoformat()} would double-count against "
+                "the revaluation reversal. Settle on or after "
+                f"{(revalued.period_end + timedelta(days=1)).isoformat()}.",
+                status_code=409,
+                error_type="fx_settlement_after_revaluation",
             )
 
         bank = await CoaService.get_account_by_code(
