@@ -13,6 +13,8 @@
 
 services:
   accounting-api:
+    build:
+      dockerfile: Dockerfile.sandbox
     environment:
       SANDBOX_MODE: "1"
       ACCESS_TOKEN_TTL: "28800"
@@ -34,7 +36,9 @@ services:
     volumes: !reset []
     restart: unless-stopped
     logging:
-      driver: json-file
+      # Cloud Logging via the VM service account; the local json-file buffer
+      # is small so a logging outage cannot fill the disk.
+      driver: gcplogs
       options:
         max-size: "10m"
         max-file: "3"
@@ -54,7 +58,7 @@ services:
       SANDBOX_REDEEM_SECRET: ${SANDBOX_REDEEM_SECRET:?SANDBOX_REDEEM_SECRET is required (see deploy/sandbox/.env.sandbox.example)}
     restart: unless-stopped
     logging:
-      driver: json-file
+      driver: gcplogs
       options:
         max-size: "10m"
         max-file: "3"

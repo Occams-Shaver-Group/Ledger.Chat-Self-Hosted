@@ -1,0 +1,27 @@
+FROM python:3.11-slim
+
+WORKDIR /app
+
+# WeasyPrint's native libraries only. Playwright/Chromium is a dev/test
+# dependency and is deliberately absent from the public sandbox image: the
+# demo never runs the browser test suite, and the Chromium download is the
+# slowest part of a fresh build.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    libpango-1.0-0 \
+    libpangocairo-1.0-0 \
+    libgdk-pixbuf-xlib-2.0-0 \
+    libffi-dev \
+    shared-mime-info \
+    libcairo2 \
+    fonts-liberation fonts-noto-color-emoji \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY pyproject.toml .
+RUN pip install --no-cache-dir -e ".[dev]" && pip install --no-cache-dir email-validator>=2.1.0
+
+COPY . .
+
+RUN chmod +x docker-entrypoint.sh
+
+EXPOSE 8000
+CMD ["./docker-entrypoint.sh"]

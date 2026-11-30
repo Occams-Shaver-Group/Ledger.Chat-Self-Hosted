@@ -1,0 +1,29 @@
+# F5 — the public sandbox on the GCP VM.
+#
+# Caddy terminates TLS with a Let's Encrypt certificate for
+# sandbox.ledger-chat.com and proxies only the chat-ui process. The API,
+# Postgres, Redis, MinIO, Formance and the MCP gateway stay loopback-only.
+#
+# The token is in the URL fragment (never a query), so the Referrer-Policy
+# header is belt-and-braces; the page itself also uses no-referrer.
+
+sandbox.ledger-chat.com {
+	encode gzip zstd
+
+	reverse_proxy 127.0.0.1:3002
+
+	header {
+		Referrer-Policy "no-referrer"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Permissions-Policy "geolocation=(), camera=(), microphone=()"
+		-Server
+	}
+
+	log {
+		output file /var/log/caddy/sandbox-access.log {
+			roll_size 10mb
+			roll_keep 5
+		}
+	}
+}
