@@ -66,6 +66,9 @@ services:
       # SANDBOX_RESET_LABEL; the implemented variable is this one).
       SANDBOX_RESET_TIME: "03:00 UTC"
       COOKIE_SECURE: "1"
+      LLM_API_URL: ${LLM_API_URL:-https://api.deepseek.com/v1/chat/completions}
+      LLM_API_KEY: ${LLM_API_KEY:-}
+      LLM_MODEL: ${LLM_MODEL:-deepseek-flash}
       SANDBOX_REDEEM_SECRET: ${SANDBOX_REDEEM_SECRET:?SANDBOX_REDEEM_SECRET is required (see deploy/sandbox/.env.sandbox.example)}
     restart: unless-stopped
     logging:

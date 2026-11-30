@@ -136,7 +136,7 @@ services:
       LOG_LEVEL: ${LOG_LEVEL:-info}
       LLM_API_URL: ${LLM_API_URL:-https://api.deepseek.com/v1/chat/completions}
       LLM_API_KEY: ${LLM_API_KEY:-}
-      LLM_MODEL: ${LLM_MODEL:-deepseek-v4-pro}
+      LLM_MODEL: ${LLM_MODEL:-deepseek-flash}
       LLM_TEMPERATURE: ${LLM_TEMPERATURE:-0.1}
       # Auth: generate with scripts/gen-jwt-keys.sh and paste the two
       # one-line values into .env (\n escapes are expanded by the app).

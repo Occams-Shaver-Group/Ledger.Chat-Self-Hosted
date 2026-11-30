@@ -487,7 +487,7 @@ async def account():
 # ---------------------------------------------------------------------------
 LLM_CONFIG = {
     "api_url": os.getenv("LLM_API_URL", "https://api.deepseek.com/v1/chat/completions"),
-    "model": os.getenv("LLM_MODEL", "deepseek-v4-pro"),
+    "model": os.getenv("LLM_MODEL", "deepseek-flash"),
     "api_key": os.getenv("LLM_API_KEY", ""),
 }
 
