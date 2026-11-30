@@ -27,29 +27,40 @@ Two facts shape the design:
 
 ## The artefact
 
-- **Source PDF**: the F53 rule unchanged — an archived sent copy wins; only a
-  draft renders on demand; a sent invoice with no archived copy refuses
-  (`invoice_pdf_not_archived`, 409). The hybrid service additionally ignores
-  rows whose filename ends `-factur-x.pdf`, so a previously produced hybrid
-  can never become the source of the next one.
+- **Source PDF**: an archived `application/pdf` sent copy wins; a sent
+  invoice with no archived PDF refuses (`invoice_pdf_not_archived`, 409) —
+  the e-invoice XML, which is also archived with `invoice_id`, never counts.
+  The service ignores rows whose filename ends `-factur-x.pdf`, so a
+  previously produced hybrid can never become the source of the next one.
+  The F53 draft-render fallback is kept but is **unreachable today**: the CII
+  build refuses a draft before any PDF work. Archive dedupe is
+  content-addressed and therefore a courtesy, not a structural guarantee —
+  the suffix filter is what makes the source rule true.
 - **Embedded file**: name `factur-x.xml`, bytes exactly the CII payload from
   `EInvoiceService.render(doc, "cii")` at `profile="facturx"` — the profile
   that sets the Factur-X guideline URN
   `urn:cen.eu:en16931:2017#compliant#urn:factur-x.eu:1p0:en16931` and requires
   BT-10 (buyer reference). No pretty-printing, no re-serialisation: the
   archived XML and the embedded XML are the same bytes.
-- **File specification**: MIME subtype `/text#2Fxml`, `AFRelationship`
+- **File specification**: MIME subtype `/text#2Fxml` in the file (pypdf
+  writes it from the name `/text/xml`; a reader decodes it back to
+  `/text/xml`), both `/F` and `/UF` = `factur-x.xml`, `AFRelationship`
   `/Alternative`, `/Desc` "Factur-X invoice", and `/Params` with `/Size`
   (uncompressed length), `/CheckSum` (MD5) and `/ModDate` = the invoice issue
   date at 00:00 UTC. The document catalog's `/AF` array lists the file
-  specification — the structural link PDF/A-3 requires.
+  specification — appended to an existing array (indirect arrays resolved),
+  never replacing what a supplier's PDF already carried.
 - **XMP metadata** (a `/Metadata` stream on the catalog):
   `fx:DocumentType` `INVOICE`, `fx:DocumentFileName` `factur-x.xml`,
   `fx:Version` `1.0`, `fx:ConformanceLevel` `EN 16931`,
   `pdfaid:part` `3`, `pdfaid:conformance` `B`, `dc:title` the invoice
-  number, `xmp:CreateDate` the issue date. No wall-clock values: two builds
-  of the same invoice are byte-identical (the F64-2a determinism property,
-  repeated).
+  number (XML metacharacters and control characters stripped or escaped),
+  `xmp:CreateDate` the issue date, and the `pdfaExtension:schemas` block that
+  declares the `fx:` namespace. The packet **replaces** any XMP the source
+  PDF carried (WeasyPrint's producer metadata is not needed; merging a
+  supplier's packet is out of scope) — F64-2d judges the result. No
+  wall-clock values: two builds of the same invoice are byte-identical (the
+  F64-2a determinism property, repeated).
 - **PDF header** `%PDF-1.7`.
 - **No re-encoding**: pages are copied through pypdf; the visual document is
   the same pages the counterparty would have received.
@@ -80,13 +91,16 @@ hard use, no requirement change.
 6. Return `(bytes, document)` where document is the `EInvoice` model
    (number, totals) so the route can name the file.
 
-A source that pypdf cannot parse (not a PDF, encrypted) refuses
-`facturx_source_pdf_invalid` (422) naming the invoice, never a 500.
+Any failure in the embed stage — an unparseable or encrypted PDF, an odd
+name tree, a write error — refuses `facturx_source_pdf_invalid` (422) naming
+the invoice, never a 500.
 
 ### A.2 The route
 
 `GET /api/v1/invoices/{invoice_id}/factur-x` — `200 application/pdf`,
-`Content-Disposition: attachment; filename="{number}-factur-x.pdf"`, and two
+`Content-Disposition: attachment; filename="{number}-factur-x.pdf"` with the
+reference reduced to `[A-Za-z0-9_-]` (a non-ASCII reference must not produce
+a header a client cannot decode), and two
 informational headers: `X-FacturX-Conformance: EN 16931`,
 `X-FacturX-Embedded: factur-x.xml`. The existing
 `GET /{id}/e-invoice` (UBL/CII XML) and `GET /{id}/pdf` are untouched; a
@@ -112,8 +126,11 @@ Baseline: api **2730 passed / 50 skipped**, chat-ui **156**.
    contains the file specification; the XMP carries the five Factur-X fields
    and both pdfaid fields; the header is 1.7; two builds are byte-identical;
    the archive row is one per digest and links the invoice; the source
-   selection ignores a previously stored `-factur-x.pdf`; a non-PDF source
-   refuses `facturx_source_pdf_invalid`.
+   selection ignores a previously stored `-factur-x.pdf` and an archived
+   XML; a non-PDF or encrypted source refuses `facturx_source_pdf_invalid`;
+   an indirect `/AF` is resolved and appended to; a control character in the
+   number still yields well-formed XMP; a non-ASCII reference yields an
+   ASCII filename header.
 2. `api/tests/unit/test_facturx_routes.py` — 200 media type and headers, and
    the named refusals mapped to their statuses.
 3. `api/tests/integration/test_facturx_pg.py` — **real Postgres**: the hybrid

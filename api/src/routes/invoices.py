@@ -616,7 +616,10 @@ async def generate_pdf(
 
     # Get invoice for filename
     invoice = await InvoiceService.get_invoice(db, invoice_id)
-    ref = invoice.reference if invoice and invoice.reference else str(invoice_id)
+    raw_ref = invoice.reference if invoice and invoice.reference else str(invoice_id)
+    ref = "".join(
+        c for c in raw_ref if c.isascii() and (c.isalnum() or c in "-_")
+    )
 
     return StreamingResponse(
         iter([pdf_bytes]),
@@ -722,11 +725,69 @@ async def generate_e_invoice(
         headers={
             "Content-Disposition": (
                 "attachment; filename="
-                f'"{"".join(c for c in document.number if c.isalnum() or c in "-_")}'
+                f'"{"".join(c for c in document.number if c.isascii() and (c.isalnum() or c in "-_"))}'
                 f'-{format}.xml"'
             ),
             "X-EInvoice-Profile": profile,
             "X-EInvoice-Syntax": format,
+        },
+    )
+
+
+# ---------------------------------------------------------------------------
+# GET /{invoice_id}/factur-x — the hybrid document (F64-2c)
+# ---------------------------------------------------------------------------
+
+
+@router.get(
+    "/{invoice_id}/factur-x",
+    summary="Download the hybrid Factur-X document (CII embedded in the PDF)",
+    status_code=status.HTTP_200_OK,
+    responses={
+        200: {
+            "content": {"application/pdf": {}},
+            "description": (
+                "The invoice PDF with factur-x.xml embedded, the /AF entry, "
+                "and the Factur-X XMP metadata"
+            ),
+        },
+        404: {"description": "Invoice not found"},
+        409: {"description": "Invoice is not issued, or its sent PDF was not kept"},
+        422: {"description": "The invoice or its source PDF cannot be used"},
+    },
+)
+async def generate_factur_x(
+    invoice_id: uuid.UUID,
+    db: AsyncSession = Depends(get_db),
+) -> Response:
+    """F64-2c: the PDF and the CII e-invoice as one archiveable file.
+
+    PDF/A-3 *conformance* is not claimed here — the XMP identification is a
+    declaration; whether the file validates is F64-2d's verdict.
+    """
+    from src.services.factur_x import FacturXService
+
+    try:
+        payload, document = await FacturXService.build(db, invoice_id)
+    except EInvoiceError as exc:
+        raise _einvoice_error(exc) from exc
+    except (InvoiceNotFoundError, InvoiceServiceError) as exc:
+        raise _invoice_error(exc) from exc
+
+    reference = "".join(
+        c
+        for c in document.number
+        if c.isascii() and (c.isalnum() or c in "-_")
+    )
+    return Response(
+        content=payload,
+        media_type="application/pdf",
+        headers={
+            "Content-Disposition": (
+                f'attachment; filename="{reference}-factur-x.pdf"'
+            ),
+            "X-FacturX-Conformance": "EN 16931",
+            "X-FacturX-Embedded": "factur-x.xml",
         },
     )
 
