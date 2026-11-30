@@ -74,3 +74,51 @@ implemented".
   `postings`/`idempotency_key` the REST route requires.
 - Deployment modes for the self-host user (compose vs the systemd host
   deployment; what `docker compose up` still needs).
+
+## MCP gateway — one executor, and it now runs
+
+**Problem.** The gateway listed 44 tools but proxied each to a REST route whose
+contract had drifted from the tool schema: `gl.*` posted `description`/`amount`
+to `/transactions` (which requires `postings` + `idempotency_key`), `vat.*`
+passed a VAT **period** id to routes wanting a **return** id, `recon.start`,
+`report.run`, `report.schedule` and `business.set_profile` declared fields the
+routes do not accept, `report.trial_balance` pointed at a path that does not
+exist, and five of the 44 schemas differed from `api/src/skills/registry.yaml`.
+The gateway was also **not running** in the live deployment, and its
+`API_AUTH_EMAIL`/`PASSWORD` were empty — so even a started gateway called the
+API anonymously and every tool returned 401.
+
+**Fix (commits `f25350c`, `5da052c`).**
+
+- `POST /api/v1/tools/execute` runs the API's `ToolExecutor` with the caller's
+  user id — the chat's implementation, its contact resolution, VAT arithmetic
+  and posting/approval gate. Every gateway tool except the two statement
+  imports executes through it. A tool refusal is `success:false` and MCP
+  `isError:true`, not a transport error.
+- `skills/registry.yaml` is a generated, filtered copy of the API registry
+  (`scripts/sync_skill_registry.py`); `MCP_DOCUMENTATION.md` and `SKILL.md` are
+  generated from it (`scripts/gen_mcp_docs.py`). Tests fail on drift; the
+  OpenAPI counts are pinned (153 operations / 126 paths).
+- `API_TOKEN` (a pre-minted JWT for the owner, signed by the API key) is the
+  service credential; the login pair remains the fallback.
+
+**Deployment (systemd, alongside `aa-api`/`aa-ui`).**
+
+| | |
+|---|---|
+| Unit | `/etc/systemd/system/aa-mcp-gateway.service` — `uvicorn src.server:app` from `~/aa-run/gateway`, bound `127.0.0.1:3200`, API venv |
+| Env | `/etc/ledger-chat/gateway.env` (root:johnpellew 0640): `MCP_AUTH_TOKEN`, `API_TOKEN`, `SKILL_REGISTRY_PATH=~/aa-run/skills/registry.yaml`, `API_BASE_URL=http://127.0.0.1:8000` |
+| Compose | `API_TOKEN: ${API_TOKEN:-}` added to the `mcp-gateway` service for the compose path |
+
+**Live proof** (through `/message` with the MCP token):
+
+| Check | Result |
+|---|---|
+| `tools/list` | **44** tools |
+| `tools/call coa.list` | `success: true`, chart returned |
+| `tools/call contact.list` | `success: true`, contacts returned |
+| `tools/call gl.record_expense` without `contact` | `success: false` + `isError: true` — the executor's counterparty refusal, **no row written** |
+| api / gateway health | `/health` 200 on 8000 and 3200 |
+
+Tests: api **2796 passed / 52 skipped**, chat-ui **159**, gateway **23**,
+generated-doc and registry check green.
