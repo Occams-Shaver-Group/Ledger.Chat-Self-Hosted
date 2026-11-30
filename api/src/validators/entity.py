@@ -109,7 +109,10 @@ class EntityCreate(BaseModel):
     address_line2: Optional[str] = Field(default=None, max_length=255)
     city: Optional[str] = Field(default=None, max_length=100)
     postcode: Optional[str] = Field(default=None, max_length=20)
-    country: Optional[str] = Field(default="United Kingdom", max_length=100)
+    # None means "the jurisdiction's name" (issue #15): the literal that used
+    # to stand here made a US company print "United Kingdom" in the Company
+    # tab and on every invoice. An explicit value stays free text.
+    country: Optional[str] = Field(default=None, max_length=100)
     company_number: Optional[str] = Field(default=None, max_length=20)
     email: Optional[str] = Field(default=None, max_length=255)
     phone: Optional[str] = Field(default=None, max_length=50)
@@ -129,9 +132,10 @@ class EntityCreate(BaseModel):
         """Make every jurisdiction-dependent field agree, or raise a 422.
 
         The profile is the single source of truth: it supplies the currency,
-        the fiscal year and the tax system when omitted, and it refuses a
-        legal type, framework or currency that belongs to another country.
-        An unknown jurisdiction lists the supported codes in the message.
+        the fiscal year, the tax system and the printed postal country when
+        omitted, and it refuses a legal type, framework or currency that
+        belongs to another country. An unknown jurisdiction lists the
+        supported codes in the message.
         """
         try:
             profile = profile_for(self.jurisdiction)
@@ -146,6 +150,16 @@ class EntityCreate(BaseModel):
             self.fiscal_year_start = _fiscal_year(self.fiscal_year_start, profile)
         except JurisdictionProfileError as exc:
             raise ValueError(str(exc)) from exc
+
+        # Issue #15 — ``country`` is the seller address printed on invoices,
+        # and it is free text: a caller that names one is obeyed (a US company
+        # with a UK establishment prints the UK). What it must NOT do is fall
+        # back to the UK literal for every jurisdiction, which is what marked
+        # a US company as British in the Company tab.
+        if self.country is None or not self.country.strip():
+            self.country = profile.name
+        else:
+            self.country = self.country.strip()
 
         # Only an EXPLICIT tax_system is checked: omitting it (the old client)
         # means the profile decides. A US company must never land on UK VAT

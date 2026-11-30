@@ -3979,6 +3979,11 @@ window.saveCompanyEdit = async function() {
       'the invoice prints it, and the PDF cannot be issued without it.';
     return;
   }
+  // Issue #15 — the jurisdiction-dependent defaults must not be UK
+  // literals for a US/EU company. The profile is already loaded (the edit
+  // form was filled from it); a blank field falls back to the entity's own
+  // jurisdiction, never to a value from another country.
+  var countryProfile = addCompanyProfile((e.jurisdiction || 'GB').toUpperCase());
   var body = {
     name: name,
     // A select that cannot represent the stored value reads back ""; falling
@@ -3986,7 +3991,8 @@ window.saveCompanyEdit = async function() {
     // the whole PATCH (the address save is the point of this modal).
     legal_type: document.getElementById('co-legal-type').value || e.legal_type,
     framework: document.getElementById('co-framework').value || e.framework,
-    fiscal_year_start: document.getElementById('co-fys').value.trim() || '04-06',
+    fiscal_year_start: document.getElementById('co-fys').value.trim() ||
+      e.fiscal_year_start,
     vat_registered: document.getElementById('co-vat').checked,
     vat_number: document.getElementById('co-vat-number').value.trim() || null,
     vat_scheme: document.getElementById('co-vat-scheme').value || null,
@@ -3996,7 +4002,11 @@ window.saveCompanyEdit = async function() {
     address_line2: document.getElementById('co-address2').value.trim() || null,
     city: document.getElementById('co-city').value.trim() || null,
     postcode: document.getElementById('co-postcode').value.trim() || null,
-    country: document.getElementById('co-country').value.trim() || 'United Kingdom',
+    // Issue #15 — a blank country used to become "United Kingdom" for every
+    // company, which is how a US company was marked as a UK one. It follows
+    // the entity's own jurisdiction profile instead.
+    country: document.getElementById('co-country').value.trim() ||
+      (countryProfile && countryProfile.name) || e.country || null,
     company_number: document.getElementById('co-company-number').value.trim() || null,
     email: document.getElementById('co-email').value.trim() || null,
     phone: document.getElementById('co-phone').value.trim() || null
