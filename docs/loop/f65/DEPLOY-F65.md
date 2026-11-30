@@ -122,3 +122,15 @@ API anonymously and every tool returned 401.
 
 Tests: api **2796 passed / 52 skipped**, chat-ui **159**, gateway **23**,
 generated-doc and registry check green.
+
+## PR #13 merged and deployed (2026-11-30 16:14 UTC)
+
+The invoice-printing fix (`bugfix/12-attempt-1`) was re-merged with main and
+merged as **PR #13**, merge commit **`481ddca`**; issue **#12** closed
+automatically (`Fixes #12`). Suites on the merge: api 2796 passed / 52
+skipped, chat-ui 167, gateway 23.
+
+Deployed from `origin/main` (rsync, `BUILD` = `481ddca`), `aa-ui` restarted.
+Live check: UI 200, `APP_BUILD = 481ddca`, and the served page carries the
+`seller_identity_incomplete` guard (3 occurrences). `~/aa-work` reset to the
+merge commit.
