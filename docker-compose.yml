@@ -142,6 +142,8 @@ services:
       # one-line values into .env (\n escapes are expanded by the app).
       JWT_PRIVATE_KEY: ${JWT_PRIVATE_KEY:?JWT_PRIVATE_KEY is required (run scripts/gen-jwt-keys.sh; see .env.example)}
       JWT_PUBLIC_KEY: ${JWT_PUBLIC_KEY:?JWT_PUBLIC_KEY is required (run scripts/gen-jwt-keys.sh; see .env.example)}
+      # Read access for the fix worker (X-Bugfix-Worker-Token). Unset closes it.
+      BUGFIX_WORKER_TOKEN: ${BUGFIX_WORKER_TOKEN:-}
       LLM_TIMEOUT: ${LLM_TIMEOUT:-60}
     volumes:
       - ./api:/app

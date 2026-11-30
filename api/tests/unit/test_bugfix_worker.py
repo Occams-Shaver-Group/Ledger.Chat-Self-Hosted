@@ -295,3 +295,72 @@ def test_in_progress_still_blocks_until_the_sweep_runs() -> None:
         max_tries=2,
     )
     assert ok is False and "in progress" in reason
+
+
+# ---------------------------------------------------------------------------
+# Oldest first, and the stored evidence
+# ---------------------------------------------------------------------------
+
+
+async def test_open_issues_asks_for_the_oldest_and_sorts_locally(monkeypatch) -> None:
+    """GitHub defaults to newest-first; one issue per pass turned that into a
+    LIFO backlog where an older report could starve. Both the request and the
+    local order must say oldest-first."""
+    broker = worker.Broker()
+    calls: list[str] = []
+
+    async def fake_call(method: str, path: str, payload=None):
+        calls.append(path)
+        return [
+            {"number": 9, "body": "newer"},
+            {"number": 4, "body": "older"},
+            {"number": 7, "body": "pull", "pull_request": {}},
+        ]
+
+    monkeypatch.setattr(broker, "call", fake_call)
+    issues = await broker.open_issues()
+
+    assert "sort=created" in calls[0]
+    assert "direction=asc" in calls[0]
+    assert [issue["number"] for issue in issues] == [4, 9]
+
+
+async def test_no_api_token_means_no_fetch(monkeypatch) -> None:
+    monkeypatch.delenv("BUGFIX_API_TOKEN", raising=False)
+    assert await worker.fetch_stored_report("r1") is None
+
+
+def test_the_brief_uses_the_stored_row_not_the_capped_excerpt(tmp_path) -> None:
+    detail = {
+        "status": "filed",
+        "notes": "Stored notes",
+        "screenshot_present": True,
+        "context": {
+            "console": ["full line one", "full line two"],
+            "requests": [
+                {"method": "GET", "url": "/api/invoices", "status": 500, "error": "boom"}
+            ],
+            "api_version": "abc123",
+            "user_agent": "Firefox/120",
+            "entity_id": "entity-1",
+            "reported_at": "2026-11-30T08:00:00Z",
+        },
+    }
+    shot = tmp_path / "issue-4-attempt-1.png"
+    brief = worker.build_brief(
+        issue(), worker.parse_report(BODY), detail=detail, screenshot_path=shot
+    )
+
+    assert "full line one" in brief
+    assert "GET /api/invoices → 500 boom" in brief
+    assert "api version: abc123" in brief
+    assert "browser: Firefox/120" in brief
+    assert "screenshot: yes" in brief
+    assert str(shot) in brief
+    assert "Look at it before changing code" in brief
+
+
+def test_the_brief_still_stands_when_the_stored_row_is_missing() -> None:
+    brief = worker.build_brief(issue(), worker.parse_report(BODY))
+    assert "error: TypeError: null" in brief
+    assert "Screenshot" not in brief

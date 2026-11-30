@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+import secrets
 import uuid
 from typing import Callable, Optional
 
@@ -137,6 +139,17 @@ async def get_current_user(
     return user
 
 
+#: The fix worker reads the stored report (console, requests, screenshot)
+#: through the API instead of the public issue text. It carries this header
+#: with the value of BUGFIX_WORKER_TOKEN; the token is compared in constant
+#: time and the path is closed whenever the variable is unset.
+WORKER_TOKEN_HEADER = "X-Bugfix-Worker-Token"
+
+
+def _worker_token() -> str:
+    return os.getenv("BUGFIX_WORKER_TOKEN", "").strip()
+
+
 async def get_optional_user(
     request: Request,
     credentials: Optional[HTTPAuthorizationCredentials] = Depends(_bearer_scheme),
@@ -153,6 +166,29 @@ async def get_optional_user(
         return await get_current_user(request, credentials, db)
     except HTTPException:
         return None
+
+
+async def get_current_user_or_worker(
+    request: Request,
+    user: Optional[User] = Depends(get_optional_user),
+) -> Optional[User]:
+    """A JWT user, or None for the trusted fix worker.
+
+    The worker is not a user: routes that use this dependency must treat
+    ``None`` as "service caller" and skip the ownership question. A valid
+    token wins; otherwise a bearer token is required exactly as before.
+    """
+    expected = _worker_token()
+    presented = request.headers.get(WORKER_TOKEN_HEADER, "")
+    if expected and presented and secrets.compare_digest(presented, expected):
+        return None
+    if user is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Missing or invalid authorization",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    return user
 
 
 # ---------------------------------------------------------------------------

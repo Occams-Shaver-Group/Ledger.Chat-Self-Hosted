@@ -319,6 +319,11 @@ async def _recent_duplicate(
     return result.scalars().first()
 
 
+async def load_report(db: AsyncSession, report_id: Any) -> Optional[BugReport]:
+    """One stored report, or None. The read seam for the owner and the worker."""
+    return await db.get(BugReport, report_id)
+
+
 async def submit(
     db: AsyncSession,
     *,
