@@ -1534,11 +1534,46 @@ var booksGen = 0;
 // a console line can carry a token, and the repository is public.
 var APP_BUILD = "__AA_BUILD__";
 var BugCapture = { console: [], requests: [], max: 40 };
+// The buffer is per TAB and survives a reload: a reporter who reloads the
+// broken view (or whose failed download navigates away) must not lose the
+// evidence before they click the bug button. sessionStorage is redacted text
+// only — the same lines that would have gone into the report.
+var BUG_CAPTURE_KEY = 'aa.bugcapture.v1';
+
+function persistBugCapture() {
+  try {
+    sessionStorage.setItem(BUG_CAPTURE_KEY, JSON.stringify({
+      console: BugCapture.console,
+      requests: BugCapture.requests
+    }));
+  } catch (e) { /* private mode / quota: capture still works in memory */ }
+}
+
+function hydrateBugCapture() {
+  try {
+    var raw = sessionStorage.getItem(BUG_CAPTURE_KEY);
+    if (!raw) return;
+    var data = JSON.parse(raw);
+    if (data && Array.isArray(data.console)) {
+      BugCapture.console = data.console.slice(-BugCapture.max);
+    }
+    if (data && Array.isArray(data.requests)) {
+      BugCapture.requests = data.requests.slice(-20);
+    }
+  } catch (e) { /* a corrupt buffer is no buffer */ }
+}
+
+function clearBugCapture() {
+  BugCapture.console.length = 0;
+  BugCapture.requests.length = 0;
+  try { sessionStorage.removeItem(BUG_CAPTURE_KEY); } catch (e) { /* as above */ }
+}
 
 function recordBugLine(line) {
   try {
     BugCapture.console.push(String(line).slice(0, 500));
     if (BugCapture.console.length > BugCapture.max) BugCapture.console.shift();
+    persistBugCapture();
   } catch (e) { /* capture must never break the app */ }
 }
 
@@ -1546,7 +1581,31 @@ function recordBugRequest(item) {
   try {
     BugCapture.requests.push(item);
     if (BugCapture.requests.length > 20) BugCapture.requests.shift();
+    persistBugCapture();
   } catch (e) { /* as above */ }
+}
+
+// A status alone ("→ 422") tells a fixer that it failed, not why. Keep a
+// short, redacted copy of the error text. Never a success body, never a
+// binary (a PDF read as text is noise), never more than 200 characters.
+function attachBugDetail(item, text) {
+  try {
+    var detail = redactClient(String(text == null ? '' : text).replace(/\s+/g, ' ').trim()).slice(0, 200);
+    if (!detail) return;
+    item.detail = detail;
+    persistBugCapture();
+  } catch (e) { /* ignore */ }
+}
+
+function recordBugResponseDetail(item, resp) {
+  try {
+    var type = (resp.headers && resp.headers.get('content-type')) || '';
+    if (!/json|text/i.test(type)) return;
+    var length = parseInt((resp.headers && resp.headers.get('content-length')) || '0', 10);
+    if (length > 100000) return;
+    // clone(): the caller still receives an unread body.
+    resp.clone().text().then(function(text) { attachBugDetail(item, text); }).catch(function() {});
+  } catch (e) { /* ignore */ }
 }
 
 // Same shapes the server redacts, applied here too: a token that never leaves
@@ -1562,6 +1621,7 @@ function redactClient(text) {
 }
 
 (function installBugCapture() {
+  hydrateBugCapture();
   ['error', 'warn'].forEach(function(level) {
     var original = console[level];
     if (typeof original !== 'function') return;
@@ -1592,7 +1652,11 @@ function redactClient(text) {
       var method = (init && init.method) || 'GET';
       var url = typeof input === 'string' ? input : ((input && input.url) || '');
       return originalFetch.apply(this, arguments).then(function(resp) {
-        if (!resp.ok) recordBugRequest({ method: method, url: url, status: resp.status });
+        if (!resp.ok) {
+          var item = { method: method, url: url, status: resp.status };
+          recordBugRequest(item);
+          recordBugResponseDetail(item, resp);
+        }
         return resp;
       }, function(err) {
         recordBugRequest({
@@ -1603,6 +1667,46 @@ function redactClient(text) {
       });
     };
   }
+})();
+
+// XMLHttpRequest is a second transport: an endpoint called this way would be
+// invisible to the fetch wrapper. The outcome is observed on loadend; the
+// request body is never read (same reason as above).
+(function installXhrCapture() {
+  var XHR = window.XMLHttpRequest;
+  if (!XHR || !XHR.prototype) return;
+  var originalOpen = XHR.prototype.open;
+  var originalSend = XHR.prototype.send;
+  XHR.prototype.open = function(method, url) {
+    try {
+      this.__bugMethod = method || 'GET';
+      this.__bugUrl = (typeof url === 'string' ? url : String(url || ''));
+    } catch (e) { /* ignore */ }
+    return originalOpen.apply(this, arguments);
+  };
+  XHR.prototype.send = function() {
+    var xhr = this;
+    try {
+      xhr.addEventListener('loadend', function() {
+        try {
+          var status = xhr.status || 0;
+          if (status === 0) {
+            recordBugRequest({
+              method: xhr.__bugMethod || 'GET', url: xhr.__bugUrl || '', status: 0,
+              error: 'network error, timeout or abort'
+            });
+          } else if (status >= 400) {
+            var item = { method: xhr.__bugMethod || 'GET', url: xhr.__bugUrl || '', status: status };
+            recordBugRequest(item);
+            if (!xhr.responseType || xhr.responseType === 'text') {
+              attachBugDetail(item, xhr.responseText);
+            }
+          }
+        } catch (e) { /* ignore */ }
+      });
+    } catch (e) { /* ignore */ }
+    return originalSend.apply(this, arguments);
+  };
 })();
 
 function openBugReport() {
@@ -1693,8 +1797,7 @@ async function sendBugReport() {
     }
     if (data.status === 'filed') {
       if (notesEl) notesEl.value = '';
-      BugCapture.console.length = 0;
-      BugCapture.requests.length = 0;
+      clearBugCapture();
     }
   } catch (e) {
     if (errorEl) { errorEl.textContent = 'Could not send the report: ' + e.message; errorEl.style.display = 'block'; }

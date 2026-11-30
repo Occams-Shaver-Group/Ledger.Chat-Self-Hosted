@@ -3324,3 +3324,78 @@ def test_f62_the_screenshot_shows_the_view_not_the_dialog() -> None:
     assert "overlay.style.visibility = '';" in shot
     # The dialog is hidden BEFORE the canvas is taken, and restored after.
     assert shot.index("visibility = 'hidden'") < shot.index("html2canvas(document.body")
+
+
+def test_f62_a_failed_xhr_is_captured_like_a_failed_fetch() -> None:
+    """A second transport must not be a blind spot: XMLHttpRequest has its own
+    wrapper, opened at the same place as fetch, and it records on loadend —
+    both an HTTP failure and a network error (status 0)."""
+    html = CHATUI_INDEX.read_text(encoding="utf-8")
+    xhr = html.split("(function installXhrCapture() {", 1)[1].split("\n})();", 1)[0]
+
+    assert "XHR.prototype.open" in xhr
+    assert "XHR.prototype.send" in xhr
+    assert "this.__bugMethod" in xhr and "this.__bugUrl" in xhr
+    assert "addEventListener('loadend'" in xhr
+    assert "status >= 400" in xhr
+    assert "status === 0" in xhr
+    assert "recordBugRequest(" in xhr
+    # The request body is never read; only the response text of a failure is.
+    assert "responseText" in xhr
+    assert "requestBody" not in xhr and "init.body" not in xhr
+
+
+def test_f62_a_failed_request_keeps_a_bounded_redacted_detail() -> None:
+    """Status alone says that it failed, not why. The error text is kept —
+    redacted, whitespace-collapsed and capped — and only for a failure."""
+    html = CHATUI_INDEX.read_text(encoding="utf-8")
+
+    detail = html.split("function attachBugDetail(item, text) {", 1)[1].split("\n}", 1)[0]
+    assert "redactClient(" in detail
+    assert ".replace(/\\s+/g, ' ')" in detail
+    assert ".slice(0, 200)" in detail
+    assert "item.detail = detail" in detail
+    assert "persistBugCapture();" in detail
+
+    reader = html.split("function recordBugResponseDetail(item, resp) {", 1)[1].split(
+        "\n}", 1
+    )[0]
+    assert "/json|text/i.test(type)" in reader  # never reads a PDF or image
+    assert "length > 100000" in reader
+    assert "resp.clone().text()" in reader  # the caller's body stays unread
+
+    wrapper = html.split("window.fetch = function(input, init) {", 1)[1].split("\n    };", 1)[0]
+    failure = wrapper.split("if (!resp.ok) {", 1)[1].split("}\n        return resp;", 1)[0]
+    assert "recordBugRequest(item)" in failure
+    assert "recordBugResponseDetail(item, resp)" in failure
+
+
+def test_f62_capture_survives_a_reload_until_the_report_is_filed() -> None:
+    """A reporter who reloads the broken view must not lose the evidence:
+    the buffer is per tab, hydrated before any handler is installed, and
+    cleared only when the report is actually filed."""
+    html = CHATUI_INDEX.read_text(encoding="utf-8")
+
+    assert "var BUG_CAPTURE_KEY = 'aa.bugcapture.v1';" in html
+    persist = html.split("function persistBugCapture() {", 1)[1].split("\n}", 1)[0]
+    assert "sessionStorage.setItem(BUG_CAPTURE_KEY" in persist
+    hydrate = html.split("function hydrateBugCapture() {", 1)[1].split("\n}", 1)[0]
+    assert "sessionStorage.getItem(BUG_CAPTURE_KEY)" in hydrate
+    assert "slice(-BugCapture.max)" in hydrate
+    assert "slice(-20)" in hydrate
+
+    install = html.split("(function installBugCapture() {", 1)[1].split("\n", 2)
+    assert install[1].strip() == "hydrateBugCapture();"
+
+    line = html.split("function recordBugLine(line) {", 1)[1].split("\n}", 1)[0]
+    req = html.split("function recordBugRequest(item) {", 1)[1].split("\n}", 1)[0]
+    assert "persistBugCapture();" in line
+    assert "persistBugCapture();" in req
+
+    clear = html.split("function clearBugCapture() {", 1)[1].split("\n}", 1)[0]
+    assert "BugCapture.console.length = 0" in clear
+    assert "BugCapture.requests.length = 0" in clear
+    assert "sessionStorage.removeItem(BUG_CAPTURE_KEY)" in clear
+
+    filed = html.split("if (data.status === 'filed') {", 1)[1].split("}\n  } catch", 1)[0]
+    assert "clearBugCapture();" in filed
