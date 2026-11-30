@@ -12,12 +12,9 @@ Rates are integer basis points (2000 = 20%, 825 = 8.25%). ``recoverable`` is
 whether tax paid under the jurisdiction is normally reclaimable: VAT is,
 US sales tax is not.
 
-Known constraint: the F63-1 unique index is on ``(country,
-COALESCE(state,''), COALESCE(locality,''))``, so only one row can exist per
-scope. The four UK labels are all country-level, which means a real database
-stores only the first of them; the table below is the contract's 14 rows and
-the counts are exact against it, but the UK rows need a fourth discriminator
-(the label) in the index before all four can be inserted.
+The F63-1 unique index is on ``(country, COALESCE(state,''),
+COALESCE(locality,''), label)``, so the four UK labels are four rows at the
+same country scope and all 14 seed rows can coexist.
 """
 
 from __future__ import annotations
@@ -107,3 +104,27 @@ async def seed_tax_jurisdictions(db: AsyncSession) -> tuple[int, int]:
     if inserted:
         await db.commit()
     return inserted, len(SEED) - inserted
+
+
+async def seed_tax_jurisdictions_safely() -> tuple[int, int]:
+    """Seed the default rates at boot; a failure must not stop the API.
+
+    A fresh self-host install used to need a manual step that had no command:
+    the rates come from a service, not a migration, and without them a US
+    company starts with no rates to choose. Seeding is idempotent and never
+    overwrites an edited row, so running it on every boot is safe.
+    """
+    import logging
+
+    from src.config.database import get_session_factory
+
+    log = logging.getLogger("uvicorn.error")
+    try:
+        async with get_session_factory()() as db:
+            inserted, present = await seed_tax_jurisdictions(db)
+    except Exception:  # noqa: BLE001 — the API must still start
+        log.warning("Tax jurisdiction seed skipped", exc_info=True)
+        return 0, 0
+    if inserted:
+        log.info("Seeded %s default tax jurisdiction rate(s)", inserted)
+    return inserted, present

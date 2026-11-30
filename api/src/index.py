@@ -40,6 +40,7 @@ from src.routes.tax import router as tax_return_router
 from src.routes.transactions import router as transactions_router
 from src.routes.vat import router as vat_router
 from src.services.ledger_outbox import LedgerOutboxService
+from src.services.tax_jurisdiction_seed import seed_tax_jurisdictions_safely
 from src.scheduler.service import (
     run_forever as run_scheduled_reports,
     scheduler_enabled,
@@ -60,6 +61,10 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     """
     if os.getenv("FORNANCE_LEDGER_URL"):
         await LedgerOutboxService.replay_pending_safely()
+    # The default tax rates are a service, not a migration. Seed them on boot
+    # so a fresh install can create a US/EU company without a manual step;
+    # idempotent, never overwrites an edited row, never blocks startup.
+    await seed_tax_jurisdictions_safely()
     # Review finding 30: a schedule stored a next_run nobody compared to a
     # clock. The runner ticks in-process; SCHEDULER_ENABLED=0 turns it off
     # for tests and for a deployment that runs the loop on a timer instead.
