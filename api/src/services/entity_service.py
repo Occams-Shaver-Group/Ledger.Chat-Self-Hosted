@@ -11,6 +11,8 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.models.entity import Entity
+from src.models.transaction import Transaction
+from src.services.formance_client import formance_client
 from src.services.jurisdiction_profiles import (
     profile_for,
     validate_currency,
@@ -66,6 +68,23 @@ class DuplicateLedgerNameError(EntityServiceError):
         )
 
 
+class EntityInUseError(EntityServiceError):
+    """The entity has transactions, so it may not be deleted (issue #9).
+
+    Deletion is the soft-delete flag, so there is no database FK to stop it.
+    The guard is the contract the reporter asked for: an unused company can
+    be removed, one with ANY transaction (draft or posted, Postgres or
+    Formance) cannot.
+    """
+
+    def __init__(self, name: str) -> None:
+        super().__init__(
+            f"Entity '{name}' has transactions and cannot be deleted",
+            status_code=409,
+            error_type="entity_in_use",
+        )
+
+
 class AmbiguousEntityError(EntityServiceError):
     """More than one active entity — an explicit entity_id is required."""
 
@@ -87,7 +106,17 @@ class EntityService:
         name: str,
         exclude_id: Optional[uuid.UUID] = None,
     ) -> bool:
-        stmt = select(Entity).where(Entity.name == name)
+        """True when an ACTIVE entity already uses this name.
+
+        A soft-deleted company (issue #9) no longer holds its name: the user
+        created it by mistake and must be able to create the corrected
+        company under the same name. Migration 042 mirrors this rule in the
+        database with a partial unique index over ``is_active``.
+        """
+        stmt = select(Entity).where(
+            Entity.name == name,
+            Entity.is_active.is_(True),
+        )
         if exclude_id is not None:
             stmt = stmt.where(Entity.id != exclude_id)
         result = await db.execute(stmt)
@@ -194,9 +223,14 @@ class EntityService:
         entity_id: uuid.UUID,
         data: EntityUpdate,
     ) -> Entity:
-        """Partially update an entity. Raises EntityNotFoundError."""
+        """Partially update an entity. Raises EntityNotFoundError.
+
+        A soft-deleted company (issue #9) is gone from the user's point of
+        view and must not be editable — otherwise a direct PATCH could
+        resurrect its name into the partial unique index.
+        """
         entity = await EntityService.get_entity(db, entity_id)
-        if entity is None:
+        if entity is None or not entity.is_active:
             raise EntityNotFoundError(entity_id)
 
         update_data = data.model_dump(exclude_unset=True)
@@ -255,6 +289,65 @@ class EntityService:
         for field, value in update_data.items():
             setattr(entity, field, value)
 
+        await db.commit()
+        await db.refresh(entity)
+        return entity
+
+    @staticmethod
+    async def entity_in_use(db: AsyncSession, entity: Entity) -> bool:
+        """True when the company has ANY transaction (issue #9).
+
+        Postgres is authoritative: every journal the app records is a
+        ``transactions`` row stamped with the entity, drafts included. The
+        Formance leg catches ledger postings the app has no row for; it is
+        best-effort (a transport failure degrades to not-in-use) so the
+        guard never blocks a delete merely because the ledger is
+        unreachable, exactly like the account delete guard (Contract F39).
+        """
+        result = await db.execute(
+            select(Transaction.id)
+            .where(Transaction.entity_id == entity.id)
+            .limit(1)
+        )
+        if result.scalar_one_or_none() is not None:
+            return True
+
+        try:
+            formance = await formance_client.list_transactions(
+                entity.ledger_name, page_size=1
+            )
+        except Exception as exc:  # noqa: BLE001 — guard degrades, never blocks
+            logger.warning(
+                "entity_in_use: Formance check for ledger '%s' failed (%s); "
+                "treating as not in use (Postgres remains authoritative)",
+                entity.ledger_name,
+                exc,
+            )
+            return False
+        return bool(formance.get("data"))
+
+    @staticmethod
+    async def delete_entity(
+        db: AsyncSession,
+        entity_id: uuid.UUID,
+    ) -> Entity:
+        """Delete an UNUSED company by clearing its soft-delete flag.
+
+        Issue #9 — the user created a company by mistake and needs a way to
+        remove it. Deletion is refused with :class:`EntityInUseError` (409)
+        as soon as the company has any transaction; an already-deleted or
+        unknown company is a 404. Nothing is erased: the row and its books
+        remain for the audit trail, which is why the name is freed for
+        reuse by the partial unique index (migration 042).
+        """
+        entity = await EntityService.get_entity(db, entity_id)
+        if entity is None or not entity.is_active:
+            raise EntityNotFoundError(entity_id)
+
+        if await EntityService.entity_in_use(db, entity):
+            raise EntityInUseError(entity.name)
+
+        entity.is_active = False
         await db.commit()
         await db.refresh(entity)
         return entity

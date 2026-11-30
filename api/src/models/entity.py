@@ -230,7 +230,17 @@ class Entity(Base):
             f"accounting_basis = ANY(ARRAY[{', '.join(repr(v) for v in VALID_ACCOUNTING_BASES)}])",
             name="ck_entities_accounting_basis",
         ),
-        Index("ix_entities_name", "name", unique=True),
+        # Issue #9: a soft-deleted company releases its name, so the user who
+        # created it by mistake can create the corrected company under the
+        # same name. Active rows stay globally unique; inactive duplicates
+        # are allowed and invisible (GET / is active-only by default).
+        Index(
+            "ix_entities_name",
+            "name",
+            unique=True,
+            postgresql_where=text("is_active"),
+            sqlite_where=text("is_active"),
+        ),
         Index("ix_entities_ledger_name", "ledger_name", unique=True),
         Index("ix_entities_created_by", "created_by"),
         Index("ix_entities_is_active", "is_active"),

@@ -435,6 +435,12 @@
     font-size:12.5px; font-weight:500; cursor:pointer; font-family:inherit;
   }
   .modal-btn-secondary:hover { background:#1f2228; }
+  .modal-btn-danger {
+    flex:1; background:transparent; color:#e06c6c;
+    border:1px solid #5a2b2b; border-radius:9px; padding:10px;
+    font-size:12.5px; font-weight:600; cursor:pointer; font-family:inherit;
+  }
+  .modal-btn-danger:hover { background:#2a1717; }
   /* ── Chart of Accounts in-report CRUD (F39) ── */
   .coa-toolbar { display:flex; justify-content:flex-end; margin-bottom:10px; gap:8px; }
   .coa-row-btn {
@@ -1321,6 +1327,7 @@
       </div>
       <div class="modal-btn-row" id="company-view-actions">
         <button class="modal-btn-secondary" onclick="startCompanyEdit()">Edit</button>
+        <button class="modal-btn-danger" id="delete-company-btn" onclick="deleteCompany()">Delete company</button>
         <button class="modal-btn-secondary" onclick="closeCompanyAdmin()">Close</button>
       </div>
       <div class="admin-section-title">Users</div>
@@ -1774,6 +1781,14 @@ async function loadEntitiesFromAPI() {
       syncEntitySelect();
       return items;
     }
+    // Issue #9 — deleting the last company must clear the switcher, not
+    // leave the deleted company's option behind. A successful empty list is
+    // different from a failed fetch (the catch below reports that instead).
+    _apiEntitiesCache = [];
+    renderEntitySelect([]);
+    AppState.entityId = null;
+    syncEntitySelect();
+    return [];
   } catch(e) {
     var entityLabel = document.getElementById('entity-label');
     if (entityLabel) entityLabel.textContent = 'Entities unavailable';
@@ -3792,6 +3807,43 @@ window.saveCompanyEdit = async function() {
     syncEntitySelect();
   } catch (e2) {
     err.textContent = 'Could not save: ' + e2.message;
+  }
+};
+
+// Issue #9 — remove a company created by mistake. The API refuses (409) as
+// soon as the company has any transaction; its message is shown here, so the
+// user learns the rule instead of seeing a silent failure.
+window.deleteCompany = async function() {
+  var e = currentEntity();
+  var err = document.getElementById('company-admin-error');
+  if (err) err.textContent = '';
+  if (!e) {
+    if (err) err.textContent = 'Select an entity in the topbar first.';
+    return;
+  }
+  if (!window.confirm(
+    'Delete "' + e.name + '"?\n\n' +
+    'This cannot be undone. A company with transactions cannot be deleted.'
+  )) return;
+
+  try {
+    var resp = await fetch('/api/entities/' + encodeURIComponent(e.id), {
+      method: 'DELETE'
+    });
+    var data = await resp.json().catch(function() { return null; });
+    if (!resp.ok) {
+      if (err) {
+        err.textContent = 'Could not delete the company: ' +
+          adminErrorMessage(data, resp.status);
+      }
+      return;
+    }
+    closeCompanyAdmin();
+    var items = await loadEntitiesFromAPI();
+    AppState.entityId = (items && items.length) ? String(items[0].id) : null;
+    switchEntity(AppState.entityId);
+  } catch (e2) {
+    if (err) err.textContent = 'Could not delete the company: ' + e2.message;
   }
 };
 
