@@ -66,3 +66,34 @@ both syntaxes once issued.
   BR-61; no live invoice carries a means code yet.
 - Deploy weight: the image/venv now carries `saxonche` (~105 MB) and the
   vendored validation artefacts (~4.8 MB).
+
+## Addendum 2026-11-30 09:46–09:52 UTC — F62-2e, the read-back path
+
+Code-only. Commit `0baff54` (on top of the F64 docs commit `47e4fad`), no
+migration; schema stays **046**.
+
+| | |
+|---|---|
+| What | `GET /api/v1/bug-reports/{id}` and `/{id}/screenshot`; the worker reads the stored row and takes issues **oldest first** |
+| Backups | `~/backups/aa-run-pre-f62-2e-20261130-094559.tgz` (140 MB) |
+| Env | `BUGFIX_WORKER_TOKEN` appended to `/etc/ledger-chat/api.env`; `BUGFIX_API_URL` + `BUGFIX_API_TOKEN` (same 64-hex value) to `/etc/ledger-chat/bugfix.env`; `aa-api` restarted |
+| Deploy | `git archive origin/main` from `~/aa-work` → rsync into `~/aa-run` (no `--delete`); `BUILD` = `0baff54` |
+
+Smoke checks (live, report #12 `aaca8187-…`):
+
+| Check | Result |
+|---|---|
+| `GET /api/v1/bug-reports/{id}` with `X-Bugfix-Worker-Token` | **200** — issue 12, 2 failed requests, `screenshot_present: true` |
+| `GET …/screenshot` with the token | **200**, `image/png`, **568,083 bytes**, PNG 2395×1516 RGBA |
+| same GET without a token | **401** |
+| `POST /api/v1/bug-reports` without a JWT | **401** (the service token cannot submit) |
+| worker `--dry-run` (new code, brief dir in `/tmp`) | picked **#11 before #12**; read the stored report; wrote `screenshot.png` (412,784 bytes) beside the brief |
+
+The first mount answered the worker with 401: `index.py` included the router
+with a blanket `get_current_user`, which ran before the route's own dependency.
+The router is now included without it — the POST declares its own auth — and a
+regression test removes the test override to prove the token alone reaches the
+route.
+
+Rollback: restore the tar over `~/aa-run` and remove the two env additions;
+restart `aa-api`. No data change.
