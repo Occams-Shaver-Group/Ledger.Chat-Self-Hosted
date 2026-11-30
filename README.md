@@ -6,7 +6,7 @@ of accounts, reporting framework, tax system and currency; the company keeps
 **one base currency** (GBP, USD or EUR) and may record **foreign-currency
 documents** at an explicit transaction-date rate, with realised settlement
 differences and period-end revaluation (F64-3). Every operation is an HTTP
-endpoint; **44 of the 152 API operations** are also MCP tools, so an LLM agent
+endpoint; **44 of the 153 API operations** are also MCP tools, so an LLM agent
 can run most of the books; a small chat UI covers the same ground for a human.
 
 Money is **integer minor units** (pence/cents) everywhere. Double-entry is
@@ -36,7 +36,7 @@ The short version:
 | Double-entry engine, COA, contacts, transactions, invoices, bank import, reconciliation, VAT records, UK MTD submission, reports, multi-entity scoping | Implemented; unit- and integration-tested. MTD is a real HMRC client (test API by default) with MVP limits: the period key is hardcoded `#001`, the UK gate checks the active entity, and the digital-link check is arithmetic |
 | Formance mirror + parity checker | Implemented; live suite passes against Formance v2.3.21 |
 | Chat UI (`chat-ui/`) | Implemented: entity switcher, COA/contacts/accounts admin, chat, plain-English books, invoices (draft → approve → PDF/send, correctable in place), Financial Reports, collapsible panes, and in-app bug reporting |
-| MCP gateway (`gateway/`) | 44 tools, all mapped; several schemas omit fields the API requires, so the call works only when those are sent |
+| MCP gateway (`gateway/`) | 44 tools over SSE, every one executed by the API's own `ToolExecutor` (`POST /api/v1/tools/execute`) — the chat's implementation, not a REST guess. Auth is fail-closed (`MCP_AUTH_TOKEN`); money tools run as the gateway's API user and pass the posting gate |
 | Authentication | **Enforced everywhere.** Every business router requires a JWT; the chat UI has a session login; the MCP gateway requires `MCP_AUTH_TOKEN` and refuses to start without it; the chat socket authenticates its handshake. The entities router has exactly **one** public route — `GET /api/v1/entities/setup-options`, which the Add Company form loads before any other entity call; `GET /api/v1/entities` and every other entity route still require a JWT |
 | Posting gate | **Enforced on four paths, not every one** — `POST /api/v1/transactions/{id}/post` (via `ensure_approved`), the orchestrator approve, the chat `gl.*` tools and `POST /invoices/{id}/approve`. At or above the 500 threshold (in the company's currency) a draft needs an approved request. Reconciliation `create_and_match`, invoice credit notes, the invoice cancel reversal and recurring processing post directly and are **not** gated (known gap, pre-existing) |
 | VAT to the ledger | Wired: return boxes derive from the 2210/2220 and Revenue/Expense movements, so a filing reflects the ledger. A US invoice credits **2200 Sales Tax Payable** instead (never recoverable); a VAT invoice credits 2210 |
@@ -316,13 +316,14 @@ for distilled memory.
 
 ## API surface
 
-**152 operations over 125 paths** (24 route modules, 25 tags including
+**153 operations over 126 paths** (25 route modules, 26 tags including
 Health), described by the live OpenAPI schema at
 `/docs` and `/openapi.json`. Groups: auth, entities, coa, contacts,
 transactions, orchestrator, chat, invoices, bank, bank rules, reconciliation,
 vat, mtd, tax returns, reports, formance reports, documents, approvals,
-recurring, open banking, ledger outbox, fx, bug reports, health. (Counted from
-the running OpenAPI schema on 2026-11-30; the schema is authoritative.)
+recurring, open banking, ledger outbox, fx, bug reports, tools, health.
+(Counted from the running OpenAPI schema on 2026-11-30; the schema is
+authoritative.)
 
 The chat UI and MCP gateway sit on top of these; they do not have privileged
 access to anything the API does not expose.
@@ -332,28 +333,25 @@ access to anything the API does not expose.
 - There are **two catalogues, for two surfaces**, and they are not the same
   list: `api/src/skills/registry.yaml` (**46** tools) is what the chat tool
   router offers and every entry is implemented in
-  `api/src/services/tool_executor.py`; `skills/registry.yaml` (**44**) is the
-  gateway's catalogue (mounted at `/app/skills/registry.yaml`) and every entry
-  has an endpoint mapping. The two extras exist only on the chat path:
-  `memory.search` (no HTTP endpoint) and `coa.delete_account` (the API's soft
-  delete at `DELETE /api/v1/coa/{id}` exists, but the gateway does not map it).
+  `api/src/services/tool_executor.py`; `skills/registry.yaml` (**44**) is a
+  generated, filtered copy of it (the two extras — `memory.search` and
+  `coa.delete_account` — stay chat-only). `scripts/sync_skill_registry.py
+  --check` fails if the copy drifts.
+- **One execution path.** Every gateway tool except the two statement imports
+  runs through `POST /api/v1/tools/execute`, which calls the same
+  `ToolExecutor` as the chat. The gateway no longer maps a tool schema onto a
+  guessed REST route, so `tools/list` is the real contract. A tool-level
+  refusal is `success: false` (MCP `isError: true`), not a transport error.
 - `invoice.send` now **requires an approved invoice** — it refuses with 422
   `invoice_not_approved`. There is no `invoice.approve` tool: approval is a
   human action in the UI (or `POST /api/v1/invoices/{id}/approve`).
-- Some advertised schemas are not the API contract: a required field is
-  missing (`gl.*` need an `idempotency_key`; the `gl.record_*` tools also
-  their `postings`; `recon.start` its four date/balance fields; `report.run`
-  advertises `report_type`, which is not an API field, and omits the
-  `template_name`; `report.schedule` its `template_id`, `schedule` and
-  `next_run`), and `invoice.create` lists `issue_date`/`due_date` without
-  marking them required. Extra arguments pass through, so the call works
-  when they are sent; [`SKILL.md`](SKILL.md) records the API-verified
-  contract for all 44 tools.
-- `bank.import_csv/ofx` read inside `IMPORT_DIR` (default `/app/imports`) and
-  refuse any other path.
-- [`SKILL.md`](SKILL.md) is the agent-facing tool reference. Its parameter
-  tables contain known drift for the `vat.*`, `recon.*` and `business.*` tools;
-  the MCP gateway document is being corrected against the registry.
+- `bank.import_csv/ofx` upload a file that must sit inside `IMPORT_DIR`
+  (default `/app/imports`); every other path is refused.
+- [`SKILL.md`](SKILL.md) and [`MCP_DOCUMENTATION.md`](MCP_DOCUMENTATION.md)
+  are generated from the registry by `scripts/gen_mcp_docs.py`; a test fails
+  when either is stale. The capability gaps (no tool for entity creation,
+  documents, approvals, sales-tax returns, FX, e-invoices or users) are listed
+  there.
 
 ---
 

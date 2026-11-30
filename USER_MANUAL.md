@@ -1234,221 +1234,42 @@ All tools use **SSE transport** on `http://localhost:3200/sse`, authenticated
 with `Authorization: Bearer $MCP_AUTH_TOKEN`. Amounts are in **minor units**
 (integer pence/cents). IDs are **UUIDs**.
 
-> **These tables are the advertised tool schemas, not the API contract.**
-> The gateway forwards arguments unvalidated. It loads `./skills/registry.yaml`
-> (**44** tools) and every one maps to an endpoint, so `tools/list` returns
-> 44. The **46**-tool catalogue at `api/src/skills/registry.yaml` belongs to
-> the chat/API path: its extras are `memory.search` and `coa.delete_account`
-> (the API does have `DELETE /api/v1/coa/{id}`, but the gateway has no
-> mapping for that tool).
->
-> Several tool schemas omit fields the API requires, so the call works only
-> when they are sent: `gl.*` need `idempotency_key` (the `gl.record_*` tools
-> also `postings`); `recon.start` needs four more date/balance fields;
-> `report.run` advertises `report_type`, which is not an API field, and
-> needs `template_name`; `report.schedule` needs `template_id`, `schedule`
-> and `next_run`. `invoice.create` advertises `issue_date`/`due_date` but
-> does not mark them required. The `vat.*` path bug is fixed, and
-> `bank.import_*` map the required `account_id`. [`SKILL.md`](SKILL.md)
-> carries the verified per-tool contract.
+**The authoritative parameter list is `tools/list`**, and the same inventory
+is rendered from it in [`SKILL.md`](SKILL.md) and
+[`MCP_DOCUMENTATION.md`](MCP_DOCUMENTATION.md). Those two files are generated
+from [`skills/registry.yaml`](skills/registry.yaml) by
+`scripts/gen_mcp_docs.py`; a test fails if they drift. The tables that used to
+live here were hand-written and had drifted from the schemas, so they have
+been removed rather than kept as a second, wrong copy.
+
+What the 44 tools cover, by family:
+
+| Family | Tools | What an agent can do |
+|---|---|---|
+| Business | 1 | Edit the **active** company's profile (not create or switch a company) |
+| Chart of accounts | 6 | List, add, edit, set VAT rate, load a template, drill into an account |
+| Contacts | 5 | Find-or-create, list, detail, edit, archive |
+| General ledger | 7 | Record expense/income/transfer, journal, list/detail, reverse |
+| Bank | 6 | Import a statement file, list accounts/transactions, categorise |
+| Reconciliation | 5 | Start, match, create-and-match, status, report |
+| Invoices | 6 | Create, list, send (archives the PDF), mark paid, credit note, overdue |
+| VAT | 4 | Preview a return, adjustments, the stored audit, per-box detail |
+| Reports | 4 | Run/list/schedule a report, trial balance from the mirror |
+
+**How a call runs.** Every tool except the two statement imports executes
+through the API's own `ToolExecutor` (`POST /api/v1/tools/execute`) — the same
+implementation the chat uses, so contact resolution, VAT arithmetic and the
+posting gate are not re-implemented at the gateway. A tool-level refusal comes
+back as `success: false` with a reason (and MCP `isError: true`); it is not a
+transport failure. `bank.import_csv` / `bank.import_ofx` upload a file that
+must sit inside the gateway's `IMPORT_DIR`.
+
+**What has no tool.** Company creation/editing beyond the active profile,
+document upload, approvals (a tool can create a request but none can approve
+one), sales-tax returns and the remittance draft, FX settlement/revaluation,
+e-invoices, user management, and bug reports. Those are REST/UI operations.
 
 ---
-
-#### Chart of Accounts (4 tools)
-
-| Tool ID | Description | Required Parameters | Optional |
-|---|---|---|---|
-| `coa.list` | List all accounts in the chart of accounts | _(none)_ | `include_inactive` (bool) |
-| `coa.add_account` | Create a new account | `code`, `name`, `category`, `type` | `vat_rate`, `parent_id` |
-| `coa.edit_account` | Update an existing account | `account_id` | `name`, `category`, `type`, `is_active`; `code` is only a lookup key, not an editable field |
-| `coa.set_vat_rate` | Set/update the default VAT rate | `account_id`, `vat_rate` | — |
-
-**Categories:** `Asset`, `Liability`, `Equity`, `Revenue`, `Expense`  
-**VAT Rates:** `20%`, `5%`, `0%`, `exempt`
-
-```
-# Example: coa.add_account
-{
-  "name": "coa.add_account",
-  "arguments": {
-    "code": "5210",
-    "name": "Marketing Expenses",
-    "category": "Expense",
-    "type": "Expense",
-    "vat_rate": "20%"
-  }
-}
-```
-
----
-
-#### General Ledger (7 tools)
-
-| Tool ID | Description | Required | Optional |
-|---|---|---|---|
-| `gl.record_expense` | Record a business expense with VAT | `description`, `postings`, `idempotency_key` | `effective_date`, `contact_id`, `vat_rate` (tool only) |
-| `gl.record_income` | Record revenue/income received | `description`, `postings`, `idempotency_key` | `effective_date`, `contact_id`, `vat_rate` (tool only) |
-| `gl.record_transfer` | Transfer between bank accounts | `description`, `postings`, `idempotency_key` | `effective_date` |
-| `gl.journal_entry` | Create a manual journal entry | `description`, `postings`, `idempotency_key` | `effective_date`, `contact_id` |
-| `gl.list_transactions` | Browse/search recent transactions | _(none)_ | `start_date`, `end_date`, `contact_id`, `limit`; `account_id` is passed but is not a filter on this route |
-| `gl.transaction_detail` | Get full detail of a transaction | `transaction_id` | — |
-| `gl.undo_transaction` | Reverse a previously recorded transaction | `transaction_id` | — |
-
-The tool's own `amount` / `vat_rate` / `from_account` fields are **not** the
-API contract: the API creates a transaction from explicit posting legs and
-ignores the rest. Build the legs yourself.
-
-**Postings format (all `gl.*` writes):**
-
-```json
-{
-  "effective_date": "2026-06-15",
-  "description": "Correct depreciation for Q2",
-  "postings": [
-    {"account_id": "5500-uuid", "debit_amount": 50000},
-    {"account_id": "1600-uuid", "credit_amount": 50000}
-  ],
-  "idempotency_key": "a-uuid-you-generate"
-}
-```
-
-Each leg has **exactly one** of `debit_amount` or `credit_amount`, both in
-pence, and the legs must balance. `idempotency_key` is a UUID; a retry with
-the same key returns **409** and the existing transaction id, not a second
-posting. `date` is not a field — use `effective_date`.
-
----
-
-#### Contacts (5 tools)
-
-| Tool ID | Description | Required | Optional |
-|---|---|---|---|
-| `contact.create` | Add a new contact | `name`, `type` | `email`, `phone`, `address_line1`, `city`, `postcode`, `notes` |
-| `contact.edit` | Update an existing contact | `contact_id` | `name`, `type`, `email`, `phone` |
-| `contact.list` | List all contacts | _(none)_ | `type`, `search` |
-| `contact.detail` | Get full details of a contact | `contact_id` | — |
-| `contact.archive` | Archive (soft-delete) a contact | `contact_id` | — |
-
-There is **no `contact.merge` tool**. The endpoint
-`POST /api/v1/contacts/{id}/merge` exists (owner/admin) and is what §3d uses;
-an agent must call it over HTTP.
-
-**Contact Types:** `customer`, `supplier`, `both`, `other`
-
----
-
-#### Bank (6 tools)
-
-| Tool ID | Description | Required | Optional |
-|---|---|---|---|
-| `bank.import_csv` | Import a CSV bank statement | `bank_account_id` | `file_path`, `format` |
-| `bank.import_ofx` | Import an OFX/QFX bank statement | `bank_account_id` | `file_path` |
-| `bank.list_accounts` | List connected bank accounts | _(none)_ | — |
-| `bank.add_account` | Add a new bank account | `name` | `account_number`, `sort_code`, `currency`, `opening_balance` |
-| `bank.transactions` | List imported bank transactions | `bank_account_id` | `start_date`, `end_date`, `status` |
-| `bank.categorize` | Assign bank transaction to account | `bank_transaction_id`, `account_id` | `contact_id`, `vat_rate` |
-
-**CSV Formats:** `auto`, `monzo`, `revolut`, `starling`, `hsbc`, `generic`  
-**Transaction Statuses:** `unmatched`, `matched`, `all`
-
----
-
-#### Reconciliation (5 tools)
-
-| Tool ID | Description | Required | Optional |
-|---|---|---|---|
-| `recon.start` | Start a new reconciliation session | `bank_account_id` | `statement_date`, `statement_balance` |
-| `recon.match` | Match bank line to GL transaction | `reconciliation_id`, `bank_transaction_id`, `transaction_id` | — |
-| `recon.create_and_match` | Create GL entry AND match to bank line | `reconciliation_id`, `bank_transaction_id` | `description`, `amount`, `vat_rate`, `account_id`, `contact_id` |
-| `recon.status` | Check reconciliation session progress | `reconciliation_id` | — |
-| `recon.report` | Generate reconciliation summary report | `reconciliation_id` | — |
-
----
-
-#### Invoices (6 tools)
-
-| Tool ID | Description | Required | Optional |
-|---|---|---|---|
-| `invoice.create` | Create a new sales invoice **draft** | `contact_id`, `issue_date`, `due_date`, `lines` | `notes`, `currency` |
-| `invoice.send` | Issue an **approved** draft: archive the PDF, mark `sent` | `invoice_id` | — |
-| `invoice.list` | List invoices | _(none)_ | `status`, `contact_id` |
-| `invoice.mark_paid` | Mark an invoice as paid (no GL posting) | `invoice_id` | — |
-| `invoice.credit_note` | Issue a **full-value** credit note | `invoice_id` | `reason` (query); `amount` is not accepted |
-| `invoice.overdue` | List all overdue invoices | _(none)_ | — |
-
-**Invoice Statuses:** `draft`, `sent`, `viewed`, `paid`, `overdue`, `all`
-(the stored statuses also include `cancelled`)
-
-`invoice.send` refuses with **422 `invoice_not_approved`** unless the
-invoice's journal is already posted. There is **no `invoice.approve` tool**:
-approval is `POST /api/v1/invoices/{id}/approve` or the UI's Approve button.
-The PDF prints the entity's real seller identity and is archived at send; a
-missing address is 422 `seller_identity_incomplete`, not a fallback company.
-
-`invoice.create` assigns **no reference** — `INV-YYYY-NNNN` is assigned at
-approval. A response with `"reference": null, "status": "draft"` is normal.
-Its optional `currency` may differ from the company's base currency only when
-`exchange_rate_e8` is supplied; without a rate a foreign document is **422**
-(the rate is never defaulted or fetched).
-
-**Line items format:**
-
-```json
-{
-  "contact_id": "abc-ltd-uuid",
-  "issue_date": "2026-06-15",
-  "due_date": "2026-07-15",
-  "lines": [
-    {"description": "Website design", "quantity": 1, "unit_price": 250000, "vat_rate": "20%"},
-    {"description": "Hosting setup", "quantity": 1, "unit_price": 25000, "vat_rate": "20%"}
-  ],
-  "notes": "Payment due within 30 days"
-}
-```
-
-> £2,500.00 = `250000` minor units (pence for GBP, cents for USD).
-
-On a **US (sales-tax)** company a line carries `tax_state` (e.g. `"OH"`) — or
-`tax_jurisdiction_id` — instead of `vat_rate`; with exactly one registration
-the state may be omitted. `reverse_charge: true` is VAT-only and requires a
-zero rate.
-
----
-
-#### VAT (4 tools)
-
-| Tool ID | Description | Required | Optional |
-|---|---|---|---|
-| `vat.preview_return` | Preview 9-box VAT return | `start_date`, `end_date` | — |
-| `vat.transaction_detail` | See transactions in a VAT return | `vat_period_id` | — |
-| `vat.adjustment` | Add manual adjustment to a box | `vat_period_id`, `amount`, `reason` | — |
-| `vat.audit_trail` | View MTD digital-link audit trail | `vat_period_id` | `limit` |
-
----
-
-#### Reports (3 tools)
-
-| Tool ID | Description | Required | Optional |
-|---|---|---|---|
-| `report.run` | Generate a financial report | `template_name`, `start_date`, `end_date` | `format`, `comparison`, `entity_id` |
-| `report.list` | List available report types | _(none)_ | — |
-| `report.schedule` | Schedule a recurring report | `template_id`, `schedule`, `next_run` | `recipient_email`, `format` |
-
-**Report templates:** returned by `report.list` (e.g. `profit_and_loss`,
-`balance_sheet`, `trial_balance`, `aged_ar`, `aged_ap`)
-**Frequencies:** `daily`, `weekly`, `monthly`, `quarterly`
-
-The scheduler ticks every 60 seconds and runs due schedules and recurring
-templates. A report is mailed through SMTP or AgentMail when one is
-configured; otherwise the run is recorded with `no_mailer`. The `email_to`
-field in the tool's advertised schema is not an API field — use
-`recipient_email`.
-
----
-
-### 4c. Agent Conversation Examples
-
-Here is what an agent does under the hood when you give it natural language commands. Compare with Pathway A — same outcomes, different mechanism.
 
 #### Recording an Expense (Agent)
 

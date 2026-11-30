@@ -138,7 +138,7 @@ limit is in the row rather than in a footnote.
 | Give people logins with different roles | `POST /api/v1/auth/register`; the UI only lists users | ⚠️ the first user becomes owner, later registrations need an owner/admin token, and the UI cannot create, invite or re-role anyone. Roles gate user management (owner/admin; deactivation owner-only), company edit/delete/setup (owner/admin), the approval list and settings (owner/admin) and contact merge (owner/admin) — nothing else checks a role, so a viewer can still post transactions |
 | Require approval above a threshold | Approval settings | ⚠️ the auto-post line is fixed at 50,000 minor units (£500 / $500 / €500) for every company in the deployment; one **account-wide** policy row (no `entity_id`) turns dual approval on and sets where tiering starts, but it can only lower that auto-post line, never raise it, and the levels are capped by how many independent approvers exist |
 | See what changed and who did it | `GET /api/v1/transactions/{id}/audit` | ⚠️ a three-event timeline (created, posted, reversed); no actor attribution, and the UI never calls it |
-| Drive the same books from an MCP agent | The gateway's 44 tools | ⚠️ all 44 are mapped to endpoints, but the schemas are thin — several omit fields the API requires (the `gl.*` schemas declare neither `postings` nor `idempotency_key`), so a call works only when the request supplies them — and there is no tool for company creation, document upload, approvals, sales-tax returns, FX settlement or revaluation, e-invoices, or user management |
+| Drive the same books from an MCP agent | The gateway's 44 tools | ⚠️ every tool runs the chat's own `ToolExecutor` (`POST /api/v1/tools/execute`), so the schema is the contract and a refusal comes back with its reason (`isError`). The gaps are deliberate: no tool for company creation/switching, document upload, approvals, sales-tax returns, FX settlement/revaluation, e-invoices, or user management |
 
 ## 10. Getting help — and getting it fixed
 
@@ -170,7 +170,7 @@ These are not gaps waiting on a bug fix; each is a line we drew.
 | Exemption certificates | an exempt sale is a stated 0% line; no certificate is stored, checked or expired |
 | Economic-nexus thresholds | the return shows tax per state for a period, but nothing compares sales with a state's nexus threshold; you pick the states to register by hand |
 | Per-user audit attribution | transactions, invoices and contacts carry no `created_by`; the transaction audit is created/posted/reversed only |
-| Automated tax-rate feeds | rates are the 14 defined defaults, inserted only when the seeder is run, and edited in the table; nothing fetches or updates a rate |
+| Automated tax-rate feeds | rates are the 14 defined defaults, seeded at API boot and edited in the table; nothing fetches or updates a rate |
 | HMRC filing beyond UK MTD VAT | `POST /api/v1/mtd/submit` is the only filing route; no ITSA, Corporation Tax or CIS |
 | US or EU filing | the sales-tax return is a calculation and a draft remittance; no state e-filing, no EU/VIES return |
 | Data export and erasure tooling | no data-subject export or delete endpoint; documents and journals have no deletion path |
