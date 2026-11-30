@@ -31,23 +31,42 @@ _DISPLAY_CURRENCY: contextvars.ContextVar[str] = contextvars.ContextVar(
     "tool_display_currency", default="GBP"
 )
 
+# The tax word for the same request (issue #17). A chat answer is the
+# company's books on screen, so a table header that says VAT must say Sales
+# tax for a US book — the same rule the invoice PDF follows.
+_DISPLAY_TAX_LABELS: contextvars.ContextVar[dict | None] = contextvars.ContextVar(
+    "tool_display_tax_labels", default=None
+)
 
-async def _request_currency(db: AsyncSession) -> str:
-    """The active entity's currency, or GBP (legacy / ambiguous / unreadable).
+
+async def _request_display(db: AsyncSession) -> tuple[str, dict[str, str]]:
+    """The active entity's ``(currency, tax_labels)`` for one request.
 
     Display only: a lookup that cannot answer must never turn a working tool
-    call into an error, so anything unexpected lands on the legacy GBP.
+    call into an error, so anything unexpected lands on the legacy GBP/VAT
+    pair, exactly as before.
     """
     from src.services.entity_service import get_active_entity
+    from src.services.report_presentation import tax_labels_for
 
     try:
         entity = await get_active_entity(db)
-    except Exception:  # noqa: BLE001 — ambiguous or unreadable: legacy GBP
-        return "GBP"
+    except Exception:  # noqa: BLE001 — ambiguous or unreadable: legacy
+        entity = None
     stored = getattr(entity, "currency", None)
-    if isinstance(stored, str) and stored.strip():
-        return stored
-    return "GBP"
+    currency = stored if isinstance(stored, str) and stored.strip() else "GBP"
+    return currency, tax_labels_for(
+        getattr(entity, "jurisdiction", None),
+        getattr(entity, "tax_system", None),
+    )
+
+
+def _tax_labels() -> dict[str, str]:
+    """The request's tax words (legacy VAT when the context set none)."""
+    from src.services.report_presentation import DEFAULT_TAX_SYSTEM, TAX_LABELS
+
+    labels = _DISPLAY_TAX_LABELS.get()
+    return labels if labels else TAX_LABELS[DEFAULT_TAX_SYSTEM]
 
 
 async def _active_entity_scope(
@@ -222,6 +241,7 @@ class ToolExecutor:
 
         approval_required: dict[str, Any] | None = None
         token: contextvars.Token | None = None
+        tax_token: contextvars.Token | None = None
         try:
             handler = _HANDLERS.get(skill_id)
             if handler is None:
@@ -238,8 +258,11 @@ class ToolExecutor:
                     ),
                 }
             # One lookup per request: every money cell below formats in
-            # the active entity's currency (F63-5).
-            token = _DISPLAY_CURRENCY.set(await _request_currency(db))
+            # the active entity's currency (F63-5), and every tax label in
+            # its words (issue #17).
+            display_currency, display_tax_labels = await _request_display(db)
+            token = _DISPLAY_CURRENCY.set(display_currency)
+            tax_token = _DISPLAY_TAX_LABELS.set(display_tax_labels)
             # ── I6: tool execution path ──────────────────────────────
             log_event(
                 module="tool_executor", function="execute", event="entry",
@@ -282,6 +305,8 @@ class ToolExecutor:
         finally:
             if token is not None:
                 _DISPLAY_CURRENCY.reset(token)
+            if tax_token is not None:
+                _DISPLAY_TAX_LABELS.reset(tax_token)
 
 
 # ---------------------------------------------------------------------------
@@ -301,7 +326,9 @@ async def _coa_list(db: AsyncSession, params: dict) -> Any:
             ("name", "Account Name"),
             ("category", "Category"),
             ("type", "Type"),
-            ("vat_rate", "VAT"),
+            # Issue #17 — the account's default tax rate column is named in
+            # the active company's words, not the UK literal.
+            ("vat_rate", _tax_labels()["tax"]),
         ],
     )
 

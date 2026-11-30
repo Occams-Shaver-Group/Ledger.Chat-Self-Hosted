@@ -283,6 +283,12 @@ company selects the states it holds a permit in — each becomes an active
 registration at the seeded rate, and an invoice line is taxed under one of
 them. An EU company enters its VAT ID, which is what marks it registered.
 
+The **words** follow the country too: a GB/EU company reads *VAT scheme*,
+*VAT number* and *VAT registered*, a US company reads *Sales tax permit* and
+*Sales tax registration*, and its registration number is called *EIN*, not
+*Company No*. The Company tab, the invoice composer and the rendered PDF all
+print the same word for the same company, so a US book never shows VAT.
+
 **The business address** is the seller block the invoice prints, so the form
 asks for it at creation: address line 1, city and postcode are required, and
 a *VAT registered* company must give the number it prints. A company created

@@ -370,6 +370,44 @@ def test_list_entities(client: TestClient) -> None:
     assert data[0]["id"] == str(ENTITY_ID)
 
 
+def test_the_entity_json_carries_the_jurisdictions_tax_words(
+    client: TestClient,
+) -> None:
+    """Issue #17 — the Company tab and the invoice composer read the words here.
+
+    The forms used to hold their own UK copy; GET /entities is now the one
+    source, so the serialized response must carry them (not just the model).
+    """
+    with patch(
+        "src.routes.entities.EntityService.list_entities",
+        new_callable=AsyncMock,
+    ) as mock_list:
+        mock_list.return_value = [
+            make_entity(
+                name="Trumpland",
+                legal_type="llc",
+                framework="us-gaap",
+                fiscal_year_start="01-01",
+                currency="USD",
+                jurisdiction="US",
+                tax_system="sales_tax",
+                vat_registered=False,
+                vat_number=None,
+                vat_scheme=None,
+            )
+        ]
+        resp = client.get("/api/v1/entities")
+
+    assert resp.status_code == 200
+    body = resp.json()[0]
+    assert body["tax_labels"]["tax"] == "Sales tax"
+    assert body["tax_labels"]["number"] == "Sales tax permit"
+    assert body["identity_labels"] == {
+        "number": "EIN",
+        "tax": "Sales tax permit",
+    }
+
+
 def test_list_entities_no_token_required(client: TestClient) -> None:
     """F23 regression: a tokenless GET /entities is 200 (local-trust),
     never a 401 from the dropped get_current_user dependency."""

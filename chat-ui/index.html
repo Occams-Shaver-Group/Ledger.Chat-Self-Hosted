@@ -902,7 +902,7 @@
               </div>
             </div>
             <div>
-              <label>Lines <span id="invoice-lines-label" style="text-transform:none;letter-spacing:0;color:var(--text-dim4)">description · qty · unit price · VAT</span></label>
+              <label>Lines <span id="invoice-lines-label" style="text-transform:none;letter-spacing:0;color:var(--text-dim4)">description · qty · unit price · tax</span></label>
               <div class="invoice-lines" id="invoice-lines"></div>
               <!-- F63-4: a sales-tax company with no registrations cannot
                    tax a line, so the card says so here, not at submit time. -->
@@ -1183,7 +1183,7 @@
       <div id="add-company-tax-vat">
         <div class="admin-row">
           <div>
-            <label>VAT scheme</label>
+            <label id="add-company-vat-scheme-label">VAT scheme</label>
             <select class="admin-select" id="add-company-vat-scheme">
               <option value="">none</option>
               <option value="standard">standard</option>
@@ -1192,11 +1192,11 @@
             </select>
           </div>
           <div>
-            <label>VAT number</label>
+            <label id="add-company-vat-number-label">VAT number</label>
             <input class="admin-input" id="add-company-vat-number" type="text" placeholder="GB… (if VAT registered)" />
           </div>
         </div>
-        <label class="admin-check" style="margin:0;text-transform:none"><input type="checkbox" id="add-company-vat" /> VAT registered</label>
+        <label class="admin-check" style="margin:0;text-transform:none"><input type="checkbox" id="add-company-vat" /> <span id="add-company-vat-registered-label">VAT registered</span></label>
       </div>
       <div id="add-company-tax-states" style="display:none">
         <label>State sales-tax registrations</label>
@@ -1289,8 +1289,12 @@
             <label>Fiscal year start (MM-DD)</label>
             <input class="admin-input" id="co-fys" type="text" maxlength="5" />
           </div>
-          <div>
-            <label>VAT scheme</label>
+          <!-- Issue #17 — the labels are filled from the entity's own
+               jurisdiction by applyCompanyTaxLabels: a US company reads
+               "Sales tax scheme" only where a scheme exists, which it does
+               not, so the whole field is hidden for a sales-tax book. -->
+          <div id="co-vat-scheme-row">
+            <label id="co-vat-scheme-label">VAT scheme</label>
             <select class="admin-select" id="co-vat-scheme">
               <option value="">none</option>
               <option value="standard">standard</option>
@@ -1299,9 +1303,9 @@
             </select>
           </div>
         </div>
-        <label class="admin-check" style="margin:0;text-transform:none"><input type="checkbox" id="co-vat" /> VAT registered</label>
+        <label class="admin-check" style="margin:0;text-transform:none"><input type="checkbox" id="co-vat" /> <span id="co-vat-registered-label">VAT registered</span></label>
         <div>
-          <label>VAT number</label>
+          <label id="co-vat-number-label">VAT number</label>
           <input class="admin-input" id="co-vat-number" type="text" />
         </div>
         <div class="admin-section-title">Business address — printed on every invoice</div>
@@ -1329,7 +1333,7 @@
             <input class="admin-input" id="co-country" type="text" />
           </div>
           <div>
-            <label>Company number</label>
+            <label id="co-company-number-label">Company number</label>
             <input class="admin-input" id="co-company-number" type="text" />
           </div>
         </div>
@@ -1418,8 +1422,12 @@
           <option value="Expense">Expense</option>
         </select>
       </div>
-      <div>
-        <label>VAT rate (optional)</label>
+      <!-- Issue #17 — an account's default tax rate is a VAT-chart field:
+           the label follows the company ("Sales tax rate" / "VAT rate") and
+           the control is hidden for a sales-tax book, whose rate comes from
+           the line's jurisdiction, not from the account. -->
+      <div id="coa-add-vat-row">
+        <label id="coa-add-vat-label">VAT rate (optional)</label>
         <select id="coa-add-vat" class="admin-select">
           <option value="">—</option>
           <option value="20%">20%</option>
@@ -1844,14 +1852,49 @@ function esc(s) {
 // ═══════════════════════════════════════════
 var CURRENCY = { symbol: '\u00a3', locale: 'en-GB' };
 
+// ═══════════════════════════════════════════
+//  THE TAX WORD (issue #17) — "VAT" is a UK word, not a constant.
+//
+//  A GB/EU book calls its tax VAT; a US book calls it Sales tax. The API
+//  derives both label sets from the entity's jurisdiction (GET /entities →
+//  tax_labels / identity_labels) and from setup-options before an entity
+//  exists; the constants below are ONLY the legacy wording for an API that
+//  predates them, so an unknown book keeps the words it always printed.
+//  Nothing in the page may hard-code "VAT" for a label the user reads.
+// ═══════════════════════════════════════════
+var DEFAULT_TAX_LABELS = {
+  tax: 'VAT', rate: 'VAT rate', number: 'VAT number',
+  scheme: 'VAT scheme', registered: 'VAT registered',
+  registration: 'VAT registration'
+};
+var DEFAULT_IDENTITY_LABELS = { number: 'Company number', tax: 'VAT' };
+
+function taxLabelsFor(entity) {
+  var labels = entity && entity.tax_labels;
+  return (labels && labels.tax) ? labels : DEFAULT_TAX_LABELS;
+}
+
+function identityLabelsFor(entity) {
+  var labels = entity && entity.identity_labels;
+  return (labels && labels.number) ? labels : DEFAULT_IDENTITY_LABELS;
+}
+
+// One label element, rewritten from the region's words. A missing element is
+// not an error: the same helper serves both company modals.
+function setLabelText(id, text) {
+  var el = document.getElementById(id);
+  if (el && text) el.textContent = text;
+}
+
 function setCurrencyFor(entity) {
   CURRENCY.symbol = (entity && entity.currency_symbol) || '\u00a3';
   CURRENCY.locale = (entity && entity.currency_locale) || 'en-GB';
-  applyCurrencyLabels();
+  applyCurrencyLabels(entity);
 }
 
-// The few static labels that name a unit follow the same symbol.
-function applyCurrencyLabels() {
+// The few static labels that name a unit follow the same symbol — and the
+// invoice line hint names the entity's own tax, not the UK one.
+function applyCurrencyLabels(entity) {
   if (typeof document === 'undefined') return;
   var input = document.getElementById('msg-input');
   if (input) {
@@ -1859,7 +1902,10 @@ function applyCurrencyLabels() {
       '50 for office supplies”…';
   }
   var lines = document.getElementById('invoice-lines-label');
-  if (lines) lines.textContent = 'description · qty · unit price ' + CURRENCY.symbol + ' · VAT';
+  if (lines) {
+    lines.textContent = 'description · qty · unit price ' + CURRENCY.symbol +
+      ' · ' + taxLabelsFor(entity).tax;
+  }
   var threshold = document.getElementById('approval-threshold-label');
   if (threshold) threshold.textContent = 'Approval threshold (' + CURRENCY.symbol + ')';
   var opening = document.getElementById('add-company-opening-label');
@@ -3253,6 +3299,14 @@ function openCoaAdd() {
   document.getElementById('coa-add-category').value = 'Asset';
   document.getElementById('coa-add-type').value = 'Bank';
   document.getElementById('coa-add-vat').value = '';
+  // Issue #17 — the account's default tax rate speaks the company's language,
+  // and a sales-tax book has no account-level rate to set.
+  var entity = currentEntity();
+  setLabelText('coa-add-vat-label', taxLabelsFor(entity).rate + ' (optional)');
+  var vatRow = document.getElementById('coa-add-vat-row');
+  if (vatRow) {
+    vatRow.style.display = (entity && entity.tax_system === 'sales_tax') ? 'none' : '';
+  }
   document.getElementById('coa-add-error').textContent = '';
   document.getElementById('coa-add-overlay').classList.add('open');
 }
@@ -3618,6 +3672,14 @@ window.applyJurisdiction = function() {
   document.getElementById('add-company-tax-states').style.display = isStates ? '' : 'none';
   document.getElementById('add-company-tax-vatid').style.display = isVatId ? '' : 'none';
 
+  // Issue #17 — the tax block's words follow the chosen region. The GB/EU
+  // block only shows for a VAT jurisdiction today; wiring the labels from
+  // the profile keeps the form honest the moment another region shares it.
+  var tax = profile.tax_labels || DEFAULT_TAX_LABELS;
+  setLabelText('add-company-vat-scheme-label', tax.scheme);
+  setLabelText('add-company-vat-number-label', tax.number);
+  setLabelText('add-company-vat-registered-label', tax.registered);
+
   if (isStates) {
     var states = document.getElementById('add-company-states');
     states.innerHTML = '';
@@ -3747,11 +3809,14 @@ window.submitAddCompany = async function() {
       if (selected.options[i].selected) taxRegistrations.push(selected.options[i].value);
     }
   }
-  // F52: a VAT-registered seller must print its VAT number, so the API refuses
-  // the PDF without it. Catch the combination here rather than at Download.
+  // F52: a tax-registered seller must print its tax number, so the API
+  // refuses the PDF without it. Catch the combination here rather than at
+  // Download — in the chosen region's words (issue #17).
   if (vatRegistered && !vatNumber) {
-    err.textContent = 'A VAT-registered business must give its VAT number: ' +
-      'the invoice prints it, and the PDF cannot be issued without it.';
+    var tax = profile.tax_labels || DEFAULT_TAX_LABELS;
+    err.textContent = 'A ' + tax.registered + ' business must give its ' +
+      tax.number + ': the invoice prints it, and the PDF cannot be issued ' +
+      'without it.';
     return;
   }
 
@@ -3840,25 +3905,56 @@ function currentEntity() {
   return null;
 }
 
+// A sales-tax company is registered per state; the Company tab says which
+// states rather than showing a UK "VAT registered" flag (issue #17). The
+// rows come from the same GET /entities/{id}/tax-registrations the invoice
+// line uses, and are cached there.
+function taxRegistrationSummary(entity) {
+  var rows = entity ? taxRegistrationsCache[entity.id] : undefined;
+  if (rows === undefined) return 'Loading…';
+  if (!rows.length) return '— none registered —';
+  return rows.map(function(row) {
+    var name = row.state || row.label || '—';
+    var rate = (typeof row.rate_bp === 'number') ? row.rate_bp / 100 : null;
+    return rate === null ? name : name + ' (' + rate + '%)';
+  }).join(', ');
+}
+
 function companyDetailRows(e) {
   // F52: these are the fields the invoice PDF prints as the SELLER block.
   // If they are empty the API refuses to print an invoice at all, so they
   // are shown here next to the name they belong to.
+  //
+  // Issue #17 — the tax rows print the entity's own words: "VAT number" for
+  // a GB/EU company, "Sales tax permit", and the states it is registered in,
+  // for a US one. "Company number" is the registration-number field, which
+  // the same jurisdiction calls Company No / EIN / Registration No.
   var address = [e.address_line1, e.address_line2, e.city, e.postcode,
     e.country].filter(Boolean).join(', ');
+  var tax = taxLabelsFor(e);
+  var identity = identityLabelsFor(e);
   var rows = [
     ['Name', e.name],
     ['Address (printed on invoices)', address || '— not set —'],
-    ['Company number', e.company_number || '—'],
+    [identity.number, e.company_number || '—'],
     ['Email', e.email || '—'],
     ['Phone', e.phone || '—'],
     ['Legal type', e.legal_type],
     ['Framework', e.framework],
-    ['Fiscal year start', e.fiscal_year_start],
-    ['VAT registered', e.vat_registered ? 'Yes' : 'No'],
-    ['VAT number', e.vat_number || '—'],
-    ['VAT scheme', e.vat_scheme || '—']
+    ['Fiscal year start', e.fiscal_year_start]
   ];
+  if (e.tax_system === 'sales_tax') {
+    // No VAT flag and no vat_scheme: a US company's tax fact is the set of
+    // state registrations, and its permit number is not the entity's VAT
+    // number (tax_registration_service: a permit is deliberately not stored).
+    // A permit recorded through the edit form is still shown when present.
+    rows.push([tax.registration, taxRegistrationSummary(e)]);
+    if (e.vat_number) rows.push([tax.number, e.vat_number]);
+  } else {
+    rows.push([tax.registered, e.vat_registered ? 'Yes' : 'No']);
+    rows.push([tax.number, e.vat_number || '—']);
+    rows.push([tax.scheme, e.vat_scheme || '—']);
+  }
   return rows.map(function(row) {
     return '<div class="detail-row"><span class="detail-key">' + esc(row[0]) + '</span>' +
       '<span class="detail-val">' + esc(row[1] == null ? '' : row[1]) + '</span></div>';
@@ -3874,6 +3970,20 @@ function renderCompanyDetails() {
     return;
   }
   view.innerHTML = companyDetailRows(e);
+  // A sales-tax company's registrations are one fetch away. Repaint when it
+  // lands, but only if the same company is still selected: a slow reply must
+  // not repaint a company the user has already left (issue #5's rule).
+  if (e.tax_system === 'sales_tax') {
+    var shownId = String(e.id);
+    loadEntityTaxRegistrations(e.id).then(function() {
+      var now = currentEntity();
+      if (!now || String(now.id) !== shownId) return;
+      var still = document.getElementById('company-details-view');
+      if (still === view) view.innerHTML = companyDetailRows(e);
+    }).catch(function() {
+      // The row keeps saying "Loading…" rather than inventing a registration.
+    });
+  }
 }
 
 window.openCompanyAdmin = async function() {
@@ -3904,7 +4014,27 @@ async function setupOptionsForJurisdiction(code) {
   return addCompanyProfile((code || 'GB').toUpperCase());
 }
 
+// Issue #17 — the edit form's tax labels come from the entity's own
+// jurisdiction: "Sales tax permit" for a US company, "VAT number" for a
+// GB/EU one, EIN rather than "Company number" for the registration field.
+// "standard / cash / flat_rate" are UK VAT SCHEMES, so the scheme field is
+// hidden for a sales-tax company rather than mislabelled.
+function applyCompanyTaxLabels(e, profile) {
+  var labels = (profile && profile.tax_labels && profile.tax_labels.tax)
+    ? profile.tax_labels : taxLabelsFor(e);
+  setLabelText('co-vat-scheme-label', labels.scheme);
+  setLabelText('co-vat-registered-label', labels.registered);
+  setLabelText('co-vat-number-label', labels.number);
+  setLabelText('co-company-number-label', identityLabelsFor(e).number);
+  var schemeRow = document.getElementById('co-vat-scheme-row');
+  var isVat = !(e && e.tax_system) || e.tax_system === 'vat';
+  if (schemeRow) schemeRow.style.display = isVat ? '' : 'none';
+}
+
 function fillCompanyEditFrom(e, profile) {
+  // The tax fields' LABELS are the jurisdiction's words, not the template's
+  // (issue #17); the values below are the same stored fields either way.
+  applyCompanyTaxLabels(e, profile);
   // The selects must be able to REPRESENT the stored value; otherwise the
   // browser reports "" and Save sends an invalid framework/legal type.
   var legalTypes = (profile && profile.legal_types) || [];
@@ -3971,12 +4101,15 @@ window.saveCompanyEdit = async function() {
   err.textContent = '';
   var name = document.getElementById('co-name').value.trim();
   if (!name) { err.textContent = 'Company name is required.'; return; }
-  // F52: the PDF prints the VAT number of a VAT-registered seller and refuses
-  // to render without it — say so here, where it can be corrected.
+  // F52: the PDF prints the seller's tax number and refuses to render
+  // without it — say so here, where it can be corrected. The wording is the
+  // entity's own (issue #17): "VAT number" for GB/EU, "Sales tax permit" US.
+  var tax = taxLabelsFor(e);
   if (document.getElementById('co-vat').checked &&
       !document.getElementById('co-vat-number').value.trim()) {
-    err.textContent = 'A VAT-registered business must give its VAT number: ' +
-      'the invoice prints it, and the PDF cannot be issued without it.';
+    err.textContent = 'A ' + tax.registered + ' business must give its ' +
+      tax.number + ': the invoice prints it, and the PDF cannot be issued ' +
+      'without it.';
     return;
   }
   // Issue #15 — the jurisdiction-dependent defaults must not be UK
@@ -3995,7 +4128,11 @@ window.saveCompanyEdit = async function() {
       e.fiscal_year_start,
     vat_registered: document.getElementById('co-vat').checked,
     vat_number: document.getElementById('co-vat-number').value.trim() || null,
-    vat_scheme: document.getElementById('co-vat-scheme').value || null,
+    // A hidden scheme field (a sales-tax company, issue #17) cannot be read
+    // back, so the stored value is kept instead of being wiped by the save.
+    vat_scheme: document.getElementById('co-vat-scheme-row').style.display === 'none'
+      ? (e.vat_scheme || null)
+      : (document.getElementById('co-vat-scheme').value || null),
     // F52: without these the API refuses to print an invoice — better to
     // see the complaint here than when a customer is waiting.
     address_line1: document.getElementById('co-address1').value.trim() || null,
@@ -4473,6 +4610,16 @@ var SELLER_FIELD_LABELS = {
   email: 'email', phone: 'phone'
 };
 
+// The seller's tax number is a VAT number in GB/EU and a Sales tax permit in
+// the US, and its registration number is a Company No / EIN: a 422's
+// missing-field list must use the entity's own words (issue #17) instead of
+// the UK literals the map above carries as a fallback.
+function sellerFieldLabel(field) {
+  if (field === 'vat_number') return taxLabelsFor(currentEntity()).number;
+  if (field === 'company_number') return identityLabelsFor(currentEntity()).number;
+  return SELLER_FIELD_LABELS[field] || field;
+}
+
 // Read a refused call the way the API wrote it: seller-identity 422s carry
 // a dict with type/message/missing_fields, pydantic 422s carry a list.
 function invoiceApiError(data, status) {
@@ -4480,7 +4627,7 @@ function invoiceApiError(data, status) {
   if (detail && typeof detail === 'object' && !Array.isArray(detail)) {
     if (detail.type === 'seller_identity_incomplete') {
       var missing = (detail.missing_fields || []).map(function(f) {
-        return SELLER_FIELD_LABELS[f] || f;
+        return sellerFieldLabel(f);
       });
       return (detail.message || 'The seller is not fully configured.') +
         (missing.length ? ' Missing: ' + missing.join(', ') + '.' : '');
@@ -5384,7 +5531,7 @@ function renderInvoicePreview(inv, p) {
       '</tr></thead><tbody>' + rows + '</tbody></table>' +
       '<div class="invoice-preview-totals">' +
       '<span>Subtotal <strong>' + fmtMoney(p ? p.subtotal : 0) + '</strong></span>' +
-      '<span>VAT <strong>' + fmtMoney(p ? p.vat_total : 0) + '</strong></span>' +
+      '<span>' + esc(taxLabelsFor(currentEntity()).tax) + ' <strong>' + fmtMoney(p ? p.vat_total : 0) + '</strong></span>' +
       '<span>Total <strong>' + fmtMoney(p ? p.total : 0) + '</strong></span>' +
       '<span class="' + (balanced ? 'inv-balanced' : 'inv-unbalanced') + '">' +
       (balanced ? 'balanced ✓' : 'NOT balanced') + '</span>' +
@@ -5691,10 +5838,13 @@ function addInvoiceLine(readOnly) {
   var wrap = document.getElementById('invoice-lines');
   if (!wrap) return;
   var salesTax = invoiceUsesSalesTax();
+  // Issue #17 — the rate control and the line's tax hint speak the entity's
+  // language: "VAT rate" for a VAT book, "Sales tax rate" for a US one.
+  var tax = taxLabelsFor(currentEntity());
   var rateControl = salesTax
     ? '<select class="admin-select inv-line-jurisdiction" title="Sales-tax jurisdiction" style="flex:none;width:150px">' +
       invoiceRegistrationOptions('') + '</select>'
-    : '<select class="admin-select inv-line-vat" title="VAT rate" style="flex:none;width:84px">' +
+    : '<select class="admin-select inv-line-vat" title="' + esc(tax.rate) + '" style="flex:none;width:84px">' +
       '<option value="20%">20%</option><option value="5%">5%</option>' +
       '<option value="0%">0%</option><option value="exempt">exempt</option>' +
       '</select>';
@@ -5711,7 +5861,7 @@ function addInvoiceLine(readOnly) {
     '<button class="contact-edit-btn" type="button" onclick="removeInvoiceLine(this)" title="Remove line">✕</button>' +
     '</div>' +
     '<div class="invoice-line-hint"><span>Net <span class="inv-line-net">' + esc(CURRENCY.symbol) + '0.00</span></span>' +
-    '<span>VAT <span class="inv-line-vat-amt">' + esc(CURRENCY.symbol) + '0.00</span></span></div>';
+    '<span>' + esc(tax.tax) + ' <span class="inv-line-vat-amt">' + esc(CURRENCY.symbol) + '0.00</span></span></div>';
   wrap.appendChild(row);
   var price = row.querySelector('.inv-line-price');
   if (price && !readOnly) price.focus();
@@ -5778,8 +5928,10 @@ function recalcInvoiceTotals() {
   });
   var box = document.getElementById('invoice-totals');
   if (box) {
+    // Issue #17 — the totals row names the entity's tax, not the UK word.
+    var tax = taxLabelsFor(currentEntity()).tax;
     box.innerHTML = '<span>Subtotal <strong>' + esc(fmtMoney(subtotal)) + '</strong></span>' +
-      '<span>VAT <strong>' + esc(fmtMoney(vatTotal)) + '</strong></span>' +
+      '<span>' + esc(tax) + ' <strong>' + esc(fmtMoney(vatTotal)) + '</strong></span>' +
       '<span>Total <strong>' + esc(fmtMoney(subtotal + vatTotal)) + '</strong></span>';
   }
 }
