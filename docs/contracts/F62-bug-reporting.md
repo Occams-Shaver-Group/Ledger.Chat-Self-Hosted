@@ -27,8 +27,15 @@ report exists nowhere else.
 
 - console `error`/`warn`, `window.onerror`, `unhandledrejection` — ring buffer
   of 40, each line truncated;
-- failed `fetch` calls — **method, path and status only, never a body** (a body
-  can hold the password being typed);
+- failed `fetch` **and** `XMLHttpRequest` calls — method, path and status,
+  plus a whitespace-collapsed, redacted copy of the error text (JSON/text
+  responses only, ≤200 chars, ≤100 KB response). **Never a request body** (it
+  can hold the password being typed), never a success body, never a binary;
+- the buffer is per tab and **persists in `sessionStorage`** (redacted lines
+  only), so a reporter who reloads the broken view still files the evidence;
+  it is cleared only when the report is filed. `sendBeacon` and top-level
+  navigations cannot be observed after they leave the page — a platform limit,
+  not a promise;
 - route, entity, the commit (`AA_BUILD`), user agent;
 - an optional PNG via vendored html2canvas (local copy — a reporter must not
   depend on a CDN, least of all when the network is what broke), captured with
