@@ -97,9 +97,10 @@ Behaviour:
 7. Print one JSON summary line: `{"companies": [...], "journals_created": N,
    "drafts_left": 3, "status": "ok"}`. Exit non-zero on any failure.
 
-Use `httpx.AsyncClient` with the seed header on every request. Never log the
-owner password or the JWT. The seed is idempotent: running it twice must not
-duplicate a company or a journal.
+Use `httpx.AsyncClient` with the seed header on every **API** request, but not
+on the `/health` or Formance `/_info` probes: the bypass secret must never
+reach another service. Never log the owner password or the JWT. The seed is
+idempotent: running it twice must not duplicate a company or a journal.
 
 ## Reset
 

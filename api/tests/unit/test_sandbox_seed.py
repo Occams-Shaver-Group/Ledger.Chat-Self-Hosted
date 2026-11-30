@@ -49,6 +49,7 @@ idempotency_key = sandbox_seed.idempotency_key
 net_from_gross = sandbox_seed.net_from_gross
 round_half_up = sandbox_seed.round_half_up
 run = sandbox_seed.run
+run_with_client = sandbox_seed._run_with_client
 setup_payload = sandbox_seed.setup_payload
 tax_amount = sandbox_seed.tax_amount
 
@@ -881,6 +882,35 @@ async def test_failures_never_echo_the_owner_password_or_token() -> None:
     message = str(excinfo.value)
     assert OWNER_PASSWORD not in message
     assert TOKEN not in message
+
+
+async def test_the_real_entrypoint_does_not_preset_the_seed_header(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The production client must not carry the bypass header into probes."""
+    fake = FakeSandbox()
+    captured: dict[str, Any] = {}
+    real_client = httpx.AsyncClient
+
+    def factory(**kwargs: Any) -> httpx.AsyncClient:
+        captured.update(kwargs)
+        return real_client(transport=httpx.MockTransport(fake.handle))
+
+    monkeypatch.setattr(sandbox_seed.httpx, "AsyncClient", factory)
+
+    summary = await run_with_client(_config())
+
+    assert summary["status"] == "ok"
+    assert "headers" not in captured
+    probes = [
+        request
+        for request in fake.requests
+        if request.url.path in ("/health", "/_info")
+    ]
+    assert probes
+    assert all(
+        request.headers.get(SEED_HEADER.lower()) is None for request in probes
+    )
 
 
 async def test_a_wrong_resolved_template_is_a_hard_error() -> None:

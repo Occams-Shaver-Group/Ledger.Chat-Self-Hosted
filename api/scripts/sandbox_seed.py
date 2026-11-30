@@ -1006,8 +1006,10 @@ async def run(
 
 
 async def _run_with_client(config: SeedConfig) -> dict[str, Any]:
+    # No default headers here: ``run`` adds the seed header only after the
+    # API and Formance health probes, so the guard-bypass secret never
+    # reaches another service on the network.
     async with httpx.AsyncClient(
-        headers={SEED_HEADER: config.seed_secret},
         timeout=httpx.Timeout(REQUEST_TIMEOUT_SECONDS),
     ) as client:
         return await run(client, config)
