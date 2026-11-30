@@ -1557,6 +1557,11 @@ var booksGen = 0;
 // GitHub or an agent. Capture is therefore bounded and redacted at the source —
 // a console line can carry a token, and the repository is public.
 var APP_BUILD = "__AA_BUILD__";
+// F1 — the server substitutes both values on every load. F2 reads them to
+// show the sandbox banner and hide the admin controls; the 401 session path
+// uses the first to say "find your link" instead of "type your password".
+window.__AA_SANDBOX__ = "__AA_SANDBOX_VALUE__" === "true";
+window.__AA_SITE_URL__ = "__AA_SITE_URL_VALUE__";
 var BugCapture = { console: [], requests: [], max: 40 };
 // The buffer is per TAB and survives a reload: a reporter who reloads the
 // broken view (or whose failed download navigates away) must not lose the

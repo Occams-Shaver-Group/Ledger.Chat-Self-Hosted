@@ -1,0 +1,135 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="referrer" content="no-referrer">
+<meta name="robots" content="noindex, nofollow">
+<title>ledger.chat — live sandbox</title>
+<style>
+  :root {
+    --bg: #070708;
+    --surface: #0f1114;
+    --border: #1d1f23;
+    --text: #ececed;
+    --text-dim: #9ea3aa;
+    --accent: #5eead4;
+    --accent-dark: #06201c;
+    --radius: 8px;
+    --font: 'Geist', system-ui, -apple-system, sans-serif;
+  }
+  * { margin:0; padding:0; box-sizing:border-box; }
+  html, body { height:100%; }
+  body {
+    font-family: var(--font);
+    background: var(--bg);
+    color: var(--text);
+    display:flex;
+    align-items:center;
+    justify-content:center;
+    padding:24px;
+    -webkit-font-smoothing: antialiased;
+  }
+  main {
+    width:100%;
+    max-width:480px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding:32px;
+  }
+  h1 { font-size:20px; font-weight:600; margin-bottom:12px; }
+  p { color: var(--text-dim); font-size:14px; line-height:1.6; margin-bottom:16px; }
+  .email { color: var(--text); font-weight:500; }
+  button, .cta {
+    display:inline-block;
+    width:100%;
+    padding:12px 16px;
+    border-radius: var(--radius);
+    border:none;
+    background: var(--accent);
+    color: var(--accent-dark);
+    font-family: var(--font);
+    font-size:14px;
+    font-weight:600;
+    text-align:center;
+    text-decoration:none;
+    cursor:pointer;
+  }
+  button:disabled { opacity:0.6; cursor:progress; }
+  .cta { background:transparent; border:1px solid var(--border); color: var(--text); }
+  .error { color:#f0b86e; font-size:13px; margin-top:12px; min-height:18px; }
+  [hidden] { display:none !important; }
+</style>
+</head>
+<body>
+<main>
+  <h1>ledger.chat live sandbox</h1>
+
+  <!-- Shown until the JavaScript finds a complete link in the fragment. A
+       scanner that only GETs this page sees this panel and consumes nothing. -->
+  <section id="no-link">
+    <p>This is a private sandbox — use the link in your email.</p>
+    <a class="cta" href="https://ledger-chat.com/#sandbox">Ask for a link</a>
+  </section>
+
+  <section id="link-panel" hidden>
+    <p>You are entering the shared demo companies as
+      <span class="email" id="link-email"></span>.
+      Changes are visible to other visitors and are erased every night.</p>
+    <button id="enter" type="button">Enter the sandbox</button>
+    <p class="error" id="link-error"></p>
+  </section>
+</main>
+<script>
+(function () {
+  var params = new URLSearchParams(location.hash.replace(/^#/, ''));
+  var link = {
+    e: params.get('e') || '',
+    id: params.get('id') || '',
+    exp: params.get('exp') || '',
+    t: params.get('t') || ''
+  };
+  if (!link.e || !link.id || !link.exp || !link.t) return;
+
+  // The token lives in the fragment so no server ever sees it. Once read, take
+  // it out of the address bar, the history entry and any screenshot.
+  history.replaceState(null, '', location.pathname);
+
+  document.getElementById('no-link').hidden = true;
+  document.getElementById('link-panel').hidden = false;
+  document.getElementById('link-email').textContent = link.e;
+
+  document.getElementById('enter').addEventListener('click', async function () {
+    var button = this;
+    var error = document.getElementById('link-error');
+    button.disabled = true;
+    button.textContent = 'Entering…';
+    error.textContent = '';
+    try {
+      var resp = await fetch('/sandbox/redeem', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          e: link.e, id: link.id, exp: Number(link.exp), t: link.t
+        })
+      });
+      if (resp.redirected) {
+        location.replace('/');
+        return;
+      }
+      // The server's generic invalid/expired page, rendered in place.
+      var html = await resp.text();
+      document.open();
+      document.write(html);
+      document.close();
+    } catch (err) {
+      button.disabled = false;
+      button.textContent = 'Enter the sandbox';
+      error.textContent = 'Could not reach the sandbox. Try again.';
+    }
+  });
+})();
+</script>
+</body>
+</html>

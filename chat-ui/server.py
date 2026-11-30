@@ -18,8 +18,13 @@ from pathlib import Path
 from contextvars import ContextVar
 
 import httpx
-from fastapi import FastAPI, Request, Response
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi.responses import (
+    FileResponse,
+    HTMLResponse,
+    JSONResponse,
+    RedirectResponse,
+)
 import uvicorn
 
 # The LLM transport and the money formatter are shared with the API service so
@@ -35,6 +40,26 @@ import llm_vault  # noqa: E402
 from currency import currency_for, format_money  # noqa: E402
 
 API_BASE_URL = os.getenv("API_BASE_URL", "http://accounting-api:8000")
+
+
+# ── Sandbox (F1) ───────────────────────────────────────────────────────────
+# Everything here is off unless SANDBOX_MODE=1, and every value is read at
+# call time so one deployment's env never becomes another's assumption.
+
+def _sandbox_mode() -> bool:
+    """True only for the exact value ``SANDBOX_MODE=1``."""
+    return os.getenv("SANDBOX_MODE", "0").strip() == "1"
+
+
+def _sandbox_site_url() -> str:
+    """Where the UI sends a visitor who has no link."""
+    return os.getenv("SANDBOX_SITE_URL", "https://ledger-chat.com").strip()
+
+
+def _cookie_secure() -> bool:
+    """``COOKIE_SECURE=0`` is the only way to drop the Secure flag (local dev)."""
+    return os.getenv("COOKIE_SECURE", "1").strip() != "0"
+
 
 logger = logging.getLogger(__name__)
 
@@ -71,9 +96,20 @@ def _session_auth_headers() -> dict[str, str]:
     return {"Authorization": f"Bearer {token}"} if token else {}
 
 
+def _sandbox_login_closed() -> JSONResponse:
+    """The answer to every password-login door while the sandbox is on."""
+    return JSONResponse(
+        status_code=404,
+        content={"status": "error", "type": "sandbox_link_required"},
+    )
+
+
 @app.post("/api/login")
 async def login(data: dict, response: Response):
     """Exchange owner (or any) credentials for a session cookie."""
+    if _sandbox_mode():
+        # Invariant 5: the only way into the sandbox is a signed link.
+        return _sandbox_login_closed()
     email = (data or {}).get("email", "")
     password = (data or {}).get("password", "")
     if not email or not password:
@@ -109,10 +145,166 @@ async def login(data: dict, response: Response):
     return {"status": "ok", "user": payload.get("user")}
 
 
+@app.get("/api/login")
+async def login_get():
+    """There has never been a GET form here; the sandbox closes it too."""
+    if _sandbox_mode():
+        return _sandbox_login_closed()
+    raise HTTPException(status_code=405, detail="Method Not Allowed")
+
+
 @app.post("/api/logout")
 async def logout(response: Response):
     response.delete_cookie("aa_session", path="/")
     return {"status": "ok"}
+
+
+# ---------------------------------------------------------------------------
+# Sandbox entry (F1) — landing page and link redemption
+# ---------------------------------------------------------------------------
+
+_SANDBOX_FAILURE_HTML = """<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="referrer" content="no-referrer">
+<meta name="robots" content="noindex, nofollow">
+<title>ledger.chat — link not valid</title>
+<style>
+  body { margin:0; min-height:100vh; display:flex; align-items:center;
+         justify-content:center; padding:24px; background:#070708;
+         color:#ececed; font-family:'Geist',system-ui,-apple-system,sans-serif; }
+  main { max-width:440px; border:1px solid #1d1f23; border-radius:8px;
+         padding:32px; background:#0f1114; }
+  h1 { font-size:20px; font-weight:600; margin:0 0 12px; }
+  p { color:#9ea3aa; font-size:14px; line-height:1.6; margin:0 0 20px; }
+  a { color:#5eead4; font-size:14px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>This link is not valid</h1>
+  <p>It may have expired, or it may have been copied incompletely. Ask for a
+     fresh link to the live sandbox.</p>
+  <a href="https://ledger-chat.com/#sandbox">Request a new link</a>
+</main>
+</body>
+</html>
+"""
+
+
+def _sandbox_failure(status_code: int = 401) -> HTMLResponse:
+    """One generic answer for every failure — no email, no token, no reason."""
+    return HTMLResponse(
+        content=_SANDBOX_FAILURE_HTML,
+        status_code=status_code,
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@app.get("/sandbox")
+async def sandbox_landing():
+    """The landing page. No session required; nothing is consumed on a GET."""
+    page = UI_DIR / "sandbox.html"
+    if not page.exists():
+        return JSONResponse(
+            status_code=503,
+            content={"status": "error", "type": "ui_missing"},
+        )
+    return HTMLResponse(
+        content=page.read_text(encoding="utf-8"),
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+def _sandbox_client_ip(request: Request) -> str:
+    """The visitor's address as Caddy saw it, for the API's rate limit.
+
+    chat-ui is the only caller of the redeem endpoint and the API sees this
+    process, not the browser. Forwarding the first X-Forwarded-For hop keeps
+    the API's per-address budget meaningful instead of putting every visitor
+    in one 127.0.0.1 bucket.
+    """
+    forwarded = (request.headers.get("x-forwarded-for") or "").strip()
+    if forwarded:
+        return forwarded.split(",")[0].strip()[:64]
+    client = request.client
+    return (getattr(client, "host", "") or "")[:64]
+
+
+@app.post("/sandbox/redeem")
+async def sandbox_redeem(data: dict, request: Request):
+    """Exchange the fragment for an ``aa_session`` cookie.
+
+    The browser reads the signed link out of its own fragment and POSTs the
+    four fields as JSON, so no token ever enters a request line, a server log
+    or a referrer. chat-ui adds the service secret the API demands, and on
+    success copies the JWT into the cookie and sends the browser to the app
+    with a 303 — the POST itself must not become the history entry.
+    """
+    if not _sandbox_mode():
+        return _sandbox_failure()
+
+    secret = os.getenv("SANDBOX_REDEEM_SECRET", "").strip()
+    if not secret:
+        return _sandbox_failure(503)
+
+    if not isinstance(data, dict):
+        return _sandbox_failure()
+    payload = {
+        "e": data.get("e", ""),
+        "id": data.get("id", ""),
+        "exp": data.get("exp", 0),
+        "t": data.get("t", ""),
+    }
+
+    forwarded_for = _sandbox_client_ip(request)
+    headers = {"X-Sandbox-Secret": secret}
+    if forwarded_for:
+        headers["X-Forwarded-For"] = forwarded_for
+
+    try:
+        client = _get_upstream_client()
+        resp = await client.post(
+            f"{API_BASE_URL}/api/v1/sandbox/redeem",
+            json=payload,
+            headers=headers,
+        )
+    except httpx.HTTPError:
+        return _sandbox_failure(502)
+
+    if resp.status_code != 200:
+        return _sandbox_failure()
+
+    try:
+        body = resp.json()
+    except ValueError:
+        return _sandbox_failure(502)
+
+    token = body.get("access_token") if isinstance(body, dict) else None
+    expires_in = body.get("expires_in") if isinstance(body, dict) else None
+    if not token:
+        return _sandbox_failure(502)
+
+    max_age = (
+        int(expires_in)
+        if isinstance(expires_in, int) and not isinstance(expires_in, bool)
+        and expires_in > 0
+        else None
+    )
+    redirect = RedirectResponse(url="/", status_code=303)
+    redirect.set_cookie(
+        "aa_session",
+        token,
+        max_age=max_age,
+        httponly=True,
+        secure=_cookie_secure(),
+        samesite="lax",
+        path="/",
+    )
+    return redirect
+
 
 UI_DIR = Path(__file__).parent
 
@@ -138,6 +330,15 @@ async def root():
     # would be the same lie one layer earlier.
     build = (os.getenv("AA_BUILD") or "").strip() or None
     content = content.replace('"__AA_BUILD__"', json.dumps(build))
+    # F1: the page must be able to tell that a missing session means "find
+    # your link", not "type your password", and F2 reads the same two globals
+    # for the banner and the hidden admin controls. They are served, never
+    # fetched, so the page knows before its first request answers.
+    flag = "true" if _sandbox_mode() else "false"
+    content = content.replace('"__AA_SANDBOX_VALUE__"', json.dumps(flag))
+    content = content.replace(
+        '"__AA_SITE_URL_VALUE__"', json.dumps(_sandbox_site_url())
+    )
     # The page IS the app, so it must revalidate on every load: no-cache
     # (not no-store) still permits a cached copy, but never one shown
     # without asking the server — so a deploy is picked up on the next load.

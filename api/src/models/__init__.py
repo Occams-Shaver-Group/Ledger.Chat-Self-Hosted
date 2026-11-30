@@ -17,6 +17,7 @@ from src.models.invoice import (
 from src.models.fx_revaluation import FxRevaluation
 from src.models.reconciliation import ReconciliationMatch, ReconciliationSession
 from src.models.report import ReportTemplate, ScheduledReport
+from src.models.sandbox_redemption import SandboxRedemption
 from src.models.tax import EntityTaxRegistration, TaxJurisdiction
 from src.models.transaction import Posting, Transaction, VATLine
 from src.models.user import User
@@ -48,6 +49,7 @@ __all__ = [
     "RecurringTemplate",
     "RecurringTransaction",
     "ReportTemplate",
+    "SandboxRedemption",
     "ScheduledReport",
     "TaxJurisdiction",
     "Transaction",

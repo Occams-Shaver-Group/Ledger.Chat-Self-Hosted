@@ -36,6 +36,7 @@ from src.routes.orchestrator import router as orchestrator_router
 from src.routes.reconciliation import router as reconciliation_router
 from src.routes.recurring import router as recurring_router
 from src.routes.reports import router as reports_router
+from src.routes.sandbox import router as sandbox_router
 from src.routes.tax import router as tax_return_router
 from src.routes.tools import router as tools_router
 from src.routes.transactions import router as transactions_router
@@ -139,6 +140,10 @@ app.include_router(orchestrator_router, dependencies=_AUTH)
 app.include_router(reconciliation_router, dependencies=_AUTH)
 app.include_router(recurring_router, dependencies=_AUTH)
 app.include_router(reports_router, dependencies=_AUTH)
+# No _AUTH: a sandbox visitor has no session yet — redeeming the link is how
+# they get one. The route authenticates its own caller with the chat-ui
+# service secret (X-Sandbox-Secret) and answers 404 when SANDBOX_MODE != "1".
+app.include_router(sandbox_router)
 # F63-4b — the tax returns. Nothing here is public: these are a company's
 # sales and its collected tax.
 app.include_router(tax_return_router, dependencies=_AUTH)
