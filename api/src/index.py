@@ -37,6 +37,7 @@ from src.routes.reconciliation import router as reconciliation_router
 from src.routes.recurring import router as recurring_router
 from src.routes.reports import router as reports_router
 from src.routes.tax import router as tax_return_router
+from src.routes.tools import router as tools_router
 from src.routes.transactions import router as transactions_router
 from src.routes.vat import router as vat_router
 from src.services.ledger_outbox import LedgerOutboxService
@@ -142,6 +143,7 @@ app.include_router(reports_router, dependencies=_AUTH)
 # sales and its collected tax.
 app.include_router(tax_return_router, dependencies=_AUTH)
 app.include_router(transactions_router, dependencies=_AUTH)
+app.include_router(tools_router, dependencies=_AUTH)
 app.include_router(vat_router, dependencies=_AUTH)
 
 

@@ -9,92 +9,23 @@ import yaml
 
 
 class ToolRegistry:
-    """Registry of all 40+ accounting tools with endpoint mappings."""
+    """Registry of the 44 accounting tools, executed by the API's ToolExecutor.
 
-    # Maps tool IDs to accounting API endpoints
-    ENDPOINT_MAP: dict[str, dict[str, str]] = {
-        # ── Chart of Accounts ──────────────────────────────────────────
-        "coa.list": {
-            "method": "GET",
-            "path": "/api/v1/coa/",
-            "query_params": ["include_inactive"],
-        },
-        "coa.add_account": {
-            "method": "POST",
-            "path": "/api/v1/coa/",
-        },
-        "coa.edit_account": {
-            "method": "PATCH",
-            "path": "/api/v1/coa/{account_id}",
-        },
-        "coa.set_vat_rate": {
-            "method": "PUT",
-            "path": "/api/v1/coa/{account_id}/vat-rate",
-            "body_as": {"vat_rate": "vat_rate"},
-        },
-        "coa.load_template": {
-            "method": "POST",
-            "path": "/api/v1/coa/templates/{template_name}/load",
-        },
-        "coa.detail": {
-            "method": "GET",
-            "path": "/api/v1/accounts/{code}/transactions",
-            "query_params": ["entity_id", "date_from", "date_to", "limit"],
-        },
-        # ── General Ledger ─────────────────────────────────────────────
-        "gl.record_expense": {
-            "method": "POST",
-            "path": "/api/v1/transactions/",
-        },
-        "gl.record_income": {
-            "method": "POST",
-            "path": "/api/v1/transactions/",
-        },
-        "gl.record_transfer": {
-            "method": "POST",
-            "path": "/api/v1/transactions/",
-        },
-        "gl.journal_entry": {
-            "method": "POST",
-            "path": "/api/v1/transactions/",
-        },
-        "gl.list_transactions": {
-            "method": "GET",
-            "path": "/api/v1/transactions/",
-            "query_params": ["start_date", "end_date", "account_id", "contact_id", "limit"],
-            "param_map": {"start_date": "date_from", "end_date": "date_to"},
-        },
-        "gl.transaction_detail": {
-            "method": "GET",
-            "path": "/api/v1/transactions/{transaction_id}",
-        },
-        "gl.undo_transaction": {
-            "method": "POST",
-            "path": "/api/v1/transactions/{transaction_id}/reverse",
-        },
-        # ── Contacts ───────────────────────────────────────────────────
-        "contact.create": {
-            "method": "POST",
-            "path": "/api/v1/contacts/",
-        },
-        "contact.edit": {
-            "method": "PATCH",
-            "path": "/api/v1/contacts/{contact_id}",
-        },
-        "contact.list": {
-            "method": "GET",
-            "path": "/api/v1/contacts/",
-            "query_params": ["type", "search"],
-        },
-        "contact.detail": {
-            "method": "GET",
-            "path": "/api/v1/contacts/{contact_id}",
-        },
-        "contact.archive": {
-            "method": "POST",
-            "path": "/api/v1/contacts/{contact_id}/archive",
-        },
-        # ── Bank ───────────────────────────────────────────────────────
+    The gateway used to map each tool to a REST endpoint, but the tool schemas
+    are the chat-tool contracts and the REST routes have their own shapes: a
+    tool that promised ``description``/``amount`` posted to an endpoint that
+    requires ``postings``, and ``vat.*`` passed a period id where the route
+    wanted a return id. There is one implementation of the semantics —
+    ``ToolExecutor`` in the API — so every tool now runs through
+    ``POST /api/v1/tools/execute``. Only the two statement imports stay REST:
+    the file lives on the gateway host, so the bytes must be uploaded here.
+    """
+
+    EXECUTOR_PATH = "/api/v1/tools/execute"
+
+    #: Tools that cannot be executed by the API because their input is a file
+    #: on the gateway host. Everything else goes through the executor.
+    FILE_TOOLS: dict[str, dict[str, str]] = {
         "bank.import_csv": {
             "method": "POST_FILE",
             "path": "/api/v1/bank/import/csv",
@@ -106,117 +37,6 @@ class ToolRegistry:
             "path": "/api/v1/bank/import/ofx",
             "query_params": ["account_id"],
             "param_map": {"bank_account_id": "account_id"},
-        },
-        "bank.list_accounts": {
-            "method": "GET",
-            "path": "/api/v1/bank/accounts",
-        },
-        "bank.add_account": {
-            "method": "POST",
-            "path": "/api/v1/bank/accounts",
-        },
-        "bank.transactions": {
-            "method": "GET",
-            "path": "/api/v1/bank/transactions",
-            "query_params": ["account_id", "start_date", "end_date", "status"],
-            "param_map": {"bank_account_id": "account_id", "start_date": "date_from", "end_date": "date_to"},
-        },
-        "bank.categorize": {
-            "method": "PATCH",
-            "path": "/api/v1/bank/transactions/{bank_transaction_id}/categorize",
-        },
-        # ── Reconciliation ─────────────────────────────────────────────
-        "recon.start": {
-            "method": "POST",
-            "path": "/api/v1/reconciliation/start",
-        },
-        "recon.match": {
-            "method": "POST",
-            "path": "/api/v1/reconciliation/{reconciliation_id}/match",
-        },
-        "recon.create_and_match": {
-            "method": "POST",
-            "path": "/api/v1/reconciliation/{reconciliation_id}/create-and-match",
-        },
-        "recon.status": {
-            "method": "GET",
-            "path": "/api/v1/reconciliation/{reconciliation_id}/status",
-        },
-        "recon.report": {
-            "method": "GET",
-            "path": "/api/v1/reconciliation/{reconciliation_id}/report",
-        },
-        # ── Invoices ───────────────────────────────────────────────────
-        "invoice.create": {
-            "method": "POST",
-            "path": "/api/v1/invoices/",
-        },
-        "invoice.send": {
-            "method": "POST",
-            "path": "/api/v1/invoices/{invoice_id}/send",
-        },
-        "invoice.list": {
-            "method": "GET",
-            "path": "/api/v1/invoices/",
-            "query_params": ["status", "contact_id"],
-        },
-        "invoice.mark_paid": {
-            "method": "POST",
-            "path": "/api/v1/invoices/{invoice_id}/mark-paid",
-        },
-        "invoice.credit_note": {
-            "method": "POST",
-            "path": "/api/v1/invoices/{invoice_id}/credit-note",
-            "query_params": ["reason"],
-        },
-        "invoice.overdue": {
-            "method": "GET",
-            "path": "/api/v1/invoices/overdue",
-        },
-        # ── VAT ────────────────────────────────────────────────────────
-        "vat.preview_return": {
-            # Handled by the vat_preview special flow (period + calculate);
-            # the path is informational — /api/v1/vat/preview does not exist.
-            "method": "POST",
-            "path": "/api/v1/vat/periods",
-            "special": "vat_preview",
-        },
-        "vat.transaction_detail": {
-            "method": "GET",
-            "path": "/api/v1/vat/returns/{vat_period_id}/audit",
-            "param_map": {"vat_period_id": "return_id"},
-        },
-        "vat.adjustment": {
-            "method": "POST",
-            "path": "/api/v1/vat/returns/{vat_period_id}/adjustment",
-            "param_map": {"vat_period_id": "return_id"},
-        },
-        "vat.audit_trail": {
-            "method": "GET",
-            "path": "/api/v1/vat/returns/{vat_period_id}/audit",
-            "param_map": {"vat_period_id": "return_id"},
-        },
-        # ── Reports ────────────────────────────────────────────────────
-        "report.run": {
-            "method": "POST",
-            "path": "/api/v1/reports/run",
-        },
-        "report.list": {
-            "method": "GET",
-            "path": "/api/v1/reports/templates",
-        },
-        "report.schedule": {
-            "method": "POST",
-            "path": "/api/v1/reports/schedules",
-        },
-        "report.trial_balance": {
-            "method": "GET",
-            "path": "/api/v1/reports/formance/trial-balance",
-            "query_params": ["as_at", "entity_id"],
-        },
-        "business.set_profile": {
-            "method": "PATCH",
-            "path": "/api/v1/entities/{entity_id}",
         },
     }
 
@@ -248,7 +68,7 @@ class ToolRegistry:
             if not tool_id:
                 continue
 
-            endpoint = self.ENDPOINT_MAP.get(tool_id, {})
+            endpoint = self.get_endpoint(tool_id) or {}
             enriched = {
                 "name": tool_id,
                 "description": tool.get("description", ""),
@@ -280,8 +100,16 @@ class ToolRegistry:
         return self._tools_by_id.get(name)
 
     def get_endpoint(self, name: str) -> dict[str, Any] | None:
-        """Return the endpoint mapping for a tool."""
-        return self.ENDPOINT_MAP.get(name)
+        """How this tool is executed: a file upload, or the API executor."""
+        if name in self.FILE_TOOLS:
+            return self.FILE_TOOLS[name]
+        if name in self._tools_by_id:
+            return {
+                "method": "POST",
+                "path": self.EXECUTOR_PATH,
+                "special": "tool_executor",
+            }
+        return None
 
     def get_all_tools(self) -> list[dict[str, Any]]:
         """Return full tool objects with endpoint info (for internal use)."""

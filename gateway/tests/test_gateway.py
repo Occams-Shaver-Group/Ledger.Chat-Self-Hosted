@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from unittest.mock import AsyncMock
 
 import pytest
 import pytest_asyncio
@@ -253,18 +254,78 @@ def test_every_listed_tool_has_an_endpoint_mapping() -> None:
     assert missing == []
 
 
-def test_param_map_applies_after_path_substitution() -> None:
-    """vat.* must not leave a literal {vat_period_id} in the URL."""
-    from src.server import _build_path
+def test_every_non_file_tool_runs_through_the_api_executor() -> None:
+    """One implementation: no tool may be mapped to a guessed REST route."""
+    from src.server import get_registry
 
-    path, remaining = _build_path(
-        "/api/v1/vat/returns/{vat_period_id}/audit",
-        {"vat_period_id": "abc", "note": "x"},
-        {"vat_period_id": "return_id"},
+    registry = get_registry()
+    for tool in registry.get_all_tools():
+        name = tool["name"]
+        endpoint = registry.get_endpoint(name)
+        if name in registry.FILE_TOOLS:
+            assert endpoint["method"] == "POST_FILE"
+            continue
+        assert endpoint["path"] == registry.EXECUTOR_PATH, name
+        assert endpoint["special"] == "tool_executor", name
+
+
+@pytest.mark.asyncio
+async def test_a_tool_call_goes_through_the_api_executor(monkeypatch) -> None:
+    """One implementation: the gateway posts {tool, arguments}, not a REST guess."""
+    from src import server
+
+    captured = {}
+
+    class _FakeClient:
+        def __init__(self, *a, **k):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        async def post(self, url, json=None, headers=None, **k):
+            import httpx
+
+            captured["url"] = url
+            captured["json"] = json
+            return httpx.Response(200, json={"success": True, "result": {"id": "t1"}})
+
+    monkeypatch.setattr(server.httpx, "AsyncClient", _FakeClient)
+    monkeypatch.setattr(server, "_api_auth_headers", AsyncMock(return_value={}))
+
+    registry = server.get_registry()
+    endpoint = registry.get_endpoint("gl.record_expense")
+    result = await server.proxy_to_api(
+        "gl.record_expense", endpoint, {"description": "x", "amount": 5000}
     )
-    assert path == "/api/v1/vat/returns/abc/audit"
-    assert "vat_period_id" not in remaining
-    assert remaining == {"note": "x"}
+
+    assert captured["url"].endswith("/api/v1/tools/execute")
+    assert captured["json"] == {
+        "tool": "gl.record_expense",
+        "arguments": {"description": "x", "amount": 5000},
+    }
+    assert result["success"] is True
+
+
+@pytest.mark.asyncio
+async def test_a_tool_refusal_is_marked_as_an_mcp_error(monkeypatch) -> None:
+    """A 200 with success:false must still read as a failed tool call."""
+    from src import server
+
+    async def fake_proxy(tool_name, endpoint_info, arguments):
+        return {"success": False, "error": "No counterparty given."}
+
+    monkeypatch.setattr(server, "proxy_to_api", fake_proxy)
+    response = await server.handle_tools_call(
+        1, {"name": "gl.record_expense", "arguments": {}}
+    )
+
+    result = response["result"]
+    assert result["isError"] is True
+    assert "counterparty" in result["content"][0]["text"]
 
 
 @pytest.mark.asyncio
