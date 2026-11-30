@@ -48,6 +48,19 @@ def _document(profile="en16931"):
     )
 
 
+
+
+def _official(status: str = "pass"):
+    from src.services.einvoice_validation import OfficialValidation
+
+    return OfficialValidation(
+        status=status,
+        syntax="ubl",
+        profile="en16931",
+        xsd={"status": "pass", "errors": []},
+        schematron={"status": "pass", "violations": []},
+    )
+
 def _client() -> AsyncClient:
     app.dependency_overrides[get_db] = lambda: SimpleNamespace()
     return AsyncClient(transport=ASGITransport(app=app), base_url="http://test")
@@ -109,6 +122,10 @@ async def test_a_dry_run_answers_json_not_xml() -> None:
         "src.services.e_invoice.EInvoiceService.validate_only",
         new_callable=AsyncMock,
         return_value=(doc, []),
+    ), patch(
+        "src.services.einvoice_validation.EInvoiceValidationService.validate",
+        new_callable=AsyncMock,
+        return_value=_official(),
     ):
         async with _client() as client:
             try:
@@ -124,6 +141,8 @@ async def test_a_dry_run_answers_json_not_xml() -> None:
     assert body["valid"] is True
     assert body["violations"] == []
     assert body["totals"]["grand_total"] == 120_000
+    assert body["official"]["status"] == "pass"
+    assert body["official"]["valid"] is True
 
 
 @pytest.mark.asyncio
@@ -191,6 +210,10 @@ async def test_a_dry_run_reports_an_invalid_invoice_with_200_not_422() -> None:
         "src.services.e_invoice.EInvoiceService.validate_only",
         new_callable=AsyncMock,
         return_value=(doc, violations),
+    ), patch(
+        "src.services.einvoice_validation.EInvoiceValidationService.validate",
+        new_callable=AsyncMock,
+        return_value=_official(),
     ):
         async with _client() as client:
             try:

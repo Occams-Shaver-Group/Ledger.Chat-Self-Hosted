@@ -694,6 +694,13 @@ async def generate_e_invoice(
             document, violations = await EInvoiceService.validate_only(
                 db, invoice_id, profile=profile
             )
+            from src.services.einvoice_validation import (
+                EInvoiceValidationService,
+            )
+
+            official = await EInvoiceValidationService.validate(
+                db, invoice_id, syntax=format, profile=profile
+            )
             return JSONResponse(
                 status_code=200,
                 content={
@@ -701,6 +708,7 @@ async def generate_e_invoice(
                     "profile": profile,
                     "syntax": format,
                     "violations": violations,
+                    "official": official.to_dict(),
                     "number": document.number,
                     "totals": {
                         "line_total": document.line_total,
@@ -745,10 +753,10 @@ async def generate_e_invoice(
     status_code=status.HTTP_200_OK,
     responses={
         200: {
-            "content": {"application/pdf": {}},
+            "content": {"application/pdf": {}, "application/json": {}},
             "description": (
-                "The invoice PDF with factur-x.xml embedded, the /AF entry, "
-                "and the Factur-X XMP metadata"
+                "The invoice PDF with factur-x.xml embedded, or the official "
+                "validation and PDF/A structural audit when dry_run=true"
             ),
         },
         404: {"description": "Invoice not found"},
@@ -758,21 +766,46 @@ async def generate_e_invoice(
 )
 async def generate_factur_x(
     invoice_id: uuid.UUID,
+    dry_run: bool = Query(
+        False,
+        description=(
+            "Return the official CII validation and the PDF/A structural "
+            "audit as JSON instead of the PDF"
+        ),
+    ),
     db: AsyncSession = Depends(get_db),
 ) -> Response:
-    """F64-2c: the PDF and the CII e-invoice as one archiveable file.
+    """F64-2c/2d: the hybrid document, or its validation report.
 
-    PDF/A-3 *conformance* is not claimed here — the XMP identification is a
-    declaration; whether the file validates is F64-2d's verdict.
+    PDF/A-3 *conformance* is not claimed: the audit reports structure and
+    leaves ``conformance`` unverified unless a veraPDF CLI is configured.
     """
+    from src.services import factur_x as factur_x_module
     from src.services.factur_x import FacturXService
 
     try:
-        payload, document = await FacturXService.build(db, invoice_id)
+        payload, document = await FacturXService.build(
+            db, invoice_id, store=not dry_run
+        )
     except EInvoiceError as exc:
         raise _einvoice_error(exc) from exc
     except (InvoiceNotFoundError, InvoiceServiceError) as exc:
         raise _invoice_error(exc) from exc
+
+    if dry_run:
+        from src.services.einvoice_validation import EInvoiceValidationService
+
+        official = await EInvoiceValidationService.validate(
+            db, invoice_id, syntax="cii", profile="facturx"
+        )
+        return JSONResponse(
+            status_code=200,
+            content={
+                "number": document.number,
+                "official": official.to_dict(),
+                "pdf": factur_x_module.audit(payload),
+            },
+        )
 
     reference = "".join(
         c

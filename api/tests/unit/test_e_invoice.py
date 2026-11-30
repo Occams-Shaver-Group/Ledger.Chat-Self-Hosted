@@ -469,20 +469,31 @@ async def test_the_cii_guideline_follows_the_profile_not_the_syntax() -> None:
 
 
 @pytest.mark.asyncio
-async def test_both_syntaxes_carry_the_line_vat_amount() -> None:
+async def test_the_official_rules_forbid_line_level_tax_elements() -> None:
+    """F64-2d: UBL-CR-561 and CII-SR-182, found by the official Schematron.
+
+    The line VAT is still carried — at document level (BT-117 and the tax
+    subtotals) — but the per-line syntax elements the rules forbid are gone.
+    """
     document = await _build(_invoice())
     ubl = _xml(EInvoiceService.to_ubl(document))
     cii = _xml(EInvoiceService.to_cii(document))
 
-    ubl_line_tax = ubl.find("cac:InvoiceLine/cac:TaxTotal/cbc:TaxAmount", NS_UBL)
-    cii_line_tax = cii.find(
+    assert ubl.find("cac:InvoiceLine/cac:TaxTotal", NS_UBL) is None
+    assert cii.find(
         "rsm:SupplyChainTradeTransaction/"
         "ram:IncludedSupplyChainTradeLineItem/"
         "ram:SpecifiedLineTradeSettlement/"
         "ram:ApplicableTradeTax/ram:CalculatedAmount",
         NS_CII,
-    )
-    assert ubl_line_tax.text == cii_line_tax.text == "200.00"
+    ) is None
+
+    assert ubl.find("cac:TaxTotal/cbc:TaxAmount", NS_UBL).text == "200.00"
+    assert cii.find(
+        ".//ram:SpecifiedTradeSettlementHeaderMonetarySummation/"
+        "ram:TaxTotalAmount",
+        NS_CII,
+    ).text == "200.00"
 
 
 @pytest.mark.asyncio

@@ -32,6 +32,11 @@ dependencies = [
     # tesseract-ocr apt package) on thebrick.
     "pypdf>=4.0.0",
     "pytesseract>=0.3.10",
+    # F64-2d — official EN 16931 Schematron.  The compiled XSLT uses XSLT
+    # 2.0 functions, so libxslt cannot run it; SaxonC-HE can.  Import-guarded:
+    # a build without the wheel reports "unavailable", never a pass.
+    "lxml>=5.0.0",
+    "saxonche>=12.0.0",
 ]
 
 [project.optional-dependencies]

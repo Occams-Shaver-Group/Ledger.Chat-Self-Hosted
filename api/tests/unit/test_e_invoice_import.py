@@ -336,3 +336,26 @@ def test_a_non_finite_amount_is_refused_not_crashed() -> None:
 
     with pytest.raises(ImportArithmeticError):
         EInvoiceImportService.parse(payload)
+
+
+def test_derived_line_vat_floors_like_the_ledger() -> None:
+    from src.services.e_invoice_import import _derived_line_tax
+    from src.services.tax_rate_service import tax_from_net
+
+    assert _derived_line_tax(3, "S", 2000) == tax_from_net(3, 2000) == 0
+    assert _derived_line_tax(99, "S", 2000) == tax_from_net(99, 2000) == 19
+    assert _derived_line_tax(1000, "Z", 0) == 0
+    assert _derived_line_tax(1000, "E", 0) == 0
+
+
+def test_a_malformed_rate_is_a_named_refusal_not_a_500() -> None:
+    import pytest as _pytest
+
+    from src.services.e_invoice_import import (
+        EInvoiceImportError,
+        _rate_bp,
+    )
+
+    with _pytest.raises(EInvoiceImportError) as refused:
+        _rate_bp("abc")
+    assert "not a usable percentage" in refused.value.message

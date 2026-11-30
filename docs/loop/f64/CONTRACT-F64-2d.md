@@ -31,7 +31,8 @@ Under `api/src/einvoice_validation/`:
 | `xslt/EN16931-UBL-validation.xslt` | the official compiled Schematron (880 KB) | same, `ubl/xslt` | EUPL 1.2 |
 | `PROVENANCE.md` | URL, version/commit, SHA-256, licence per file | — | — |
 
-A test asserts every vendored file's SHA-256 against `PROVENANCE.md`. The
+A test asserts every vendored file's SHA-256 against `SHA256SUMS`, and the
+runtime check rejects an **unlisted** file as well as a modified one. The
 artefacts are code, not configuration: a self-hosted install validates
 offline, with no network call at request time.
 
@@ -49,8 +50,11 @@ New module `src/services/einvoice_validation.py`.
 
 `validate(db, invoice_id, *, syntax, profile) -> OfficialValidation`
 
-1. Build the document through `EInvoiceService` (its refusals surface
-   unchanged) and render the requested syntax.
+1. Assemble the document through `EInvoiceService.assemble` — **not**
+   `build` — and render the requested syntax. `build` runs the Python rule
+   gate, which would turn the validation report into a 422 on exactly the
+   invoices a dry run exists to diagnose; the Python violations are already
+   answered by `validate_only`.
 2. **XSD**: `lxml.etree.XMLSchema` over the vendored schema (compiled once
    per process, cached); errors become `{source:"xsd", message, line, column}`.
 3. **Schematron**: SaxonC compiles the vendored XSLT once per process; the
@@ -78,12 +82,17 @@ Routes (additive, no existing behaviour changes):
    `country_not_iso` naming the party and the value. No silent drop and no
    guessed code. Entity and contact data are untouched — normalisation is at
    generation, because the stored value is a presentation fact.
-2. **CII `ram:CalculatedAmount` removed** from `ram:ApplicableTradeTax`
-   (CII-SR-182, warning). The tax amount is still carried by BT-117 in the
-   subtotal and totals; the element is optional and the rule says not to use
-   it.
+2. **CII `ram:CalculatedAmount` removed from the LINE's
+   `ram:ApplicableTradeTax` only** (CII-SR-182, warning). The header-level
+   element stays — BT-117 requires it — and it is emitted first in the
+   TradeTax sequence because the schema orders it there.
 3. **UBL line-level `cac:TaxTotal` removed** (UBL-CR-561, warning). The
-   document-level tax totals and BT-151/152 carry the line tax.
+   document-level tax totals carry BT-117; the line's category and rate
+   (BT-151/152) carry the rest. **Zero-rated lines now emit their rate**
+   (`Percent`/`RateApplicablePercent`, BT-152 = 0) in both syntaxes — the
+   official BR-Z-05 requires it. The importer derives a missing line VAT by
+   **flooring** (`net × bp // 10000`, matching `tax_rate_service.tax_from_net`),
+   so a generated document re-imports to the same totals.
 4. After these, a representative invoice from both syntaxes has **zero**
    failed assertions from the official artefacts. Any later failure is a
    regression the gate reports.
@@ -115,7 +124,7 @@ the renderer or a post-processor supplies one.
 | Code | When |
 |---|---|
 | `country_not_iso` | a party's country is neither a 2-letter ISO 3166-1 code nor a known name (422, names the party and the value) |
-| `validation_artefact_missing` | a vendored schema/XSLT is absent or fails its digest (500 at import time, a deploy defect — never a silent pass) |
+| `validation_artefact_missing` | a vendored schema/XSLT is absent, modified, or unlisted (500 on the first validation, a deploy defect — never a silent pass) |
 | `validation_engine_unavailable` | `saxonche` cannot be imported: reported as `unavailable` in the body, never raised; `valid` is `null` |
 
 ## F. Tests
@@ -132,8 +141,10 @@ Baseline: api **2749 passed / 51 skipped**, chat-ui **156**.
    → GB, a sample of EU names), two-letter pass-through, unknown refuses
    `country_not_iso` naming party and value; both syntaxes carry the code.
 3. `api/tests/unit/test_facturx_audit.py` — the structural audit on a real
-   hybrid (structure passes; `output_intent` recorded honestly) and on a PDF
-   with the XMP stripped (structure-fail names the check).
+   hybrid (structure-**fail** on a WeasyPrint-shaped source because it has no
+   output intent; a synthetic source with one passes; `output_intent` is
+   recorded honestly) and on a PDF with the XMP stripped (structure-fail
+   names the check).
 4. `api/tests/unit/test_einvoice_validation_routes.py` — the `dry_run`
    additions on both routes, including `unverified` propagation.
 5. Existing e-invoice tests updated only where the two removed elements were
@@ -162,6 +173,12 @@ Baseline: api **2749 passed / 51 skipped**, chat-ui **156**.
   `VERAPDF_BIN` is provided. PDF/A-3 non-conformance of a WeasyPrint source
   (no output intent) is documented, not fixed here.
 - **Peppol BIS / national CIUS rule sets**: EN 16931 core only.
+- **Bank account identifiers (BT-84/BT-91).** An invoice that carries a
+  credit-transfer payment means code but no account identifier fails
+  CII-SR-470 / UBL BR-61. The validator reports it; the ledger has no field
+  to supply one, so adding bank details to the invoice/e-invoice flow is a
+  later iteration. Invoices without a means code — the live book's shape —
+  validate cleanly.
 - **Signing, archiving (PDF/A-3 long-term) and XAdES**: later.
 - Any change to FX, settlements, revaluation, cash basis, bills, or the
   invoice PDF template.

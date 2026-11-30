@@ -52,6 +52,81 @@ PAYMENT_MEANS_CODES = {
 }
 
 
+# ISO 3166-1 alpha-2, as published (249 codes). Kept in code, not read from
+# the validation artefacts: e-invoice generation must not depend on them.
+ISO_3166_ALPHA2 = frozenset(
+    f"""
+AD AE AF AG AI AL AM AO AQ AR AS AT AU AW AX AZ BA BB BD BE
+BF BG BH BI BJ BL BM BN BO BQ BR BS BT BV BW BY BZ CA CC CD
+CF CG CH CI CK CL CM CN CO CR CU CV CW CX CY CZ DE DJ DK DM
+DO DZ EC EE EG EH ER ES ET FI FJ FK FM FO FR GA GB GD GE GF
+GG GH GI GL GM GN GP GQ GR GS GT GU GW GY HK HM HN HR HT HU
+ID IE IL IM IN IO IQ IR IS IT JE JM JO JP KE KG KH KI KM KN
+KP KR KW KY KZ LA LB LC LI LK LR LS LT LU LV LY MA MC MD ME
+MF MG MH MK ML MM MN MO MP MQ MR MS MT MU MV MW MX MY MZ NA
+NC NE NF NG NI NL NO NP NR NU NZ OM PA PE PF PG PH PK PL PM
+PN PR PS PT PW PY QA RE RO RS RU RW SA SB SC SD SE SG SH SI
+SJ SK SL SM SN SO SR SS ST SV SX SY SZ TC TD TF TG TH TJ TK
+TL TM TN TO TR TT TV TW TZ UA UG UM US UY UZ VA VC VE VG VI
+VN VU WF WS YE YT ZA ZM ZW
+""".split()
+)
+
+# Common names a self-hosted book stores in ``country``. Normalisation is at
+# generation; the stored presentation value is never rewritten.
+COUNTRY_NAMES = {
+    "united kingdom": "GB",
+    "great britain": "GB",
+    "uk": "GB",
+    "england": "GB",
+    "scotland": "GB",
+    "wales": "GB",
+    "northern ireland": "GB",
+    "ireland": "IE",
+    "republic of ireland": "IE",
+    "germany": "DE",
+    "deutschland": "DE",
+    "france": "FR",
+    "spain": "ES",
+    "italy": "IT",
+    "netherlands": "NL",
+    "holland": "NL",
+    "belgium": "BE",
+    "luxembourg": "LU",
+    "austria": "AT",
+    "poland": "PL",
+    "portugal": "PT",
+    "sweden": "SE",
+    "denmark": "DK",
+    "finland": "FI",
+    "greece": "GR",
+    "czech republic": "CZ",
+    "czechia": "CZ",
+    "slovakia": "SK",
+    "slovenia": "SI",
+    "croatia": "HR",
+    "romania": "RO",
+    "bulgaria": "BG",
+    "hungary": "HU",
+    "estonia": "EE",
+    "latvia": "LV",
+    "lithuania": "LT",
+    "malta": "MT",
+    "cyprus": "CY",
+    "norway": "NO",
+    "switzerland": "CH",
+    "united states": "US",
+    "united states of america": "US",
+    "usa": "US",
+    "canada": "CA",
+    "australia": "AU",
+    "new zealand": "NZ",
+    "japan": "JP",
+    "china": "CN",
+    "india": "IN",
+}
+
+
 # ---------------------------------------------------------------------------
 # Errors
 # ---------------------------------------------------------------------------
@@ -100,6 +175,42 @@ class EInvoiceInvalidError(EInvoiceError):
             + "; ".join(v["message"] for v in violations),
             violations=violations,
         )
+
+
+class EInvoiceCountryError(EInvoiceError):
+    """A party's country is not an ISO 3166-1 alpha-2 code (BR-CL-14)."""
+
+    status_code = 422
+    code = "country_not_iso"
+
+    def __init__(self, party: str, value: str) -> None:
+        super().__init__(
+            f"the {party} country {value!r} is not an ISO 3166-1 two-letter "
+            "code; store the code (for example 'GB') or a recognised country "
+            "name on the record."
+        )
+
+
+def iso_country(value: Optional[str], party: str) -> Optional[str]:
+    """Normalise a party's country, or refuse it by name.
+
+    BR-CL-14 is fatal in the official Schematron: a full country name makes
+    the document invalid. A two-letter code is uppercased and checked
+    against the published list; a known name is mapped; anything else is a
+    named 422 — never a silently dropped field.
+    """
+    if value is None:
+        return None
+    text = " ".join(str(value).split())
+    if not text:
+        return None
+    upper = text.upper()
+    if len(upper) == 2 and upper in ISO_3166_ALPHA2:
+        return upper
+    mapped = COUNTRY_NAMES.get(text.lower())
+    if mapped is not None:
+        return mapped
+    raise EInvoiceCountryError(party, text)
 
 
 # ---------------------------------------------------------------------------
@@ -267,7 +378,7 @@ class EInvoiceService:
             street=(entity.address_line1 if entity else None),
             city=(entity.city if entity else None),
             postcode=(entity.postcode if entity else None),
-            country=(entity.country if entity else None),
+            country=iso_country(entity.country, "seller") if entity else None,
             legal_id=(entity.company_number if entity else None),
             vat_id=(entity.vat_number if entity else None),
         )
@@ -276,7 +387,7 @@ class EInvoiceService:
             street=(contact.address_line1 if contact else None),
             city=(contact.city if contact else None),
             postcode=(contact.postcode if contact else None),
-            country=(contact.country if contact else None),
+            country=iso_country(contact.country, "buyer") if contact else None,
             # BG-7 carries no legal identifier in this contract: a contact's
             # ``company`` is a trading name, not an id. Never invent one.
             legal_id=None,
@@ -585,7 +696,7 @@ class EInvoiceService:
             cb(st, "TaxAmount", amount(subtotal.tax), currencyID=doc.currency)
             category = ca(st, "TaxCategory")
             cb(category, "ID", subtotal.category)
-            if subtotal.category == "S":
+            if subtotal.category in {"S", "Z"}:
                 cb(category, "Percent", rate(subtotal.rate_bp))
             elif subtotal.category == "E" and doc.exemption_reason:
                 cb(category, "TaxExemptionReason", doc.exemption_reason)
@@ -603,13 +714,11 @@ class EInvoiceService:
             cb(element, "ID", str(line.number))
             cb(element, "InvoicedQuantity", line.quantity, unitCode=UNIT_CODE)
             cb(element, "LineExtensionAmount", amount(line.net), currencyID=doc.currency)
-            line_tax = ca(element, "TaxTotal")
-            cb(line_tax, "TaxAmount", amount(line.vat), currencyID=doc.currency)
             item = ca(element, "Item")
             cb(item, "Name", line.description)
             classified = ca(item, "ClassifiedTaxCategory")
             cb(classified, "ID", line.category)
-            if line.category == "S":
+            if line.category in {"S", "Z"}:
                 cb(classified, "Percent", rate(line.rate_bp))
             if line.category == "E" and doc.exemption_reason:
                 cb(classified, "TaxExemptionReason", doc.exemption_reason)
@@ -672,10 +781,9 @@ class EInvoiceService:
             tax = ram(settlement, "ApplicableTradeTax")
             # BT-117 (line VAT amount) comes first in the CII TradeTax
             # sequence; the EN 16931 CII binding maps it here.
-            ram(tax, "CalculatedAmount", amount(line.vat))
             ram(tax, "TypeCode", "VAT")
             ram(tax, "CategoryCode", line.category)
-            if line.category == "S":
+            if line.category in {"S", "Z"}:
                 ram(tax, "RateApplicablePercent", rate(line.rate_bp))
             summation = ram(settlement, "SpecifiedTradeSettlementLineMonetarySummation")
             ram(summation, "LineTotalAmount", amount(line.net))
@@ -717,13 +825,16 @@ class EInvoiceService:
             ram(means, "TypeCode", doc.payment_means_code)
         for subtotal in doc.tax_subtotals:
             tax = ram(settlement, "ApplicableTradeTax")
+            # BT-117: the CEN binding requires the header-level tax amount, and
+            # CalculatedAmount is FIRST in the CII TradeTax sequence. CII-SR-182
+            # forbids it only on the line's ApplicableTradeTax.
             ram(tax, "CalculatedAmount", amount(subtotal.tax))
             ram(tax, "TypeCode", "VAT")
             if subtotal.category == "E" and doc.exemption_reason:
                 ram(tax, "ExemptionReason", doc.exemption_reason)
             ram(tax, "BasisAmount", amount(subtotal.taxable))
             ram(tax, "CategoryCode", subtotal.category)
-            if subtotal.category == "S":
+            if subtotal.category in {"S", "Z"}:
                 ram(tax, "RateApplicablePercent", rate(subtotal.rate_bp))
         if doc.payment_terms or doc.due_date:
             terms = ram(settlement, "SpecifiedTradePaymentTerms")

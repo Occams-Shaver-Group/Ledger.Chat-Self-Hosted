@@ -148,3 +148,56 @@ async def test_a_non_ascii_reference_yields_an_ascii_filename(monkeypatch) -> No
     header = response.headers["content-disposition"]
     header.encode("ascii")  # must be a header a client can read
     assert "INV--1-factur-x.pdf" in header
+
+
+@pytest.mark.asyncio
+async def test_a_dry_run_returns_the_official_and_pdf_reports(
+    monkeypatch,
+) -> None:
+    from src.services.einvoice_validation import EInvoiceValidationService, OfficialValidation
+
+    monkeypatch.setattr(
+        FacturXService,
+        "build",
+        AsyncMock(return_value=(PAYLOAD, SimpleNamespace(number="INV-2026-0001"))),
+    )
+    monkeypatch.setattr(
+        EInvoiceValidationService,
+        "validate",
+        AsyncMock(
+            return_value=OfficialValidation(
+                status="pass",
+                syntax="cii",
+                profile="facturx",
+                xsd={"status": "pass", "errors": []},
+                schematron={"status": "pass", "violations": []},
+            )
+        ),
+    )
+    from src.services import factur_x as factur_x_module
+
+    monkeypatch.setattr(
+        factur_x_module,
+        "audit",
+        lambda payload: {
+            "status": "structure-fail",
+            "checks": {"output_intent": False},
+            "conformance": "unverified",
+        },
+    )
+    try:
+        async with _client() as client:
+            response = await client.get(
+                f"/api/v1/invoices/{INVOICE_ID}/factur-x",
+                params={"dry_run": "true"},
+            )
+    finally:
+        _clear()
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["official"]["status"] == "pass"
+    assert body["pdf"]["status"] == "structure-fail"
+    assert body["pdf"]["conformance"] == "unverified"
+    # A dry run never archives: the build was asked not to store.
+    assert FacturXService.build.await_args.kwargs["store"] is False
