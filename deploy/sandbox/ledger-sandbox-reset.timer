@@ -1,0 +1,24 @@
+# F3 — 03:00 UTC daily. Persistent=true runs a missed reset on the next boot
+# (a host that was off at 03:00 still gets its fresh sandbox), and the service
+# it triggers logs to journald with SyslogIdentifier=ledger-sandbox-reset.
+#
+# Install:
+#   cp deploy/sandbox/ledger-sandbox-reset.{service,timer} /etc/systemd/system/
+#   systemctl daemon-reload
+#   systemctl enable --now ledger-sandbox-reset.timer
+#   systemctl list-timers ledger-sandbox-reset.timer
+
+[Unit]
+Description=Daily Ledger.Chat live sandbox reset at 03:00 UTC
+# No Requires= here: it would pull the service in on every timer start/boot,
+# running a full down -v outside the 03:00 schedule. Persistent=true already
+# covers a missed run.
+
+[Timer]
+OnCalendar=*-*-* 03:00:00 UTC
+Persistent=true
+AccuracySec=1min
+Unit=ledger-sandbox-reset.service
+
+[Install]
+WantedBy=timers.target

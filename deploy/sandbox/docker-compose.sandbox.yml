@@ -1,0 +1,64 @@
+# F3 — the public sandbox's compose override.
+#
+#   docker compose -f docker-compose.yml \
+#                  -f deploy/sandbox/docker-compose.sandbox.yml \
+#                  --profile ui --env-file .env up -d --build
+#
+# It changes only the sandbox deployment. The base file keeps working
+# untouched for a normal self-hosted install, and this file is never loaded
+# there. `volumes: !reset []` requires Docker Compose >= 2.24: it removes the
+# dev bind mounts so the built image — not the checkout — is what runs.
+#
+# Secrets are interpolated from the environment; nothing here is a literal.
+
+services:
+  accounting-api:
+    environment:
+      SANDBOX_MODE: "1"
+      ACCESS_TOKEN_TTL: "28800"
+      SCHEDULER_ENABLED: "0"
+      KATRA_ENABLED: "false"
+      MEMORY_BACKEND: "postgres"
+      BUG_REPORT_GITHUB_REPO: "Occams-Shaver-Group/Ledger.Chat-Self-Hosted"
+      BUG_REPORT_LABELS: "bug,auto-fix,sandbox"
+      BUG_REPORT_EMAIL: "support@ledger-chat.com"
+      FORNANCE_LEDGER_URL: "http://formance-ledger:3068"
+      LOG_LEVEL: "info"
+      # F1's redeem endpoint and F3's seed; the seed presents the same secret
+      # as X-Sandbox-Seed-Secret, which is the guard's only bypass.
+      SANDBOX_LINK_SECRET: ${SANDBOX_LINK_SECRET:?SANDBOX_LINK_SECRET is required (see deploy/sandbox/.env.sandbox.example)}
+      SANDBOX_REDEEM_SECRET: ${SANDBOX_REDEEM_SECRET:?SANDBOX_REDEEM_SECRET is required (see deploy/sandbox/.env.sandbox.example)}
+      SANDBOX_OWNER_EMAIL: ${SANDBOX_OWNER_EMAIL:?SANDBOX_OWNER_EMAIL is required (see deploy/sandbox/.env.sandbox.example)}
+      SANDBOX_OWNER_PASSWORD: ${SANDBOX_OWNER_PASSWORD:?SANDBOX_OWNER_PASSWORD is required (see deploy/sandbox/.env.sandbox.example)}
+      SANDBOX_SEED_DATE: ${SANDBOX_SEED_DATE:-}
+    volumes: !reset []
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    deploy:
+      resources:
+        limits:
+          memory: 2g
+
+  chat-ui:
+    environment:
+      SANDBOX_MODE: "1"
+      SANDBOX_SITE_URL: "https://ledger-chat.com"
+      # F2's banner reads SANDBOX_RESET_TIME (CONTRACT-F3 wrote the name
+      # SANDBOX_RESET_LABEL; the implemented variable is this one).
+      SANDBOX_RESET_TIME: "03:00 UTC"
+      COOKIE_SECURE: "1"
+      SANDBOX_REDEEM_SECRET: ${SANDBOX_REDEEM_SECRET:?SANDBOX_REDEEM_SECRET is required (see deploy/sandbox/.env.sandbox.example)}
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    deploy:
+      resources:
+        limits:
+          memory: 512m

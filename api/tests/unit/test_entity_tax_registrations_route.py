@@ -196,6 +196,67 @@ class _RegistrationsDb:
         return None
 
 
+def test_setup_route_registers_the_requested_tax_jurisdictions(
+    client: TestClient,
+) -> None:
+    """A resumed setup must apply the same registrations as CREATE.
+
+    F63-3: the setup route used to run the ledger only, so a company whose
+    first create failed kept its books but never registered its US state.
+    """
+    from src.middleware.auth import require_role
+    from src.models.user import User
+    from src.validators.entity import SetupResult
+
+    owner = User(
+        id=uuid.uuid4(),
+        email="owner@example.com",
+        hashed_password="h",
+        display_name="Owner",
+        role="owner",
+        is_active=True,
+        created_at=None,
+        updated_at=None,
+    )
+    app.dependency_overrides[require_role] = lambda *roles: (lambda: owner)
+    app.dependency_overrides[get_db] = lambda: AsyncMock()
+    result = SetupResult(
+        entity_id=ENTITY_ID,
+        coa_count=1,
+        bank_account_ids=[uuid.uuid4()],
+        ledger_name="entity-test",
+        opening_transaction_ids=[],
+        opening_draft_total_pence=0,
+    )
+
+    with (
+        patch(
+            "src.routes.entities._run_setup",
+            new_callable=AsyncMock,
+            return_value=result,
+        ),
+        patch(
+            "src.routes.entities.EntityService.get_entity",
+            new_callable=AsyncMock,
+            return_value=_us_entity(),
+        ),
+        patch(
+            "src.routes.entities.register_tax",
+            new_callable=AsyncMock,
+            return_value=[],
+        ) as register_mock,
+    ):
+        resp = client.post(
+            f"/api/v1/entities/{ENTITY_ID}/setup",
+            json={"tax_registrations": ["CA"]},
+        )
+
+    assert resp.status_code == 200
+    register_mock.assert_awaited_once()
+    assert register_mock.await_args.args[2] == "US"
+    assert register_mock.await_args.args[3] == ["CA"]
+
+
 @pytest.mark.asyncio
 async def test_a_us_entity_created_with_ohio_returns_one_row(client: TestClient) -> None:
     db = _RegistrationsDb([OHIO])

@@ -518,10 +518,26 @@ def test_setup_requires_admin_role(client: TestClient) -> None:
 def test_setup_success_owner(client: TestClient) -> None:
     """owner role -> 200 with the SetupResult."""
     _override_auth(make_user("owner"))
-    with patch(
-        "src.routes.entities.setup_entity",
-        new_callable=AsyncMock,
-    ) as mock_setup:
+    with (
+        patch(
+            "src.routes.entities.setup_entity",
+            new_callable=AsyncMock,
+        ) as mock_setup,
+        patch(
+            "src.routes.entities.EntityService.get_entity",
+            new_callable=AsyncMock,
+            return_value=make_entity(
+                jurisdiction="GB",
+                vat_registered=True,
+                vat_number="GB999999999",
+            ),
+        ),
+        patch(
+            "src.routes.entities.register_tax",
+            new_callable=AsyncMock,
+            return_value=[],
+        ),
+    ):
         mock_setup.return_value = make_setup_result()
         resp = client.post(
             f"/api/v1/entities/{ENTITY_ID}/setup",

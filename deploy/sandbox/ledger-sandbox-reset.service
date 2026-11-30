@@ -1,0 +1,33 @@
+# F3 — one nightly reset of the public Ledger.Chat sandbox.
+#
+# Install:
+#   cp deploy/sandbox/ledger-sandbox-reset.{service,timer} /etc/systemd/system/
+#   systemctl daemon-reload
+#   systemctl enable --now ledger-sandbox-reset.timer
+#
+# A failed run exits non-zero and leaves the reason in journald:
+#   journalctl -u ledger-sandbox-reset.service -n 50 --no-pager
+# It is deliberately not restarted: a wipe that failed must be looked at, not
+# retried behind the operator's back.
+
+[Unit]
+Description=Ledger.Chat live sandbox reset (wipe, rebuild, seed, smoke-test)
+Documentation=file:/srv/ledger-sandbox/deploy/sandbox/sandbox-reset.sh
+Requires=docker.service
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/srv/ledger-sandbox
+ExecStart=/srv/ledger-sandbox/deploy/sandbox/sandbox-reset.sh
+Environment=LEDGER_SANDBOX_DIR=/srv/ledger-sandbox
+Environment=LEDGER_SANDBOX_LOG_DIR=/var/log/ledger-sandbox
+# journald is the log: identifier-prefixed lines from the script and the seed.
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=ledger-sandbox-reset
+# Rebuilding images and waiting for health can take a while; do not let
+# systemd kill a legitimate run half-way through a wipe.
+TimeoutStartSec=1800
+Restart=no

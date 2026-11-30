@@ -453,9 +453,33 @@ async def setup_entity_route(
     data: SetupRequest,
     current_user: User = Depends(require_role("owner", "admin")),
     db: AsyncSession = Depends(get_db),
-) -> SetupResult:
-    """Load COA, create bank accounts, ensure the ledger, draft opening balances."""
-    return await _run_setup(db, entity_id, data)
+) -> SetupResult | JSONResponse:
+    """Load COA, create bank accounts, ensure the ledger, draft opening balances.
+
+    F63-3: a resume must also apply the tax registrations the create route
+    applied, or a company whose first setup failed would keep its books but
+    never register the US state / VAT number the caller asked for. The
+    pre-flight on CREATE and this write share the same ``register_tax``.
+    """
+    result = await _run_setup(db, entity_id, data)
+    if isinstance(result, JSONResponse):
+        return result
+
+    entity = await EntityService.get_entity(db, entity_id)
+    if entity is None:
+        return result
+    profile = profile_for(entity.jurisdiction)
+    registration_states = (
+        data.tax_registrations if profile.tax_registration == "states" else None
+    )
+    try:
+        await register_tax(db, entity, profile.code, registration_states)
+    except TaxRegistrationError as exc:
+        return JSONResponse(
+            status_code=422,
+            content={"type": "tax_registration_error", "message": exc.message},
+        )
+    return result
 
 
 # ---------------------------------------------------------------------------
