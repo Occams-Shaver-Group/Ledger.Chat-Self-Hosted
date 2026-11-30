@@ -279,3 +279,27 @@ async def test_an_unset_worker_token_closes_the_path(monkeypatch) -> None:
     with pytest.raises(HTTPException) as excinfo:
         await auth.get_current_user_or_worker(request, user=None)
     assert excinfo.value.status_code == 401
+
+
+def test_the_worker_token_reaches_the_route_through_the_real_app(monkeypatch) -> None:
+    """Regression: the router was mounted with a blanket get_current_user.
+
+    That dependency ran before the route's own one and answered the worker with
+    a 401, so the read path only worked in tests (where get_current_user is
+    overridden). Here the override is removed: the token alone must be enough.
+    """
+    from src.middleware.auth import get_current_user
+
+    monkeypatch.setenv("BUGFIX_WORKER_TOKEN", "s3cret")
+    app.dependency_overrides.pop(get_current_user, None)
+
+    with patch(
+        "src.routes.bug_reports.load_report", new_callable=AsyncMock, return_value=_stored()
+    ):
+        response = TestClient(app).get(
+            f"/api/v1/bug-reports/{REPORT_ID}",
+            headers={WORKER_TOKEN_HEADER: "s3cret"},
+        )
+
+    assert response.status_code == 200
+    assert response.json()["issue_number"] == 9

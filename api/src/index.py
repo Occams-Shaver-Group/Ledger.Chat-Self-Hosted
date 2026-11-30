@@ -107,7 +107,10 @@ app.include_router(auth_router)
 app.include_router(bank_router, dependencies=_AUTH)
 app.include_router(bank_rules_router, dependencies=_AUTH)
 app.include_router(bills_router, dependencies=_AUTH)
-app.include_router(bug_reports_router, dependencies=_AUTH)
+# No blanket _AUTH: the POST declares get_current_user itself, and the two
+# read routes also accept the fix worker's service token. A router-level
+# get_current_user here would reject the worker before its own dependency ran.
+app.include_router(bug_reports_router)
 app.include_router(chat_router, dependencies=_AUTH)
 # No HTTP dependency here: the socket authenticates its own handshake.
 app.include_router(chat_ws_router)
