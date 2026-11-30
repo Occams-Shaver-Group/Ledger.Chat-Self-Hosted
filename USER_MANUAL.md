@@ -1,16 +1,24 @@
 
 # Agentic Accounting — User Manual
 
-**Version 0.2.0**  
-**Last reviewed against code: 2026-11-29 (alembic head 038)**
+**Version 0.3.0**  
+**Last reviewed against code: 2026-11-30 (alembic head 046)**
 
 ---
 
 > ## Documentation status — read this first
 >
-> This manual was written in June 2026 for the MVP. Concepts and the data
-> model still hold; where this text disagrees with the code, the code and
-> [`README.md`](README.md) win. The review in
+> This manual began as the June 2026 MVP text. Where this text disagrees with
+> the code, the code and [`README.md`](README.md) win; for any statement about
+> a regulator, a tax regime or a filing, [`docs/COMPLIANCE.md`](docs/COMPLIANCE.md)
+> is authoritative and this manual defers to it.
+>
+> **Reviewed and corrected on 2026-11-30:** FX (explicit-rate documents are
+> accepted and translated — there is no rate feed), cash-basis P&L (it exists;
+> only the balance sheet and aging are refused), MTD (a real HMRC client with
+> MVP limits), VAT audit (adjustments only; contributing entries are computed,
+> not stored), the `cash` VAT scheme (posting-date approximation, not payment
+> date), the network egress list, and role/audit boundaries. The review in
 > [`docs/reviews/2026-11-28-code-review.md`](docs/reviews/2026-11-28-code-review.md)
 > carries the evidence.
 >
@@ -92,7 +100,7 @@
 
 ## 1. Introduction
 
-Agentic Accounting is a **headless, LLM-native double-entry accounting system** for small businesses in the **UK, the US and the EU**. It manages real business finances—chart of accounts, general ledger, contacts, bank imports, reconciliation, invoicing, VAT and sales tax, and financial reports—all stored locally on your machine with zero cloud dependency.
+Agentic Accounting is an **LLM-native double-entry accounting system** for small businesses in the **UK, the US and the EU**. It manages real business finances — chart of accounts, general ledger, contacts, bank imports, reconciliation, invoicing, VAT and sales tax, and financial reports — with the **financial data at rest stored locally** (Postgres, Redis, MinIO on your machine). It is not fully offline: the LLM is a network service by default, and several optional features leave the machine. See §10 and [`docs/COMPLIANCE.md`](docs/COMPLIANCE.md) for the complete egress list — point `LLM_API_URL`/`LLM_VAULT_URL` at a local model to keep the accounting text on your network.
 
 ### Who It's For
 
@@ -118,7 +126,7 @@ Agentic Accounting offers two distinct pathways to the same underlying system:
 | **Pathway A: User-Directed** | Typing natural language in a chat UI (`http://localhost:3002`, `--profile ui`) | Day-to-day bookkeeping by business owners; quick lookups; anyone who prefers typing questions |
 | **Pathway B: AI Agent-Directed** | An MCP-compatible AI agent (Claude Code, OpenClaw, Kolega Code) calls tools autonomously on your behalf | Complex multi-step workflows; batch operations; developers integrating accounting into agent pipelines |
 
-Both pathways use the same MCP gateway (port 3200) and the same accounting API (port 8000). They differ only in how you issue commands—directly in a chatbox or through an AI agent that reasons and chains multiple tools together.
+Both pathways end at the same accounting API (port 8000), but only Pathway B goes through the MCP gateway (port 3200): the chat UI calls the API directly (its own session token), while an AI agent calls the gateway's 44 tools. They differ in how you issue commands — directly in a chatbox or through an agent that reasons and chains tools together.
 
 > **Key Concept:** You do not need an AI agent to use the system. The Chat UI (Pathway A) gives you the same conversational experience directly. Use Pathway B when you want an AI agent to handle multi-step reasoning, schedule recurring reports, or integrate accounting into your developer workflow.
 
@@ -173,12 +181,13 @@ export LLM_API_KEY=...            # DeepSeek by default
 docker compose up -d postgres redis minio formance-postgres formance-ledger accounting-api
 
 # Step 6: The API container runs `alembic upgrade head` in its entrypoint
-# before serving (head 038). Without Docker, the manual step is:
+# before serving (head 046). Without Docker, the manual step is:
 # docker compose run --rm accounting-api alembic upgrade head
 
-# The 14 seeded tax rates come from a service, not a migration. If
-# `tax_jurisdictions` is empty, run `seed_tax_jurisdictions` once
-# (idempotent); it never overwrites a rate you edited.
+# The 14 default tax rates come from a service, not a migration. The API
+# seeds them at startup (idempotent, never overwriting a rate you edited),
+# so a fresh install needs no separate command; starting accounting-api is
+# enough.
 
 # Step 7: Gateway and UI
 docker compose up -d mcp-gateway
@@ -259,7 +268,7 @@ module, because the form needs it before any other entity call.
 | **Currency** | Read-only, the country's own: GBP, USD or EUR. This is the **base** currency; foreign-currency documents are recorded at an explicit rate (§F64) |
 | **Fiscal year start** | `MM-DD`, defaulted from the country: `04-06` for GB, `01-01` for the US and EU |
 | **Accounting basis** | `accrual` (default) or `cash`. See §3h for what a cash company can and cannot report |
-| **Tax registration** | GB: a *VAT registered* tick, a VAT number and a scheme; US: one or more **states**; EU: a **VAT ID** |
+| **Tax registration** | GB: a *VAT registered* tick and a VAT number; US: one or more **states**; EU: a **VAT ID**. The company's stored VAT scheme does **not** drive returns — the scheme is chosen per VAT period (§3g) |
 
 | Country | Legal types | Framework | Currency | Fiscal default | Tax registration |
 |---|---|---|---|---|---|
@@ -273,16 +282,21 @@ company selects the states it holds a permit in — each becomes an active
 registration at the seeded rate, and an invoice line is taxed under one of
 them. An EU company enters its VAT ID, which is what marks it registered.
 
-**The chart of accounts is chosen on the server**, from country + legal type
-+ tax flag — the form names no template, and the old client-side
-`uk_<type>_<vat>` rule is gone. There are 11 charts: the 8 UK ones plus
-`us_llc_accrual`, `us_c_corp_accrual` and `eu_generic_ifrs`. If the resolved
-chart does not exist, the API answers **422 before the company row is
-created**, so a company with no books cannot be left behind.
+**The chart of accounts is resolved on the server**, from country + legal type
++ tax flag, when the request omits `template_name` — the form names no
+template, and the old client-side `uk_<type>_<vat>` rule is gone. A caller
+that sends `template_name` explicitly gets that chart if the file exists.
+There are 11 charts: the 8 UK ones plus `us_llc_accrual`, `us_c_corp_accrual`
+and `eu_generic_ifrs`. The chart is preflighted: if the resolved template does
+not exist, the API answers **422 before the company row is created**. The
+preflight covers the chart only — setup runs after the entity is committed, so
+a later setup failure can still leave a company without books.
 
-Country, framework, currency and tax system default from the profile and are
-validated against each other: a USD company cannot be declared in GBP, and
-omitting `tax_system` on a US company can no longer put it under UK VAT.
+The **form** fills country, framework, currency and tax system from the
+profile and validates them against each other: a USD company cannot be
+declared in GBP, and omitting `tax_system` on a US company can no longer put
+it under UK VAT. The **raw API** requires `framework` and `legal_type` for
+non-GB entities — only currency, tax system and fiscal year default there.
 
 #### The "Set Up My Business" Conversation
 
@@ -326,14 +340,14 @@ The UK charts:
 
 | Template | Accounts | Use Case |
 |---|---|---|
-| `uk_sole_trader_no_vat` | 40 | Sole trader below VAT threshold |
-| `uk_sole_trader_vat` | 55 | VAT-registered sole trader |
-| `uk_limited_company_no_vat` | 50 | Ltd Co below VAT threshold |
-| `uk_limited_company_vat` | 65 | VAT-registered Ltd Co (full range) |
-| `uk_partnership_no_vat` | 45 | Partnership below VAT threshold |
-| `uk_partnership_vat` | 60 | VAT-registered partnership |
-| `micro_entity_simplified` | 30 | Minimal accounts for micro-entities |
-| `property_landlord_vat` | 45 | Property income with VAT |
+| `uk_sole_trader_no_vat` | 44 | Sole trader below VAT threshold |
+| `uk_sole_trader_vat` | 59 | VAT-registered sole trader |
+| `uk_limited_company_no_vat` | 54 | Ltd Co below VAT threshold |
+| `uk_limited_company_vat` | 69 | VAT-registered Ltd Co (full range) |
+| `uk_partnership_no_vat` | 49 | Partnership below VAT threshold |
+| `uk_partnership_vat` | 64 | VAT-registered partnership |
+| `micro_entity_simplified` | 34 | Minimal accounts for micro-entities |
+| `property_landlord_vat` | 49 | Property income with VAT |
 
 and the F63 charts: `us_llc_accrual` (LLC and S-corp), `us_c_corp_accrual`
 (C-corp) and `eu_generic_ifrs` (DE, FR, IE and NL). An unregistered
@@ -522,7 +536,7 @@ Filtering options:
 > **You:** Yes  
 > **System:** Reversed. New entry JE-2026-0043 cancels JE-2026-0042. Both remain in your audit trail.
 
-> **Important:** Transactions are never deleted. Undo creates a compensating reversing entry. This preserves your full audit trail for HMRC compliance.
+> **Important:** Transactions are never deleted. Undo creates a compensating reversing entry, and both entries remain. That is the record-keeping part — but the audit trail is a three-event timeline (created / posted / reversed) with **no per-user attribution** and no immutable event log, so do not present it to an auditor as a full change history.
 
 If you know the transaction ID:
 > **You:** Undo transaction JE-2026-0042
@@ -890,9 +904,13 @@ Agentic Accounting supports three UK VAT schemes:
 
 | Scheme | How VAT Is Calculated | Best For |
 |---|---|---|
-| **Standard Accrual** | VAT recognised on invoice date | Most businesses |
-| **Cash Accounting** | VAT recognised on the transaction's recorded date | Businesses with late-paying customers |
-| **Flat Rate** | Simplified % of gross turnover | Small businesses with low expenses |
+| **Standard Accrual** | VAT recognised on the invoice/effective date | Most businesses |
+| **Cash** | VAT recognised on the transaction's **posting** date — an approximation: HMRC's Cash Accounting uses the payment date, which this implementation does not yet do | Not a substitute for HMRC Cash Accounting |
+| **Flat Rate** | Simplified % of gross turnover (the period carries its flat-rate percentage) | Small businesses with low expenses |
+
+The scheme is chosen **per VAT period** (`scheme` on the period), not taken
+from the company record: the entity's stored VAT scheme is not read by the
+return.
 
 #### VAT Return Preview
 
@@ -916,7 +934,11 @@ Agentic Accounting supports three UK VAT schemes:
 #### Viewing VAT Transactions
 
 > **You:** What transactions are in my Q2 VAT return?  
-> **System:** *[Lists every transaction contributing to each box, with traceable digital links]*
+> **System:** *[Lists the postings that contribute to Box 1 (account 2210) and Box 4 (account 2220). Boxes 6 and 7 are aggregated Revenue/Expense movements and are not broken down per transaction.]*
+
+The per-box contributing entries are computed in the calculation response.
+They are **not persisted**: the stored audit endpoint returns the manual
+adjustments and the current box values.
 
 #### VAT Adjustments
 
@@ -929,12 +951,12 @@ Agentic Accounting supports three UK VAT schemes:
 #### VAT Audit Trail
 
 > **You:** Show VAT audit trail for Q2 2026  
-> **System:** *[Displays every transaction and adjustment contributing to the boxes, with the audit entries behind each figure]*
+> **System:** *[Displays the manual adjustments and the current box values]*
 
-The audit trail records each contributing transaction/posting and each
-manual adjustment, so a figure can be traced to a ledger entry or an
-adjustment. It does **not** attach the original source document to the
-return.
+The stored audit is **adjustments only**. The ledger entries behind Box 1
+and Box 4 appear transiently in the calculate response and are not stored as
+an audit table, so a later reader cannot reconstruct them from the return.
+The system does not attach the original source document to the return.
 
 #### US sales tax: the return
 
@@ -995,18 +1017,27 @@ The submission routes exist: `POST /api/v1/mtd/submit/{vat_return_id}`,
 (`https://test-api.service.hmrc.gov.uk` by default) when `HMRC_CLIENT_ID`,
 `HMRC_CLIENT_SECRET` and `HMRC_VRN` are set; with none configured they fail
 at authentication. A live filing is **not configured or proven** in this
-deployment. MTD is **UK-only**: a company whose jurisdiction is not `GB` gets
-**409** before any HMRC call is made.
+deployment. MTD is **UK-only**: the gate checks the **active** entity (the
+router takes no `entity_id`), and a non-GB active entity gets **409** before
+any HMRC call is made.
 
-When those credentials are present:
+There is **no chat or MCP tool for MTD** — the four routes are the whole
+surface:
 
-> **You:** Submit my Q2 VAT return to HMRC  
-> **System:** Validating digital links… All 9 boxes traceable. Submitting to HMRC… Accepted. HMRC Correlation ID: abc123-def456. Submission receipt stored.
+```bash
+# Pre-flight: is this the HMRC sandbox and are the credentials accepted?
+curl "$API/api/v1/mtd/test-connection" -H "authorization: Bearer $TOKEN"
 
-You can also:
-- Fetch VAT obligations from HMRC: `"Show my HMRC VAT obligations"`
-- Check submission status: `"Check status of HMRC submission abc123"`
-- Test HMRC connectivity: `"Test HMRC connection"`
+# Submit a saved, calculated return
+curl -X POST "$API/api/v1/mtd/submit/$VAT_RETURN_ID" -H "authorization: Bearer $TOKEN"
+```
+
+MVP limits to know before filing: the period key sent to HMRC is hardcoded
+`#001`; the "digital links" validation is arithmetic (Box 3 = Box 1 + Box 2;
+Box 5 = Box 3 − Box 4) rather than a per-posting check; and the receipt
+(`submitted_at`, `hmrc_receipt`) is stored on the return — there is no
+separate filing-history table. Test the sandbox end to end with your own
+credentials before pointing it at production.
 
 ### 3h. Reports
 
@@ -1016,12 +1047,12 @@ Revenue / Cost of Revenue / Net Income, and `ifrs` prints Revenue / Cost of
 Sales / Profit for the Period. The **numbers are identical** across
 frameworks — a framework changes words, not arithmetic.
 
-**If the company is on a cash basis.** The P&L, balance sheet and aging
-answer **409 `cash_basis_reports_unavailable`**. The reply says why: this
-ledger records accrual entries (an invoice posts when it is approved), and a
-cash-basis statement needs payment allocation it does not do. Nothing is
-restated or approximated. The **trial balance remains available** on both
-bases, and a report states the basis it is on.
+**If the company is on a cash basis.** The **P&L is computed from settled
+cash** (the accrual column and the realisation trail are shown beside it).
+The **balance sheet and the aging reports** answer
+**409 `cash_basis_reports_unavailable`**: their cash semantics are not
+designed, so nothing is restated or approximated. The **trial balance remains
+available** on both bases, and a report states the basis it is on.
 
 #### Profit & Loss (P&L)
 
@@ -1053,13 +1084,14 @@ bases, and a report states the basis it is on.
 
 #### Output Formats
 
-All reports support multiple formats:
-- **JSON**: Machine-readable, good for scripts
-- **CSV**: Spreadsheet import
-- **HTML**: View in browser
-- **PDF**: Professional presentation (via WeasyPrint)
+`POST /api/v1/reports/run` returns **JSON**. The `format` field on a
+**scheduled** report chooses the attachment a mailer renders — `csv`, `html`
+or `pdf` (PDF is rendered as text through WeasyPrint) — but there is no
+manual "download as CSV/PDF" endpoint in the UI or API today. A report shown
+in the UI is JSON rendered by the page.
 
-> **You:** P&L for last month as PDF
+> **You:** P&L for last month as PDF  
+> **System:** *[There is no on-demand PDF export; this returns the JSON report. Schedule the report with `format: "pdf"` to receive one by mail.]*
 
 #### Scheduling Reports
 
@@ -1086,15 +1118,21 @@ The 🐞 button in the topbar files a bug report without leaving the app.
 
 What happens next is deliberate:
 
-- **The report is checked before it goes anywhere.** Every report passes a
-  check for text that tries to instruct an AI agent rather than describe a
-  defect. A report that fails is **held** (`Your report was held for a human to
-  review`) and is published nowhere; a report that cannot be checked is held
-  too. Only a report that passes becomes a GitHub issue, labelled `auto-fix`,
-  with a copy emailed to support.
-- **Credentials are stripped.** Tokens, cookies and `api_key=`-shaped text are
-  removed from the notes, the console lines and the screenshot metadata before
-  anything is stored or sent.
+- **The report is checked before publication, not before it leaves the
+  machine.** The check is a deterministic pre-screen plus a JEV model call.
+  That call sends the notes and up to 4,000 characters of console text to
+  **OpenRouter** (`api/src/services/triage_service.py`) — the one egress that
+  happens before the verdict. A report that fails the check is **held**
+  (`Your report was held for a human to review`) and is published nowhere; a
+  report that cannot be checked is held too. Only a report that passes becomes
+  a GitHub issue, labelled `auto-fix`, with a copy emailed to support.
+- **Credentials are redacted at two boundaries, with different scope.** The
+  browser redacts the notes and the console/request capture before sending;
+  the server redacts `notes` again before storage, and redacts the console,
+  failed requests and metadata when it builds the **public issue and email**.
+  The stored `context` (console, requests, error detail) and the screenshot
+  are kept as the private record — treat the database as sensitive. There is
+  no screenshot-metadata redaction because no screenshot metadata is stored.
 - **A fixing agent may pick it up.** A worker checks every 30 minutes, and for
   one issue at a time it reproduces the defect, fixes it, runs both test suites
   and opens a **pull request**. It never merges and it never pushes to `main` —
@@ -1349,8 +1387,9 @@ missing address is 422 `seller_identity_incomplete`, not a fallback company.
 
 `invoice.create` assigns **no reference** — `INV-YYYY-NNNN` is assigned at
 approval. A response with `"reference": null, "status": "draft"` is normal.
-Its optional `currency` is accepted only when it equals the company's own
-currency; anything else is **422** (one set of books, no FX).
+Its optional `currency` may differ from the company's base currency only when
+`exchange_rate_e8` is supplied; without a rate a foreign document is **422**
+(the rate is never defaulted or fetched).
 
 **Line items format:**
 
@@ -1418,7 +1457,8 @@ Here is what an agent does under the hood when you give it natural language comm
 Agent tool calls:
 ```
 tool: gl.record_expense
-args: {"description": "Office supplies at Tesco", "amount": 5000, "vat_rate": "20%"}
+args: {"description": "Office supplies at Tesco", "amount": 5000,
+       "vat_rate": "20%", "contact": "Tesco"}
 
 tool: gl.transaction_detail
 args: {"transaction_id": "new-txn-uuid"}
@@ -1553,7 +1593,7 @@ whatever the role.
 - **Deactivate a user:** `"Deactivate sarah@example.com"` (Owner only)
 - **List all users:** `"Who has access to the system?"`
 
-Deactivated users cannot log in but their historical actions remain in the audit trail.
+Deactivated users cannot log in. Their historical **actions are not attributed**: bookkeeping rows carry no `created_by`, so the system cannot show who entered a transaction. Only entities and approval decisions record an actor. Do not rely on the audit trail for per-user accountability.
 
 ---
 
@@ -1604,8 +1644,10 @@ company's symbol — a USD book reads `$500`.
 
 With **dual approval off** — the default — the tier is 1 at every amount.
 At or above 500 that still means one decision, and on a single-user book it
-is the self-authorised decision above. The admin threshold in Settings sets
-where dual control starts.
+is the self-authorised decision above. The threshold is a **single
+account-wide value in minor units** (50000 = £500), not a per-company
+setting, and the Settings control does not currently move the hard-coded gate
+in the orchestrator — treat 500 as fixed in this build.
 
 There is no 10,000 tier.
 
@@ -1742,7 +1784,7 @@ The Bank Rules Engine auto-categorises imported bank transactions based on patte
 The system ships with 96 pre-built rules covering common UK business expenses:
 
 > **You:** Load default bank rules  
-> **System:** Loaded 96 default rules. Categories include: Tesco → Office Supplies, Amazon → Sundry Expenses, Trainline → Travel, Adobe → Software Subscriptions, etc.
+> **System:** Loaded 96 default rules. Categories include: Tesco → Groceries, Amazon → Office Supplies, Adobe → Subscriptions, Trainline → Travel, etc. These rules set a **category label** on the imported line; they do not choose a ledger account, and they are loaded by hand (`POST /api/v1/bank/rules/load-defaults`), not at startup.
 
 ### Viewing Rules
 
@@ -1757,13 +1799,12 @@ The system ships with 96 pre-built rules covering common UK business expenses:
 > **You:** Create a rule: if amount is exactly £12.99 and description contains "Spotify", categorise as Entertainment  
 > **System:** Created. Rule #56: £12.99 + "Spotify" → Entertainment.
 
-**Available match conditions:**
-- `description_contains` — partial text match
-- `description_exact` — exact text match
-- `amount_exact` — exact amount (in pence)
-- `amount_range` — amount between min and max
-- `reference_contains` — reference field match
-- Any combination of the above (AND logic)
+**Available match conditions** — one condition per rule (`condition_field` +
+`condition_operator` + `condition_value`; there is no AND combination):
+
+- fields: `description`, `amount`, `reference`
+- operators: `contains`, `equals`, `starts_with`, `regex`, `greater_than`,
+  `less_than`
 
 ### Applying Rules
 
@@ -1773,7 +1814,7 @@ The system ships with 96 pre-built rules covering common UK business expenses:
 
 **Apply to a single transaction:**
 > **You:** Apply rules to this specific Barclays transaction  
-> **System:** Rule matched: "Tesco Stores 2378" → Office Supplies. Categorised.
+> **System:** Rule matched: "Tesco Stores 2378" → Groceries. Categorised.
 
 ### Rule Priority
 
@@ -1953,16 +1994,25 @@ watch -n 5 'docker compose ps'
 
 ## 10. Data Privacy & Backup
 
-### Data Storage — Fully Local
+### Data Storage — Local at Rest, With Named Egress
 
-- **All financial data** is stored in PostgreSQL, running locally in Docker
+- **Financial data at rest** is stored in PostgreSQL/Redis/MinIO, running
+  locally. That is where the ledger lives.
 - **LLM traffic leaves the machine by default**: the compose default is
   `https://api.deepseek.com`, and the chat/plain-English features send
   accounting context to it. Set `LLM_VAULT_URL` (F43) or a local provider if
   that is not acceptable.
+- **Bug-report triage** sends the report notes and up to 4,000 characters of
+  console to OpenRouter before any verdict; a passing report then creates a
+  GitHub issue and an email.
 - **HMRC MTD** calls HMRC when you submit and credentials are configured;
   **scheduled reports** call SMTP or the AgentMail broker when a mailer is
-  configured. Nothing else uses the network.
+  configured; optional Katra/AGMT memory services may be remote.
+- **The browser UI loads Google Fonts** from `fonts.googleapis.com`; with no
+  internet the page falls back to system fonts but the request is still made.
+  Treat that as a third-party request in any privacy review.
+- Nothing else uses the network. [`docs/COMPLIANCE.md`](docs/COMPLIANCE.md)
+  lists the full set for a data-protection review.
 - **Documents are stored in PostgreSQL**: an uploaded bill's bytes are kept
   in `documents.content` under a SHA-256 content address (25 MiB cap; the
   chat upload path caps at 10 MB), linked to the draft it justifies.
@@ -2025,7 +2075,12 @@ curl http://localhost:3200/health
 
 ### UK VAT Data Retention
 
-HMRC requires VAT records to be kept for **6 years**. The system stores all VAT data with full MTD digital-link audit trails. Periodically back up your database to comply with this requirement.
+HMRC requires VAT records to be kept for **6 years**. The system stores the
+ledger, the VAT periods/returns and their manual adjustments. It does **not**
+store the per-box contributing entries (they are computed when the return is
+calculated) and it enforces **no retention period or legal hold of its own** —
+keeping the data for six years is the operator's obligation. Back the database
+up, and do not delete or reverse records you may need to produce.
 
 ### Katra Data Backup & Restore
 
@@ -2197,8 +2252,9 @@ document:
 | `dry_run` | `true` | JSON report instead of the document: the Python rules **and** the official layers |
 
 The document is archived content-addressed when it is produced (a second
-download reuses the stored copy), and an invoice needs to be **issued**
-(approved, numbered, not cancelled) before a document exists.
+download reuses the stored copy). The invoice must be **sent** — status
+`sent`, `viewed`, `paid` or `overdue` — and numbered; approval alone leaves it
+`draft`, and a draft is refused.
 
 ### F64.3 Official validation
 
@@ -2209,10 +2265,12 @@ download reuses the stored copy), and an invoice needs to be **issued**
 - **Schematron** validation with the official EN 16931 rules (run with
   SaxonC). Each failed assertion names its rule (`BR-CL-14`, `BR-Z-05`, …)
   and location.
-- `status` is `pass`, `fail` or `unverified`. `unverified` means the
-  Schematron engine is unavailable in this install — it is **not** a pass,
-  and `valid` is `null`. The artefacts are pinned by SHA-256; a missing or
-  modified one is a deploy defect, never a silent pass.
+- `official.status` is `pass`, `fail` or `unverified`. `unverified` means the
+  Schematron engine is unavailable in this install — it is **not** a pass.
+  The top-level `valid` is the Python-rule boolean and is never null: it can
+  be `true` while `official.status` is `unverified`, so read both. The
+  artefacts are pinned by SHA-256; a missing or modified one is a deploy
+  defect, never a silent pass.
 
 Every party's country is normalised to an ISO 3166-1 code (for example
 `United Kingdom` → `GB`); a value that is neither a code nor a known name is
@@ -2228,10 +2286,13 @@ hybrid is archived content-addressed and linked to the invoice; two builds
 of the same invoice are byte-identical.
 
 `?dry_run=true` returns the CII official report **and** a structural PDF
-audit (`structure-pass` / `structure-fail` with each check). The audit never
-claims PDF/A-3 conformance: `conformance` stays `unverified` unless
-`VERAPDF_BIN` points at a veraPDF CLI, because a WeasyPrint source has no ICC
-output intent.
+audit (`structure-pass` / `structure-fail` with each check). The audit's
+`conformance` stays `unverified` unless `VERAPDF_BIN` points at a veraPDF
+CLI, because a WeasyPrint source has no ICC output intent. Be precise when
+describing this: the produced hybrid's **XMP metadata declares PDF/A-3B**
+(`factur_x.py` writes `pdfaid:part=3`, `pdfaid:conformance=B`) while the audit
+withholds the conformance verdict. It is a Factur-X declaration with
+unverified PDF/A conformance, not a certified PDF/A-3 file.
 
 ### F64.5 Supplier e-invoice import
 
