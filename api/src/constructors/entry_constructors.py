@@ -24,7 +24,7 @@ from src.services.transaction_service import build_formance_postings
 from src.services.vat_math import vat_from_gross, vat_from_net
 from src.validators.transaction import PostingCreate
 
-from . import ConstructorError, ConstructedEntry, Leg
+from . import ConstructorError, ConstructedEntry, Leg, role_account_code
 from .facts import (
     BankTransferFacts,
     CardPurchaseFacts,
@@ -364,21 +364,35 @@ def depreciation(
     asset_cls = _resolve(
         codes, facts.asset_account_code, {"Asset (FixedAsset)"}, "depreciation asset"
     )
-    if facts.asset_account_code == "1360":
+    # The expense and the contra are ROLE accounts: the codes differ by COA
+    # template (Accumulated Depreciation is 1330/1340/1350/1360) and a client
+    # book may number them anything. Resolve them from the book's own COA by
+    # name; the canonical codes only cover a resolver that carries no names
+    # (issue #18 — a US book was refused because 1360 is not in its COA).
+    expense_code = role_account_code(
+        codes, "depreciation_expense", "6500", context="depreciation expense"
+    )
+    contra_code = role_account_code(
+        codes,
+        "accumulated_depreciation",
+        "1360",
+        context="depreciation: accumulated depreciation contra",
+    )
+    if facts.asset_account_code == contra_code:
         raise ConstructorError(
             "depreciation: the Cr leg must never be the asset account itself — "
             "asset_account_code cannot be the accumulated depreciation contra "
-            "(1360)"
+            f"({contra_code})"
         )
     expense_cls = _resolve(
-        codes, "6500", {"Expense (Expense)"}, "depreciation expense"
+        codes, expense_code, {"Expense (Expense)"}, "depreciation expense"
     )
     contra_cls = _resolve(
-        codes, "1360", {"Asset (FixedAsset)"}, "accumulated depreciation contra"
+        codes, contra_code, {"Asset (FixedAsset)"}, "accumulated depreciation contra"
     )
     legs = [
-        _dr("6500", expense_cls, charge, "Monthly straight-line depreciation"),
-        _cr("1360", contra_cls, charge, "Accumulated depreciation"),
+        _dr(expense_code, expense_cls, charge, "Monthly straight-line depreciation"),
+        _cr(contra_code, contra_cls, charge, "Accumulated depreciation"),
     ]
     return _finish(
         "depreciation", legs, checks, {"monthly_charge_pence": charge},

@@ -42,6 +42,15 @@ class ConstructedEntry:
   (a code resolver) so they stay pure; a helper `resolve_from_coa(coa_accounts)`
   builds the mapping from the company's real accounts (COA templates define
   the canonical classes). Unknown class → `ConstructorError`.
+- Role accounts: a skill that needs a specific KIND of account (the
+  depreciation expense and its accumulated-depreciation contra) asks
+  `role_account_code(codes, role, canonical)` instead of hardcoding a code.
+  The resolver built by `resolve_from_coa` answers from the book's own
+  account names and classes; the canonical code is only the fallback for a
+  plain mapping. The shipped templates put Accumulated Depreciation at
+  1330/1340/1350/1360, so a literal would refuse every non-UK-VAT book
+  (issue #18). A book without the role account is refused with the account
+  name to add, never a code the user never chose.
 
 ## Deliverables
 

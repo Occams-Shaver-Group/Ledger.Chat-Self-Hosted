@@ -39,12 +39,22 @@ contra account accumulates the write-down.
 
 | leg | account class | amount | notes |
 |-----|---------------|--------|-------|
-| Dr | Expense (Expense) | monthly_charge | `6500` Depreciation — P&L charge |
-| Cr | Asset (FixedAsset) | monthly_charge | `1360` Accumulated Depreciation — contra-asset, credit balance |
+| Dr | Expense (Expense) | monthly_charge | the book's Depreciation expense account — canonical `6500` Depreciation |
+| Cr | Asset (FixedAsset) | monthly_charge | the book's Accumulated Depreciation contra-asset — canonical `1360` |
+
+The two codes are the BOOK's, not a template literal: the shipped COA
+templates put Accumulated Depreciation at `1330`, `1340`, `1350` or `1360`
+(and a client book may number it anything), so the constructor resolves both
+accounts from the real chart of accounts by the role the account plays — its
+name ("Depreciation"/"Depreciation Expense" in the Expense class,
+"Accumulated Depreciation" in the Asset/FixedAsset class) — falling back to
+the canonical codes above only when the resolver carries no names. If the
+book has no Accumulated Depreciation account the charge is refused with the
+name of the account to add, never with a template code the user never chose.
 
 monthly_charge = round((cost − residual) ÷ useful_life_months) in pence.
 The asset account (`1320` etc.) is NEVER credited — its balance stays at
-cost; the contra account `1360` accumulates the credit side.
+cost; the contra account accumulates the credit side.
 
 ## VAT treatment
 
@@ -82,9 +92,9 @@ Debits 5000 == credits 5000. One Formance posting:
 ## Verification checks
 
 - Sum of Dr legs == sum of Cr legs in integer pence
-- exactly two legs: Dr `6500` Depreciation (Expense class), Cr `1360`
-  Accumulated Depreciation (Asset/FixedAsset class) — the Cr leg must NEVER
-  be the asset account itself (`1300`–`1350`)
+- exactly two legs: Dr the book's Depreciation expense (Expense class), Cr
+  the book's Accumulated Depreciation (Asset/FixedAsset class) — the Cr leg
+  must NEVER be the asset account itself (any other FixedAsset code)
 - monthly_charge == round((cost − residual) ÷ life_months)
 - accumulated depreciation never exceeds cost − residual (asset not
   depreciated below its residual value)

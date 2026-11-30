@@ -1434,7 +1434,15 @@ async def _classify_and_preview(
     if skill_id != "sales-invoice":
         try:
             codes = resolve_from_coa(
-                [{"code": a.code, "category": a.category, "type": a.type} for a in accounts]
+                [
+                    {
+                        "code": a.code,
+                        "name": a.name,
+                        "category": a.category,
+                        "type": a.type,
+                    }
+                    for a in accounts
+                ]
             )
             # F63-5 — the preview's Formance asset is the BOOK's currency,
             # not a fixed GBP. No scoped entity (the legacy "main" ledger)
