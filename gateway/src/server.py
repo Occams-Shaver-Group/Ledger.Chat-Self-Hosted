@@ -297,12 +297,18 @@ _API_TOKEN: str | None = None
 async def _api_auth_headers() -> Dict[str, str]:
     """Service credential for the accounting API.
 
-    The API requires a JWT on every business route, so the gateway logs in
-    with API_AUTH_EMAIL/API_AUTH_PASSWORD (set in compose) and caches the
-    token. No credentials configured -> no header (local-trust deployments).
+    The API requires a JWT on every business route. Prefer a pre-minted
+    service token (``API_TOKEN``) — the gateway is a long-running service and
+    the owner's password is not stored where it could read it. Otherwise log
+    in with ``API_AUTH_EMAIL``/``API_AUTH_PASSWORD`` and cache the result.
+    No credentials configured -> no header (local-trust deployments).
     """
     global _API_TOKEN
     if _API_TOKEN:
+        return {"Authorization": f"Bearer {_API_TOKEN}"}
+    static = os.getenv("API_TOKEN", "").strip()
+    if static:
+        _API_TOKEN = static
         return {"Authorization": f"Bearer {_API_TOKEN}"}
     email = os.getenv("API_AUTH_EMAIL", "")
     password = os.getenv("API_AUTH_PASSWORD", "")

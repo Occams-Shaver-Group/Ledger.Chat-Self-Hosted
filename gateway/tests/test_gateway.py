@@ -488,3 +488,16 @@ async def test_health_reports_the_auth_mode(client: AsyncClient) -> None:
         resp = await client.get("/health")
 
     assert resp.json()["auth"] == "token"
+
+
+@pytest.mark.asyncio
+async def test_a_pre_minted_api_token_is_used_without_a_login(monkeypatch) -> None:
+    """The deployment path: a service JWT, not the owner's password."""
+    from src import server
+
+    monkeypatch.setattr(server, "_API_TOKEN", None)
+    monkeypatch.setenv("API_TOKEN", "service-jwt")
+    monkeypatch.delenv("API_AUTH_EMAIL", raising=False)
+    monkeypatch.delenv("API_AUTH_PASSWORD", raising=False)
+
+    assert await server._api_auth_headers() == {"Authorization": "Bearer service-jwt"}
