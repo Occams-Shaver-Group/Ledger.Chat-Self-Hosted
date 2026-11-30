@@ -389,6 +389,35 @@
     background:#252a33; color:var(--accent); border-color:var(--accent-border);
   }
 
+  /* ── Live sandbox (F2) ── */
+  /* Hidden by default: only the served sandbox flag paints these, so a
+     normal self-hosted install never shows a banner, share button or an
+     "expired" panel. */
+  .sandbox-banner {
+    display:none; flex:none; padding:7px 16px; text-align:center;
+    font-size:12px; line-height:1.45; color:var(--text2);
+    background:var(--accent-tint2); border-bottom:1px solid var(--accent-border2);
+  }
+  .sandbox-note {
+    display:none; font-size:12px; color:var(--accent); white-space:nowrap;
+  }
+  .sandbox-share { display:none; }
+  .sandbox-expired {
+    display:none; position:fixed; inset:0; z-index:200;
+    background:rgba(4,5,6,.96); align-items:center; justify-content:center;
+    padding:24px;
+  }
+  .sandbox-expired-card {
+    max-width:440px; border:1px solid var(--border5);
+    border-radius:var(--radius-3xl); background:#0e0f12;
+    padding:32px; text-align:center;
+  }
+  .sandbox-expired-card h1 { font-size:18px; font-weight:600; margin:0 0 10px; }
+  .sandbox-expired-card p {
+    color:var(--text-dim); font-size:14px; line-height:1.6; margin:0 0 18px;
+  }
+  .sandbox-expired-card a { color:var(--accent); font-size:14px; }
+
   /* ── Settings Modal (preserved from v2) ── */
   .settings-divider { height:1px; background:var(--border); margin:16px 0 14px; }
   .settings-hint { font-size:12px; color:var(--text-dim); line-height:1.45; margin-top:-2px; }
@@ -733,6 +762,11 @@
 
 <div class="app-shell">
 
+  <!-- F2 — the live-sandbox banner. Its sentence is built with textContent
+       from __AA_SANDBOX_RESET__, never injected as HTML. Hidden unless the
+       served sandbox flag is true. -->
+  <div class="sandbox-banner" id="sandbox-banner" role="status"></div>
+
   <!-- ═══════════ TOPBAR ═══════════ -->
   <div class="topbar">
     <div class="topbar-brand">
@@ -742,7 +776,7 @@
 
     <div class="entity-switcher" title="Accounting entity — every draft, report and book explanation is scoped to this entity">
       <label class="entity-label" id="entity-label" for="entity-select">Entity</label>
-      <select class="entity-select" id="entity-select" onchange="switchEntity(this.value)">
+      <select class="entity-select" id="entity-select" onchange="onEntitySwitch(this.value)">
         <option value="">All (legacy)</option>
       </select>
     </div>
@@ -755,6 +789,9 @@
       <button class="topbar-pill" id="settings-btn" title="Settings" style="cursor:pointer;font-family:inherit;font-size:14px;padding:7px 10px">⚙</button>
       <button class="topbar-pill bug-btn" id="bug-btn" title="Report a bug — captures the console and a screenshot, then files it"
               style="cursor:pointer;font-family:inherit" onclick="openBugReport()">🐞</button>
+      <button class="topbar-pill sandbox-share" id="share-btn" title="Share the live sandbox"
+              onclick="shareSandbox()">↗ Share</button>
+      <span class="sandbox-note" id="sandbox-note" role="status"></span>
       <div class="status-dot" id="status-dot"></div>
       <span id="status-text" style="font-size:12px;color:var(--text-dim3)">connecting...</span>
     </div>
@@ -1040,6 +1077,18 @@
       <div id="login-error" style="color:var(--red);font-size:12px;display:none"></div>
       <button class="modal-btn-primary" id="login-btn" onclick="doLogin()">Sign in</button>
     </div>
+  </div>
+</div>
+
+<!-- ═══════════ F2 — SANDBOX SESSION EXPIRED ═══════════
+     A sandbox visitor whose session ended has no password door; the link in
+     their email is the only way back. Hidden unless sandbox mode is on and
+     /api/session answered 401. -->
+<div class="sandbox-expired" id="sandbox-expired" role="alertdialog" aria-modal="true">
+  <div class="sandbox-expired-card">
+    <h1>This sandbox session has ended.</h1>
+    <p>Use the link in your email, or ask for a new one.</p>
+    <a id="sandbox-expired-link" href="https://ledger-chat.com/#sandbox">Request a new link</a>
   </div>
 </div>
 
@@ -1562,6 +1611,7 @@ var APP_BUILD = "__AA_BUILD__";
 // uses the first to say "find your link" instead of "type your password".
 window.__AA_SANDBOX__ = "__AA_SANDBOX_VALUE__" === "true";
 window.__AA_SITE_URL__ = "__AA_SITE_URL_VALUE__";
+window.__AA_SANDBOX_RESET__ = "__AA_SANDBOX_RESET_VALUE__";
 var BugCapture = { console: [], requests: [], max: 40 };
 // The buffer is per TAB and survives a reload: a reporter who reloads the
 // broken view (or whose failed download navigates away) must not lose the
@@ -2050,7 +2100,117 @@ function setStatus(ok, text) {
   if (statusText) statusText.textContent = text;
 }
 
+// ═══════════════════════════════════════════
+//  F2 — live-sandbox UX: banner, share, expired
+//  Every function below is inert unless the served flag is true, so a normal
+//  self-hosted page behaves exactly as it did before.
+// ═══════════════════════════════════════════
+function sandboxSite() {
+  return String(window.__AA_SITE_URL__ || 'https://ledger-chat.com').replace(/\/+$/, '');
+}
+
+// One enum, nothing else: the server logs a structured line and stores no
+// email or token. Fire-and-forget — telemetry must never break the demo.
+function sandboxEvent(event) {
+  fetch('/api/sandbox/event', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ event: event })
+  }).catch(function () {});
+}
+
+// The switcher's change handler. Reporting sits here rather than inside
+// switchEntity(): that function is the scope fan-out every pane depends on,
+// and it stays free of telemetry.
+function onEntitySwitch(entityId) {
+  if (window.__AA_SANDBOX__) sandboxEvent('company_switch');
+  switchEntity(entityId);
+}
+
+function showSandboxNote(text) {
+  var note = document.getElementById('sandbox-note');
+  if (!note) return;
+  note.textContent = text;
+  note.style.display = 'inline';
+  if (window.__AA_SANDBOX_NOTE_TIMER__) clearTimeout(window.__AA_SANDBOX_NOTE_TIMER__);
+  window.__AA_SANDBOX_NOTE_TIMER__ = setTimeout(function () {
+    note.style.display = 'none';
+  }, 2500);
+}
+
+function showSandboxExpired() {
+  var panel = document.getElementById('sandbox-expired');
+  if (panel) panel.style.display = 'flex';
+  // Belt and braces: a dead session must never leave the password form up.
+  var overlay = document.getElementById('login-overlay');
+  if (overlay) overlay.classList.remove('open');
+}
+
+async function copySandboxLink(url) {
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    await navigator.clipboard.writeText(url);
+    return true;
+  }
+  // Older browsers / insecure contexts: a hidden textarea still copies.
+  var field = document.createElement('textarea');
+  field.value = url;
+  field.setAttribute('readonly', '');
+  field.style.position = 'fixed';
+  field.style.opacity = '0';
+  document.body.appendChild(field);
+  field.select();
+  var ok = false;
+  try { ok = document.execCommand('copy'); } catch (e) { ok = false; }
+  field.remove();
+  return ok;
+}
+
+async function shareSandbox() {
+  if (!window.__AA_SANDBOX__) return;
+  // The PUBLIC site CTA. It never carries the visitor's session token or
+  // signed link — nothing from this deployment belongs in a share URL.
+  var url = sandboxSite() + '/?utm_source=sandbox&utm_medium=app&utm_campaign=share#sandbox';
+  var note = 'Link copied';
+  try {
+    if (navigator.share) {
+      await navigator.share({ title: 'ledger.chat live sandbox', url: url });
+      note = 'Shared';
+    } else if (!(await copySandboxLink(url))) {
+      showSandboxNote('Copy the address bar link');
+      return;
+    }
+  } catch (e) {
+    return;  // a cancelled share sheet is not an error to report
+  }
+  sandboxEvent('share');
+  showSandboxNote(note);
+}
+
+function applySandboxUi() {
+  if (!window.__AA_SANDBOX__) return;
+  var banner = document.getElementById('sandbox-banner');
+  if (banner) {
+    var reset = window.__AA_SANDBOX_RESET__ || '03:00 UTC';
+    banner.textContent = 'Live sandbox — demo data is shared with other visitors ' +
+      'and resets nightly at ' + reset + '. Switch company (US / UK / EU) in the top bar.';
+    banner.style.display = 'block';
+  }
+  // Hidden, not disabled: a greyed admin button still advertises an admin
+  // surface a visitor cannot have.
+  ['add-company-btn', 'company-admin-btn', 'settings-btn', 'delete-company-btn'].forEach(function (id) {
+    var el = document.getElementById(id);
+    if (el) el.style.display = 'none';
+  });
+  var share = document.getElementById('share-btn');
+  if (share) share.style.display = 'flex';
+  var expiredLink = document.getElementById('sandbox-expired-link');
+  if (expiredLink) expiredLink.href = sandboxSite() + '/#sandbox';
+}
+
 function showLogin(expired) {
+  // F2 — the sandbox has no password door. Whatever path asks for a login,
+  // the answer there is the expired panel, never the email/password overlay.
+  if (window.__AA_SANDBOX__) { showSandboxExpired(); return; }
   document.getElementById('login-overlay').classList.add('open');
   var err = document.getElementById('login-error');
   if (err) {
@@ -2099,6 +2259,12 @@ async function ensureSession() {
     if (resp.status === 401) {
       var why = {};
       try { why = await resp.json(); } catch (e) {}
+      if (window.__AA_SANDBOX__) {
+        // F2 — the visitor's link/session ended: offer the way back to the
+        // site, never a password form the sandbox does not accept.
+        showSandboxExpired();
+        return false;
+      }
       showLogin(why.type === 'session_expired');
       return false;
     }
@@ -5899,6 +6065,9 @@ document.getElementById('invoice-reject').addEventListener('click', rejectInvoic
 //  backend status poll.
 // ═══════════════════════════════════════════
 (async function init() {
+  // F2 — banner, hidden admin controls, share button. Runs before the first
+  // fetch so a sandbox visitor never sees an admin button flash in.
+  applySandboxUi();
   loadInvoiceFilter();
   applyInvoiceFilterUi();
   loadPaneCollapse();

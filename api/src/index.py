@@ -15,6 +15,7 @@ from src.config.database import close_db_connection
 from src.routes.approvals import router as approvals_router
 from src.routes.approvals import settings_router as approval_settings_router
 from src.middleware.auth import get_current_user
+from src.middleware.sandbox import SandboxGuardMiddleware
 from src.routes.auth import router as auth_router
 from src.routes.bank import router as bank_router
 from src.routes.bank_rules import router as bank_rules_router
@@ -103,6 +104,12 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+# F2 — the live-sandbox guard. Registered on every install and inert unless
+# SANDBOX_MODE=1, so a normal self-hosted deployment behaves exactly as
+# before. Starlette wraps the last-added middleware outermost; the guard only
+# answers before routing, never touches a request it does not refuse.
+app.add_middleware(SandboxGuardMiddleware)
 
 # ---- Routers ---------------------------------------------------------------
 # Every business router requires an authenticated user. The auth router

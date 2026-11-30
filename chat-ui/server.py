@@ -56,6 +56,11 @@ def _sandbox_site_url() -> str:
     return os.getenv("SANDBOX_SITE_URL", "https://ledger-chat.com").strip()
 
 
+def _sandbox_reset_label() -> str:
+    """The nightly reset time the banner promises (F2)."""
+    return os.getenv("SANDBOX_RESET_TIME", "03:00 UTC").strip() or "03:00 UTC"
+
+
 def _cookie_secure() -> bool:
     """``COOKIE_SECURE=0`` is the only way to drop the Secure flag (local dev)."""
     return os.getenv("COOKIE_SECURE", "1").strip() != "0"
@@ -101,6 +106,19 @@ def _sandbox_login_closed() -> JSONResponse:
     return JSONResponse(
         status_code=404,
         content={"status": "error", "type": "sandbox_link_required"},
+    )
+
+
+def _sandbox_read_only() -> JSONResponse:
+    """The answer to every admin write while the sandbox is on (F2).
+
+    The API refuses the same calls with a 403 of its own; this one keeps the
+    refusal local so nothing is forwarded at all, and gives the page a type it
+    can explain without parsing a prose detail.
+    """
+    return JSONResponse(
+        status_code=403,
+        content={"status": "error", "type": "sandbox_read_only"},
     )
 
 
@@ -309,6 +327,27 @@ async def sandbox_redeem(data: dict, request: Request):
 UI_DIR = Path(__file__).parent
 
 
+@app.post("/api/sandbox/event")
+async def sandbox_event(data: dict):
+    """Record one sandbox interaction (F2) — ``share`` or ``company_switch``.
+
+    The payload is a single enum: no email, no token, nothing a visitor typed.
+    The line is structured (``event=<name>``) so the nightly operator log can
+    count shares without parsing prose. Outside sandbox mode the route does
+    not exist, exactly like the redeem door.
+    """
+    if not _sandbox_mode():
+        return JSONResponse(status_code=404, content={"detail": "Not Found"})
+    event = (data or {}).get("event")
+    if event not in ("share", "company_switch"):
+        return JSONResponse(
+            status_code=400,
+            content={"status": "error", "type": "invalid_event"},
+        )
+    logger.info("sandbox_event event=%s", event)
+    return {"status": "ok"}
+
+
 @app.get("/")
 async def root():
     """Serve the chat UI from disk."""
@@ -338,6 +377,11 @@ async def root():
     content = content.replace('"__AA_SANDBOX_VALUE__"', json.dumps(flag))
     content = content.replace(
         '"__AA_SITE_URL_VALUE__"', json.dumps(_sandbox_site_url())
+    )
+    # F2: the banner promises a reset time. Served, not invented in the page,
+    # so the deployment that actually schedules the reset owns the sentence.
+    content = content.replace(
+        '"__AA_SANDBOX_RESET_VALUE__"', json.dumps(_sandbox_reset_label())
     )
     # The page IS the app, so it must revalidate on every load: no-cache
     # (not no-store) still permits a cached copy, but never one shown
@@ -465,6 +509,9 @@ async def get_llm_config():
 @app.post("/api/llm-config")
 async def update_llm_config(data: dict):
     """Update LLM configuration; a key is refused while the vault owns it."""
+    if _sandbox_mode():
+        # F2 — global credentials are administration, not a demo action.
+        return _sandbox_read_only()
     global LLM_CONFIG
     source = llm_vault.key_source()
     ignored: list[str] = []
@@ -501,6 +548,9 @@ async def update_llm_config(data: dict):
 @app.post("/api/settings")
 async def update_settings(data: dict):
     """Update API backend URL (runtime override)."""
+    if _sandbox_mode():
+        # F2 — a visitor must not be able to point the deployment elsewhere.
+        return _sandbox_read_only()
     global API_BASE_URL
     new_url = (data.get("api_base_url") or "").strip()
     if new_url:
@@ -864,10 +914,17 @@ async def _admin_auth_headers() -> dict[str, str]:
     presented and rejected. Silently upgrading an expired or forged token to
     the owner identity is how a read route kept answering 200 for a session
     that had ended, which is what hid the login form.
+
+    F2: in sandbox mode there is no owner fallback at all. A visitor's session
+    is the only identity a sandbox request may carry; with no session the
+    headers are empty and the API answers 401 rather than a demonstration
+    being quietly performed as the deployment's owner.
     """
     session = _session_auth_headers()
     if session:
         return session
+    if _sandbox_mode():
+        return {}
     token = await _admin_login()
     return {"Authorization": f"Bearer {token}"} if token else {}
 
@@ -896,6 +953,9 @@ def _admin_passthrough(resp: httpx.Response) -> JSONResponse:
 @app.post("/api/entities")
 async def create_entity(data: dict, request: Request):
     """POST → /api/v1/entities/ (body + admin header; query string forwarded)."""
+    if _sandbox_mode():
+        # F2 — Add company is hidden in the sandbox, and refused if called.
+        return _sandbox_read_only()
     url = f"{API_BASE_URL}/api/v1/entities/"
     headers = await _admin_auth_headers()
     try:
@@ -911,6 +971,8 @@ async def create_entity(data: dict, request: Request):
 @app.patch("/api/entities/{entity_id}")
 async def update_entity(entity_id: str, data: dict):
     """PATCH → /api/v1/entities/{entity_id} (body + admin header)."""
+    if _sandbox_mode():
+        return _sandbox_read_only()
     url = f"{API_BASE_URL}/api/v1/entities/{entity_id}"
     headers = await _admin_auth_headers()
     try:
@@ -930,6 +992,8 @@ async def delete_entity(entity_id: str):
     transaction; both status and JSON pass through untouched so the modal
     can show the exact reason.
     """
+    if _sandbox_mode():
+        return _sandbox_read_only()
     url = f"{API_BASE_URL}/api/v1/entities/{entity_id}"
     headers = await _admin_auth_headers()
     try:

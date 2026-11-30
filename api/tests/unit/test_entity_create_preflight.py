@@ -53,13 +53,13 @@ def make_entity(**overrides) -> Entity:
     return Entity(**defaults)
 
 
-def make_user() -> User:
+def make_user(role: str = "owner") -> User:
     return User(
         id=USER_ID,
         email="owner@acme.test",
         hashed_password="h",
         display_name="Owner",
-        role="owner",
+        role=role,
         is_active=True,
         created_at=NOW,
         updated_at=NOW,
@@ -105,6 +105,41 @@ def overrides():
 
 def _post(client: TestClient, body: dict):
     return client.post(CREATE, json=body)
+
+
+# ---------------------------------------------------------------------------
+# F2 — company creation is administration
+# ---------------------------------------------------------------------------
+
+
+def test_an_accountant_cannot_create_a_company(client: TestClient) -> None:
+    """Product correctness, every mode: Accountant is the operational role.
+
+    It may create invoices, bills, journals and contacts; it may not create a
+    company. Before F2 this route accepted any authenticated user, which made
+    the sandbox's accountant session able to administer the deployment.
+    """
+    from src.middleware.auth import get_current_user
+
+    app.dependency_overrides[get_current_user] = lambda: make_user("accountant")
+    with patch(
+        "src.routes.entities.EntityService.create_entity",
+        new_callable=AsyncMock,
+    ) as mock_create:
+        resp = _post(client, US_BODY)
+
+    assert resp.status_code == 403
+    assert "owner" in resp.json()["detail"]
+    assert mock_create.await_count == 0
+
+
+def test_a_bookkeeper_cannot_create_a_company(client: TestClient) -> None:
+    from src.middleware.auth import get_current_user
+
+    app.dependency_overrides[get_current_user] = lambda: make_user("bookkeeper")
+    resp = _post(client, US_BODY)
+
+    assert resp.status_code == 403
 
 
 # ---------------------------------------------------------------------------

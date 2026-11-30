@@ -118,7 +118,9 @@ async def _run_setup(
 )
 async def create_entity(
     data: EntityCreateWithSetup,
-    current_user: User = Depends(get_current_user),
+    # F2 — creating a company is administration, not bookkeeping. Every mode
+    # requires owner/admin; the sandbox guard only makes that non-negotiable.
+    current_user: User = Depends(require_role("owner", "admin")),
     db: AsyncSession = Depends(get_db),
 ) -> EntitySetupResponse | JSONResponse:
     """Create the entity (created_by = current user) and, when `setup` is
