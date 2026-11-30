@@ -1,6 +1,6 @@
 # Agentic Accounting — LLM-native double-entry accounting for UK, US and EU small businesses
 
-A self-hosted accounting backend for sole traders and companies in the
+A self-hosted accounting backend for sole traders, solopreneurs, digital traders, eComm brands and companies in the
 **UK, the US and the EU**. A company's country decides its legal types, chart
 of accounts, reporting framework, tax system and currency; the company keeps
 **one base currency** (GBP, USD or EUR) and may record **foreign-currency
