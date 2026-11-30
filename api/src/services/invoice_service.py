@@ -38,6 +38,7 @@ from src.services.currency import symbol_for
 from src.services.report_presentation import (
     identity_labels_for,
     postal_country_for,
+    tax_labels_for,
 )
 from src.validators.invoice import (
     CreditNoteResponse,
@@ -2888,6 +2889,15 @@ class InvoiceService:
             # numbers. A US invoice says EIN, not Company No; the fields the
             # numbers live in do not change.
             identity_labels=identity_labels_for(
+                getattr(seller, "jurisdiction", None),
+                getattr(seller, "tax_system", None),
+            ),
+            # Issue #17 — what this jurisdiction calls the tax itself: a US
+            # invoice prints "Sales tax" in the rate column, the line total
+            # and the totals row, never the UK word the template used to
+            # hardcode. Same table as the identity words above, so the
+            # seller's "Sales tax permit" line and the tax columns agree.
+            tax_labels=tax_labels_for(
                 getattr(seller, "jurisdiction", None),
                 getattr(seller, "tax_system", None),
             ),

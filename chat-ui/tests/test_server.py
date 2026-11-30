@@ -2505,7 +2505,10 @@ def test_f56_the_preview_renders_drcr_in_the_chat_visual_language() -> None:
     assert "inv-leg-tag" in body
     assert "'Dr'" in body and "'Cr'" in body
     assert "fmtMoney(amount)" in body
-    assert "Subtotal" in body and "VAT" in body and "Total" in body
+    assert "Subtotal" in body and "Total" in body
+    # Issue #17 — the tax total names the entity's own tax (VAT / Sales tax),
+    # never a literal: the same preview must read correctly for a US book.
+    assert "taxLabelsFor(currentEntity()).tax" in body
     assert "balanced ✓" in body
     assert "NOT balanced" in body
     # The rendered legs come from the API's legs, never recomputed here.
@@ -2994,19 +2997,25 @@ def test_issue12_add_company_collects_the_seller_address() -> None:
 
 
 def test_issue12_the_vat_number_is_asked_for_with_the_registration() -> None:
-    """The other half of F52 on the same form: a VAT-registered seller whose
-    number is blank is refused at Download, so the form says it up front."""
+    """The other half of F52 on the same form: a tax-registered seller whose
+    number is blank is refused at Download, so the form says it up front.
+
+    Issue #17 — the message is built from the jurisdiction's words, so the
+    same check reads "VAT number" for a GB company and "Sales tax permit" for
+    a US one; the literal it used to assert is the UK-only wording.
+    """
     html = CHATUI_INDEX.read_text(encoding="utf-8")
 
     add = html.split("window.submitAddCompany", 1)[1].split(
         "document.getElementById('add-company-btn')", 1
     )[0]
     assert "if (vatRegistered && !vatNumber)" in add
-    assert "must give its VAT number" in add
+    assert "tax.registered" in add and "tax.number" in add
+    assert "profile.tax_labels" in add
 
     save = html.split("window.saveCompanyEdit", 1)[1].split("\n};", 1)[0]
     assert "document.getElementById('co-vat').checked" in save
-    assert "must give its VAT number" in save
+    assert "tax.registered" in save and "tax.number" in save
 
 
 def test_issue12_the_company_edit_form_can_save_a_non_gb_company() -> None:

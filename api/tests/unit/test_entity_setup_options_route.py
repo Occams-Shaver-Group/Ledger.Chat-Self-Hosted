@@ -82,7 +82,42 @@ def test_gb_option_carries_no_states(client: TestClient) -> None:
         "currency": "GBP",
         "fiscal_year_default": "04-06",
         "tax_registration": "vat_number",
+        "tax_labels": {
+            "tax": "VAT",
+            "rate": "VAT rate",
+            "number": "VAT number",
+            "scheme": "VAT scheme",
+            "registered": "VAT registered",
+            "registration": "VAT registration",
+        },
     }
+
+
+def test_the_us_option_labels_its_tax_fields_sales_tax(client: TestClient) -> None:
+    """Issue #17 — the Add Company form's tax words follow the chosen region.
+
+    Before an entity exists there is nothing to read the words from, so the
+    setup option carries them; the US must not be offered "VAT scheme".
+    """
+    body = _get(client, _db())
+    us = next(option for option in body if option["code"] == "US")
+    assert us["tax_labels"]["tax"] == "Sales tax"
+    assert us["tax_labels"]["number"] == "Sales tax permit"
+    assert us["tax_labels"]["scheme"] == "Sales tax scheme"
+    assert "VAT" not in us["tax_labels"]["tax"]
+
+
+def test_every_option_carries_a_full_tax_vocabulary(client: TestClient) -> None:
+    body = _get(client, _db())
+    for option in body:
+        assert set(option["tax_labels"]) == {
+            "tax",
+            "rate",
+            "number",
+            "scheme",
+            "registered",
+            "registration",
+        }, option["code"]
 
 
 def test_us_option_carries_the_seeded_states_ordered(client: TestClient) -> None:
