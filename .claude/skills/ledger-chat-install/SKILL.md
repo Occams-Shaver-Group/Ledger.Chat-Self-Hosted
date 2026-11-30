@@ -1,0 +1,1 @@
+../../../.agents/skills/ledger-chat-install/SKILL.md

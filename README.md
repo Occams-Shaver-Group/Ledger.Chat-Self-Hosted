@@ -49,9 +49,22 @@ The short version:
 | Documents | Uploaded bills are stored in Postgres with a SHA-256 content address (25 MiB cap); a bill's supplier number is kept and a second entry of the same bill is refused |
 | Document storage | Uploaded files are stored; every invoice **sent since F53** has an archived copy of the PDF it issued, and downloads return the bytes. A sent invoice with no archive answers 409 `invoice_pdf_not_archived` |
 | Schedules, email | A runner ticks every 60 s, runs due report schedules and recurring templates, and mails reports through SMTP **or AgentMail via the capability broker** (the inbox key stays in the vault) — recording `sent` / `generated` / `no_mailer` / `failed` |
-| `docker compose up` | **Does not work as-is** — see [Running with Docker](#running-with-docker) |
+| `docker compose up` | **Needs `.env` secrets and a first owner** — use the [agent installation skill](.agents/skills/ledger-chat-install/SKILL.md) or [Running with Docker](#running-with-docker) |
 
 Do not put real books in this without reading the review first.
+
+## Agent installation skill
+
+If you are an AI coding agent (Kolega-Code, Claude Code, Codex, Hermes,
+OpenClaw, OpenCode, …), start with
+[`.agents/skills/ledger-chat-install/SKILL.md`](.agents/skills/ledger-chat-install/SKILL.md).
+It is the verification-first quick start: `.env` secrets, JWT keys, the first
+owner, the UI, the MCP gateway, optional Katra memory, verification and safe
+teardown. Claude Code discovers the same file through
+`.claude/skills/ledger-chat-install/SKILL.md`.
+
+The root [`SKILL.md`](SKILL.md) is a different document: the generated MCP tool
+contract for the 44 tools, not the installer.
 
 ---
 
@@ -448,6 +461,15 @@ method.
 
 ## License
 
-No `LICENSE` file is currently included in this repository. The README
-previously linked to one and to an MIT badge; treat the terms as undecided
-until the owner adds a license.
+The Licensed Work is **Business Source License 1.1** (BSL 1.1) — see
+[`LICENSE`](LICENSE). It is **source-available, not open source**.
+Licensor: **Occams-Shaver**.
+
+You may copy, modify and make non-production use. Production use is granted,
+provided you do not offer the Licensed Work to third parties on a hosted or
+embedded basis in order to compete with Occams-Shaver's paid version(s). On
+**2030-08-11** (or the fourth anniversary of the first publicly available
+distribution of a version, whichever is earlier) the license converts to
+**AGPL-3.0-or-later**.
+
+For an alternative commercial license, contact the Licensor.
