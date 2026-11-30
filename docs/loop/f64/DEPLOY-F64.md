@@ -97,3 +97,26 @@ route.
 
 Rollback: restore the tar over `~/aa-run` and remove the two env additions;
 restart `aa-api`. No data change.
+
+### Capture hardening (2026-11-30 12:34 UTC) — commit `9a3aad2`
+
+Code-only; no migration. `aa-api` and `aa-ui` restarted, `BUILD` = `9a3aad2`,
+`~/aa-work` reset to `origin/main` so the next worker tick runs the new script.
+
+- The bug button now wraps **XMLHttpRequest** as well as fetch; a failed
+  request keeps a whitespace-collapsed, redacted ≤200-char copy of the error
+  text (JSON/text only, ≤100 KB), read via `resp.clone()` so the caller's body
+  is untouched.
+- The capture buffer is mirrored to `sessionStorage` (redacted lines only) and
+  cleared only when a report is filed — reloading the broken view no longer
+  erases the evidence.
+- The detail is rendered into the issue excerpt (server-side `redact()` again,
+  600-char line) and into the worker's brief.
+
+| Check | Result |
+|---|---|
+| Playwright replay, real page (local server, identical bytes) | PDF 422 recorded with detail and `Bearer <redacted-jwt>`; XHR 500 recorded with detail; both survive `reload()`; `clearBugCapture()` empties memory + storage |
+| api | **2783 passed / 52 skipped** |
+| chat-ui | **159 passed** |
+| live hashes vs HEAD | `chat-ui/index.html` `5f853335…`, `bug_report_service.py` `7e165fe7…` — identical |
+| live | api `/health` 200, ui `/` 200, `APP_BUILD` = `9a3aad2` |
