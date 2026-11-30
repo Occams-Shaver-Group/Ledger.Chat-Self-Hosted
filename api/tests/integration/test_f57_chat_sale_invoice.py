@@ -274,6 +274,30 @@ _SQLITE_SCHEMA = [
         ON bill_settlements(entity_id)
     """,
     """
+    CREATE TABLE IF NOT EXISTS bill_fx_revaluations (
+        id CHAR(36) PRIMARY KEY NOT NULL DEFAULT (gen_random_uuid()),
+        bill_transaction_id CHAR(36) NOT NULL
+            REFERENCES transactions(id) ON DELETE RESTRICT,
+        entity_id CHAR(36) REFERENCES entities(id) ON DELETE SET NULL,
+        period_end DATE NOT NULL,
+        currency VARCHAR(3) NOT NULL,
+        closing_rate_e8 BIGINT NOT NULL,
+        carrying_base INTEGER NOT NULL,
+        revalued_base INTEGER NOT NULL,
+        fx_difference INTEGER NOT NULL,
+        revaluation_transaction_id CHAR(36) NOT NULL UNIQUE
+            REFERENCES transactions(id) ON DELETE RESTRICT,
+        reversal_transaction_id CHAR(36) NOT NULL UNIQUE
+            REFERENCES transactions(id) ON DELETE RESTRICT,
+        created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        UNIQUE (bill_transaction_id, period_end)
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS ix_bill_fx_revaluations_entity_period
+        ON bill_fx_revaluations(entity_id, period_end)
+    """,
+    """
     CREATE TABLE IF NOT EXISTS invoice_settlements (
         id CHAR(36) PRIMARY KEY NOT NULL DEFAULT (gen_random_uuid()),
         invoice_id CHAR(36) NOT NULL UNIQUE

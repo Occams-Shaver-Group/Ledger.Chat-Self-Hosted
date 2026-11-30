@@ -80,3 +80,50 @@ class FxRevaluationRow(BaseModel):
     created_at: datetime
 
     model_config = {"from_attributes": True}
+
+
+# ---------------------------------------------------------------------------
+# F64-3c-2 — supplier-bill (AP) revaluation
+# ---------------------------------------------------------------------------
+
+class BillFxRevaluationRequest(FxRevaluationRequest):
+    """One AP revaluation run: a period end and the caller's closing rates."""
+
+
+class BillFxRevaluationLine(BaseModel):
+    """One revalued bill, as the run reports it."""
+
+    bill_transaction_id: uuid.UUID
+    reference: Optional[str] = None
+    currency: str
+    carrying_base: int
+    revalued_base: int
+    fx_difference: int
+    revaluation_transaction_id: uuid.UUID
+    reversal_transaction_id: uuid.UUID
+
+
+class BillFxRevaluationResult(BaseModel):
+    period_end: date
+    created: list[BillFxRevaluationLine] = Field(default_factory=list)
+    skipped: list[uuid.UUID] = Field(default_factory=list)
+    totals: dict[str, int] = Field(default_factory=dict)
+
+
+class BillFxRevaluationRow(BaseModel):
+    """A stored bill revaluation row (the GET view)."""
+
+    id: uuid.UUID
+    bill_transaction_id: uuid.UUID
+    entity_id: Optional[uuid.UUID] = None
+    period_end: date
+    currency: str
+    closing_rate_e8: int
+    carrying_base: int
+    revalued_base: int
+    fx_difference: int
+    revaluation_transaction_id: uuid.UUID
+    reversal_transaction_id: uuid.UUID
+    created_at: datetime
+
+    model_config = {"from_attributes": True}

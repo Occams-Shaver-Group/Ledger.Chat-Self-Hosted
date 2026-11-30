@@ -12,7 +12,7 @@ stored allocation instead of posting twice.
 from __future__ import annotations
 
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 from sqlalchemy import select
@@ -243,6 +243,38 @@ class BillSettlementService:
                 f"{existing.settled_on.isoformat()}.",
                 status_code=409,
                 error_type="bill_already_settled",
+            )
+
+        # F64-3c-2 — a revaluation at a period end on/after this cash date
+        # means the period's postings were not final; settling inside it
+        # would double-count against the reversal.
+        from src.models.bill_fx_revaluation import BillFxRevaluation
+
+        revalued_rows = (
+            await db.execute(
+                select(BillFxRevaluation).where(
+                    BillFxRevaluation.bill_transaction_id == bill.id,
+                    BillFxRevaluation.period_end >= data.settled_on,
+                )
+            )
+        ).scalars().all()
+        periods = [
+            row.period_end
+            for row in revalued_rows
+            if isinstance(row, BillFxRevaluation)
+        ]
+        if periods:
+            # The first date no revaluation blocks is after the LATEST one;
+            # naming an earlier period would suggest a date this same guard
+            # still refuses.
+            latest = max(periods)
+            raise BillSettlementError(
+                f"Bill {bill_id} was revalued at {latest.isoformat()}; "
+                f"settling on {data.settled_on.isoformat()} would "
+                "double-count against the revaluation reversal. Settle on or "
+                f"after {(latest + timedelta(days=1)).isoformat()}.",
+                status_code=409,
+                error_type="fx_settlement_after_revaluation",
             )
 
         bank = await CoaService.get_account_by_code(

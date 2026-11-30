@@ -93,8 +93,8 @@ LIMITS = [
     "are recognised the same way; a bill paid at a later rate without an "
     "explicit settlement is still matched by the FIFO, so a difference on it "
     "is not recognised here. Unrealised period-end "
-    "revaluations (F64-3c) and their reversals have no cash effect and are "
-    "ignored by this view.",
+    "revaluations of receivables and payables (F64-3c/3c-2) and their "
+    "reversals have no cash effect and are ignored by this view.",
     "Cash received beyond every document for a contact is recognised as income "
     "at the receipt date on the 'Unapplied customer receipts' line; a later "
     "document absorbs the same amount on the same date, moving the line but "
@@ -653,20 +653,30 @@ class CashBasisService:
     async def _load_revaluation_transaction_ids(
         db: AsyncSession, entity_id: uuid.UUID
     ) -> set[uuid.UUID]:
-        """F64-3c — the revaluation pairs have no cash effect (skip both)."""
+        """F64-3c/3c-2 — the revaluation pairs have no cash effect (skip both).
+
+        Both sides load: an AR pair (1100) and an AP pair (2000). An AP loss
+        journal (DR 5910 / CR AP) would otherwise classify as a bill document
+        and its reversal as a payment.
+        """
+        from src.models.bill_fx_revaluation import BillFxRevaluation
         from src.models.fx_revaluation import FxRevaluation
 
-        rows = (
-            await db.execute(
-                select(FxRevaluation).where(
-                    FxRevaluation.entity_id == entity_id
-                )
-            )
-        ).scalars().all()
         ignored: set[uuid.UUID] = set()
-        for row in rows:
-            ignored.add(row.revaluation_transaction_id)
-            ignored.add(row.reversal_transaction_id)
+        for model in (FxRevaluation, BillFxRevaluation):
+            rows = (
+                await db.execute(
+                    select(model).where(
+                        or_(
+                            model.entity_id == entity_id,
+                            model.entity_id.is_(None),
+                        )
+                    )
+                )
+            ).scalars().all()
+            for row in rows:
+                ignored.add(row.revaluation_transaction_id)
+                ignored.add(row.reversal_transaction_id)
         return ignored
 
     @staticmethod

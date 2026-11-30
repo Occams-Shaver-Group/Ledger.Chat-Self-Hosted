@@ -152,8 +152,10 @@ sentence.
 | `fx_rate_invalid` | a closing rate is zero/negative/junk/>8dp |
 | `fx_rate_required` | no rates supplied |
 | `fx_revaluation_account_missing` | `2000` (when foreign bills exist), `4910` or `5910` missing or of the wrong category/type |
-| `bill_journal_malformed` | the bill journal has no AP leg to revalue |
+| `fx_revaluation_no_entity` | no active entity exists; a bill belongs to one |
+| `bill_journal_malformed` | the bill journal has no AP leg, or the bill has no document total to retranslate |
 | `fx_bill_revaluation_conflict` | a deterministic journal exists with a different date/total/legs (409) |
+| `fx_bill_revaluation_refused` | the transaction service refused a revaluation journal (its own message is kept) |
 | `fx_settlement_after_revaluation` | settlement dated on/before a bill revaluation's period end (409) |
 
 ## C. Tests
