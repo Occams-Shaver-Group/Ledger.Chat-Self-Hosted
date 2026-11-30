@@ -35,7 +35,10 @@ def _settlement_lookup_unavailable(exc: BaseException) -> bool:
 from src.models.contact import Contact
 from src.models.invoice import CreditNote, Invoice, InvoiceLine, InvoiceSettlement
 from src.services.currency import symbol_for
-from src.services.report_presentation import identity_labels_for
+from src.services.report_presentation import (
+    identity_labels_for,
+    postal_country_for,
+)
 from src.validators.invoice import (
     CreditNoteResponse,
     InvoiceCreate,
@@ -2860,7 +2863,12 @@ class InvoiceService:
             address_line2=seller.address_line2,
             city=seller.city,
             postcode=seller.postcode,
-            country=seller.country or "United Kingdom",
+            # Issue #15 — with no postal country named, the seller's own
+            # jurisdiction names it; the UK literal used to print on a US
+            # company's invoices too.
+            country=postal_country_for(
+                getattr(seller, "jurisdiction", None), seller.country
+            ),
             company_number=seller.company_number,
             vat_registered=seller.vat_registered,
             vat_number=seller.vat_number,

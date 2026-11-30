@@ -341,20 +341,21 @@ def test_opening_balance_pounds_to_pence(html: str) -> None:
 
 
 def test_fiscal_year_start_never_null(html: str) -> None:
-    """Contract F27 — fiscal_year_start defaults to '04-06' in BOTH admin
-    saves; null must never reach the API (the backend fiscal-year parser
-    crashes on NULL)."""
-    # F63-3: the Add Company default is the JURISDICTION's, not a hard-coded
-    # UK tax year; the backend applies the profile default when empty.
+    """Contract F27 — fiscal_year_start never reaches the API as null.
+
+    F63-3: the Add Company default is the JURISDICTION's, not a hard-coded
+    UK tax year; the backend applies the profile default when empty.
+
+    Issue #15 made the Company edit form follow the same rule: a blank field
+    keeps the entity's own stored MM-DD instead of stamping the UK tax year
+    (04-06) on a US company.
+    """
     assert "fiscal_year_start: fys || profile.fiscal_year_default" in html
-    assert (
-        "fiscal_year_start: document.getElementById('co-fys').value.trim() || '04-06'"
-        in html
-    )
-    assert (
-        "fiscal_year_start: document.getElementById('co-fys').value.trim() || null"
-        not in html
-    )
+    save = html.split("window.saveCompanyEdit", 1)[1].split("\n};", 1)[0]
+    fiscal = save.split("fiscal_year_start:", 1)[1].split(",", 1)[0]
+    assert "e.fiscal_year_start" in fiscal
+    assert "'04-06'" not in fiscal
+    assert "|| null" not in fiscal
 
 
 # ---------------------------------------------------------------------------

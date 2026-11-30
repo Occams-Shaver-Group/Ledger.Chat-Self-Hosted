@@ -112,3 +112,23 @@ def identity_labels_for(
         region = DEFAULT_IDENTITY_REGION
     table = IDENTITY_LABELS.get(region, IDENTITY_LABELS[DEFAULT_IDENTITY_REGION])
     return dict(table)
+
+
+def postal_country_for(jurisdiction: str | None, stated: str | None) -> str:
+    """The country an invoice prints for its seller.
+
+    A stated postal country is a fact and is printed as given (F63-1: the
+    field is free text — a US company with a UK establishment prints the UK).
+    Only when it is missing does the jurisdiction name it: a US seller with no
+    address prints ``United States``, never the UK literal that used to stand
+    here and that marked a US company as British in the Company tab (issue
+    #15). An unknown jurisdiction keeps the legacy UK wording, exactly like
+    :func:`identity_labels_for`.
+    """
+    if stated and stated.strip():
+        return stated
+    try:
+        return profile_for(jurisdiction or "").name
+    except (JurisdictionProfileError, TypeError, AttributeError):
+        return "United Kingdom"
+

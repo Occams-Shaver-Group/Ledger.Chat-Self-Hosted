@@ -3695,3 +3695,34 @@ def test_f62_capture_survives_a_reload_until_the_report_is_filed() -> None:
 
     filed = html.split("if (data.status === 'filed') {", 1)[1].split("}\n  } catch", 1)[0]
     assert "clearBugCapture();" in filed
+
+
+def test_issue15_the_company_tab_never_stamps_a_us_company_as_uk() -> None:
+    """Issue #15 — the Company tab showed a US company as a UK one.
+
+    The reported company ("Trumpland") was created as US / llc / us-gaap /
+    USD and still carried the schema's untouched "United Kingdom" postal
+    country, which the Company tab prints inside the seller address. The
+    API now defaults that country from the jurisdiction profile and
+    migration 047 repairs the rows the old default wrote.
+
+    The browser must not recreate it: the Company edit form used to fall
+    back to the UK literal whenever the country field was blank, whatever
+    the company's jurisdiction. A non-GB company falls back to its own
+    profile's name (the table Add company already reads), never to a UK
+    literal.
+    """
+    html = CHATUI_INDEX.read_text(encoding="utf-8")
+
+    save = html.split("window.saveCompanyEdit", 1)[1].split("\n};", 1)[0]
+    # The universal UK literals are gone from the save path...
+    assert "|| 'United Kingdom'" not in save
+    assert "|| '04-06'" not in save
+    # ...and the fallbacks are the entity's own jurisdiction profile (the
+    # table Add company already reads) and its own stored fiscal year.
+    assert "addCompanyProfile(" in save
+    assert "countryProfile && countryProfile.name" in save
+    fiscal_year = save.split("fiscal_year_start:", 1)[1].split(",", 1)[0]
+    assert "e.fiscal_year_start" in fiscal_year
+    assert "'04-06'" not in fiscal_year
+    assert "country:" in save

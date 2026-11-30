@@ -167,6 +167,41 @@ def test_create_entity_success(client: TestClient) -> None:
     assert created_by == USER_ID
 
 
+def test_create_us_entity_without_country_uses_the_jurisdiction_name(
+    client: TestClient,
+) -> None:
+    """Issue #15 — the route's validated body carries the right postal country.
+
+    The reported company was created by exactly this call: a US company with
+    no postal country in the body. The schema default used to stamp
+    "United Kingdom" on it, and the Company tab printed that inside the
+    seller address, marking the US company as a UK one.
+    """
+    _override_auth(make_user("owner"))
+    with patch(
+        "src.routes.entities.EntityService.create_entity",
+        new_callable=AsyncMock,
+    ) as mock_create:
+        mock_create.return_value = make_entity()
+        resp = client.post(
+            "/api/v1/entities",
+            json={
+                "name": "Trumpland",
+                "jurisdiction": "US",
+                "legal_type": "llc",
+                "framework": "us-gaap",
+                "currency": "USD",
+                "fiscal_year_start": "01-01",
+                "tax_system": "sales_tax",
+            },
+        )
+
+    assert resp.status_code == 201
+    sent = mock_create.await_args.args[1]
+    assert sent.jurisdiction == "US"
+    assert sent.country == "United States"
+
+
 def test_create_entity_with_setup_runs_setup(client: TestClient) -> None:
     """A `setup` body runs setup_entity immediately; 201 includes the result."""
     _override_auth(make_user("owner"))

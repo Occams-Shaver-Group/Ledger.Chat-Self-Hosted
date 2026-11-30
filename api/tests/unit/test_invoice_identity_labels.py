@@ -182,3 +182,20 @@ async def test_a_seller_without_a_jurisdiction_prints_the_gb_wording(monkeypatch
     assert "Company No: 12-3456789" in html
     assert "VAT: OH-998877" in html
     assert "EIN" not in html
+
+
+@pytest.mark.asyncio
+async def test_a_us_seller_with_no_postal_country_prints_the_united_states(
+    monkeypatch,
+) -> None:
+    """Issue #15 — the last-resort seller country follows the jurisdiction.
+
+    ``country`` is NOT NULL, so this only guards an empty value; the literal
+    that used to stand here (``"United Kingdom"``) is the same UK default
+    that marked a US company as British in the Company tab. A US seller with
+    no address prints United States, never the UK.
+    """
+    html = await _render(monkeypatch, _seller(country=None))
+
+    assert "United States" in html
+    assert "United Kingdom" not in html
