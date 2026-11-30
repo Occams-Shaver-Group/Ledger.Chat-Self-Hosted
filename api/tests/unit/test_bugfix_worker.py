@@ -364,3 +364,23 @@ def test_the_brief_still_stands_when_the_stored_row_is_missing() -> None:
     brief = worker.build_brief(issue(), worker.parse_report(BODY))
     assert "error: TypeError: null" in brief
     assert "Screenshot" not in brief
+
+
+def test_the_brief_keeps_the_reason_recorded_with_a_failed_request() -> None:
+    """The browser now keeps the error text; the brief must not throw it away."""
+    detail = {
+        "status": "filed",
+        "context": {
+            "requests": [
+                {
+                    "method": "GET",
+                    "url": "/api/invoices/9/pdf",
+                    "status": 422,
+                    "detail": "the seller has no address",
+                }
+            ]
+        },
+    }
+    brief = worker.build_brief(issue(), worker.parse_report(BODY), detail=detail)
+
+    assert "GET /api/invoices/9/pdf → 422 — the seller has no address" in brief

@@ -228,12 +228,14 @@ def request_lines(raw: Any, limit: int = REQUESTS_MAX_LINES) -> list[str]:
     lines: list[str] = []
     for item in (raw or [])[:limit]:
         if isinstance(item, dict):
-            lines.append(
-                (
-                    f"{item.get('method', '?')} {item.get('url', '?')} "
-                    f"→ {item.get('status', '?')} {item.get('error', '')}"
-                ).strip()[:400]
-            )
+            line = (
+                f"{item.get('method', '?')} {item.get('url', '?')} "
+                f"→ {item.get('status', '?')} {item.get('error', '')}"
+            ).strip()
+            # The browser keeps a bounded, redacted copy of the error text.
+            if item.get("detail"):
+                line += f" — {item['detail']}"
+            lines.append(line[:600])
         else:
             lines.append(str(item)[:400])
     return lines
