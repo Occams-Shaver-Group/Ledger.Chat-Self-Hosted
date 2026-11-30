@@ -7,6 +7,7 @@ RUN pip install --no-cache-dir fastapi uvicorn httpx websockets
 # build context is the repo root (see docker-compose.yml) — building from
 # ./chat-ui alone would omit them, and the server would fail at import.
 COPY chat-ui/server.py chat-ui/index.html ./
+COPY chat-ui/vendor/ ./vendor/
 COPY api/src/services/llm_vault.py ./
 COPY api/src/services/currency.py ./
 EXPOSE 3000

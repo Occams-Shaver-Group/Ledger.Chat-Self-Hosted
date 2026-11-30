@@ -140,11 +140,14 @@ done
 step "packing the code"
 tmp_tar="$(mktemp -t ledger-sandbox.XXXXXX.tgz)"
 trap 'rm -f "$tmp_tar"' EXIT
-tar czf "$tmp_tar" -C "$REPO_DIR" \
+# COPYFILE_DISABLE stops macOS tar from emitting AppleDouble ._* members;
+# without it GNU tar on the VM extracts 163-byte ._*.py files that Alembic
+# then tries to parse (and fails on their null bytes).
+COPYFILE_DISABLE=1 tar czf "$tmp_tar" -C "$REPO_DIR" \
   --exclude=.git --exclude=.venv --exclude=node_modules \
   --exclude=__pycache__ --exclude=.pytest_cache --exclude=.mypy_cache \
-  --exclude=.ruff_cache --exclude='*.pem' --exclude='.env' \
-  --exclude='data' .
+  --exclude=.ruff_cache --exclude='._*' --exclude='*.pyc' \
+  --exclude='*.pem' --exclude='.env' --exclude='data' .
 
 step "copying the code to the VM"
 scp -i "$SSH_KEY" -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new \

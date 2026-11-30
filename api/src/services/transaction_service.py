@@ -311,8 +311,13 @@ class TransactionService:
         account_ids: set[uuid.UUID],
         *,
         entity_id: Optional[uuid.UUID] = None,
-    ) -> None:
+    ) -> dict[uuid.UUID, Account]:
         """Verify all referenced accounts exist, are active, and are owned.
+
+        Returns the loaded accounts so the caller can attach them to the
+        postings. Without that, ``_transaction_to_response`` reads
+        ``posting.account.code`` after the commit and the real async session
+        raises ``MissingGreenlet`` (the sandbox seed exposed this).
 
         Raises AccountNotFoundError if any account is missing or inactive.
         When the transaction carries ``entity_id`` (Contract F19), every
@@ -321,7 +326,7 @@ class TransactionService:
         ``entity_id=None`` keeps the legacy global validation unchanged.
         """
         if not account_ids:
-            return
+            return {}
 
         stmt = select(Account).where(Account.id.in_(account_ids))
         result = await db.execute(stmt)
@@ -335,6 +340,7 @@ class TransactionService:
                 raise AccountNotFoundError(account_id)
             if entity_id is not None and account.entity_id not in (None, entity_id):
                 raise EntityMismatchError(account_id)
+        return found
 
     @staticmethod
     async def _generate_je_reference(
@@ -422,9 +428,11 @@ class TransactionService:
 
         # ---- Validate accounts (entity-ownership checked when stamped) ----
         account_ids = {p.account_id for p in data.postings}
-        await TransactionService._validate_accounts(
-            db, account_ids, entity_id=entity_id
-        )
+        accounts = (
+            await TransactionService._validate_accounts(
+                db, account_ids, entity_id=entity_id
+            )
+        ) or {}
 
         # ---- Resolve the document currency against the entity's base ----
         from src.models.entity import Entity
@@ -581,6 +589,13 @@ class TransactionService:
             posting = Posting(
                 transaction_id=transaction.id,
                 account_id=p_data.account_id,
+                # Attach the account now: _transaction_to_response reads its
+                # code/name, and a lazy load after the commit fails in the
+                # real async session.
+                account=accounts.get(p_data.account_id),
+                # A new posting has no VAT lines yet; marking the collection
+                # loaded prevents the same MissingGreenlet on the response.
+                vat_lines=[],
                 debit_amount=p_data.debit_amount,
                 credit_amount=p_data.credit_amount,
                 description=p_data.description,
@@ -615,7 +630,10 @@ class TransactionService:
         stmt = (
             select(Transaction)
             .where(Transaction.id == transaction_id)
-            .options(selectinload(Transaction.postings))
+            .options(
+                selectinload(Transaction.postings).selectinload(Posting.account),
+                selectinload(Transaction.postings).selectinload(Posting.vat_lines),
+            )
             .with_for_update()
         )
         result = await db.execute(stmt)
@@ -727,6 +745,8 @@ class TransactionService:
             .options(
                 selectinload(Transaction.postings)
                 .selectinload(Posting.account),
+                selectinload(Transaction.postings)
+                .selectinload(Posting.vat_lines),
             )
         )
         result = await db.execute(stmt)
@@ -760,6 +780,8 @@ class TransactionService:
             .options(
                 selectinload(Transaction.postings)
                 .selectinload(Posting.account),
+                selectinload(Transaction.postings)
+                .selectinload(Posting.vat_lines),
             )
         )
 
@@ -852,7 +874,10 @@ class TransactionService:
                     )
                 )
             )
-            .options(selectinload(Transaction.postings))
+            .options(
+                selectinload(Transaction.postings).selectinload(Posting.account),
+                selectinload(Transaction.postings).selectinload(Posting.vat_lines),
+            )
         )
         if entity_id is not None:
             stmt = stmt.where(Transaction.entity_id == entity_id)
@@ -951,7 +976,10 @@ class TransactionService:
         stmt = (
             select(Transaction)
             .where(Transaction.id == transaction_id)
-            .options(selectinload(Transaction.postings))
+            .options(
+                selectinload(Transaction.postings).selectinload(Posting.account),
+                selectinload(Transaction.postings).selectinload(Posting.vat_lines),
+            )
             .with_for_update()
         )
         result = await db.execute(stmt)

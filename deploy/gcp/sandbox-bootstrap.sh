@@ -19,20 +19,10 @@ OWNER_EMAIL="${SANDBOX_OWNER_EMAIL:-sandbox-owner@ledger-chat.com}"
 step() { printf 'sandbox-bootstrap: %s\n' "$*"; }
 
 secret() {
+  # secretAccessor grants versions.access, not secrets.describe; the access
+  # call is the only read this bootstrap needs and is the least privilege.
   gcloud secrets versions access latest --project="$PROJECT" --secret="$1"
 }
-
-for s in \
-  sandbox-db-password sandbox-minio-password \
-  sandbox-jwt-private sandbox-jwt-public \
-  sandbox-mcp-token sandbox-katra-mongo-pass \
-  sandbox-katra-minio-user sandbox-katra-minio-pass \
-  sandbox-katra-api-key sandbox-mcp-api-key \
-  sandbox-link-secret sandbox-redeem-secret \
-  sandbox-owner-password sandbox-llm-api-key; do
-  gcloud secrets describe "$s" --project="$PROJECT" >/dev/null \
-    || { step "missing secret $s"; exit 1; }
-done
 
 step "reading secrets"
 DB_PASSWORD="$(secret sandbox-db-password)"
@@ -102,6 +92,11 @@ install -d -m 0755 /var/log/ledger-sandbox /var/log/caddy
 
 step "building and starting the stack"
 cd "$REPO_DIR"
+# A previous macOS tar could have left AppleDouble ._*.py files beside the
+# Alembic revisions; they are not Python and must not reach the image.
+find "$REPO_DIR" -name '._*' -delete
+find "$REPO_DIR" -name '__pycache__' -type d -prune -exec rm -rf {} +
+find "$REPO_DIR" -name '*.pyc' -delete
 dc() {
   docker compose \
     --env-file "$ENV_FILE" \

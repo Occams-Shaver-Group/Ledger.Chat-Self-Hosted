@@ -12,9 +12,22 @@
 # Secrets are interpolated from the environment; nothing here is a literal.
 
 services:
+  # The public MinIO images are no longer anonymously pullable (Docker Hub
+  # repository removed; quay.io returns 401). The application's document
+  # service is simulated and does not open an S3 connection, so the sandbox
+  # does not run MinIO at all. A future real S3/OCR feature must bring its own
+  # S3-compatible service (Zenko/SeaweedFS) before enabling uploads.
+  minio:
+    profiles: ["sandbox-disabled"]
+
   accounting-api:
     build:
       dockerfile: Dockerfile.sandbox
+    depends_on: !reset
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
     environment:
       SANDBOX_MODE: "1"
       ACCESS_TOKEN_TTL: "28800"
@@ -36,12 +49,10 @@ services:
     volumes: !reset []
     restart: unless-stopped
     logging:
-      # Cloud Logging via the VM service account; the local json-file buffer
-      # is small so a logging outage cannot fill the disk.
+      # Cloud Logging via the VM service account. gcplogs rejects the
+      # json-file max-size/max-file options; Docker's own log rotation is
+      # configured in the VM's /etc/docker/daemon.json.
       driver: gcplogs
-      options:
-        max-size: "10m"
-        max-file: "3"
     deploy:
       resources:
         limits:
@@ -59,9 +70,6 @@ services:
     restart: unless-stopped
     logging:
       driver: gcplogs
-      options:
-        max-size: "10m"
-        max-file: "3"
     deploy:
       resources:
         limits:

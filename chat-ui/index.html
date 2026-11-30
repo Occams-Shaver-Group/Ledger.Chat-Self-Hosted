@@ -1981,7 +1981,10 @@ async function loadEntitiesFromAPI() {
 function renderEntitySelect(items) {
   var sel = document.getElementById('entity-select');
   if (!sel) return;
-  sel.innerHTML = '<option value="">All (legacy)</option>' + items.map(function(e) {
+  // The sandbox has exactly three companies; "All (legacy)" is the
+  // unscoped global view and is not one of them.
+  var legacy = window.__AA_SANDBOX__ ? '' : '<option value="">All (legacy)</option>';
+  sel.innerHTML = legacy + items.map(function(e) {
     return '<option value="' + esc(String(e.id)) + '">' + esc(e.name) + '</option>';
   }).join('');
 }
