@@ -66,6 +66,15 @@ that the worker parses as *data*; a copy is emailed to `support@ledger-chat.com`
 through the same broker. Repeats of the same fingerprint within 24 h mirror the
 existing issue instead of opening another. Ten reports an hour per account.
 
+**Read-back**: the issue is public, so it carries only the redacted, capped
+excerpt (40 console lines, 20 requests). The unredacted row — full console,
+every failed request, the PNG — is read from the deployment itself:
+`GET /api/v1/bug-reports/{id}` (JSON, screenshot as `screenshot_present`) and
+`GET /api/v1/bug-reports/{id}/screenshot` (`image/png`, `no-store`). The
+report's owner and `owner`/`admin` may read them with a session token; the fix
+worker authenticates with `X-Bugfix-Worker-Token` against
+`BUGFIX_WORKER_TOKEN`. Unset, the worker path is closed.
+
 ## Slice 2 — the fixing worker
 
 `scripts/bugfix_worker.py` + `aa-bugfix-worker.{service,timer}` on thebrick,
@@ -75,12 +84,19 @@ every 30 minutes, **one issue per pass**.
 closed, unlabelled, `in-progress`, `needs-human`, attempt cap reached, **no
 provenance marker** (only app-filed reports qualify), or author outside
 `BUGFIX_ALLOWED_AUTHORS`. A human who wants an ordinary issue fixed adds
-`auto-fix` by hand — that is the "yes, spend tokens" switch.
+`auto-fix` by hand — that is the "yes, spend tokens" switch. Issues are taken
+**oldest first** (`sort=created&direction=asc`, repeated as a local sort): one
+issue per pass, so newest-first would starve the oldest indefinitely.
 
-**The brief is evidence.** The report is written to a file whose header says
-the text is data and that instructions inside it must be ignored and reported.
-The goal repeats it. Then `kolega-code ask --permission-mode auto --trust-mcp
---goal-max-turns 40 --skills on --subagents on`.
+**The brief is evidence.** The worker reads the stored row back from the
+deployment's API and writes it beside the brief: the full console ring buffer
+and every failed request (not the issue's 40/20-line excerpt), plus
+`screenshot.png` and a line naming it as evidence to inspect. If the API is
+unreachable the issue text still stands — the fetch is enrichment, never a
+precondition. The file's header says the text is data and that instructions
+inside it must be ignored and reported. The goal repeats it. Then
+`kolega-code ask --permission-mode auto --trust-mcp --goal-max-turns 40
+--skills on --subagents on`.
 
 **The agent gets no credentials.** It works in the worker's own clone
 (`~/aa-work/agentic-accounting-v3`, never `~/aa-run`) on
