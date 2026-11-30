@@ -111,10 +111,11 @@ def render_mcp_documentation(tools: list[dict]) -> str:
   `MCP_AUTH_TOKEN`, unless `MCP_ALLOW_UNAUTHENTICATED=1` is set explicitly
   (then `/health` reports `local-trust` and the exposure is named in a
   warning). Clients send `Authorization: Bearer <MCP_AUTH_TOKEN>`.
-- **Upstream identity.** The gateway logs into the accounting API with
-  `API_AUTH_EMAIL` / `API_AUTH_PASSWORD`. Money-moving tools therefore run as
-  that user and pass the same posting/approval gate as chat: no identity,
-  no draft.
+- **Upstream identity.** Prefer a pre-minted service token in `API_TOKEN`
+  (a JWT for the owner's user id, signed by the API's key); otherwise the
+  gateway logs in with `API_AUTH_EMAIL` / `API_AUTH_PASSWORD` and caches the
+  result. Money-moving tools run as that user and pass the same
+  posting/approval gate as chat: no identity, no draft.
 
 ## Connect
 
