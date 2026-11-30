@@ -3,6 +3,15 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
+<script>
+  (function () {
+    var h = location.hash;
+    if (h.charAt(0) === '#' && h.indexOf('e=') === 1 &&
+        h.indexOf('&id=') > 0 && h.indexOf('&t=') > 0) {
+      location.replace('/sandbox' + h);
+    }
+  })();
+</script>
 <title>ledger.chat — AI Bookkeeper</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
