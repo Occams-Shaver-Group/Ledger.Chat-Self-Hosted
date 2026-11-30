@@ -2945,6 +2945,117 @@ def test_f52_the_missing_seller_address_is_said_before_approving() -> None:
     assert "setPreviewStatus('Cannot print this invoice yet — '" in html
 
 
+def test_issue12_add_company_collects_the_seller_address() -> None:
+    """Issue #12 — a company created in the app could not download a PDF.
+
+    The live sequence: create a company (Add company) → generate an invoice →
+    Download → **422 `seller_identity_incomplete`**, because the form never
+    asked for the business address the seller block prints, and the invoice
+    card could only point at 🏢 Company → Edit. The form now asks for it at
+    creation and refuses a company that could not print its own invoices.
+
+    (The API's refusal is contract F52 and stays: an invoice names the
+    seller, and a document naming nobody is a false document.)
+    """
+    html = CHATUI_INDEX.read_text(encoding="utf-8")
+
+    # The fields exist in the Add company modal…
+    for field in (
+        "add-company-address1",
+        "add-company-address2",
+        "add-company-city",
+        "add-company-postcode",
+        "add-company-country",
+    ):
+        assert 'id="' + field + '"' in html
+
+    submit = html.split("window.submitAddCompany", 1)[1].split(
+        "document.getElementById('add-company-btn')", 1
+    )[0]
+
+    # …the three the API requires are checked before the company exists…
+    assert "if (!address1) missingAddress.push('address line 1');" in submit
+    assert "if (!city) missingAddress.push('city');" in submit
+    assert "if (!postcode) missingAddress.push('postcode');" in submit
+    assert "cannot be left blank" in submit
+
+    # …and the POST body carries them (a field the request never sends is
+    # decoration).
+    body = submit.split("var body = {", 1)[1].split("};", 1)[0]
+    for field in ("address_line1", "address_line2", "city", "postcode", "country"):
+        assert field + ":" in body, field
+    assert "address_line1: address1" in body
+    assert "postcode: postcode" in body
+    assert "country: postalCountry" in body
+
+    # The postal country follows the jurisdiction, so a US company prints
+    # "United States" rather than the model's UK default.
+    assert "countryEl.value = profile.name" in html
+
+
+def test_issue12_the_vat_number_is_asked_for_with_the_registration() -> None:
+    """The other half of F52 on the same form: a VAT-registered seller whose
+    number is blank is refused at Download, so the form says it up front."""
+    html = CHATUI_INDEX.read_text(encoding="utf-8")
+
+    add = html.split("window.submitAddCompany", 1)[1].split(
+        "document.getElementById('add-company-btn')", 1
+    )[0]
+    assert "if (vatRegistered && !vatNumber)" in add
+    assert "must give its VAT number" in add
+
+    save = html.split("window.saveCompanyEdit", 1)[1].split("\n};", 1)[0]
+    assert "document.getElementById('co-vat').checked" in save
+    assert "must give its VAT number" in save
+
+
+def test_issue12_the_company_edit_form_can_save_a_non_gb_company() -> None:
+    """Issue #12 — the documented remedy was itself refused.
+
+    The edit modal's legal-type and framework <select>s were the fixed UK
+    lists. A US company (llc / us-gaap) has no matching <option>, so the
+    browser reported ``select.value === ""``, the PATCH was refused with
+    "framework must be one of …", and the business address — the one thing
+    whose absence makes every invoice Download answer 422 — could never be
+    saved. The options now come from the entity's own jurisdiction profile,
+    the same table Add company reads.
+    """
+    html = CHATUI_INDEX.read_text(encoding="utf-8")
+
+    edit_modal = html.split(
+        '<div class="admin-form" id="company-details-edit"', 1
+    )[1].split('<div class="modal-btn-row" id="company-view-actions"', 1)[0]
+    # No fixed UK list: an option set that cannot hold the stored value is
+    # what made the save impossible.
+    assert '<option value="limited_company">' not in edit_modal
+    assert '<option value="uk-gaap">' not in edit_modal
+    assert 'id="co-legal-type"></select>' in edit_modal
+    assert 'id="co-framework"></select>' in edit_modal
+
+    fill = html.split("function fillCompanyEditFrom", 1)[1].split("\n}", 1)[0]
+    assert "profile.legal_types" in fill
+    assert "profile.frameworks" in fill
+    assert "fillSelect('co-legal-type'" in fill
+    assert "fillSelect('co-framework'" in fill
+
+    # The profile is fetched before the form is filled.
+    start = html.split("window.startCompanyEdit", 1)[1].split("\n};", 1)[0]
+    assert "await setupOptionsForJurisdiction(e.jurisdiction)" in start
+    assert "async function setupOptionsForJurisdiction(" in html
+
+    # Belt and braces: even a select that somehow reads back "" must not take
+    # the address save down with it.
+    save = html.split("window.saveCompanyEdit", 1)[1].split("\n};", 1)[0]
+    assert "'co-legal-type').value || e.legal_type" in save
+    assert "'co-framework').value || e.framework" in save
+
+    # A company made by the old form carries the model's untouched
+    # "United Kingdom" default whatever its jurisdiction; showing that would
+    # print a false country on the invoice.
+    assert "postalCountry === 'United Kingdom'" in fill
+    assert "postalCountry = profile.name" in fill
+
+
 def test_f57_each_invoice_line_names_its_revenue_account() -> None:
     """The panel path must be able to choose the account the API now accepts.
 

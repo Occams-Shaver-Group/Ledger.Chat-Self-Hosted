@@ -269,6 +269,7 @@ module, because the form needs it before any other entity call.
 | **Fiscal year start** | `MM-DD`, defaulted from the country: `04-06` for GB, `01-01` for the US and EU |
 | **Accounting basis** | `accrual` (default) or `cash`. See §3h for what a cash company can and cannot report |
 | **Tax registration** | GB: a *VAT registered* tick and a VAT number; US: one or more **states**; EU: a **VAT ID**. The company's stored VAT scheme does **not** drive returns — the scheme is chosen per VAT period (§3g) |
+| **Business address** | Address line 1, city and postcode are **required** — they are the seller block the invoice PDF prints. Line 2 and country are optional; the country is defaulted from the chosen one |
 
 | Country | Legal types | Framework | Currency | Fiscal default | Tax registration |
 |---|---|---|---|---|---|
@@ -281,6 +282,15 @@ number and picks a scheme; the number is what prints on the invoice. A US
 company selects the states it holds a permit in — each becomes an active
 registration at the seeded rate, and an invoice line is taxed under one of
 them. An EU company enters its VAT ID, which is what marks it registered.
+
+**The business address** is the seller block the invoice prints, so the form
+asks for it at creation: address line 1, city and postcode are required, and
+a *VAT registered* company must give the number it prints. A company created
+without them can still record and approve invoices, but **Download PDF**
+refuses with 422 `seller_identity_incomplete` until they are filled in
+(🏢 Company → Edit). That modal is country-aware: its legal type and
+framework lists are the company's own, so a US company can save `llc` /
+`us-gaap` like any other.
 
 **The chart of accounts is resolved on the server**, from country + legal type
 + tax flag, when the request omits `template_name` — the form names no
@@ -437,8 +447,8 @@ the company's currency and a tax rate per line (the four UK VAT rates on a GB
 company, or a state picker on a US one); clicking an invoice shows its card. The
 draft's DR/CR is rendered into the shared Entry preview, where Approve and
 Reject sit. Once the journal is posted, the card offers Download PDF and
-Send. The seller's address on the printed invoice comes from 🏢 Company →
-Edit.
+Send. The seller's address on the printed invoice is asked for when the
+company is created (Add company) and can be corrected in 🏢 Company → Edit.
 
 **Reading the screen.** Every pane has a chevron (▾) in its header: click it
 and the pane collapses to its header, hiding the detail but keeping the title —
@@ -771,7 +781,8 @@ also requires the company to be marked tax-registered. The fields do not
 change with the label — `company_number` carries the registration number and
 `vat_number` the tax number.
 
-Fill these in 🏢 Company → Edit (the Company modal), or via
+Fill these in when the company is created (the Add Company form asks for
+them), in 🏢 Company → Edit (the Company modal), or via
 `PATCH /api/v1/entities/{id}`. An invoice stores the entity it books to
 (`invoices.entity_id`, migration 034), so the seller block and the ledger
 posting read the same scope and cannot disagree. Only a legacy row with no
