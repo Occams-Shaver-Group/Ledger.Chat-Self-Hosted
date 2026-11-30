@@ -1207,6 +1207,36 @@
         <label>VAT ID</label>
         <input class="admin-input" id="add-company-vat-id" type="text" placeholder="e.g. DE123456789" />
       </div>
+      <!-- F52 / issue #12 — the seller's postal identity is what the invoice
+           PDF prints. A company created without it can record and approve
+           invoices but every Download answers 422 seller_identity_incomplete,
+           so the form asks here instead of leaving the new company unable to
+           print the first document it issues. -->
+      <div class="admin-section-title">Business address — printed on every invoice</div>
+      <div>
+        <label>Address line 1</label>
+        <input class="admin-input" id="add-company-address1" type="text" />
+      </div>
+      <div>
+        <label>Address line 2 (optional)</label>
+        <input class="admin-input" id="add-company-address2" type="text" />
+      </div>
+      <div class="admin-row">
+        <div>
+          <label>City</label>
+          <input class="admin-input" id="add-company-city" type="text" />
+        </div>
+        <div>
+          <label>Postcode</label>
+          <input class="admin-input" id="add-company-postcode" type="text" />
+        </div>
+      </div>
+      <div>
+        <label>Country</label>
+        <input class="admin-input" id="add-company-country" type="text" />
+      </div>
+      <div class="settings-hint">An invoice names the seller: address line 1,
+        city and postcode are required before the PDF can print.</div>
       <div class="admin-row">
         <div>
           <label>Bank account name (optional)</label>
@@ -1243,21 +1273,15 @@
         <div class="admin-row">
           <div>
             <label>Legal type</label>
-            <select class="admin-select" id="co-legal-type">
-              <option value="limited_company">limited_company</option>
-              <option value="sole_trader">sole_trader</option>
-              <option value="partnership">partnership</option>
-              <option value="micro_entity">micro_entity</option>
-              <option value="property_landlord">property_landlord</option>
-              <option value="other">other</option>
-            </select>
+            <!-- F63/issue #12: filled from the entity's OWN jurisdiction
+                 profile by fillCompanyEditFrom. Fixed UK options left a US
+                 company's select empty, so Save sent "" and the API refused
+                 the whole PATCH — the business address could never be saved. -->
+            <select class="admin-select" id="co-legal-type"></select>
           </div>
           <div>
             <label>Framework</label>
-            <select class="admin-select" id="co-framework">
-              <option value="uk-gaap">uk-gaap</option>
-              <option value="ifrs">ifrs</option>
-            </select>
+            <select class="admin-select" id="co-framework"></select>
           </div>
         </div>
         <div class="admin-row">
@@ -3478,6 +3502,12 @@ window.applyJurisdiction = function() {
   fys.placeholder = profile.fiscal_year_default;
   fys.value = profile.fiscal_year_default;
 
+  // F52: the postal country prints on the invoice. It follows the chosen
+  // jurisdiction (a US company must not print "United Kingdom"), and stays
+  // editable for a company whose registered address is elsewhere.
+  var countryEl = document.getElementById('add-company-country');
+  if (countryEl) countryEl.value = profile.name;
+
   var isVat = profile.tax_registration === 'vat_number';
   var isStates = profile.tax_registration === 'states';
   var isVatId = profile.tax_registration === 'vat_id';
@@ -3540,6 +3570,11 @@ function resetAddCompanyForm() {
   document.getElementById('add-company-vat-id').value = '';
   var states = document.getElementById('add-company-states');
   for (var i = 0; i < states.options.length; i++) states.options[i].selected = false;
+  document.getElementById('add-company-address1').value = '';
+  document.getElementById('add-company-address2').value = '';
+  document.getElementById('add-company-city').value = '';
+  document.getElementById('add-company-postcode').value = '';
+  document.getElementById('add-company-country').value = '';
   document.getElementById('add-company-bank-name').value = '';
   document.getElementById('add-company-opening').value = '';
   applyJurisdiction();
@@ -3561,6 +3596,25 @@ window.submitAddCompany = async function() {
   var currency = document.getElementById('add-company-currency').value.trim();
   var fys = document.getElementById('add-company-fys').value.trim();
   var accountingBasis = document.getElementById('add-company-accounting-basis').value;
+  // F52 / issue #12 — the seller block the PDF prints. Required here, not
+  // later: a company without it can approve an invoice but never download
+  // it (422 seller_identity_incomplete), and the first document it issues
+  // is exactly the one a customer is waiting for.
+  var address1 = document.getElementById('add-company-address1').value.trim();
+  var address2 = document.getElementById('add-company-address2').value.trim();
+  var city = document.getElementById('add-company-city').value.trim();
+  var postcode = document.getElementById('add-company-postcode').value.trim();
+  var postalCountry = document.getElementById('add-company-country').value.trim() ||
+    profile.name || 'United Kingdom';
+  var missingAddress = [];
+  if (!address1) missingAddress.push('address line 1');
+  if (!city) missingAddress.push('city');
+  if (!postcode) missingAddress.push('postcode');
+  if (missingAddress.length) {
+    err.textContent = 'The business address is printed on every invoice, so ' +
+      'it cannot be left blank: ' + missingAddress.join(', ') + '.';
+    return;
+  }
   var bankName = document.getElementById('add-company-bank-name').value.trim();
   var openingStr = document.getElementById('add-company-opening').value.trim();
   var openingPence = Math.round(parseFloat(openingStr || '0') * 100);
@@ -3590,6 +3644,13 @@ window.submitAddCompany = async function() {
       if (selected.options[i].selected) taxRegistrations.push(selected.options[i].value);
     }
   }
+  // F52: a VAT-registered seller must print its VAT number, so the API refuses
+  // the PDF without it. Catch the combination here rather than at Download.
+  if (vatRegistered && !vatNumber) {
+    err.textContent = 'A VAT-registered business must give its VAT number: ' +
+      'the invoice prints it, and the PDF cannot be issued without it.';
+    return;
+  }
 
   // The setup payload names no COA template: the server resolves it from
   // jurisdiction + legal type + VAT flag (the old client-side
@@ -3608,6 +3669,13 @@ window.submitAddCompany = async function() {
     vat_number: vatNumber,
     vat_scheme: vatScheme,
     tax_system: profile.tax_system,
+    // The seller the invoice PDF prints (F52). Sent on CREATE so the very
+    // first invoice this company generates can be downloaded.
+    address_line1: address1,
+    address_line2: address2 || null,
+    city: city,
+    postcode: postcode,
+    country: postalCountry,
     accounting_basis: accountingBasis,
     setup: {}
   };
@@ -3718,10 +3786,33 @@ window.closeCompanyAdmin = function() {
   document.getElementById('company-admin-overlay').classList.remove('open');
 };
 
-function fillCompanyEditFrom(e) {
-  document.getElementById('co-name').value = e.name || '';
+// F63 / issue #12 — the legal types and frameworks a company may hold come
+// from its OWN jurisdiction profile, the same table Add company reads. The
+// edit modal used to hardcode the UK lists, so a US company (llc / us-gaap)
+// had no matching <option>: `select.value` read back "", the PATCH was
+// refused ("framework must be one of …") and the business address could
+// never be saved. The invoice PDF then kept answering 422 on every Download.
+async function setupOptionsForJurisdiction(code) {
+  try {
+    await fetchSetupOptions();
+  } catch (e) {
+    // The entity's own stored values still fill the selects below.
+  }
+  return addCompanyProfile((code || 'GB').toUpperCase());
+}
+
+function fillCompanyEditFrom(e, profile) {
+  // The selects must be able to REPRESENT the stored value; otherwise the
+  // browser reports "" and Save sends an invalid framework/legal type.
+  var legalTypes = (profile && profile.legal_types) || [];
+  var frameworks = (profile && profile.frameworks) || [];
+  fillSelect('co-legal-type',
+    legalTypes.length ? legalTypes : [e.legal_type].filter(Boolean));
+  fillSelect('co-framework',
+    frameworks.length ? frameworks : [e.framework].filter(Boolean));
   document.getElementById('co-legal-type').value = e.legal_type || '';
   document.getElementById('co-framework').value = e.framework || '';
+  document.getElementById('co-name').value = e.name || '';
   document.getElementById('co-fys').value = e.fiscal_year_start || '';
   document.getElementById('co-vat').checked = !!e.vat_registered;
   document.getElementById('co-vat-number').value = e.vat_number || '';
@@ -3730,16 +3821,28 @@ function fillCompanyEditFrom(e) {
   document.getElementById('co-address2').value = e.address_line2 || '';
   document.getElementById('co-city').value = e.city || '';
   document.getElementById('co-postcode').value = e.postcode || '';
-  document.getElementById('co-country').value = e.country || '';
+  // A company that predates this form has no postal country; the profile's
+  // own name is the right default for it (never a UK literal for a US book).
+  // A company created before the Add Company form asked carries the model's
+  // untouched "United Kingdom" default whatever its jurisdiction — printing
+  // that would put a false country on the invoice, so the profile's name is
+  // shown instead (the user still sees and can edit it before saving).
+  var postalCountry = e.country || '';
+  if (profile && profile.code !== 'GB' && postalCountry === 'United Kingdom') {
+    postalCountry = profile.name;
+  }
+  document.getElementById('co-country').value =
+    postalCountry || (profile && profile.name) || '';
   document.getElementById('co-company-number').value = e.company_number || '';
   document.getElementById('co-email').value = e.email || '';
   document.getElementById('co-phone').value = e.phone || '';
 }
 
-window.startCompanyEdit = function() {
+window.startCompanyEdit = async function() {
   var e = currentEntity();
   if (!e) return;
-  fillCompanyEditFrom(e);
+  var profile = await setupOptionsForJurisdiction(e.jurisdiction);
+  fillCompanyEditFrom(e, profile);
   var err = document.getElementById('company-admin-error');
   if (err) err.textContent = '';
   document.getElementById('company-details-view').style.display = 'none';
@@ -3765,10 +3868,21 @@ window.saveCompanyEdit = async function() {
   err.textContent = '';
   var name = document.getElementById('co-name').value.trim();
   if (!name) { err.textContent = 'Company name is required.'; return; }
+  // F52: the PDF prints the VAT number of a VAT-registered seller and refuses
+  // to render without it — say so here, where it can be corrected.
+  if (document.getElementById('co-vat').checked &&
+      !document.getElementById('co-vat-number').value.trim()) {
+    err.textContent = 'A VAT-registered business must give its VAT number: ' +
+      'the invoice prints it, and the PDF cannot be issued without it.';
+    return;
+  }
   var body = {
     name: name,
-    legal_type: document.getElementById('co-legal-type').value,
-    framework: document.getElementById('co-framework').value,
+    // A select that cannot represent the stored value reads back ""; falling
+    // back to the entity's own value keeps an unrelated field from failing
+    // the whole PATCH (the address save is the point of this modal).
+    legal_type: document.getElementById('co-legal-type').value || e.legal_type,
+    framework: document.getElementById('co-framework').value || e.framework,
     fiscal_year_start: document.getElementById('co-fys').value.trim() || '04-06',
     vat_registered: document.getElementById('co-vat').checked,
     vat_number: document.getElementById('co-vat-number').value.trim() || null,
