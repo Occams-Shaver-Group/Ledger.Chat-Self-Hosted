@@ -80,6 +80,8 @@ ADMIN_DOM_IDS = [
     "add-company-overlay",
     "company-admin-btn",
     "company-admin-overlay",
+    # Issue #9 — the company modal's Delete company button.
+    "delete-company-btn",
     "contacts-panel",
     "contacts-list",
     "contact-name",
@@ -211,6 +213,23 @@ def test_required_admin_dom_id_present(html: str, dom_id: str) -> None:
 @pytest.mark.parametrize("endpoint", ADMIN_ENDPOINTS)
 def test_js_references_admin_endpoint(html: str, endpoint: str) -> None:
     assert endpoint in html
+
+
+def test_delete_company_is_wired_to_the_real_delete_endpoint(html: str) -> None:
+    """Issue #9 — the Delete company button calls DELETE on the proxied
+    entity URL and reloads the switcher afterwards.
+
+    Static wiring pin: the button exists, the request is a DELETE, and the
+    modal states the transaction rule before the user confirms.
+    """
+    assert 'id="delete-company-btn"' in html
+    assert "window.deleteCompany = async function()" in html
+    assert "method: 'DELETE'" in html
+    assert "encodeURIComponent(e.id)" in html
+    assert "A company with transactions cannot be deleted" in html
+    # The switcher is reloaded from the API after a successful delete.
+    assert "var items = await loadEntitiesFromAPI();" in html
+    assert "AppState.entityId = (items && items.length) ? String(items[0].id) : null;" in html
 
 
 @pytest.mark.parametrize("forbidden", FORBIDDEN_STRINGS)

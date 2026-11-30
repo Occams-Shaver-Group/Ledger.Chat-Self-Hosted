@@ -719,6 +719,25 @@ async def update_entity(entity_id: str, data: dict):
     return _admin_passthrough(resp)
 
 
+@app.delete("/api/entities/{entity_id}")
+async def delete_entity(entity_id: str):
+    """DELETE → /api/v1/entities/{entity_id} (issue #9).
+
+    Soft-deletes a company created by mistake. The upstream route is
+    owner/admin only and refuses with 409 as soon as the company has any
+    transaction; both status and JSON pass through untouched so the modal
+    can show the exact reason.
+    """
+    url = f"{API_BASE_URL}/api/v1/entities/{entity_id}"
+    headers = await _admin_auth_headers()
+    try:
+        client = _get_upstream_client()
+        resp = await client.delete(url, headers=headers)
+    except httpx.HTTPError as exc:
+        return _admin_unreachable(exc)
+    return _admin_passthrough(resp)
+
+
 @app.get("/api/contacts")
 async def list_contacts(request: Request):
     """GET → /api/v1/contacts/ (unauthenticated — no token).

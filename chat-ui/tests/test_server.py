@@ -715,6 +715,63 @@ def test_patch_entities_forwards_body_and_admin_header(
     assert req.headers.get("authorization") == "Bearer test-token"
 
 
+def test_delete_entities_forwards_id_and_admin_header(
+    client: TestClient, admin_upstream
+) -> None:
+    """Issue #9 — the company modal's Delete button is proxied by id."""
+    resp = client.delete(f"/api/entities/{ENTITY_PATCH_ID}")
+
+    assert resp.status_code == 200
+    reqs = [
+        r
+        for r in admin_upstream
+        if r.url.path == f"/api/v1/entities/{ENTITY_PATCH_ID}"
+    ]
+    assert len(reqs) == 1
+    req = reqs[0]
+    assert req.method == "DELETE"
+    assert req.content == b""
+    assert req.headers.get("authorization") == "Bearer test-token"
+
+
+def test_delete_entities_conflict_passthrough(
+    client: TestClient, monkeypatch
+) -> None:
+    """A company with transactions is refused upstream; the 409 + message
+    must reach the modal unchanged."""
+    _reset_admin_login(monkeypatch)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            409,
+            json={
+                "detail": (
+                    "Entity 'Mistake Ltd' has transactions and cannot be "
+                    "deleted"
+                )
+            },
+        )
+
+    _set_transport(monkeypatch, handler)
+    resp = client.delete(f"/api/entities/{ENTITY_PATCH_ID}")
+
+    assert resp.status_code == 409
+    assert "has transactions" in resp.json()["detail"]
+
+
+def test_delete_entities_upstream_unreachable_returns_502(
+    client: TestClient, monkeypatch
+) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("no route to host", request=request)
+
+    _set_transport(monkeypatch, handler)
+    resp = client.delete(f"/api/entities/{ENTITY_PATCH_ID}")
+
+    assert resp.status_code == 502
+    assert resp.json()["type"] == "upstream_unreachable"
+
+
 def test_tax_registrations_forwards_with_the_session_token(
     client: TestClient, admin_upstream
 ) -> None:

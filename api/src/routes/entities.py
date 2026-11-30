@@ -399,6 +399,40 @@ async def update_entity_route(
 
 
 # ---------------------------------------------------------------------------
+# DELETE /{entity_id} — Delete an unused company (issue #9)
+# ---------------------------------------------------------------------------
+@router.delete(
+    "/{entity_id}",
+    response_model=EntityResponse,
+    summary="Delete an unused company",
+    status_code=status.HTTP_200_OK,
+    responses={
+        404: {"description": "Entity not found"},
+        409: {"description": "Entity has transactions and cannot be deleted"},
+        403: {"description": "Insufficient role"},
+    },
+)
+async def delete_entity_route(
+    entity_id: uuid.UUID,
+    current_user: User = Depends(require_role("owner", "admin")),
+    db: AsyncSession = Depends(get_db),
+) -> EntityResponse:
+    """Delete a company created by mistake. Owner/Admin only.
+
+    Issue #9 — the reporter asked for exactly this guard: a company with no
+    transactions can be deleted; one that has any is refused with 409. The
+    delete is the existing soft-delete flag (``is_active=False``), so the
+    books and audit trail remain; the entity disappears from the switcher
+    (GET / is active-only by default).
+    """
+    try:
+        entity = await EntityService.delete_entity(db, entity_id)
+    except EntityServiceError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message)
+    return EntityResponse.model_validate(entity)
+
+
+# ---------------------------------------------------------------------------
 # POST /{entity_id}/setup — Run the initial-ledger setup
 # ---------------------------------------------------------------------------
 @router.post(
