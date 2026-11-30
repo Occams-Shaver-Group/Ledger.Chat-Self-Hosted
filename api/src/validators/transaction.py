@@ -201,3 +201,43 @@ class TransactionListResponse(BaseModel):
 
     transactions: list[TransactionResponse]
     total: int
+
+
+# ---------------------------------------------------------------------------
+# BillSettle / BillSettlementResponse (F64-3b-2)
+# ---------------------------------------------------------------------------
+
+class BillSettle(BaseModel):
+    """F64-3b-2 — settle a foreign supplier bill with the cash the bank paid."""
+
+    settled_on: date = Field(
+        ...,
+        description="Date the cash moved (the settlement date)",
+    )
+    amount_base: int = Field(
+        ...,
+        gt=0,
+        description=(
+            "Base minor units actually paid — the bank's fact, not a rate "
+            "applied to the document"
+        ),
+    )
+    bank_account_code: str = Field(
+        ...,
+        min_length=1,
+        description="COA code of the bank account the cash left",
+    )
+
+
+class BillSettlementResponse(BaseModel):
+    """The stored allocation and its realised exchange difference."""
+
+    id: uuid.UUID
+    bill_transaction_id: uuid.UUID
+    payment_transaction_id: uuid.UUID
+    amount_base: int
+    ap_base: int
+    fx_difference: int
+    settled_on: date
+
+    model_config = {"from_attributes": True}

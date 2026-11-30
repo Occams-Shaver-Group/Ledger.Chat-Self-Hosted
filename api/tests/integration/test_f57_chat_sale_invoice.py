@@ -255,6 +255,25 @@ _SQLITE_SCHEMA = [
     )
     """,
     """
+    CREATE TABLE IF NOT EXISTS bill_settlements (
+        id CHAR(36) PRIMARY KEY NOT NULL DEFAULT (gen_random_uuid()),
+        bill_transaction_id CHAR(36) NOT NULL UNIQUE
+            REFERENCES transactions(id) ON DELETE RESTRICT,
+        payment_transaction_id CHAR(36) NOT NULL UNIQUE
+            REFERENCES transactions(id) ON DELETE RESTRICT,
+        entity_id CHAR(36) REFERENCES entities(id) ON DELETE SET NULL,
+        amount_base INTEGER NOT NULL,
+        ap_base INTEGER NOT NULL,
+        fx_difference INTEGER NOT NULL,
+        settled_on DATE NOT NULL,
+        created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS ix_bill_settlements_entity_id
+        ON bill_settlements(entity_id)
+    """,
+    """
     CREATE TABLE IF NOT EXISTS invoice_settlements (
         id CHAR(36) PRIMARY KEY NOT NULL DEFAULT (gen_random_uuid()),
         invoice_id CHAR(36) NOT NULL UNIQUE

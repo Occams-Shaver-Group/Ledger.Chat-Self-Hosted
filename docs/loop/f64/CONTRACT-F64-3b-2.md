@@ -111,14 +111,15 @@ lines; this is a separate concept and gets its own file).
 
 1. Lock the bill row (`FOR UPDATE`); 404 `bill_not_found` if absent.
 2. Apply the identity rule (A.3); `draft` → `bill_not_posted`; `reversed` →
-   `bill_reversed`; conditions 2/4 → `bill_not_a_bill`; condition 5 →
-   `fx_settlement_requires_foreign`.
+   `bill_reversed`; conditions 2/4 → `bill_not_a_bill`; a zero AP leg →
+   `bill_payable_malformed`; same currency → `fx_settlement_requires_foreign`;
+   a foreign bill with no rate → `bill_missing_exchange_rate`.
 3. Refuse an existing settlement for this bill → `bill_already_settled`
    (409), naming the payment transaction and date.
 4. Resolve `bank_account_code` in the bill entity's COA (Asset/Bank);
    missing → `bill_bank_account_missing` naming the code.
 5. Read `ap_base` from the bill journal's AP postings (`credit − debit`,
-   sum of base amounts). Zero or negative → `bill_payable_malformed`.
+   sum of base amounts) — already proven positive by step 2.
 6. Resolve `4900`/`5900` only as needed by the sign of the difference;
    missing or wrong category/type → `bill_fx_account_missing` naming the code.
 7. Create and post ONE base-currency payment transaction (deterministic
@@ -157,9 +158,10 @@ The AP mirror of 3b's pin:
 - The payment's own P&L leg (the Exchange Gain/Loss line) is recognised on
   the payment date with `source="fx_realised"` — the loss is an expense when
   the cash moved, which is what a cash basis means.
-- `LIMITS` keeps the existing 3b sentence about unallocated foreign AP; its
-  wording already says "settled at a later rate are not allocated yet
-  (F64-3b-2)" and becomes "unless explicitly settled (F64-3b-2)".
+- `LIMITS` replaces the old "not allocated yet (F64-3b-2)" sentence with the
+  truth: an explicitly settled bill is recognised at its payment with the
+  realised difference on that date, while a bill paid without an allocation
+  is still matched by the FIFO and its rate difference is not recognised.
 
 ### A.6 The direct route and the UI contract
 
@@ -183,33 +185,43 @@ The AP mirror of 3b's pin:
 | `fx_settlement_requires_foreign` | the bill is in the entity's own currency (no carrying difference) |
 | `bill_bank_account_missing` | `bank_account_code` not in the entity COA |
 | `bill_fx_account_missing` | `4900`/`5900` missing from the entity COA, or present with the wrong category/type |
-| `bill_payable_malformed` | the AP leg is zero/negative after the identity check |
+| `bill_payable_malformed` | the AP leg nets to zero — there is no payable |
+| `bill_missing_exchange_rate` | a foreign bill with no `exchange_rate_e8` (pre-F64 legacy row): the base payable was never carried |
 | `bill_settlement_conflict` | a payment with this bill's deterministic key exists for a different cash amount or date (409) |
 | `bill_settlement_refused` | the transaction service refused the payment (its own message is kept) |
-| `bill_settlement_amount_invalid` | validator: `amount_base < 1` |
+
+Request-shape validation (`amount_base` below 1) is Pydantic's own 422, the
+same convention as `InvoiceSettle` — the service never sees an invalid body.
+
+The service checks the identity rule **before** the stored allocation, so a
+reversed or malformed bill reports what is wrong with it rather than a stale
+"already settled".
 
 ## C. Tests
 
 Baseline: api **2692 passed / 42 skipped**, chat-ui **156**.
 
-1. `api/tests/unit/test_fx_bill_settlement.py` — the posting arithmetic on a
-   EUR bill at 0.85 (AP carried 1,020) paid 990 base: DR AP 1,020, CR bank
-   990, CR 4900 30 (gain); paid 1,050: DR AP 1,020, DR 5900 30, CR bank
-   1,050 (loss); both balance; the allocation row carries the three amounts;
-   the identity rule (an AP-only journal is not a bill; a draft refuses); the
-   refusals (same currency, already settled, missing bank/FX accounts,
-   reversed, payment-as-bill).
+1. `api/tests/integration/test_fx_bill_settlement.py` — the posting
+   arithmetic on an EUR bill at 0.85 (AP carried 85,000 base) paid 82,000:
+   DR AP 85,000, CR bank 82,000, CR 4900 3,000 (gain); paid 88,000: DR AP
+   85,000, DR 5900 3,000, CR bank 88,000 (loss); both balance; the allocation
+   row carries the three amounts; the identity rule (an AP-only journal is
+   not a bill; a draft refuses; a legacy foreign bill with no rate refuses
+   `bill_missing_exchange_rate`); the refusals (same currency, already
+   settled, missing bank/FX accounts, reversed, payment-as-bill); the AP pin
+   clears its bill while an unallocated payment to **another** contact keeps
+   the FIFO untouched.
 2. `api/tests/integration/test_fx_bill_settlement_pg.py` — **real Postgres**
    (schema clone, 045 applied): settle a foreign bill for more and for less
-   than AP; the trial balance balances; the AP control account nets to zero
-   for that contact; the settlement row matches the postings; re-settling is
-   refused; the cash-basis view recognises the bill's expense **and** the
-   realised difference with no unapplied remainder; another contact's AP FIFO
-   is undisturbed.
-3. `api/tests/unit/test_cash_basis_allocation.py` — the AP pin: a payment
-   with a bill allocation clears its bill even when the amounts differ, and
-   an unallocated payment keeps the FIFO behaviour byte-for-byte.
-4. Templates: no change (4900/5900 already asserted by the 3b test).
+   than AP; the trial balance balances; the settlement row matches the
+   postings; re-settling is refused; the cash-basis view recognises the
+   bill's expense **and** the realised difference with no unapplied
+   remainder.
+3. `api/tests/unit/test_bill_settlement_routes.py` — the endpoint body,
+   status codes and the `{type, code, message}` refusal shape.
+4. Existing `test_cash_basis.py` and `test_fx_settlement.py` stay green with
+   the table empty (the unallocated FIFO path is unchanged).
+5. Templates: no change (4900/5900 already asserted by the 3b test).
 
 ## D. Definition of done (loop discipline)
 

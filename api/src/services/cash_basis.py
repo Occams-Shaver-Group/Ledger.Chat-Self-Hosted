@@ -89,8 +89,10 @@ LIMITS = [
     "restate.",
     "A foreign invoice settled through the settlement endpoint is recognised "
     "at its receipt, with the realised exchange gain/loss on that date. "
-    "Supplier bills settled at a later rate are not allocated yet (F64-3b-2), "
-    "so their difference is not recognised here. Unrealised period-end "
+    "Supplier bills settled through the bill settlement endpoint (F64-3b-2) "
+    "are recognised the same way; a bill paid at a later rate without an "
+    "explicit settlement is still matched by the FIFO, so a difference on it "
+    "is not recognised here. Unrealised period-end "
     "revaluations (F64-3c) and their reversals have no cash effect and are "
     "ignored by this view.",
     "Cash received beyond every document for a contact is recognised as income "
@@ -217,6 +219,8 @@ class Settlement:
     # F64-3b — the invoice this settlement EXPLICITLY clears (None = the
     # ordinary contact/amount FIFO applies).
     invoice_id: Optional[uuid.UUID] = None
+    # F64-3b-2 — the bill (a transaction) this payment explicitly clears.
+    bill_transaction_id: Optional[uuid.UUID] = None
 
 
 @dataclass
@@ -425,6 +429,7 @@ class CashBasisService:
         invoices: dict[uuid.UUID, Invoice],
         contact_names: dict[uuid.UUID, str],
         allocations: Optional[dict[uuid.UUID, uuid.UUID]] = None,
+        bill_allocations: Optional[dict[uuid.UUID, uuid.UUID]] = None,
     ) -> tuple[str, Any]:
         postings = list(txn.postings)
         ar_net = cls._control_net(postings, ar_id)
@@ -508,6 +513,24 @@ class CashBasisService:
             else:
                 settlement = make_settlement("refund", "AR", +1, trade)
             settlement.invoice_id = pinned_invoice_id
+            return "pinned_settlement", (
+                settlement,
+                revenue_legs + expense_legs,
+            )
+
+        # F64-3b-2 — the AP mirror: an explicit bill allocation pins this
+        # payment to its bill, so a base amount that differs from the
+        # payable's carrying amount leaves no phantom unapplied remainder.
+        pinned_bill_id = (
+            bill_allocations.get(txn.id) if bill_allocations else None
+        )
+        if pinned_bill_id is not None and ap_net != 0:
+            trade = ap_net
+            if trade < 0:
+                settlement = make_settlement("payment", "AP", -1, -trade)
+            else:
+                settlement = make_settlement("refund", "AP", +1, trade)
+            settlement.bill_transaction_id = pinned_bill_id
             return "pinned_settlement", (
                 settlement,
                 revenue_legs + expense_legs,
@@ -608,6 +631,7 @@ class CashBasisService:
         invoices = await cls._load_invoices(db, entity.id)
         contact_names = await cls._load_contact_names(db)
         allocations = await cls._load_settlement_allocations(db, entity.id)
+        bill_allocations = await cls._load_bill_allocations(db, entity.id)
         ignored = await cls._load_revaluation_transaction_ids(db, entity.id)
         # Drop the unrealised pair from the rows the report carries too: the
         # disclosure's accrual column must not add an unrealised gain that
@@ -621,6 +645,7 @@ class CashBasisService:
             ap_id=ap.id if ap is not None else None,
             entity_currency=(getattr(entity, "currency", None) or "GBP").upper(),
             allocations=allocations,
+            bill_allocations=bill_allocations,
             ignored_transaction_ids=ignored,
         )
 
@@ -660,6 +685,22 @@ class CashBasisService:
         ).scalars().all()
         return {row.transaction_id: row.invoice_id for row in rows}
 
+    @staticmethod
+    async def _load_bill_allocations(
+        db: AsyncSession, entity_id: uuid.UUID
+    ) -> dict[uuid.UUID, uuid.UUID]:
+        """F64-3b-2 — payment transaction → the bill it explicitly clears."""
+        from src.models.bill_settlement import BillSettlement
+
+        rows = (
+            await db.execute(
+                select(BillSettlement).where(
+                    BillSettlement.entity_id == entity_id
+                )
+            )
+        ).scalars().all()
+        return {row.payment_transaction_id: row.bill_transaction_id for row in rows}
+
     @classmethod
     def derive(
         cls,
@@ -671,13 +712,16 @@ class CashBasisService:
         ap_id: Optional[uuid.UUID],
         entity_currency: str,
         allocations: Optional[dict[uuid.UUID, uuid.UUID]] = None,
+        bill_allocations: Optional[dict[uuid.UUID, uuid.UUID]] = None,
         ignored_transaction_ids: Optional[set[uuid.UUID]] = None,
     ) -> CashBasisResult:
         """The derivation itself — a pure function of rows (Contract F64-1 A).
 
         ``allocations`` (F64-3b) maps a receipt transaction to the invoice it
         explicitly settles; those receipts are pinned to that invoice instead
-        of the contact/amount FIFO. ``ignored_transaction_ids`` (F64-3c) are
+        of the contact/amount FIFO. ``bill_allocations`` (F64-3b-2) is the AP
+        mirror: a payment transaction → the bill transaction it explicitly
+        clears. ``ignored_transaction_ids`` (F64-3c) are
         entries with no cash effect at all — a period-end revaluation and its
         reversal — which a timing view neither recognises nor reports.
         """
@@ -713,7 +757,13 @@ class CashBasisService:
                 )
                 continue
             kind, payload = cls._classify(
-                txn, ar_id, ap_id, invoices, contact_names, allocations
+                txn,
+                ar_id,
+                ap_id,
+                invoices,
+                contact_names,
+                allocations,
+                bill_allocations,
             )
             if kind == "document":
                 documents.append(payload)
@@ -870,6 +920,31 @@ class CashBasisService:
                             d
                             for d in targets
                             if d.invoice_id == settlement.invoice_id
+                        ),
+                        None,
+                    )
+                    if pinned is not None and pinned.outstanding > 0:
+                        applied = min(settlement.remaining, pinned.outstanding)
+                        pinned.portions.append(
+                            Portion(
+                                date=settlement.date,
+                                amount=applied,
+                                source=settlement.kind,
+                                sequence=len(pinned.portions),
+                            )
+                        )
+                        pinned.outstanding -= applied
+                        settlement.remaining -= applied
+                    continue
+                if settlement.bill_transaction_id is not None:
+                    # F64-3b-2 — the AP mirror: clear THIS bill by its
+                    # carrying amount, never by FIFO across the contact's
+                    # documents.
+                    pinned = next(
+                        (
+                            d
+                            for d in targets
+                            if d.transaction_id == settlement.bill_transaction_id
                         ),
                         None,
                     )
