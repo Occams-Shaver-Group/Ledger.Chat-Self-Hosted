@@ -9,16 +9,17 @@ import pytest
 
 COA_TEMPLATES_DIR = Path(__file__).resolve().parent.parent.parent / "src" / "coa_templates"
 
-# Expected account counts per template (from the CONTRACT)
+# Expected account counts per template (from the CONTRACT; F64-3b added
+# the realised-FX pair 4900/5900 to every chart, +2)
 EXPECTED_COUNTS: dict[str, int] = {
-    "uk_sole_trader_no_vat": 40,
-    "uk_sole_trader_vat": 55,
-    "uk_limited_company_no_vat": 50,
-    "uk_limited_company_vat": 65,
-    "uk_partnership_no_vat": 45,
-    "uk_partnership_vat": 60,
-    "micro_entity_simplified": 30,
-    "property_landlord_vat": 45,
+    "uk_sole_trader_no_vat": 42,
+    "uk_sole_trader_vat": 57,
+    "uk_limited_company_no_vat": 52,
+    "uk_limited_company_vat": 67,
+    "uk_partnership_no_vat": 47,
+    "uk_partnership_vat": 62,
+    "micro_entity_simplified": 32,
+    "property_landlord_vat": 47,
 }
 
 VALID_CATEGORIES = {"Asset", "Liability", "Equity", "Revenue", "Expense"}

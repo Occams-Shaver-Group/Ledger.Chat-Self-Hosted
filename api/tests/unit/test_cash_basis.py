@@ -627,3 +627,88 @@ def test_a_bill_paid_in_full_recognises_the_expense_once() -> None:
 
     assert expenses_of(result) == 500
     assert [r.date for r in result.recognitions] == [date(2026, 2, 1)]
+
+
+# ---------------------------------------------------------------------------
+# F64-3b — an explicit allocation pins a receipt to its invoice
+# ---------------------------------------------------------------------------
+
+GAIN = SimpleNamespace(
+    id=uuid.uuid4(), code="4900", name="Exchange Gain (realised)",
+    category="Revenue", type="Revenue",
+)
+
+
+def _foreign_document_txn(day: date) -> SimpleNamespace:
+    """The BASE journal of a €1,200 invoice at 0.85: AR 1020, revenue 850,
+    VAT 170 (F64-3a). The row is EUR but carries its rate."""
+    row = txn(
+        day,
+        [
+            posting(AR, debit=1020),
+            posting(REV, credit=850),
+            posting(VAT_OUT, credit=170),
+        ],
+        currency="EUR",
+    )
+    row.exchange_rate_e8 = 85_000_000
+    return row
+
+
+def test_an_allocated_receipt_clears_its_invoice_despite_the_fx_gain() -> None:
+    doc_txn = _foreign_document_txn(date(2026, 1, 5))
+    doc = invoice(doc_txn, status="paid", paid_at=datetime(2026, 2, 10, tzinfo=timezone.utc))
+    # £1,050 received against £1,020 AR: the extra £30 is a realised gain.
+    receipt = txn(
+        date(2026, 2, 10),
+        [
+            posting(BANK, debit=1050),
+            posting(AR, credit=1020),
+            posting(GAIN, credit=30),
+        ],
+    )
+
+    result = CashBasisService.derive(
+        transactions=[doc_txn, receipt],
+        invoices={doc_txn.id: doc},
+        contact_names={CONTACT: "Acme Widgets"},
+        ar_id=AR.id,
+        ap_id=AP.id,
+        entity_currency="GBP",
+        allocations={receipt.id: doc.id},
+    )
+
+    assert result.complete is True, [u.reason for u in result.unclassified]
+    assert result.unapplied == []
+    assert result.documents[0].outstanding == 0
+    assert revenue_of(result) == 880  # 850 net + 30 realised gain
+    fx = [r for r in result.recognitions if r.source == "fx_realised"]
+    assert [(r.account.code, r.amount) for r in fx] == [("4900", 30)]
+    assert all(r.date == date(2026, 2, 10) for r in fx)
+
+
+def test_without_an_allocation_the_gain_leg_is_unclassified_not_guessed() -> None:
+    """The pin is what makes it work: a receipt carrying a P&L leg cannot be
+    matched by amount alone, so the FIFO path refuses to guess."""
+    doc_txn = _foreign_document_txn(date(2026, 1, 5))
+    doc = invoice(doc_txn, status="paid", paid_at=datetime(2026, 2, 10, tzinfo=timezone.utc))
+    receipt = txn(
+        date(2026, 2, 10),
+        [
+            posting(BANK, debit=1050),
+            posting(AR, credit=1020),
+            posting(GAIN, credit=30),
+        ],
+    )
+
+    result = CashBasisService.derive(
+        transactions=[doc_txn, receipt],
+        invoices={doc_txn.id: doc},
+        contact_names={CONTACT: "Acme Widgets"},
+        ar_id=AR.id,
+        ap_id=AP.id,
+        entity_currency="GBP",
+    )
+
+    assert result.complete is False
+    assert [u.transaction_id for u in result.unclassified] == [receipt.id]

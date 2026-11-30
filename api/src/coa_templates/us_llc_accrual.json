@@ -53,5 +53,7 @@
   {"code": "6500", "name": "Depreciation Expense", "category": "Expense", "type": "Expense", "vat_rate": null},
   {"code": "6600", "name": "Salaries & Wages", "category": "Expense", "type": "Expense", "vat_rate": null},
   {"code": "6610", "name": "Payroll Taxes", "category": "Expense", "type": "Expense", "vat_rate": null},
-  {"code": "6990", "name": "Rounding Adjustment", "category": "Expense", "type": "Expense", "vat_rate": null}
+  {"code": "6990", "name": "Rounding Adjustment", "category": "Expense", "type": "Expense", "vat_rate": null},
+  {"code": "4900", "name": "Exchange Gain (realised)", "category": "Revenue", "type": "Revenue", "vat_rate": null},
+  {"code": "5900", "name": "Exchange Loss (realised)", "category": "Expense", "type": "Expense", "vat_rate": null}
 ]

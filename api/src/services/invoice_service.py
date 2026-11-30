@@ -10,11 +10,30 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Optional
 
 from sqlalchemy import Integer, cast, func, inspect as sa_inspect, or_, select, update
+from sqlalchemy.exc import OperationalError, ProgrammingError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+
+def _settlement_lookup_unavailable(exc: BaseException) -> bool:
+    """True only for the benign cases an invoice READ may tolerate.
+
+    The settlement is an enrichment: a database that predates migration 042
+    has no table, and a stubbed session in a unit test may have no result.
+    Anything else (a real database error) surfaces — a settled invoice must
+    never silently read as unsettled.
+    """
+    if isinstance(exc, StopAsyncIteration):
+        return True
+    message = str(exc).lower()
+    return "invoice_settlements" in message and (
+        "does not exist" in message
+        or "no such table" in message
+        or "undefinedtable" in message
+    )
+
 from src.models.contact import Contact
-from src.models.invoice import CreditNote, Invoice, InvoiceLine
+from src.models.invoice import CreditNote, Invoice, InvoiceLine, InvoiceSettlement
 from src.services.currency import symbol_for
 from src.services.report_presentation import identity_labels_for
 from src.validators.invoice import (
@@ -23,6 +42,8 @@ from src.validators.invoice import (
     InvoiceLineCreate,
     InvoiceListResponse,
     InvoiceResponse,
+    InvoiceSettle,
+    InvoiceSettlementResponse,
     InvoiceUpdate,
 )
 
@@ -269,7 +290,19 @@ def _rate_label(rate_bp: int) -> str:
 # Response mapping
 # ---------------------------------------------------------------------------
 
-def _invoice_to_response(invoice: Invoice) -> InvoiceResponse:
+def _settlement_to_response(
+    settlement: Optional[InvoiceSettlement],
+) -> Optional[InvoiceSettlementResponse]:
+    """Map a stored allocation to its response (F64-3b)."""
+    if settlement is None:
+        return None
+    return InvoiceSettlementResponse.model_validate(settlement)
+
+
+def _invoice_to_response(
+    invoice: Invoice,
+    settlement: Optional[InvoiceSettlement] = None,
+) -> InvoiceResponse:
     """Map an ORM Invoice to an InvoiceResponse.
 
     F58: the customer's NAME travels with the invoice. A client that only has
@@ -300,6 +333,10 @@ def _invoice_to_response(invoice: Invoice) -> InvoiceResponse:
             jurisdiction = line.tax_jurisdiction
             if jurisdiction is not None:
                 response_line.tax_state = jurisdiction.state
+    if settlement is not None:
+        # F64-3b — the allocation travels with the invoice so a client can
+        # show the realised difference without a second call.
+        response.settlement = _settlement_to_response(settlement)
     return response
 
 
@@ -1925,7 +1962,24 @@ class InvoiceService:
         )
         if invoice is None:
             return None
-        return _invoice_to_response(invoice)
+        try:
+            settlement = (
+                await db.execute(
+                    select(InvoiceSettlement).where(
+                        InvoiceSettlement.invoice_id == invoice.id
+                    )
+                )
+            ).scalar_one_or_none()
+        except (OperationalError, ProgrammingError, StopAsyncIteration) as exc:
+            if not _settlement_lookup_unavailable(exc):
+                raise
+            logger.warning(
+                "invoice settlement unavailable for %s: %s", invoice.id, exc
+            )
+            settlement = None
+        if not isinstance(settlement, InvoiceSettlement):
+            settlement = None
+        return _invoice_to_response(invoice, settlement)
 
     # ------------------------------------------------------------------
     # List invoices
@@ -1976,7 +2030,36 @@ class InvoiceService:
         result = await db.execute(stmt)
         invoices = list(result.scalars().all())
 
-        return [_invoice_to_response(i) for i in invoices], total
+        # F64-3b — one extra query for the page's allocations, never a lazy
+        # load per row.
+        settlements: dict[uuid.UUID, InvoiceSettlement] = {}
+        if invoices:
+            try:
+                rows = (
+                    await db.execute(
+                        select(InvoiceSettlement).where(
+                            InvoiceSettlement.invoice_id.in_(
+                                [invoice.id for invoice in invoices]
+                            )
+                        )
+                    )
+                ).scalars().all()
+                settlements = {
+                    row.invoice_id: row
+                    for row in rows
+                    if isinstance(row, InvoiceSettlement)
+                }
+            except (OperationalError, ProgrammingError, StopAsyncIteration) as exc:
+                if not _settlement_lookup_unavailable(exc):
+                    raise
+                logger.warning(
+                    "invoice settlements unavailable for the page: %s", exc
+                )
+                settlements = {}
+        return [
+            _invoice_to_response(invoice, settlements.get(invoice.id))
+            for invoice in invoices
+        ], total
 
     # ------------------------------------------------------------------
     # Mark as viewed (Sent → Viewed)
@@ -2053,8 +2136,383 @@ class InvoiceService:
         return _invoice_to_response(invoice)
 
     # ------------------------------------------------------------------
-    # Cancel invoice (Draft → Cancelled)
+    # F64-3b — settle a foreign invoice: the explicit allocation plus the
+    # realised exchange difference.
     # ------------------------------------------------------------------
+
+    @staticmethod
+    async def get_settlement(
+        db: AsyncSession,
+        invoice_id: uuid.UUID,
+    ) -> Optional[InvoiceSettlementResponse]:
+        """The stored allocation for an invoice, or None (F64-3b)."""
+        settlement = (
+            await db.execute(
+                select(InvoiceSettlement).where(
+                    InvoiceSettlement.invoice_id == invoice_id
+                )
+            )
+        ).scalar_one_or_none()
+        if not isinstance(settlement, InvoiceSettlement):
+            return None
+        return _settlement_to_response(settlement)
+
+    @staticmethod
+    async def settle_invoice(
+        db: AsyncSession,
+        invoice_id: uuid.UUID,
+        data: InvoiceSettle,
+    ) -> InvoiceSettlementResponse:
+        """Settle a foreign invoice in full and post the realised difference.
+
+        The invoice journal carried AR at the invoice-date rate (F64-3a); the
+        bank credits base cash. The entry is DR bank ``amount_base``; CR AR
+        ``ar_base``; the signed difference to Exchange Gain (4900) or
+        Exchange Loss (5900). One full settlement per invoice; a retry
+        reuses the deterministic receipt and returns the stored allocation
+        instead of posting twice.
+
+        The receipt posts directly, like mark-as-paid: it records a base cash
+        fact the bank already made. The DOCUMENT passed the approval gate when
+        it was approved; this entry only clears the receivable it created.
+        """
+        from src.models.entity import Entity
+        from src.models.transaction import Transaction
+        from src.services.coa_service import CoaService
+        from src.services.transaction_service import (
+            IdempotencyConflictError,
+            TransactionService,
+            TransactionServiceError,
+        )
+        from src.validators.transaction import PostingCreate, TransactionCreate
+
+        from sqlalchemy.exc import IntegrityError
+
+        invoice = (
+            await db.execute(
+                select(Invoice)
+                .where(Invoice.id == invoice_id)
+                .options(selectinload(Invoice.lines))
+                .with_for_update()
+            )
+        ).scalar_one_or_none()
+        if invoice is None:
+            raise InvoiceNotFoundError(str(invoice_id))
+
+        if invoice.status == "cancelled":
+            raise InvoiceServiceError(
+                f"Invoice {invoice_id} is cancelled; a cancelled invoice "
+                "cannot be settled.",
+                status_code=422,
+                error_type="invoice_cancelled",
+            )
+
+        existing = (
+            await db.execute(
+                select(InvoiceSettlement).where(
+                    InvoiceSettlement.invoice_id == invoice.id
+                )
+            )
+        ).scalar_one_or_none()
+        if existing is not None and not isinstance(existing, InvoiceSettlement):
+            existing = None
+        if existing is not None:
+            raise InvoiceServiceError(
+                f"Invoice {invoice_id} is already settled by transaction "
+                f"{existing.transaction_id} on {existing.settled_on.isoformat()}.",
+                status_code=409,
+                error_type="invoice_already_settled",
+            )
+
+        # A credited invoice has already had its receivable reversed by the
+        # credit note's journal; settling it would clear the same AR twice.
+        credit_rows = (
+            await db.execute(
+                select(CreditNote).where(CreditNote.invoice_id == invoice.id)
+            )
+        ).scalars().all()
+        if any(isinstance(row, CreditNote) for row in credit_rows):
+            raise InvoiceServiceError(
+                f"Invoice {invoice_id} has a credit note; its receivable was "
+                "already reversed, so there is nothing to settle.",
+                status_code=422,
+                error_type="invoice_credited",
+            )
+
+        if getattr(invoice, "exchange_rate_e8", None) is None:
+            raise InvoiceServiceError(
+                f"Invoice {invoice_id} is in the entity's own currency, so "
+                "there is no carrying difference to realise — record an "
+                "ordinary receipt instead.",
+                status_code=422,
+                error_type="fx_settlement_requires_foreign",
+            )
+        if invoice.transaction_id is None:
+            raise InvoiceServiceError(
+                f"Invoice {invoice_id} has no journal entry; approve it before "
+                "settling it.",
+                status_code=422,
+                error_type="invoice_not_approved",
+            )
+
+        entity_id = await InvoiceService._invoice_entity_scope(db, invoice)
+        journal = await db.get(
+            Transaction,
+            invoice.transaction_id,
+            options=[selectinload(Transaction.postings)],
+        )
+        if journal is None or journal.status != "posted":
+            raise InvoiceServiceError(
+                f"Invoice {invoice_id} has no posted journal entry (approve "
+                "it first); a settlement clears a receivable that exists.",
+                status_code=422,
+                error_type=(
+                    "invoice_journal_not_posted"
+                    if journal is not None
+                    else "invoice_not_approved"
+                ),
+            )
+
+        if invoice.status not in {"sent", "viewed", "overdue", "paid"}:
+            raise InvoiceServiceError(
+                f"Invoice {invoice_id} is {invoice.status!r}; settle it only "
+                "after it has been issued (send it first).",
+                status_code=422,
+                error_type="invoice_not_issued",
+            )
+
+        bank = await CoaService.get_account_by_code(
+            db, data.bank_account_code.strip(), entity_id=entity_id
+        )
+        if bank is None or bank.category != "Asset" or bank.type != "Bank":
+            raise InvoiceServiceError(
+                f"bank account {data.bank_account_code!r} is not a Bank "
+                "account in this entity's chart of accounts — add it or "
+                "correct the code.",
+                status_code=422,
+                error_type="invoice_bank_account_missing",
+            )
+
+        ar_account = await CoaService.get_account_by_code(
+            db, "1100", entity_id=entity_id
+        )
+        ar_base = 0
+        if ar_account is not None:
+            ar_base = sum(
+                p.debit_amount - p.credit_amount
+                for p in journal.postings
+                if p.account_id == ar_account.id
+            )
+        if ar_account is None or ar_base <= 0:
+            raise InvoiceServiceError(
+                f"Invoice {invoice_id} journal has no receivable to clear "
+                "(no 1100 debit); refusing to settle a malformed entry.",
+                status_code=422,
+                error_type="invoice_journal_malformed",
+            )
+
+        amount_base = int(data.amount_base)
+        difference = amount_base - ar_base
+        fx_account = None
+        if difference > 0:
+            fx_account = await CoaService.get_account_by_code(
+                db, "4900", entity_id=entity_id
+            )
+            if fx_account is None:
+                raise InvoiceServiceError(
+                    "the chart of accounts has no '4900 Exchange Gain "
+                    "(realised)' account, so the realised gain cannot be "
+                    "posted. Add it as a Revenue account and settle again.",
+                    status_code=422,
+                    error_type="invoice_fx_account_missing",
+                )
+            if (fx_account.category, fx_account.type) != ("Revenue", "Revenue"):
+                raise InvoiceServiceError(
+                    f"account 4900 is {fx_account.category}/{fx_account.type}, "
+                    "not Revenue/Revenue: a realised gain cannot be credited "
+                    "there. Correct the account or add the right one.",
+                    status_code=422,
+                    error_type="invoice_fx_account_missing",
+                )
+        elif difference < 0:
+            fx_account = await CoaService.get_account_by_code(
+                db, "5900", entity_id=entity_id
+            )
+            if fx_account is None:
+                raise InvoiceServiceError(
+                    "the chart of accounts has no '5900 Exchange Loss "
+                    "(realised)' account, so the realised loss cannot be "
+                    "posted. Add it as an Expense account and settle again.",
+                    status_code=422,
+                    error_type="invoice_fx_account_missing",
+                )
+            if (fx_account.category, fx_account.type) != ("Expense", "Expense"):
+                raise InvoiceServiceError(
+                    f"account 5900 is {fx_account.category}/{fx_account.type}, "
+                    "not Expense/Expense: a realised loss cannot be debited "
+                    "there. Correct the account or add the right one.",
+                    status_code=422,
+                    error_type="invoice_fx_account_missing",
+                )
+
+        reference = invoice.reference or str(invoice.id)
+        postings = [
+            PostingCreate(
+                account_id=bank.id,
+                debit_amount=amount_base,
+                description=f"Settlement of {reference} — bank",
+            ),
+            PostingCreate(
+                account_id=ar_account.id,
+                credit_amount=ar_base,
+                description=f"Settlement of {reference} — Accounts Receivable",
+            ),
+        ]
+        if difference > 0 and fx_account is not None:
+            postings.append(
+                PostingCreate(
+                    account_id=fx_account.id,
+                    credit_amount=difference,
+                    description=f"Settlement of {reference} — Exchange Gain",
+                )
+            )
+        elif difference < 0 and fx_account is not None:
+            postings.append(
+                PostingCreate(
+                    account_id=fx_account.id,
+                    debit_amount=-difference,
+                    description=f"Settlement of {reference} — Exchange Loss",
+                )
+            )
+
+        entity = await db.get(Entity, entity_id) if entity_id is not None else None
+        stored = getattr(entity, "currency", None) if entity is not None else None
+        base_currency = (
+            journal.base_currency
+            or (stored.strip().upper() if isinstance(stored, str) and stored.strip() else "GBP")
+        )
+        idempotency_key = uuid.uuid5(
+            uuid.NAMESPACE_URL, f"invoice-settlement:{invoice.id}"
+        )
+        try:
+            receipt = await TransactionService.create_transaction(
+                db,
+                TransactionCreate(
+                    description=f"Settlement of {reference}",
+                    contact_id=invoice.contact_id,
+                    currency=base_currency,
+                    effective_date=data.settled_on,
+                    postings=postings,
+                    idempotency_key=idempotency_key,
+                ),
+                entity_id=entity_id,
+                document_total=amount_base,
+            )
+        except IdempotencyConflictError as exc:
+            # A previous attempt got as far as posting the receipt but never
+            # wrote the allocation. Reuse it ONLY if it encodes this same
+            # settlement; a retry with a corrected amount must not create a
+            # row that contradicts the posted journal.
+            receipt = (
+                await db.execute(
+                    select(Transaction)
+                    .where(Transaction.id == exc.existing_transaction_id)
+                    .options(selectinload(Transaction.postings))
+                )
+            ).scalar_one_or_none()
+            if receipt is None:
+                raise
+            bank_debit = sum(
+                p.debit_amount
+                for p in receipt.postings
+                if p.account_id == bank.id
+            )
+            if (
+                receipt.effective_date != data.settled_on
+                or bank_debit != amount_base
+            ):
+                raise InvoiceServiceError(
+                    f"Invoice {invoice_id} already has a settlement receipt "
+                    f"for {bank_debit} on "
+                    f"{receipt.effective_date}; this request asks for "
+                    f"{amount_base} on {data.settled_on}. Reverse the "
+                    "existing receipt before recording a different one.",
+                    status_code=409,
+                    error_type="invoice_settlement_conflict",
+                ) from exc
+        except IntegrityError:
+            # Two callers raced the deterministic key. The loser re-reads
+            # the winner's receipt and follows the same validation path.
+            await db.rollback()
+            receipt = (
+                await db.execute(
+                    select(Transaction)
+                    .where(Transaction.idempotency_key == idempotency_key)
+                    .options(selectinload(Transaction.postings))
+                )
+            ).scalar_one_or_none()
+            if receipt is None:
+                raise
+        except TransactionServiceError as exc:
+            raise InvoiceServiceError(
+                exc.message,
+                status_code=exc.status_code,
+                error_type="invoice_settlement_refused",
+            ) from exc
+
+        if receipt.status == "draft":
+            from src.services.transaction_service import (
+                TransactionNotDraftError,
+            )
+
+            try:
+                await TransactionService.post_transaction(
+                    db, receipt.id, entity_id=entity_id
+                )
+            except TransactionNotDraftError:
+                # The concurrent caller posted it first; that is the state
+                # this call wanted.
+                receipt = await db.get(Transaction, receipt.id)
+
+        settlement = InvoiceSettlement(
+            invoice_id=invoice.id,
+            transaction_id=receipt.id,
+            entity_id=entity_id,
+            amount_base=amount_base,
+            ar_base=ar_base,
+            fx_difference=difference,
+            settled_on=data.settled_on,
+        )
+        db.add(settlement)
+        invoice.status = "paid"
+        # The contract says paid AT the settlement date, not at the moment
+        # the row was keyed in (a backdated receipt must not move revenue
+        # into today's period through the declared-paid path).
+        invoice.paid_at = datetime.combine(
+            data.settled_on, datetime.min.time(), tzinfo=timezone.utc
+        )
+        invoice.updated_at = datetime.now(timezone.utc)
+        try:
+            await db.commit()
+        except IntegrityError:
+            # Two callers raced the same invoice: the unique invoice_id won
+            # for the other one. Return what was stored — never a 500 after
+            # the receipt it may share was already posted.
+            await db.rollback()
+            existing = (
+                await db.execute(
+                    select(InvoiceSettlement).where(
+                        InvoiceSettlement.invoice_id == invoice.id
+                    )
+                )
+            ).scalar_one_or_none()
+            if isinstance(existing, InvoiceSettlement):
+                return _settlement_to_response(existing)
+            raise
+        await db.refresh(settlement)
+
+        await InvoiceService._update_contact_balance(db, invoice.contact_id)
+        return _settlement_to_response(settlement)
 
     @staticmethod
     async def _post_invoice_reversal(db: AsyncSession, invoice: Invoice) -> None:

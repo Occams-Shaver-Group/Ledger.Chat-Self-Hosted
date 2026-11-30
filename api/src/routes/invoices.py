@@ -44,6 +44,8 @@ from src.validators.invoice import (
     InvoiceListResponse,
     InvoicePreviewResponse,
     InvoiceResponse,
+    InvoiceSettle,
+    InvoiceSettlementResponse,
     InvoiceUpdate,
 )
 
@@ -451,6 +453,50 @@ async def mark_as_paid(
         raise HTTPException(status_code=exc.status_code, detail=exc.message)
     except InvoiceLifecycleError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message)
+
+
+@router.post(
+    "/{invoice_id}/settle",
+    response_model=InvoiceSettlementResponse,
+    summary="Settle a foreign invoice and post its realised exchange difference",
+    status_code=status.HTTP_201_CREATED,
+    responses={
+        404: {"description": "Invoice not found"},
+        409: {"description": "The invoice is already settled"},
+        422: {"description": (
+            "Not issued/approved, same-currency, or a missing COA account"
+        )},
+    },
+)
+async def settle_invoice(
+    invoice_id: uuid.UUID,
+    data: InvoiceSettle,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> InvoiceSettlementResponse:
+    """F64-3b: full settlement at the cash the bank actually received."""
+    try:
+        return await InvoiceService.settle_invoice(db, invoice_id, data)
+    except (InvoiceNotFoundError, InvoiceServiceError) as exc:
+        raise _invoice_error(exc) from exc
+
+
+@router.get(
+    "/{invoice_id}/settlement",
+    response_model=InvoiceSettlementResponse,
+    summary="Read the stored settlement and realised difference",
+    responses={404: {"description": "Invoice has no settlement"}},
+)
+async def get_settlement(
+    invoice_id: uuid.UUID,
+    db: AsyncSession = Depends(get_db),
+) -> InvoiceSettlementResponse:
+    settlement = await InvoiceService.get_settlement(db, invoice_id)
+    if settlement is None:
+        raise HTTPException(
+            status_code=404, detail="This invoice has no settlement."
+        )
+    return settlement
 
 
 # ---------------------------------------------------------------------------

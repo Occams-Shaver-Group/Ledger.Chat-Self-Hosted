@@ -651,10 +651,12 @@ class TransactionService:
         transaction.reference = reference
         transaction.status = "posted"
         transaction.recorded_at = datetime.now(timezone.utc)
-        if transaction.exchange_rate_e8 is None:
-            # Same-currency: the posting total IS the document total. A
-            # foreign row keeps the document-currency total it was created
-            # with (F64-3), never the base sum of its postings.
+        if transaction.total_amount is None:
+            # The row was created without a document total (legacy/hand-made
+            # rows); stamp the posting sum. A row that already carries one —
+            # a foreign document's base-currency equivalent, or a settlement
+            # receipt whose cash differs from its debits by a realised FX
+            # loss — keeps its own truth.
             transaction.total_amount = total_debits
 
         await db.commit()

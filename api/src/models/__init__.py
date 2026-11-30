@@ -8,7 +8,12 @@ from src.models.bug_report import BugReport
 from src.models.chat_memory import ChatMemoryTurn
 from src.models.document import Document
 from src.models.entity import Entity
-from src.models.invoice import CreditNote, Invoice, InvoiceLine
+from src.models.invoice import (
+    CreditNote,
+    Invoice,
+    InvoiceLine,
+    InvoiceSettlement,
+)
 from src.models.reconciliation import ReconciliationMatch, ReconciliationSession
 from src.models.report import ReportTemplate, ScheduledReport
 from src.models.tax import EntityTaxRegistration, TaxJurisdiction
@@ -33,6 +38,7 @@ __all__ = [
     "EntityTaxRegistration",
     "Invoice",
     "InvoiceLine",
+    "InvoiceSettlement",
     "Posting",
     "ReconciliationMatch",
     "ReconciliationSession",

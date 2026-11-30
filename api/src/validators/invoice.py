@@ -257,6 +257,43 @@ class InvoiceUpdate(BaseModel):
         return self
 
 
+class InvoiceSettle(BaseModel):
+    """F64-3b — settle a foreign invoice with the cash the bank received."""
+
+    settled_on: date = Field(
+        ...,
+        description="Date the cash moved (the settlement date)",
+    )
+    amount_base: int = Field(
+        ...,
+        gt=0,
+        description=(
+            "Base minor units actually received — the bank's fact, not a "
+            "rate applied to the document"
+        ),
+    )
+    bank_account_code: str = Field(
+        ...,
+        min_length=1,
+        max_length=10,
+        description="Entity COA code of the bank account credited",
+    )
+
+
+class InvoiceSettlementResponse(BaseModel):
+    """The stored allocation and its realised exchange difference."""
+
+    id: uuid.UUID
+    invoice_id: uuid.UUID
+    transaction_id: uuid.UUID
+    amount_base: int
+    ar_base: int
+    fx_difference: int
+    settled_on: date
+
+    model_config = {"from_attributes": True}
+
+
 class InvoiceResponse(BaseModel):
     """Schema for invoice responses (all fields including computed totals)."""
 
@@ -294,6 +331,9 @@ class InvoiceResponse(BaseModel):
     # own status, the truth of "approved": posted ⇔ approved.
     transaction_id: Optional[uuid.UUID] = None
     transaction_status: Optional[str] = None
+    # F64-3b — the full settlement and its realised difference, when one
+    # exists (loaded by the settle/get paths; None otherwise).
+    settlement: Optional["InvoiceSettlementResponse"] = None
     lines: list[InvoiceLineResponse] = Field(default_factory=list)
 
     model_config = {"from_attributes": True}

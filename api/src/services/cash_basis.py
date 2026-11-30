@@ -31,7 +31,7 @@ from datetime import date, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any, Optional
 
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -87,6 +87,10 @@ LIMITS = [
     "cash is later recorded, revenue moves to the receipt date and the "
     "declaration settles nothing, so a period that rested on a declaration can "
     "restate.",
+    "A foreign invoice settled through the settlement endpoint is recognised "
+    "at its receipt, with the realised exchange gain/loss on that date. "
+    "Supplier bills settled at a later rate are not allocated yet (F64-3b-2), "
+    "so their difference is not recognised here.",
     "Cash received beyond every document for a contact is recognised as income "
     "at the receipt date on the 'Unapplied customer receipts' line; a later "
     "document absorbs the same amount on the same date, moving the line but "
@@ -208,6 +212,9 @@ class Settlement:
     reference: Optional[str]
     amount: int
     remaining: int = 0
+    # F64-3b — the invoice this settlement EXPLICITLY clears (None = the
+    # ordinary contact/amount FIFO applies).
+    invoice_id: Optional[uuid.UUID] = None
 
 
 @dataclass
@@ -341,7 +348,16 @@ class CashBasisService:
         stmt = (
             select(Invoice)
             .options(selectinload(Invoice.contact))
-            .where(Invoice.entity_id == entity_id)
+            .where(
+                # A legacy invoice (entity NULL) settled under this entity
+                # still has its journal scoped to the entity; including it
+                # lets the allocation pin find its document. Its journal is
+                # only iterated inside this entity's transaction set.
+                or_(
+                    Invoice.entity_id == entity_id,
+                    Invoice.entity_id.is_(None),
+                )
+            )
         )
         invoices = list((await db.execute(stmt)).scalars().all())
         return {inv.transaction_id: inv for inv in invoices if inv.transaction_id}
@@ -406,6 +422,7 @@ class CashBasisService:
         ap_id: Optional[uuid.UUID],
         invoices: dict[uuid.UUID, Invoice],
         contact_names: dict[uuid.UUID, str],
+        allocations: Optional[dict[uuid.UUID, uuid.UUID]] = None,
     ) -> tuple[str, Any]:
         postings = list(txn.postings)
         ar_net = cls._control_net(postings, ar_id)
@@ -474,6 +491,24 @@ class CashBasisService:
                 contact_name=contact_name,
                 reference=txn.reference,
                 amount=amount,
+            )
+
+        # F64-3b — an explicit allocation PINS this transaction to its
+        # invoice. Its AR leg is the carrying amount being cleared; its own
+        # P&L legs are the realised exchange difference, recognised on the
+        # settlement date. This runs before FIFO: a receipt carrying a gain
+        # leg looks like "cash + P&L" and would otherwise be unclassified.
+        pinned_invoice_id = allocations.get(txn.id) if allocations else None
+        if pinned_invoice_id is not None and ar_net != 0:
+            trade = -ar_net
+            if trade < 0:
+                settlement = make_settlement("receipt", "AR", -1, -trade)
+            else:
+                settlement = make_settlement("refund", "AR", +1, trade)
+            settlement.invoice_id = pinned_invoice_id
+            return "pinned_settlement", (
+                settlement,
+                revenue_legs + expense_legs,
             )
 
         # AR: trade = debit - credit  (an invoice debits AR).
@@ -570,6 +605,7 @@ class CashBasisService:
         transactions = await cls._load_transactions(db, entity.id, as_of)
         invoices = await cls._load_invoices(db, entity.id)
         contact_names = await cls._load_contact_names(db)
+        allocations = await cls._load_settlement_allocations(db, entity.id)
         return cls.derive(
             transactions=transactions,
             invoices=invoices,
@@ -577,7 +613,24 @@ class CashBasisService:
             ar_id=ar.id if ar is not None else None,
             ap_id=ap.id if ap is not None else None,
             entity_currency=(getattr(entity, "currency", None) or "GBP").upper(),
+            allocations=allocations,
         )
+
+    @staticmethod
+    async def _load_settlement_allocations(
+        db: AsyncSession, entity_id: uuid.UUID
+    ) -> dict[uuid.UUID, uuid.UUID]:
+        """F64-3b — receipt transaction → the invoice it explicitly clears."""
+        from src.models.invoice import InvoiceSettlement
+
+        rows = (
+            await db.execute(
+                select(InvoiceSettlement).where(
+                    InvoiceSettlement.entity_id == entity_id
+                )
+            )
+        ).scalars().all()
+        return {row.transaction_id: row.invoice_id for row in rows}
 
     @classmethod
     def derive(
@@ -589,13 +642,20 @@ class CashBasisService:
         ar_id: Optional[uuid.UUID],
         ap_id: Optional[uuid.UUID],
         entity_currency: str,
+        allocations: Optional[dict[uuid.UUID, uuid.UUID]] = None,
     ) -> CashBasisResult:
-        """The derivation itself — a pure function of rows (Contract F64-1 A)."""
+        """The derivation itself — a pure function of rows (Contract F64-1 A).
+
+        ``allocations`` (F64-3b) maps a receipt transaction to the invoice it
+        explicitly settles; those receipts are pinned to that invoice instead
+        of the contact/amount FIFO.
+        """
         entity_currency = (entity_currency or "GBP").upper()
         fx_excluded: list[CashBasisFxExcluded] = []
         documents: list[Document] = []
         settlements: list[Settlement] = []
         direct_cash: list[Recognition] = []
+        fx_realised: list[Recognition] = []
         exclusions: dict[tuple[str, str], Exclusion] = {}
         unclassified: list[Unclassified] = []
 
@@ -618,12 +678,30 @@ class CashBasisService:
                 )
                 continue
             kind, payload = cls._classify(
-                txn, ar_id, ap_id, invoices, contact_names
+                txn, ar_id, ap_id, invoices, contact_names, allocations
             )
             if kind == "document":
                 documents.append(payload)
             elif kind == "settlement":
                 settlements.append(payload)
+            elif kind == "pinned_settlement":
+                settlement, pnl_legs = payload
+                settlements.append(settlement)
+                for leg in pnl_legs:
+                    fx_realised.append(
+                        Recognition(
+                            account=SimpleNamespace(
+                                id=leg.account_id,
+                                code=leg.code,
+                                name=leg.name,
+                                category=leg.category,
+                                type=leg.type,
+                            ),
+                            amount=leg.amount,
+                            date=cls._txn_date(txn),
+                            source="fx_realised",
+                        )
+                    )
             elif kind == "direct_cash":
                 for leg in payload[1]:
                     direct_cash.append(
@@ -677,6 +755,9 @@ class CashBasisService:
                 )
 
         recognitions = cls._allocate(documents, settlements)
+        # F64-3b — a realised exchange difference is income/expense on the
+        # day the cash moved, whether or not the report is complete.
+        recognitions.extend(fx_realised)
         recognitions.extend(direct_cash)
         # Unapplied cash is cash received (receipts) or paid (refunds and
         # supplier refunds) beyond every document. It is income/expense only
@@ -746,6 +827,30 @@ class CashBasisService:
                 # refund (which debits AR) settles a credit note.
                 targets = [d for d in docs if d.direction == -settlement.direction]
                 settlement.remaining = settlement.amount
+                if settlement.invoice_id is not None:
+                    # F64-3b — pinned: clear THIS invoice by its carrying
+                    # amount, never by FIFO across the contact's documents.
+                    pinned = next(
+                        (
+                            d
+                            for d in targets
+                            if d.invoice_id == settlement.invoice_id
+                        ),
+                        None,
+                    )
+                    if pinned is not None and pinned.outstanding > 0:
+                        applied = min(settlement.remaining, pinned.outstanding)
+                        pinned.portions.append(
+                            Portion(
+                                date=settlement.date,
+                                amount=applied,
+                                source=settlement.kind,
+                                sequence=len(pinned.portions),
+                            )
+                        )
+                        pinned.outstanding -= applied
+                        settlement.remaining -= applied
+                    continue
                 for doc in targets:
                     if settlement.remaining <= 0:
                         break

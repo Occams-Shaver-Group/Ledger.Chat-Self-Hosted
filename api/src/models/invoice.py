@@ -17,6 +17,7 @@ from sqlalchemy import (
     Integer,
     String,
     Text,
+    UniqueConstraint,
     select,
     text,
 )
@@ -429,4 +430,81 @@ class CreditNote(Base):
         return (
             f"<CreditNote(id={self.id}, reference={self.reference!r}, "
             f"invoice_id={self.invoice_id}, total={self.total})>"
+        )
+
+
+class InvoiceSettlement(Base):
+    """F64-3b — the explicit settlement of a foreign invoice.
+
+    The allocation the ledger did not have: which receipt cleared which
+    invoice, for how much base cash, and the realised exchange difference
+    between that cash and the base AR the invoice journal carried. One full
+    settlement per invoice (partial allocations are a later iteration).
+    """
+
+    __tablename__ = "invoice_settlements"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        primary_key=True,
+        server_default=text("gen_random_uuid()"),
+    )
+    invoice_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("invoices.id", ondelete="CASCADE"),
+        nullable=False,
+        comment="The invoice this receipt clears (one full settlement each)",
+    )
+    transaction_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("transactions.id", ondelete="RESTRICT"),
+        nullable=False,
+        comment="The base-currency receipt journal that moved the cash",
+    )
+    entity_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("entities.id", ondelete="SET NULL"),
+        nullable=True,
+        comment="Owning entity; NULL = legacy/global scope",
+    )
+    amount_base: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        comment="Base minor units actually received (the bank's fact)",
+    )
+    ar_base: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        comment="Base AR the invoice journal carried at its rate",
+    )
+    fx_difference: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        comment="amount_base − ar_base; >0 gain, <0 loss",
+    )
+    settled_on: Mapped[date] = mapped_column(
+        Date,
+        nullable=False,
+        comment="Date the cash moved",
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=text("now()"),
+    )
+
+    __table_args__ = (
+        UniqueConstraint(
+            "invoice_id", name="uq_invoice_settlements_invoice_id"
+        ),
+        UniqueConstraint(
+            "transaction_id", name="uq_invoice_settlements_transaction_id"
+        ),
+        Index("ix_invoice_settlements_entity_id", "entity_id"),
+    )
+
+    def __repr__(self) -> str:
+        return (
+            f"<InvoiceSettlement(id={self.id}, invoice_id={self.invoice_id}, "
+            f"amount_base={self.amount_base}, fx_difference={self.fx_difference})>"
         )

@@ -1,0 +1,158 @@
+"""F64-3b — the settlement endpoints: body, codes, and auth."""
+
+from __future__ import annotations
+
+import uuid
+from datetime import date
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+from httpx import ASGITransport, AsyncClient
+
+from src.config.database import get_db
+from src.index import app
+from src.middleware.auth import get_current_user
+from src.services.invoice_service import InvoiceNotFoundError, InvoiceService, InvoiceServiceError
+from src.validators.invoice import InvoiceSettlementResponse
+
+INVOICE_ID = uuid.uuid4()
+
+SETTLEMENT = InvoiceSettlementResponse(
+    id=uuid.uuid4(),
+    invoice_id=INVOICE_ID,
+    transaction_id=uuid.uuid4(),
+    amount_base=1050,
+    ar_base=1020,
+    fx_difference=30,
+    settled_on=date(2026, 2, 10),
+)
+
+
+def _client() -> AsyncClient:
+    app.dependency_overrides[get_db] = lambda: SimpleNamespace()
+    app.dependency_overrides[get_current_user] = lambda: SimpleNamespace(
+        id=uuid.uuid4()
+    )
+    return AsyncClient(transport=ASGITransport(app=app), base_url="http://test")
+
+
+def _clear() -> None:
+    app.dependency_overrides.pop(get_db, None)
+    app.dependency_overrides.pop(get_current_user, None)
+
+
+@pytest.mark.asyncio
+async def test_settle_returns_201_and_the_allocation(monkeypatch) -> None:
+    monkeypatch.setattr(
+        InvoiceService,
+        "settle_invoice",
+        AsyncMock(return_value=SETTLEMENT),
+    )
+    try:
+        async with _client() as client:
+            response = await client.post(
+                f"/api/v1/invoices/{INVOICE_ID}/settle",
+                json={
+                    "settled_on": "2026-02-10",
+                    "amount_base": 1050,
+                    "bank_account_code": "1010",
+                },
+            )
+    finally:
+        _clear()
+
+    assert response.status_code == 201
+    body = response.json()
+    assert body["ar_base"] == 1020
+    assert body["fx_difference"] == 30
+    assert body["transaction_id"] == str(SETTLEMENT.transaction_id)
+
+
+@pytest.mark.asyncio
+async def test_settle_refusals_keep_their_named_code(monkeypatch) -> None:
+    async def refuse(db, invoice_id, data):
+        raise InvoiceServiceError(
+            "Invoice is already settled.",
+            status_code=409,
+            error_type="invoice_already_settled",
+        )
+
+    monkeypatch.setattr(InvoiceService, "settle_invoice", refuse)
+    try:
+        async with _client() as client:
+            response = await client.post(
+                f"/api/v1/invoices/{INVOICE_ID}/settle",
+                json={
+                    "settled_on": "2026-02-10",
+                    "amount_base": 1050,
+                    "bank_account_code": "1010",
+                },
+            )
+    finally:
+        _clear()
+
+    assert response.status_code == 409
+    assert response.json()["detail"]["type"] == "invoice_already_settled"
+
+
+@pytest.mark.asyncio
+async def test_settle_a_missing_invoice_is_404(monkeypatch) -> None:
+    async def missing(db, invoice_id, data):
+        raise InvoiceNotFoundError(str(invoice_id))
+
+    monkeypatch.setattr(InvoiceService, "settle_invoice", missing)
+    try:
+        async with _client() as client:
+            response = await client.post(
+                f"/api/v1/invoices/{INVOICE_ID}/settle",
+                json={
+                    "settled_on": "2026-02-10",
+                    "amount_base": 1050,
+                    "bank_account_code": "1010",
+                },
+            )
+    finally:
+        _clear()
+
+    assert response.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_settle_requires_authentication() -> None:
+    app.dependency_overrides[get_db] = lambda: SimpleNamespace()
+    # The suite's autouse fixture installs a fake owner; this test removes it
+    # to exercise the real dependency (the fixture restores it at teardown).
+    app.dependency_overrides.pop(get_current_user, None)
+    try:
+        async with AsyncClient(
+            transport=ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            response = await client.post(
+                f"/api/v1/invoices/{INVOICE_ID}/settle",
+                json={
+                    "settled_on": "2026-02-10",
+                    "amount_base": 1050,
+                    "bank_account_code": "1010",
+                },
+            )
+    finally:
+        app.dependency_overrides.pop(get_db, None)
+
+    assert response.status_code in (401, 403)
+
+
+@pytest.mark.asyncio
+async def test_get_settlement_404s_when_there_is_none(monkeypatch) -> None:
+    monkeypatch.setattr(
+        InvoiceService, "get_settlement", AsyncMock(return_value=None)
+    )
+    try:
+        async with _client() as client:
+            response = await client.get(
+                f"/api/v1/invoices/{INVOICE_ID}/settlement"
+            )
+    finally:
+        _clear()
+
+    assert response.status_code == 404

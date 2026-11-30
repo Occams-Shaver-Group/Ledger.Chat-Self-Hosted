@@ -146,9 +146,19 @@ The allocation is what makes the settlement view exact:
 | `invoice_already_settled` | settlement row exists (409) |
 | `fx_settlement_requires_foreign` | invoice is in the entity's currency |
 | `invoice_bank_account_missing` | `bank_account_code` not in the entity COA |
-| `invoice_fx_account_missing` | `4900`/`5900` missing from the entity COA |
+| `invoice_fx_account_missing` | `4900`/`5900` missing from the entity COA, or present with the wrong category/type |
 | `invoice_journal_malformed` | the journal has no AR leg to clear |
 | `invoice_settlement_amount_invalid` | validator: `amount_base < 1` |
+
+Implemented additions (found by the verifier, recorded here rather than
+silently absorbed):
+
+| Code | When |
+|---|---|
+| `invoice_not_issued` | the journal is posted but the status is not `sent/viewed/overdue/paid` — the journal checks run FIRST, so an approved-but-unsent invoice reports this, a draft with no journal reports `invoice_not_approved` |
+| `invoice_credited` | a credit note already reversed the receivable (settling would clear the same AR twice) |
+| `invoice_settlement_conflict` | a receipt with this invoice's deterministic key already exists for a DIFFERENT cash amount or date (409); the retry reuses a receipt only when it encodes the same settlement |
+| `invoice_settlement_refused` | the transaction service refused the receipt (its own message is kept) |
 
 ## C. Tests
 

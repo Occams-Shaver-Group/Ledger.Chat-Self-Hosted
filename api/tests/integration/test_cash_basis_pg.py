@@ -35,6 +35,7 @@ NOW = datetime(2026, 11, 29, 12, 0, 0, tzinfo=timezone.utc)
 
 
 _TABLES = (
+    "invoice_settlements",
     "postings",
     "invoices",
     "transactions",

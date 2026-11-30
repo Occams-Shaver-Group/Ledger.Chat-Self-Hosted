@@ -38,5 +38,7 @@
   {"code": "6600", "name": "Staff Wages", "category": "Expense", "type": "Expense", "vat_rate": null},
   {"code": "6700", "name": "Sundry Expenses", "category": "Expense", "type": "Expense", "vat_rate": "0%"},
   {"code": "6800", "name": "Use of Home as Office", "category": "Expense", "type": "Expense", "vat_rate": null},
-  {"code": "6990", "name": "Rounding Adjustment", "category": "Expense", "type": "Expense", "vat_rate": null}
+  {"code": "6990", "name": "Rounding Adjustment", "category": "Expense", "type": "Expense", "vat_rate": null},
+  {"code": "4900", "name": "Exchange Gain (realised)", "category": "Revenue", "type": "Revenue", "vat_rate": null},
+  {"code": "5900", "name": "Exchange Loss (realised)", "category": "Expense", "type": "Expense", "vat_rate": null}
 ]

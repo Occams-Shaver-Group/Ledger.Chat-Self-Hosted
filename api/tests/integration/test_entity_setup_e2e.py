@@ -10,7 +10,7 @@ was written to) and serves the recorded mirrors back through
 
 Flow:
   create user (owner) → create entity → setup (uk_limited_company_vat +
-  bank account + £10,000 opening capital) → COA loaded (65 accounts),
+  bank account + £10,000 opening capital) → COA loaded (67 accounts),
   balanced DRAFT legs (Dr 1000 1,000,000 / Cr 3000 1,000,000), no Formance
   mirror yet (drafts are never posted by setup) → double setup refused
   (setup_state == complete) → approve via ``orchestrator.approve_entry`` —
@@ -339,7 +339,7 @@ async def test_entity_setup_e2e(monkeypatch) -> None:
                     ],
                 ),
             )
-            assert result.coa_count == 65
+            assert result.coa_count == 67
             assert result.ledger_name == entity.ledger_name
             assert len(result.bank_account_ids) == 1
             assert len(result.opening_transaction_ids) == 1
@@ -389,7 +389,7 @@ async def test_entity_setup_e2e(monkeypatch) -> None:
             status = await get_entity_status(db, entity.id)
             assert status.entity.id == entity.id
             assert status.has_coa is True
-            assert status.account_count == 65
+            assert status.account_count == 67
             assert len(status.bank_accounts) == 1
             assert status.pending_opening_transactions == []
             assert status.ledger_name == entity.ledger_name
@@ -505,7 +505,7 @@ async def test_entity_setup_resumes_after_partial_failure(monkeypatch) -> None:
             account_count = (
                 await db.execute(select(func.count()).select_from(Account))
             ).scalar_one()
-            assert account_count == 65
+            assert account_count == 67
 
             # ---- re-run RESUMES: no duplicate COA / banks / drafts
             result = await setup_entity(
