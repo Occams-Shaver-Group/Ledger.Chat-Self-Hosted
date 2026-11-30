@@ -14,8 +14,10 @@ limit is in the row rather than in a footnote.
 
 > This is a **self-hosted, single-company-first** bookkeeping system for sole
 > traders and companies in the **UK, the US and the EU**. Each company is set
-> up in its own country and keeps its books in **one currency** (GBP, USD or
-> EUR — there is no FX). It is functional but not yet production-certified —
+> up in its own country and keeps its books in **one base currency** (GBP, USD
+> or EUR), with explicit-rate foreign-currency documents, realised settlement
+> differences and period-end revaluation. It is functional but not yet
+> production-certified —
 > read [`README.md`](README.md#project-status-2026-11-29) before putting real
 > books in it.
 
@@ -89,9 +91,11 @@ limit is in the row rather than in a footnote.
 |---|---|---|
 | Add a company in the UK, US or EU | Add Company → Country | ✅ GB, US, DE, FR, IE, NL; the country decides the legal types, framework, currency, fiscal-year default and tax registration |
 | Get a chart of accounts that matches the country | Automatic | ✅ resolved **server-side** from country + legal type + tax flag (11 charts); a missing chart is a **422 before the company exists**, never a company with no books |
-| Keep one currency per company | Add Company | ✅ GBP/USD/EUR defaulted from the country; every money record inherits it and a request naming another currency is **422**. **No FX, no conversion** |
+| Record a foreign-currency document | Transaction/invoice create with `currency` + `exchange_rate` | ✅ the rate is **required, never defaulted**; postings are translated to the base currency; same-currency requests need no rate |
+| Settle a foreign invoice or bill and realise the difference | `POST /api/v1/invoices/{id}/settle`, `POST /api/v1/bills/{id}/settle` | ✅ caller supplies the **base cash** actually moved; gain/loss posts to 4900/5900; one full settlement per document |
+| Revalue open foreign AR/AP at a period end | `POST /api/v1/fx/revaluations`, `POST /api/v1/fx/bill-revaluations` | ✅ caller supplies the closing rate; unrealised gain/loss posts to 4910/5910 with a day-one reversal; settlement inside a revalued period is refused |
 | Get report wording your framework uses | Financial Reports | ✅ uk-gaap Turnover / Cost of Sales / Net Profit; us-gaap Revenue / Cost of Revenue / Net Income; IFRS Revenue / Cost of Sales / Profit for the Period — the **numbers are identical** |
-| Put the company on a cash basis | Add Company → Accounting basis | ⚠️ stored, but the P&L, balance sheet and aging answer **409** (this ledger records accrual entries; cash recognition needs payment allocation it does not do). The **trial balance still works** |
+| Put the company on a cash basis | Add Company → Accounting basis | ✅ the P&L recognises settled cash (accrual column and realisation trail beside it); the balance sheet and aging still answer **409** (cash semantics for them are not designed); the **trial balance works on both bases** |
 | Print the right seller identifiers | Invoice PDF | ✅ Company No + VAT (GB), EIN + Sales tax permit (US), Registration No + VAT ID (EU) — each line only when the value exists |
 | Correct a seeded tax rate | `tax_jurisdictions` table | ⚠️ integer **basis points**, so 8.25% is 825; 14 seeded defaults (not tax advice) and the seed never overwrites an edited row — there is no rates screen yet |
 | Name the state on an invoice line | `tax_state` on the line, or the UI's state picker | ✅ one registration may be omitted; an unregistered state is refused listing the registered states; chat **asks which state** when there are several |
@@ -100,7 +104,7 @@ limit is in the row rather than in a footnote.
 
 | You can | Where | Status |
 |---|---|---|
-| Profit & Loss, Balance Sheet, Trial Balance | Financial Reports pane | ✅ accrual companies; a cash-basis company's P&L and balance sheet are refused with 409, and its trial balance still runs |
+| Profit & Loss, Balance Sheet, Trial Balance | Financial Reports pane | ✅ accrual companies; a cash-basis company's P&L is computed from settled cash, its balance sheet is refused with 409, and its trial balance still runs |
 | Aged receivables / payables | Financial Reports pane | ✅ accrual companies (409 on a cash basis) |
 | Report labels that match your framework | Automatic | ✅ Turnover / Revenue vs Cost of Sales / Cost of Revenue vs Net Profit / Net Income / Profit for the Period; the numbers do not change |
 | Cash flow and funds statement | Financial Reports pane | ✅ |
@@ -156,3 +160,21 @@ limit is in the row rather than in a footnote.
 - [`USER_MANUAL.md`](USER_MANUAL.md) — step-by-step operator instructions.
 - [`docs/reviews/2026-11-28-code-review.md`](docs/reviews/2026-11-28-code-review.md) — the review that decided these statuses.
 - [`docs/contracts/`](docs/contracts/) — one file per feature, with the tests that prove it.
+
+## 9. EU e-invoices, validation and foreign currency (F64)
+
+| You can | Where | Status |
+|---|---|---|
+| Export an invoice as an EN 16931 e-invoice | `GET /api/v1/invoices/{id}/e-invoice?format=ubl\|cii&profile=en16931\|facturx` | ✅ UBL 2.1 and CII; the Factur-X profile requires BT-10 (buyer reference) |
+| Validate before sending | `…?dry_run=true` | ✅ the Python rule report **and** the official report: XSD plus the CEN Schematron (vendored, SHA-256-pinned, run with SaxonC) — `status: pass / fail / unverified` |
+| Download a hybrid Factur-X PDF | `GET /api/v1/invoices/{id}/factur-x` | ✅ the invoice PDF with `factur-x.xml` embedded, `/AF`, `/UF` and the Factur-X XMP; archived content-addressed |
+| Audit the PDF structure | `…/factur-x?dry_run=true` | ✅ structure checks and `conformance: unverified` (no false PDF/A claim; veraPDF optional via `VERAPDF_BIN`) |
+| Import a supplier's UBL/CII as a draft bill | `POST /api/v1/invoices/import-e-invoice` | ✅ expense account and (for a foreign bill) the rate are the caller's; duplicate and arithmetic refusals by name |
+| Know what the validator enforces | docs/loop/f64/CONTRACT-F64-2d.md | ✅ XSD + EN 16931 Schematron, BR-CL-14 ISO country normalisation, CII/UBL syntax rules |
+| Record and settle a foreign document | transaction/invoice create, settle endpoints | ✅ explicit rate, base postings, realised gain/loss (4900/5900) |
+| Revalue open foreign AR/AP at period end | `/api/v1/fx/revaluations`, `/api/v1/fx/bill-revaluations` | ✅ unrealised pair 4910/5910 with a day-one reversal |
+
+> Not built (hosted tier): rate feeds, Peppol access points, invoice email/pay
+> links, VIES, MTD ITSA, 1099-NEC, i18n, EU data residency. PDF/A-3
+> *conformance* is not claimed: the structure is produced and audited, and a
+> WeasyPrint source has no ICC output intent.

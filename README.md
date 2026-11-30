@@ -3,7 +3,9 @@
 A self-hosted accounting backend for sole traders and companies in the
 **UK, the US and the EU**. A company's country decides its legal types, chart
 of accounts, reporting framework, tax system and currency; the company keeps
-**one currency** (GBP, USD or EUR) and there is **no FX**. Every operation is
+**one base currency** (GBP, USD or EUR) and may record **foreign-currency
+documents** at an explicit transaction-date rate, with realised settlement
+differences and period-end revaluation (F64-3). Every operation is
 an HTTP endpoint and (most of them) an MCP tool, so an LLM
 agent can run the books; a small chat UI covers the same ground for a human.
 
@@ -16,7 +18,7 @@ system can do, where to do it, and — just as important — what it cannot do y
 
 ---
 
-## Project status (2026-11-29)
+## Project status (2026-11-30)
 
 This repository is **functional but not production-ready**. A full review is
 in [`docs/reviews/2026-11-28-code-review.md`](docs/reviews/2026-11-28-code-review.md).
@@ -24,7 +26,8 @@ The short version:
 
 | Area | State |
 |---|---|
-| Multi-jurisdiction (F63) | Implemented and deployed: Add Company is country-driven for **GB, US, DE, FR, IE and NL** — country → legal types → framework → currency → tax registration → accounting basis → fiscal year, with defaults filled from the profile. Migrations **036–038** (`jurisdiction_and_tax`, `legal_types_per_jurisdiction`, `line_jurisdiction`) — the live deployment is at schema 038. 11 charts (8 UK + `us_llc_accrual`, `us_c_corp_accrual`, `eu_generic_ifrs`), resolved **server-side** from country + legal type + registration; a missing chart is a 422 **before** the company row exists |
+| Multi-jurisdiction (F63) | Implemented and deployed: Add Company is country-driven for **GB, US, DE, FR, IE and NL** — country → legal types → framework → currency → tax registration → accounting basis → fiscal year, with defaults filled from the profile. Migrations **036–038** (`jurisdiction_and_tax`, `legal_types_per_jurisdiction`, `line_jurisdiction`). 11 charts (8 UK + `us_llc_accrual`, `us_c_corp_accrual`, `eu_generic_ifrs`), resolved **server-side** from country + legal type + registration; a missing chart is a 422 **before** the company row exists |
+| Compliance queue (F64) | **Implemented and deployed at schema 046**: cash-basis P&L (F64-1); EN 16931 e-invoice export — UBL 2.1 and Factur-X/CII — with **official XSD + Schematron validation** (vendored artefacts) and a hybrid Factur-X PDF (F64-2a–2d); supplier e-invoice import (F64-2b); a foreign-currency ledger with explicit rates, settlement differences and period-end revaluation for **both AR and AP** (F64-3a–3c-2). Cash-basis **balance sheet and aging stay refused** until their cash semantics are designed |
 | Tax records | Integer **basis points** (8.25% = 825), 14 seeded default rates in `tax_jurisdictions` (GB VAT; US OH/CA/NY/TX/FL/WA blended state+local; DE/FR/IE/NL VAT), and the seed never overwrites an edited row. These are defaults, not tax advice |
 | Sales tax and VAT returns | `GET /api/v1/tax/sales-tax-return` (collected tax by jurisdiction from posted invoices, credit notes netted, zero rows for registered states with no sales, one "no jurisdiction" row for exempt sales), `POST …/remit` drafts DR 2200 / CR bank without posting, `GET /api/v1/tax/vat-summary` (output tax by rate, input VAT from 2220, net payable). Each refuses the wrong tax system with 409 |
 | Double-entry engine, COA, contacts, transactions, invoices, bank import, reconciliation, VAT records, MTD payloads, reports, multi-entity scoping | Implemented; unit- and integration-tested |
@@ -34,7 +37,7 @@ The short version:
 | Authentication | **Enforced everywhere.** Every business router requires a JWT; the chat UI has a session login; the MCP gateway requires `MCP_AUTH_TOKEN` and refuses to start without it; the chat socket authenticates its handshake. The entities router has exactly **one** public route — `GET /api/v1/entities/setup-options`, which the Add Company form loads before any other entity call; `GET /api/v1/entities` and every other entity route still require a JWT |
 | Posting gate | **Enforced on four paths, not every one** — `POST /api/v1/transactions/{id}/post` (via `ensure_approved`), the orchestrator approve, the chat `gl.*` tools and `POST /invoices/{id}/approve`. At or above the 500 threshold (in the company's currency) a draft needs an approved request. Reconciliation `create_and_match`, invoice credit notes, the invoice cancel reversal and recurring processing post directly and are **not** gated (known gap, pre-existing) |
 | VAT to the ledger | Wired: return boxes derive from the 2210/2220 and Revenue/Expense movements, so a filing reflects the ledger. A US invoice credits **2200 Sales Tax Payable** instead (never recoverable); a VAT invoice credits 2210 |
-| Reports | Reversed originals are included, so a reversal nets to zero; the Postgres balance sheet carries current-period profit and balances. Line **wording follows the framework** (uk-gaap Turnover / us-gaap Revenue / IFRS Revenue) with identical numbers; a **cash-basis** company is refused with 409 for the P&L, balance sheet and aging, while the trial balance stays available on both bases |
+| Reports | Reversed originals are included, so a reversal nets to zero; the Postgres balance sheet carries current-period profit and balances. Line **wording follows the framework** (uk-gaap Turnover / us-gaap Revenue / IFRS Revenue) with identical numbers; a **cash-basis** company's P&L is computed from settled cash (the accrual column and the realisation trail are shown beside it); its balance sheet and aging are still refused with 409 (their cash semantics are not designed yet), while the trial balance stays available on both bases |
 | Invoice generation | The seller's own identity prints on the PDF, taken from the entity, under the jurisdiction's labels — Company No/VAT (GB), EIN/Sales tax permit (US), Registration No/VAT ID (EU), each line only when the value exists; the invoice is **refused** rather than printed with a wrong company |
 | Invoice approval | An invoice's DR/CR goes through the approval gate (approve → posted → download/send); its credit note and cancel reversal do not. `send` no longer posts; it archives the copy it issues |
 | In-app bug reporting | A 🐞 button in the topbar captures notes, console lines, failed requests, the commit and a screenshot. Every report is **triaged before it leaves the app** (a deterministic pre-screen plus JEV); a quarantined or held report is published nowhere |
@@ -92,10 +95,13 @@ because a plain-HTTP page makes Chrome block the invoice PDF download.
   models — pence for GBP, cents for USD, kept in the same integer columns.
   (Some invoice/VAT *calculations* still round through floats — see the
   review, findings 22–23.)
-- **One currency per company (no FX).** Every money record inherits the
-  entity's currency, a report email and the UI follow the active company, and
-  a request naming a different currency is a 422. There is no conversion
-  anywhere.
+- **One base currency per company; explicit FX.** Postings are always in the
+  entity's base currency. A foreign document carries an explicit
+  transaction-date rate (`exchange_rate_e8`, never defaulted, never fetched);
+  the journal is translated at that rate, settlement realises the difference
+  against a caller-supplied base cash amount, and a period end retranslates
+  open items at a caller-supplied closing rate. There is no rate feed, no
+  cross-company conversion and no inferred rate.
 - **Balanced entries.** `TransactionCreate` validates debits == credits and
   rejects zero/negative totals; `post_transaction` re-checks before insert.
   There is **no database-level sum-to-zero trigger**, so the "three layers"
@@ -170,12 +176,13 @@ because a plain-HTTP page makes Chrome block the invoice PDF download.
   Line wording follows the entity's framework (uk-gaap Turnover / Cost of
   Sales / Net Profit, us-gaap Revenue / Cost of Revenue / Net Income, IFRS
   Revenue / Cost of Sales / Profit for the Period) and the **numbers are
-  identical** across frameworks. A **cash-basis** company gets 409 for the
-  P&L, balance sheet and aging (this ledger records accrual entries, and
-  cash-basis recognition needs payment allocation it does not do); the trial
-  balance stays available on both bases.
+  identical** across frameworks. A **cash-basis** company's P&L is recognised
+  from settled cash (Sections 3h of the user manual), and its balance sheet
+  and aging answer 409 until cash semantics for them exist; the trial balance
+  stays available on both bases.
 - Multi-entity: entities, per-entity COA/ledger, country/currency/framework
-  and scoping on most read paths; one currency per company, no conversion.
+  and scoping on most read paths; one base currency per company, with
+  explicit-rate foreign documents.
 - Documents: PDF/JPG/PNG upload → OCR/text extraction → draft transaction →
   review and confirm; the uploaded file is stored and **linked to the entry it
   justifies**; the ledger description is composed from the facts (supplier +

@@ -4,7 +4,7 @@
 **Protocol:** Model Context Protocol (MCP)  
 **Transport:** Server-Sent Events (SSE)  
 **Port:** 3200  
-**Last Updated:** 2026-06-27, reviewed against code 2026-11-29 (alembic head 035)
+**Last Updated:** 2026-06-27, reviewed against code 2026-11-30 (alembic head 046)
 
 ---
 
@@ -28,6 +28,12 @@
 >   there is **no `invoice.approve` tool** (approval is API/UI only).
 > - The `vat.*` path-substitution bug is fixed, and `vat.preview_return` runs
 >   the period + calculate sequence. VAT boxes now derive from the ledger.
+> - **F64 is API/UI surface, not gateway surface.** The 44 gateway tool
+>   schemas do not expose `currency` or `exchange_rate`, and there are no
+>   e-invoice, Factur-X or revaluation tools. A foreign-currency document, an
+>   e-invoice export/validation, a supplier e-invoice import and an AR/AP
+>   revaluation are called on the REST API (see the user manual §F64); the
+>   chat path has its own FX facts but the gateway does not.
 > - Authentication is **required**: `MCP_AUTH_TOKEN` must be set or the
 >   gateway refuses to start, and `/sse` and `/message` answer 401 without
 >   `Authorization: Bearer <token>`. `MCP_ALLOW_UNAUTHENTICATED=1` is the

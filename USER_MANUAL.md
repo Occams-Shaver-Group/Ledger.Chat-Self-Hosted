@@ -20,6 +20,12 @@
 > invoicing (§3e), the invoice tool rows and posting payload (§4b–4c), roles
 > (§5), approvals (§6), and document/PDF storage (§10).
 >
+> **Added for F64 (compliance queue):** cash-basis P&L recognition (§F64),
+> EN 16931 e-invoices and their official validation, supplier e-invoice
+> import, the hybrid Factur-X PDF (§F64), and the foreign-currency ledger —
+> explicit rates, settlement differences and period-end revaluation for AR
+> and AP (§F64).
+>
 > **Added for F63 (multi-jurisdiction):** choosing a country at Add Company
 > and what each field means (§2d), tax registrations (§2d, §3e), a US invoice
 > and why one state is used automatically (§3e), the sales-tax return and its
@@ -96,9 +102,12 @@ Agentic Accounting is a **headless, LLM-native double-entry accounting system** 
 - Accountants and bookkeepers managing multiple clients
 - Developers and power users who want to automate accounting via AI agents
 
-Each company is set up in its own country and keeps **one currency** (GBP,
-USD or EUR). There is no FX and no conversion: a company sells, buys and
-reports in its own currency.
+Each company is set up in its own country and keeps its books in **one base
+currency** (GBP, USD or EUR). A document can be in a foreign currency when
+the caller states the transaction-date rate; its journal is translated into
+the base currency, settlement realises the difference, and a period end can
+retranslate what is still open. There is no rate feed and no inferred rate —
+see §F64.
 
 ### Two Operating Modes
 
@@ -247,7 +256,7 @@ module, because the form needs it before any other entity call.
 | **Country** | `GB`, `US`, `DE`, `FR`, `IE` or `NL`. Changing it re-fills the legal types, framework, currency and tax-registration block |
 | **Legal type** | Only the country's own list (see below). It selects the chart of accounts together with the tax flag |
 | **Framework** | The reporting framework the company keeps: `uk-gaap` or `ifrs` for GB, `us-gaap` for the US, `ifrs` for the EU. It changes report **wording**, not the numbers |
-| **Currency** | Read-only, the country's own: GBP, USD or EUR. One currency per company — there is no FX |
+| **Currency** | Read-only, the country's own: GBP, USD or EUR. This is the **base** currency; foreign-currency documents are recorded at an explicit rate (§F64) |
 | **Fiscal year start** | `MM-DD`, defaulted from the country: `04-06` for GB, `01-01` for the US and EU |
 | **Accounting basis** | `accrual` (default) or `cash`. See §3h for what a cash company can and cannot report |
 | **Tax registration** | GB: a *VAT registered* tick, a VAT number and a scheme; US: one or more **states**; EU: a **VAT ID** |
@@ -676,14 +685,16 @@ be accounted for by the recipient.”
 
 #### Which currency the invoice prints
 
-The company's currency, always. The PDF prints its **symbol** (`$1,200.00`,
-`€1,200.00`) and keeps the currency code row; an unknown code prints the code
-itself (`JPY 1,234.56`) rather than a guessed symbol. Every money record
-inherits the company's currency, and a request naming a different one is a
-**422** — this is one set of books, not a conversion. If the symbol is wrong
-the company's currency is wrong: it defaults from the country at Add Company,
-and changing it on an existing company means moving the country, framework
-and tax system with it — a half-move is refused.
+The invoice's **document currency**, which is the company's base currency
+unless the invoice was created with a foreign currency and an explicit
+exchange rate. The PDF prints its **symbol** (`$1,200.00`, `€1,200.00`) and
+keeps the currency code row; an unknown code prints the code itself
+(`JPY 1,234.56`) rather than a guessed symbol. The journal is always in the
+base currency at the transaction-date rate; reporting never converts one
+company's books into another's. If the symbol on a base-currency invoice is
+wrong the company's currency is wrong: it defaults from the country at Add
+Company, and changing it on an existing company means moving the country,
+framework and tax system with it — a half-move is refused.
 
 #### Approving an Invoice
 
@@ -2143,6 +2154,151 @@ recoverable**.
 - Sequential per year; resets each January
 - Invoice references: `INV-YYYY-NNNN`
 - Credit notes: `CN-YYYY-NNNN`
+
+
+---
+
+## F64 — cash basis, EU e-invoices and foreign currency
+
+This chapter covers the compliance features added after F63. The API
+contracts are in `docs/loop/f64/` (`CONTRACT-F64-1.md`, `CONTRACT-F64-2*.md`,
+`CONTRACT-F64-3*.md`).
+
+### F64.1 Cash-basis P&L
+
+A company whose **Accounting basis** is `cash` gets a Profit & Loss built
+from **settled cash**, not from accrual entries:
+
+- Revenue is recognised when a receipt settles the invoice; expenses when a
+  bill is paid. The report shows the accrual column and the settlement trail
+  beside the cash figures, so the difference is auditable, and it names its
+  own limits.
+- An invoice marked paid with no recorded receipt is a **provisional
+  declaration**: when the cash is later recorded, recognition moves to the
+  receipt date.
+- A foreign invoice settled through the settlement endpoint is complete even
+  when the base cash differs from the document amount; the realised
+  exchange gain/loss is recognised on the settlement date as
+  `fx_realised`.
+- The **balance sheet and aging are still refused with 409** on a cash
+  company: their cash semantics (no debtors/creditors) are a later
+  iteration. The trial balance is basis-independent and still runs.
+
+### F64.2 EN 16931 e-invoices (UBL and CII)
+
+`GET /api/v1/invoices/{id}/e-invoice` returns the invoice as an EN 16931
+document:
+
+| Parameter | Values | Meaning |
+|---|---|---|
+| `format` | `ubl` (default) or `cii` | UBL 2.1, or the CII syntax Factur-X uses |
+| `profile` | `en16931` (default) or `facturx` | the Factur-X profile requires **BT-10**, the buyer reference |
+| `pretty` | `true` | human-readable XML; **never archived** |
+| `dry_run` | `true` | JSON report instead of the document: the Python rules **and** the official layers |
+
+The document is archived content-addressed when it is produced (a second
+download reuses the stored copy), and an invoice needs to be **issued**
+(approved, numbered, not cancelled) before a document exists.
+
+### F64.3 Official validation
+
+`?dry_run=true` answers the Python rule report plus `official`:
+
+- **XSD** validation against the vendored official UBL 2.1 / CII D16B
+  schemas.
+- **Schematron** validation with the official EN 16931 rules (run with
+  SaxonC). Each failed assertion names its rule (`BR-CL-14`, `BR-Z-05`, …)
+  and location.
+- `status` is `pass`, `fail` or `unverified`. `unverified` means the
+  Schematron engine is unavailable in this install — it is **not** a pass,
+  and `valid` is `null`. The artefacts are pinned by SHA-256; a missing or
+  modified one is a deploy defect, never a silent pass.
+
+Every party's country is normalised to an ISO 3166-1 code (for example
+`United Kingdom` → `GB`); a value that is neither a code nor a known name is
+refused with `country_not_iso` instead of producing an invalid document.
+
+### F64.4 Hybrid Factur-X PDF
+
+`GET /api/v1/invoices/{id}/factur-x` returns the invoice PDF with the CII
+e-invoice embedded as `factur-x.xml`, the `/AF` and `/UF` entries, and the
+Factur-X XMP metadata. The source is the **archived sent PDF** (F53); a sent
+invoice with no archived copy is refused rather than re-rendered. The
+hybrid is archived content-addressed and linked to the invoice; two builds
+of the same invoice are byte-identical.
+
+`?dry_run=true` returns the CII official report **and** a structural PDF
+audit (`structure-pass` / `structure-fail` with each check). The audit never
+claims PDF/A-3 conformance: `conformance` stays `unverified` unless
+`VERAPDF_BIN` points at a veraPDF CLI, because a WeasyPrint source has no ICC
+output intent.
+
+### F64.5 Supplier e-invoice import
+
+`POST /api/v1/invoices/import-e-invoice` turns a supplier's UBL or CII
+document into a **draft bill**:
+
+- the expense account and, for a foreign bill, the exchange rate are the
+  caller's facts — the importer never guesses an account or a rate;
+- a document that does not add up, a duplicate supplier invoice, an unknown
+  supplier, or an invoice addressed to another company is refused by name;
+- allowances and credit notes are refused rather than silently dropped.
+
+### F64.6 Foreign currency — rates, settlement, revaluation
+
+**Recording.** A transaction or invoice in a foreign currency requires
+`exchange_rate` (a decimal string; base minor per document minor). It is
+never defaulted or fetched. Postings are stored in the **base** currency at
+that rate; `total_amount` stays the document total. A same-currency request
+must not carry a rate other than 1.
+
+**Settlement (realised difference).**
+
+```
+POST /api/v1/invoices/{invoice_id}/settle
+{"settled_on": "2026-02-10", "amount_base": 105000, "bank_account_code": "1010"}
+```
+
+The caller supplies the **base cash the bank actually moved**. For an
+invoice: DR bank / CR AR / gain to 4900 or loss to 5900. For a supplier bill:
+
+```
+POST /api/v1/bills/{bill_id}/settle
+{"settled_on": "2026-02-10", "amount_base": 82000, "bank_account_code": "1010"}
+```
+
+the sign is the mirror of the receivable: DR AP / CR bank, the difference to
+4900 (gain) or 5900 (loss). A retry reuses the same payment only when amount
+and date match; a different request is a named 409. One full settlement per
+document — partial allocations are not built.
+
+A bill is a **posted transaction** that credits AP `2000` with expense legs;
+there is no separate bill document. `GET …/bills/{id}/settlement` reads the
+stored allocation.
+
+**Revaluation (unrealised difference).**
+
+```
+POST /api/v1/fx/revaluations
+{"period_end": "2026-03-31", "rates": {"EUR": "0.90"}, "entity_id": "…"}
+
+POST /api/v1/fx/bill-revaluations
+{"period_end": "2026-03-31", "rates": {"EUR": "0.90"}, "entity_id": "…"}
+```
+
+Each run selects the entity's **open** foreign items (an invoice by its
+status and settlements; a bill by the settlement view showing it fully
+outstanding), posts the difference to the unrealised pair and reverses it on
+the first day of the next period. For receivables a rise is a gain (DR AR /
+CR 4910); for payables a rise is a **loss** (DR 5910 / CR AP). A zero
+difference posts nothing, a re-run creates nothing, and settling on or
+before a revaluation's period end is refused (409) — settle on the reversal
+day or later to realise against the original carrying amount.
+
+**Ledger effect.** Realised differences (4900/5900) and unrealised ones
+(4910/5910) are separate accounts. Existing companies do not get the four
+accounts silently; a run that needs one refuses with a named 422 until it is
+added to the chart. Cash-basis reports ignore the unrealised pair entirely.
 
 ### Agent Compatibility
 
