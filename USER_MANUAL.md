@@ -2,7 +2,7 @@
 # Agentic Accounting — User Manual
 
 **Version 0.3.0**  
-**Last reviewed against code: 2026-11-30 (alembic head 046)**
+**Last reviewed against code: 2026-12-01 (alembic head 052)**
 
 ---
 
@@ -181,10 +181,10 @@ export LLM_API_KEY=...            # DeepSeek by default
 docker compose up -d postgres redis minio formance-postgres formance-ledger accounting-api
 
 # Step 6: The API container runs `alembic upgrade head` in its entrypoint
-# before serving (head 046). Without Docker, the manual step is:
+# before serving (head 052). Without Docker, the manual step is:
 # docker compose run --rm accounting-api alembic upgrade head
 
-# The 14 default tax rates come from a service, not a migration. The API
+# The 17 default tax rates come from a service, not a migration. The API
 # seeds them at startup (idempotent, never overwriting a rate you edited),
 # so a fresh install needs no separate command; starting accounting-api is
 # enough.
@@ -444,13 +444,25 @@ books with `POST /api/v1/entities/{id}/setup`.
   entry — use the forms, the Invoices panel or the API for those
 - The paperclip uploads a PDF/JPG/PNG as a bill; the extraction becomes a
   draft in Entry preview (see §3b)
+- The transcript belongs to the **selected company**: each entity keeps its
+  own conversation and its own audit session, so switching company loads that
+  company's chat and switching back restores it. A switch while a reply is in
+  flight is held until the reply arrives, so an answer is never filed under
+  the wrong company
+- The chat offers the **company's own country VAT rates** (a German book is
+  offered 19%, 7%, 0% and exempt — not the UK four), taken from the seeded
+  tax tables
 
 **The right-hand pane.** The **Invoices** panel sits below the chat and above
 **Entry preview**; **Financial Reports** follow, and **Books in plain
 English** and **Contacts** sit above the chat. The Invoices panel lists
 invoices; `+ New` opens an expandable card that creates a draft with lines in
-the company's currency and a tax rate per line (the four UK VAT rates on a GB
-company, or a state picker on a US one); clicking an invoice shows its card. The
+the company's currency and a tax rate per line. A US company gets a state
+picker built from its registrations; a VAT company's dropdown still offers the
+four UK labels **20% / 5% / 0% / exempt**, even on a German, French, Irish or
+Dutch book — the API accepts any rate label (19%, 23%, 21%, 8.25%…) and the
+chat offers the company's own country rates, but the panel's fixed dropdown is
+a known gap. Clicking an invoice shows its card. The
 draft's DR/CR is rendered into the shared Entry preview, where Approve and
 Reject sit. Once the journal is posted, the card offers Download PDF and
 Send. The seller's address on the printed invoice is asked for when the
@@ -747,12 +759,16 @@ Approval is the step that creates and posts the journal:
 There is **no `invoice.approve` MCP tool**. Approval is the UI's Approve
 button or the API call above. `send` cannot substitute for it: see below.
 
-> **Single-user books.** At or above the threshold with no independent
-> approver, the request is decided at creation and recorded as
-> **self-authorised** (`solo_approver`, the requester as approver, a comment
-> saying it is not a second signature), rather than being left pending for a
-> person who does not exist. That shortcut is role-gated: a requester whose
-> role is not owner/admin/accountant/bookkeeper is not auto-decided. See §6.
+> **Single-signer books.** A book is single-signer by **declaration** (the
+> sandbox sets `SANDBOX_MODE=1`), not by counting user rows — every sandbox
+> visitor gets an ephemeral demo user, and counting them would look like a
+> committee. At or above the threshold such a book decides the request at
+> creation and records it as **self-authorised** (`solo_approver`, the
+> requester as approver, a comment saying it is not a second signature):
+> exactly one signer, never an automatic zero-signer approval, and never a
+> request left pending for a person who does not exist. That shortcut is
+> role-gated: a requester whose role is not
+> owner/admin/accountant/bookkeeper is not auto-decided. See §6.
 
 #### Sending an Invoice
 
@@ -1150,6 +1166,12 @@ What happens next is deliberate:
   The stored `context` (console, requests, error detail) and the screenshot
   are kept as the private record — treat the database as sensitive. There is
   no screenshot-metadata redaction because no screenshot metadata is stored.
+- **What the report carries.** The view, the build, the user agent, the
+  active company and the **chat session id** travel in the report's context.
+  The view and company are published with the issue; the chat session id
+  stays in the private record, so whoever fixes the bug can read the exact
+  conversation with `GET /api/v1/orchestrator/sessions/{session_id}`
+  (hash-chain verified on read) without publishing it.
 - **A fixing agent may pick it up.** A worker checks every 30 minutes, and for
   one issue at a time it reproduces the defect, fixes it, runs both test suites
   and opens a **pull request**. It never merges and it never pushes to `main` —
@@ -1459,13 +1481,16 @@ pre-existing gap, recorded against the approval-gate finding (19/20) in
    retrying the post succeeds.
 4. A rejection cancels the request; the entry stays unposted.
 
-**A request nobody can decide is not left waiting.** When there is no
-independent approver (a single-user book), the request is decided at
-creation and recorded as **self-authorised**: `solo_approver` is true, the
-requester is the approver, and the step comment says it is not a second
-signature. Migration 032 corrected the rows the old code had stranded. The
-shortcut is **role-gated** — a requester whose role is not
-owner/admin/accountant/bookkeeper is not auto-decided; the request stays
+**A request nobody can decide is not left waiting.** A book is
+single-signer by **declaration**, not by counting user rows: the sandbox sets
+`SANDBOX_MODE=1`, because every visitor gets an ephemeral demo user and a
+one-person trial would otherwise look like a committee. On such a book the
+request is decided at creation and recorded as **self-authorised**:
+`solo_approver` is true, the requester is the approver, and the comment says
+it is not a second signature. There is always exactly **one** signer — never
+an automated zero-signer approval. Migration 032 corrected the rows the old
+code had stranded. The shortcut is **role-gated** — a requester whose role is
+not owner/admin/accountant/bookkeeper is not auto-decided; the request stays
 pending, because that role could not approve a level anyway.
 
 ### Threshold Levels
@@ -1509,7 +1534,7 @@ POST /api/v1/approvals/{approval_id}/reject
 ```
 
 A requester cannot approve their own request while another approver exists
-(403). On a single-user book their own decision is the only one available,
+(403). On a single-signer book their own decision is the only one available,
 and it is recorded rather than refused.
 
 ### Viewing Pending Approvals
@@ -2036,7 +2061,7 @@ recoverable**.
 |---|---|
 | **GB** (VAT) | 20% (2000), 5% (500), 0% (0), exempt (0) |
 | **US** (sales tax) | OH 7.25% (725), CA 8.75% (875), NY 8.5% (850), TX 8.25% (825), FL 7% (700), WA 8.9% (890) |
-| **DE** (VAT) | 19% (1900) |
+| **DE** (VAT) | 19% (1900), 7% (700), 0% (0), exempt (0) |
 | **FR** (VAT) | 20% (2000) |
 | **IE** (VAT) | 23% (2300) |
 | **NL** (VAT) | 21% (2100) |

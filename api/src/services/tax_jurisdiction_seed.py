@@ -14,7 +14,7 @@ US sales tax is not.
 
 The F63-1 unique index is on ``(country, COALESCE(state,''),
 COALESCE(locality,''), label)``, so the four UK labels are four rows at the
-same country scope and all 14 seed rows can coexist.
+same country scope and all 17 seed rows can coexist.
 """
 
 from __future__ import annotations

@@ -32,22 +32,22 @@ The short version:
 | Area | State |
 |---|---|
 | Multi-jurisdiction (F63) | Implemented and deployed: Add Company is country-driven for **GB, US, DE, FR, IE and NL** — country → legal types → framework → currency → tax registration → accounting basis → fiscal year. The form fills framework and legal type from the profile; the raw API requires both for non-GB entities (only currency, tax system and fiscal year default). Migrations **036–038** (`jurisdiction_and_tax`, `legal_types_per_jurisdiction`, `line_jurisdiction`). 11 charts (8 UK + `us_llc_accrual`, `us_c_corp_accrual`, `eu_generic_ifrs`), resolved **server-side** from country + legal type + registration when the client omits `template_name`; the chart is preflighted before the company row is created, though a later setup failure can still leave an entity without books |
-| Compliance queue (F64) | **Implemented and deployed at schema 046**: cash-basis P&L (F64-1); EN 16931 e-invoice export — UBL 2.1 and Factur-X/CII — with **official XSD + Schematron validation** (vendored artefacts) and a hybrid Factur-X PDF (F64-2a–2d); supplier e-invoice import (F64-2b); a foreign-currency ledger with explicit rates, settlement differences and period-end revaluation for **both AR and AP** (F64-3a–3c-2). Cash-basis **balance sheet and aging stay refused** until their cash semantics are designed |
-| Tax records | Integer **basis points** (8.25% = 825), 14 default rates in `tax_jurisdictions` (GB VAT; US OH/CA/NY/TX/FL/WA blended state+local; DE/FR/IE/NL VAT), seeded at API boot since F64-2e and idempotent — the seed never overwrites an edited row. These are defaults, not tax advice |
+| Compliance queue (F64) | **Implemented and deployed** (F64 landed at schema 046; head is now 052): cash-basis P&L (F64-1); EN 16931 e-invoice export — UBL 2.1 and Factur-X/CII — with **official XSD + Schematron validation** (vendored artefacts) and a hybrid Factur-X PDF (F64-2a–2d); supplier e-invoice import (F64-2b); a foreign-currency ledger with explicit rates, settlement differences and period-end revaluation for **both AR and AP** (F64-3a–3c-2). Cash-basis **balance sheet and aging stay refused** until their cash semantics are designed |
+| Tax records | Integer **basis points** (8.25% = 825), 17 default rates in `tax_jurisdictions` (GB 20/5/0/exempt; US OH/CA/NY/TX/FL/WA blended state+local; DE 19/7/0/exempt; FR 20%; IE 23%; NL 21%), seeded at API boot since F64-2e and idempotent — the seed never overwrites an edited row. These are defaults, not tax advice |
 | Sales tax and VAT returns | `GET /api/v1/tax/sales-tax-return` (collected tax by jurisdiction from posted invoices, credit notes netted, zero rows for registered states with no sales, one "no jurisdiction" row for exempt sales), `POST …/remit` drafts DR 2200 / CR bank without posting, `GET /api/v1/tax/vat-summary` (output tax by rate, input VAT from 2220, net payable). Each refuses the wrong tax system with 409 |
 | Double-entry engine, COA, contacts, transactions, invoices, bank import, reconciliation, VAT records, UK MTD submission, reports, multi-entity scoping | Implemented; unit- and integration-tested. MTD is a real HMRC client (test API by default) with MVP limits: the period key is hardcoded `#001`, the UK gate checks the active entity, and the digital-link check is arithmetic |
 | Formance mirror + parity checker | Implemented; live suite passes against Formance v2.3.21 |
-| Chat UI (`chat-ui/`) | Implemented: entity switcher, COA/contacts/accounts admin, chat, plain-English books, invoices (draft → approve → PDF/send, correctable in place), Financial Reports, collapsible panes, and in-app bug reporting |
+| Chat UI (`chat-ui/`) | Implemented: entity switcher, COA/contacts/accounts admin, chat with a **per-company transcript**, plain-English books, invoices (draft → approve → PDF/send, correctable in place), Financial Reports, collapsible panes, and in-app bug reporting. The server keeps an append-only, hash-chained audit of every orchestrator turn, linked to the draft it produced |
 | MCP gateway (`gateway/`) | 44 tools over SSE, every one executed by the API's own `ToolExecutor` (`POST /api/v1/tools/execute`) — the chat's implementation, not a REST guess. Auth is fail-closed (`MCP_AUTH_TOKEN`); money tools run as the gateway's API user and pass the posting gate |
 | Authentication | **Enforced everywhere.** Every business router requires a JWT; the chat UI has a session login; the MCP gateway requires `MCP_AUTH_TOKEN` and refuses to start without it; the chat socket authenticates its handshake. The entities router has exactly **one** public route — `GET /api/v1/entities/setup-options`, which the Add Company form loads before any other entity call; `GET /api/v1/entities` and every other entity route still require a JWT |
-| Posting gate | **Enforced on four paths, not every one** — `POST /api/v1/transactions/{id}/post` (via `ensure_approved`), the orchestrator approve, the chat `gl.*` tools and `POST /invoices/{id}/approve`. At or above the 500 threshold (in the company's currency) a draft needs an approved request. Reconciliation `create_and_match`, invoice credit notes, the invoice cancel reversal and recurring processing post directly and are **not** gated (known gap, pre-existing) |
+| Posting gate | **Enforced on four paths, not every one** — `POST /api/v1/transactions/{id}/post` (via `ensure_approved`), the orchestrator approve, the chat `gl.*` tools and `POST /invoices/{id}/approve`. At or above the 500 threshold (in the company's currency) a draft needs an approved request. A book explicitly declared **single-signer** (the sandbox trial, `SANDBOX_MODE=1`) records the requester's own decision as `self_authorised` — one signer, never an automated zero-signer approval. Reconciliation `create_and_match`, invoice credit notes, the invoice cancel reversal and recurring processing post directly and are **not** gated (known gap, pre-existing) |
 | VAT to the ledger | Wired: return boxes derive from the 2210/2220 and Revenue/Expense movements, so a filing reflects the ledger. A US invoice credits **2200 Sales Tax Payable** instead (never recoverable); a VAT invoice credits 2210 |
 | Reports | Reversed originals are included, so a reversal nets to zero; the Postgres balance sheet carries current-period profit and balances. Line **wording follows the framework** (uk-gaap Turnover / us-gaap Revenue / IFRS Revenue) with identical numbers; a **cash-basis** company's P&L is computed from settled cash (the accrual column and the realisation trail are shown beside it); its balance sheet and aging are still refused with 409 (their cash semantics are not designed yet), while the trial balance stays available on both bases |
 | Invoice generation | The seller's own identity prints on the PDF, taken from the entity, under the jurisdiction's labels — Company No/VAT (GB), EIN (US; a state sales-tax permit number is not captured), Registration No/VAT ID (EU), each line only when the value exists; the invoice is **refused** rather than printed with a wrong company |
 | Invoice approval | An invoice's DR/CR goes through the approval gate (approve → posted → download/send); its credit note and cancel reversal do not. `send` no longer posts; it archives the copy it issues |
-| In-app bug reporting | A 🐞 button in the topbar captures notes, console lines, failed requests (with a bounded redacted error detail), the commit and a screenshot; the buffer survives a reload. Every report is **triaged before publication** (a deterministic pre-screen plus JEV) — note the JEV call itself sends the notes and up to 4,000 characters of console to OpenRouter. A quarantined or held report is published nowhere. `DISABLE_EXTERNAL_EGRESS=true` forbids that call entirely (see [Air-gapped operation](#air-gapped-operation-disable_external_egress)) |
+| In-app bug reporting | A 🐞 button in the topbar captures notes, console lines, failed requests (with a bounded redacted error detail), the commit, the chat session id and a screenshot; the buffer survives a reload. Every report is **triaged before publication** (a deterministic pre-screen plus JEV) — note the JEV call itself sends the notes and up to 4,000 characters of console to OpenRouter. A quarantined or held report is published nowhere. `DISABLE_EXTERNAL_EGRESS=true` forbids that call entirely (see [Air-gapped operation](#air-gapped-operation-disable_external_egress)) |
 | Automated bug fixing | A worker picks up `auto-fix` issues every 30 minutes (oldest first), fixes one in its own clone and opens a **pull request a human merges** — there is no code path that pushes to `main`. It asks the agent to run both suites; it does not run or gate them itself |
-| Approvals on a single-user book | A request no one else can decide is **decided and recorded** (self-authorised), instead of stranding the entry |
+| Approvals on a single-user book | A request no one else can decide is **decided and recorded** (`self_authorised`, one signer), instead of stranding the entry. A sandbox/trial book is single-signer by declaration (`SANDBOX_MODE=1`), not by counting user rows. Below the threshold the mode is `not_required`: no request exists |
 | Documents | Uploaded bills are stored in Postgres with a SHA-256 content address (25 MiB cap); a bill's supplier number is kept and a second entry of the same bill is refused |
 | Document storage | Uploaded files are stored; every invoice **sent since F53** has an archived copy of the PDF it issued, and downloads return the bytes. A sent invoice with no archive answers 409 `invoice_pdf_not_archived` |
 | Schedules, email | A runner ticks every 60 s, runs due report schedules and recurring templates, and mails reports through SMTP **or AgentMail via the capability broker** (the inbox key stays in the vault) — recording `sent` / `generated` / `no_mailer` / `failed` |
@@ -78,7 +78,7 @@ contract for the 44 tools, not the installer.
    (SSE :3200)      │ 44 tools     │        │ accounting-  │      ┌──────────────┐
                     └──────────────┘        │ api          │─────►│ Formance     │
                     ┌──────────────┐        │ FastAPI      │      │ ledger :3068 │
-   Browser ────────►│ chat-ui      │───────►│ 137 ops      │      └──────────────┘
+   Browser ────────►│ chat-ui      │───────►│ 155 ops      │      └──────────────┘
    (:3002)          │ :3000        │        │ :8000        │      ┌──────────────┐
                     └──────────────┘        └──────┬───────┘─────►│ Postgres     │
                                                    │              └──────────────┘
@@ -88,7 +88,7 @@ contract for the 44 tools, not the installer.
 
 | Service | Container port | Host default | Notes |
 |---|---|---|---|
-| `accounting-api` | 8000 | `${API_PORT:-8000}` | FastAPI, 137 operations |
+| `accounting-api` | 8000 | `${API_PORT:-8000}` | FastAPI, 155 operations |
 | `mcp-gateway` | 3200 | `${MCP_PORT:-3200}` | SSE transport, 44 mapped tools |
 | `chat-ui` | 3000 | `${UI_PORT:-3002}` | only with `--profile ui` |
 | `postgres` | 5432 | 5432 | app database |
@@ -228,7 +228,7 @@ because a plain-HTTP page makes Chrome block the invoice PDF download.
   kept and a duplicate bill is refused with **409 `duplicate_document`**.
 - Approvals: threshold tiers and a multi-level service (see limits).
 - Recurring templates: CRUD, pause/resume, process.
-- Chat UI: 43 proxy routes — health, entity switcher, COA/contact/account CRUD,
+- Chat UI: 51 proxy routes — login/session, health, entity switcher, COA/contact/account CRUD,
   chat (11 constructor skills + 5 query types), plain-English books, reports,
   bug reports. Every pane collapses to its header, and the invoice list is
   filtered by issue date (this month / 30 / 90 days / year / all / custom)
@@ -295,9 +295,9 @@ preconditions are:
    and set `KATRA_ENABLED=true` plus `KATRA_MCP_URL` in `.env`. Pointing at
    an external Katra (or another memory service) needs only `KATRA_MCP_URL`.
 2. **Migrations and the default tax rates.** The API container runs
-   `alembic upgrade head` in its entrypoint before serving (head `046`).
+   `alembic upgrade head` in its entrypoint before serving (head `052`).
    Without Docker, `alembic upgrade head` from `api/` is still the manual
-   step. The 14 default tax rates come from a service
+   step. The 17 default tax rates come from a service
    (`seed_tax_jurisdictions`), not a migration: the API seeds them on boot,
    idempotently, and never overwrites an edited row — a deployment that only
    runs `alembic upgrade` and then starts the API needs no extra step.
@@ -337,11 +337,34 @@ set both read them, which is a team decision, not a default. An AGMT process
 has a 350 MB floor, which is why raw transcripts stay in Postgres and AGMT is
 for distilled memory.
 
+Chat turns are also scoped per company: the chat UI keeps each entity's
+transcript and its own audit session id under a per-entity local-storage key,
+and a company switch loads that company's conversation (a switch mid-reply is
+held until the turn finishes, so a reply is never filed under the wrong
+company). Each request carries its `entity_id`, and the server records the
+turn against that book.
+
+### Orchestrator chat audit (F71)
+
+Beside the transcript the server keeps `orchestrator_turns`, an append-only
+record with one row per user and assistant turn — the exact prompt, the
+structured response (preview legs, clarification, error), the user, the
+entity and the draft transaction it produced. A per-session SHA-256 chain
+(`prev_hash` → `hash`) makes tampering detectable, and
+`GET /api/v1/orchestrator/sessions/{session_id}` returns the turns *and* the
+verification result, so the response itself says whether the transcript is
+intact. A non-admin may only read a session whose turns are all their own.
+The identifiers are deliberately plain UUIDs, not foreign keys: a cascading
+delete would rewrite a row covered by its own hash. Recording is additive and
+best-effort — a failed audit write is logged and never breaks the chat
+response — and the response carries `X-Chat-Session`, the same id the bug
+report attaches. The table is live-migrated on boot.
+
 ---
 
 ## API surface
 
-**153 operations over 126 paths** (25 route modules, 26 tags including
+**155 operations over 128 paths** (26 route modules, 28 tags including
 Health), described by the live OpenAPI schema at
 `/docs` and `/openapi.json`. Groups: auth, entities, coa, contacts,
 transactions, orchestrator, chat, invoices, bank, bank rules, reconciliation,
