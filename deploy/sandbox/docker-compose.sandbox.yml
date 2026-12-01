@@ -23,7 +23,12 @@ services:
   accounting-api:
     build:
       dockerfile: Dockerfile.sandbox
-    depends_on: !reset
+    # !override, not !reset: !reset nulls the whole mapping, so the API starts
+    # with no Postgres gate, races its first migration on a wiped volume,
+    # exits once, and aborts the reset's `up` (formance/gateway then never
+    # start). !override replaces the base list with these two gates and drops
+    # the disabled minio.
+    depends_on: !override
       postgres:
         condition: service_healthy
       redis:

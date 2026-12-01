@@ -152,7 +152,22 @@ compose_down() {
 }
 
 compose_up() {
-  docker compose --profile ui up -d --build
+  local attempt
+  # The first boot after `down -v` is the fragile one: the API runs its
+  # migrations there. Retry the whole bring-up instead of aborting with the
+  # stack half-started — Compose creates dependents before the API is healthy
+  # and skips them when that gate fails, which leaves formance/gateway in
+  # "Created" and every Formance report returning 500.
+  for attempt in 1 2 3; do
+    if docker compose --profile ui up -d --build; then
+      # A cheap second pass starts anything the first pass skipped.
+      docker compose --profile ui up -d
+      return 0
+    fi
+    step "compose up failed (attempt ${attempt}/3); retrying in 15s"
+    sleep 15
+  done
+  return 1
 }
 
 wait_for_url() {
