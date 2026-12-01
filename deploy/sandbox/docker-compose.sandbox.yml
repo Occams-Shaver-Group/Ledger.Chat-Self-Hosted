@@ -39,6 +39,10 @@ services:
       SCHEDULER_ENABLED: "0"
       KATRA_ENABLED: "false"
       MEMORY_BACKEND: "postgres"
+      # Direct JEV key: this VM cannot reach thebrick's tailnet capability
+      # broker. Empty keeps the broker path; the triage gate fails closed.
+      # Set from Secret Manager by sandbox-bootstrap.sh.
+      JEV_API_KEY: ${JEV_API_KEY:-}
       BUG_REPORT_GITHUB_REPO: "Occams-Shaver-Group/Ledger.Chat-Self-Hosted"
       BUG_REPORT_LABELS: "bug,auto-fix,sandbox"
       BUG_REPORT_EMAIL: "support@ledger-chat.com"

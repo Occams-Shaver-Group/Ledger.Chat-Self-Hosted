@@ -19,6 +19,10 @@ The verdict is stored on the row (``risk_score``, ``triage_layer``), so a
 threshold can be re-evaluated against reports already collected instead of
 argued about.
 
+Two transports are supported: the Katra capability broker (the default) and a
+direct provider key (``JEV_API_KEY``) for deployments that cannot reach the
+broker, such as the public sandbox VM.
+
 **Failure is closed.** If the broker or JEV is unavailable the report is
 ``held`` — filed nowhere, mailed nowhere — because "we could not check" is not
 "it is clean".
@@ -32,10 +36,18 @@ import re
 from dataclasses import dataclass
 from typing import Any, Optional
 
+import httpx
+
 from src.services.vault_capability import CapabilityError, capability_configured, post_json
 
 #: The broker prefix: JEV_VAULT_URL / JEV_VAULT_SECRET_ID / JEV_VAULT_SERVICE.
 PREFIX = "JEV"
+
+#: A direct provider key for deployments that cannot reach the capability
+#: broker (the public sandbox VM cannot reach thebrick's tailnet broker).
+#: When set it takes precedence; the key is read from the environment and is
+#: never logged.
+DIRECT_KEY_ENV = "JEV_API_KEY"
 
 DECISIONS_URL = "https://openrouter.ai/api/alpha/decisions"
 MODEL = "~typesafe/jev-latest"
@@ -80,9 +92,17 @@ class TriageVerdict:
         return self.decision in ("file", "flag")
 
 
+class JevUnavailable(RuntimeError):
+    """A direct JEV call could not be made (network or provider error)."""
+
+
+def _direct_key() -> str:
+    return (os.getenv(DIRECT_KEY_ENV) or "").strip()
+
+
 def configured() -> bool:
     """True when JEV could actually be asked."""
-    return capability_configured(PREFIX)
+    return bool(_direct_key()) or capability_configured(PREFIX)
 
 
 def _clamp(text: str, limit: int) -> str:
@@ -147,6 +167,28 @@ def _question() -> dict[str, Any]:
     }
 
 
+async def _post_direct(key: str, payload: dict[str, Any]) -> tuple[int, str]:
+    """Call JEV directly with a provider key, bypassing the broker.
+
+    Only deployments that cannot reach the capability broker use this path.
+    The key goes in the Authorization header and is never logged.
+    """
+    headers = {
+        "Authorization": f"Bearer {key}",
+        "user-agent": "ledger-chat-bug-report",
+        "HTTP-Referer": "https://ledger-chat.com",
+        "X-Title": "Ledger.Chat bug triage",
+    }
+    try:
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            response = await client.post(DECISIONS_URL, json=payload, headers=headers)
+    except httpx.HTTPError as exc:
+        raise JevUnavailable(
+            f"JEV direct call failed ({exc.__class__.__name__})"
+        ) from exc
+    return response.status_code, response.text
+
+
 async def triage(
     notes: str, context: Optional[dict[str, Any]] = None
 ) -> TriageVerdict:
@@ -174,8 +216,14 @@ async def triage(
 
     payload = {"model": MODEL, "state": _state(notes, context), "questions": _question()}
     try:
-        status, body = await post_json(DECISIONS_URL, payload, prefix=PREFIX, timeout=30.0)
-    except CapabilityError as exc:
+        key = _direct_key()
+        if key:
+            status, body = await _post_direct(key, payload)
+        else:
+            status, body = await post_json(
+                DECISIONS_URL, payload, prefix=PREFIX, timeout=30.0
+            )
+    except (CapabilityError, JevUnavailable) as exc:
         return TriageVerdict(
             decision="hold", score=None, layer="jev", note=f"JEV unavailable: {exc}"
         )

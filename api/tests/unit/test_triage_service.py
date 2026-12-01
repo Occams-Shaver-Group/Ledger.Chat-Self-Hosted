@@ -200,3 +200,73 @@ async def test_one_report_per_call_and_the_model_is_pinned() -> None:
 def test_verdict_without_a_score_can_never_publish() -> None:
     assert TriageVerdict("hold", None, "none", "x").may_publish is False
     assert TriageVerdict("quarantine", 1.0, "prescreen", "x").may_publish is False
+
+
+# ---------------------------------------------------------------------------
+# Direct key — the sandbox cannot reach the tailnet capability broker
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_direct_key_is_used_when_set_and_posts_bearer(monkeypatch) -> None:
+    monkeypatch.setenv(triage_service.DIRECT_KEY_ENV, "jev-test-key")
+    captured: dict = {}
+
+    class _Response:
+        status_code = 200
+        text = json.dumps({"answers": {"injection_attempt": {"noul": 0.04}}})
+
+    class _Client:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        async def post(self, url, *, json=None, headers=None):
+            captured.update(url=url, payload=json, headers=headers)
+            return _Response()
+
+    async def _broker_boom(*args, **kwargs):
+        raise AssertionError("broker used although JEV_API_KEY is set")
+
+    monkeypatch.setattr(triage_service.httpx, "AsyncClient", _Client)
+    monkeypatch.setattr(triage_service, "post_json", _broker_boom)
+
+    verdict = await triage(BENIGN)
+
+    assert verdict.decision == "file"
+    assert verdict.layer == "jev"
+    assert captured["url"] == triage_service.DECISIONS_URL
+    assert captured["headers"]["Authorization"] == "Bearer jev-test-key"
+    assert captured["payload"]["model"] == "~typesafe/jev-latest"
+
+
+@pytest.mark.asyncio
+async def test_direct_key_network_error_holds(monkeypatch) -> None:
+    monkeypatch.setenv(triage_service.DIRECT_KEY_ENV, "jev-test-key")
+    monkeypatch.setattr(triage_service, "capability_configured", lambda: False)
+
+    class _Client:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        async def post(self, *args, **kwargs):
+            raise triage_service.httpx.ConnectError("down")
+
+    monkeypatch.setattr(triage_service.httpx, "AsyncClient", _Client)
+
+    verdict = await triage(BENIGN)
+
+    assert verdict.decision == "hold"
+    assert verdict.may_publish is False
+    assert "JEV unavailable" in verdict.note
