@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 
+import httpx
 import pytest
 
 from src.services import bug_report_service as svc
@@ -38,6 +39,11 @@ class _Client:
     async def post(self, url, json=None, headers=None):
         type(self).last = (url, json, headers)
         return type(self).response
+
+
+class _BadClient(_Client):
+    async def post(self, url, json=None, headers=None):
+        raise httpx.InvalidURL("bad repo")
 
 
 def _configure(monkeypatch, response: _Response) -> None:
@@ -86,6 +92,18 @@ async def test_a_github_refusal_is_reported_not_claimed_filed(monkeypatch) -> No
     assert number is None
     assert url is None
     assert "401" in (error or "")
+
+
+@pytest.mark.asyncio
+async def test_a_malformed_repo_is_reported_not_raised(monkeypatch) -> None:
+    _configure(monkeypatch, _Response(201, "{}"))
+    monkeypatch.setattr(svc.httpx, "AsyncClient", _BadClient)
+
+    number, url, error = await svc.file_issue({"title": "[bug] test"})
+
+    assert number is None
+    assert url is None
+    assert "InvalidURL" in (error or "")
 
 
 def test_github_is_configured_by_a_direct_token(monkeypatch) -> None:

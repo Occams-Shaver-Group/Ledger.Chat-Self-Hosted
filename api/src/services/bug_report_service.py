@@ -82,6 +82,7 @@ _REDACTIONS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"(?i)\b(password|passwd|secret|api[_-]?key|access[_-]?token|private[_-]?key)\b\s*[:=]\s*[^\s\"',;]{4,}"), r"\1=<redacted>"),
     (re.compile(r"\bsk-[A-Za-z0-9]{16,}\b"), "<redacted-key>"),
     (re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}\b"), "<redacted-github-token>"),
+    (re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b"), "<redacted-github-token>"),
 )
 
 
@@ -280,7 +281,7 @@ async def file_issue(payload: dict[str, Any]) -> tuple[Optional[int], Optional[s
                         "user-agent": "ledger-chat-bug-report",
                     },
                 )
-        except httpx.HTTPError as exc:
+        except (httpx.HTTPError, httpx.InvalidURL) as exc:
             error = f"GitHub unavailable: {exc.__class__.__name__}: {exc}"
             logger.warning("bug_report_github transport=direct error=%s", error)
             return None, None, error
@@ -444,6 +445,10 @@ async def submit(
         await db.refresh(report)
         return report
 
+    # The issue's metadata must describe the filing, not the temporary held
+    # state that allowed it through triage; only a returned issue number is
+    # authoritative, and the status below is set from it.
+    report.status = "filed"
     payload = build_issue(report, verdict, user=user)
     number, url, error = await file_issue(payload)
     report.issue_number = number

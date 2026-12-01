@@ -17,6 +17,7 @@ states.
 
 from __future__ import annotations
 
+import re
 import uuid
 from typing import Literal, Mapping
 
@@ -59,8 +60,10 @@ _FORMANCE_NS = uuid.UUID("f40e1a6a-9f2b-4d8c-9c3d-2b7a5e6f8c10")
 #: A payment may leave a bank account or a cash account. The shipped charts
 #: have no Cash type — cash is Asset (CurrentAsset), e.g. 1020 Cash on Hand —
 #: so a Bank-only gate makes every cash purchase unpostable. Bank transfers
-#: stay Bank-to-Bank; the payment legs use this set.
+#: stay Bank-to-Bank; the payment legs use this set plus a cash-name check
+#: (CurrentAsset also contains debtors, prepayments and stock).
 PAYMENT_ACCOUNT_CLASSES = {"Asset (Bank)", "Asset (CurrentAsset)"}
+_CASH_NAME_RE = re.compile(r"\bcash\b", re.IGNORECASE)
 
 
 # ---------------------------------------------------------------------------
@@ -111,6 +114,39 @@ def _resolve(
             f"{sorted(expected_classes)}"
         )
     return cls
+
+
+def _payment_account_class(
+    codes: Mapping[str, str],
+    code: str,
+    context: str,
+) -> str:
+    """Resolve a payment leg: a Bank account or a named cash account.
+
+    ``Asset (CurrentAsset)`` also contains trade debtors, prepayments and
+    stock, so accepting the class alone would let a card purchase credit
+    1100 (reducing receivables) or a receipt debit and credit the same
+    account. A named COA resolver supplies the account name; a plain mapping
+    (tests/legacy) cannot, and keeps the historical class-only behaviour.
+    """
+    cls = _resolve(codes, code, None, context)
+    if cls == "Asset (Bank)":
+        return cls
+    if cls == "Asset (CurrentAsset)":
+        name_for = getattr(codes, "name_for", None)
+        if callable(name_for):
+            name = name_for(code)
+            if name and _CASH_NAME_RE.search(str(name)):
+                return cls
+            raise ConstructorError(
+                f"{context}: account {code!r} is {cls!r}, not a bank or "
+                "cash account"
+            )
+        return cls
+    raise ConstructorError(
+        f"{context}: account {code!r} has class {cls!r}, expected one of "
+        f"{sorted(PAYMENT_ACCOUNT_CLASSES)}"
+    )
 
 
 def _check_balance(legs: list[Leg], checks: list[str]) -> tuple[int, int]:
@@ -252,10 +288,9 @@ def card_purchase(
         raise ConstructorError(
             f"card-purchase: net_pence must be > 0, got {facts.net_pence}"
         )
-    payment_cls = _resolve(
+    payment_cls = _payment_account_class(
         codes,
         facts.bank_account_code,
-        PAYMENT_ACCOUNT_CLASSES,
         "card-purchase payment",
     )
     account_cls = _resolve(
@@ -314,10 +349,9 @@ def customer_receipt(
         raise ConstructorError(
             f"customer-receipt: amount_pence must be > 0, got {facts.amount_pence}"
         )
-    bank_cls = _resolve(
+    bank_cls = _payment_account_class(
         codes,
         facts.bank_account_code,
-        PAYMENT_ACCOUNT_CLASSES,
         "customer-receipt payment",
     )
     ar_cls = _resolve(
@@ -583,8 +617,8 @@ def payroll(
     paye_cls = _resolve(
         codes, "2030", {"Liability (CurrentLiability)"}, "payroll PAYE/NI payable"
     )
-    bank_cls = _resolve(
-        codes, facts.bank_account_code, PAYMENT_ACCOUNT_CLASSES, "payroll payment"
+    bank_cls = _payment_account_class(
+        codes, facts.bank_account_code, "payroll payment"
     )
     pension_payable_cls: str | None = None
     if facts.pension_payable_account_code:
@@ -691,8 +725,8 @@ def prepayment(
             f"prepayment: period_index {period_index} out of range 0..{periods - 1}"
         )
     net, vat = _gross_split(facts.total_pence, facts.vat_rate)
-    bank_cls = _resolve(
-        codes, facts.bank_account_code, PAYMENT_ACCOUNT_CLASSES, "prepayment payment"
+    bank_cls = _payment_account_class(
+        codes, facts.bank_account_code, "prepayment payment"
     )
     share: int | None = None
     if stage == "release":
@@ -938,10 +972,9 @@ def supplier_payment(
     ap_cls = _resolve(
         codes, "2000", {"Liability (CurrentLiability)"}, "supplier-payment trade creditors"
     )
-    bank_cls = _resolve(
+    bank_cls = _payment_account_class(
         codes,
         facts.bank_account_code,
-        PAYMENT_ACCOUNT_CLASSES,
         "supplier-payment payment",
     )
     checks.append(

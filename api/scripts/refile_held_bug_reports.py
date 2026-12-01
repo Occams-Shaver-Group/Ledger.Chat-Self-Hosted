@@ -3,8 +3,9 @@
 Run inside accounting-api after BUG_REPORT_GITHUB_TOKEN is set:
     python -m scripts.refile_held_bug_reports
 
-Held reports with no issue number are the ones an outage or missing transport
-stranded; a report already filed or quarantined is never touched.
+Held reports with no issue number that were triaged clean (a score below the
+quarantine threshold) are the ones a transport outage stranded. A report
+whose triage never ran (no score) or was quarantined is never touched.
 """
 
 from __future__ import annotations
@@ -16,7 +17,9 @@ from sqlalchemy import select
 
 from src.config.database import get_session_factory
 from src.models.bug_report import BugReport
+from src.models.user import User
 from src.services.bug_report_service import build_issue, file_issue, github_configured
+from src.services.triage_service import QUARANTINE_AT
 
 
 async def main() -> int:
@@ -31,6 +34,8 @@ async def main() -> int:
                 .where(
                     BugReport.status == "held",
                     BugReport.issue_number.is_(None),
+                    BugReport.risk_score.is_not(None),
+                    BugReport.risk_score < QUARANTINE_AT,
                 )
                 .order_by(BugReport.created_at.desc())
             )
@@ -72,12 +77,20 @@ async def main() -> int:
                 triage_layer=report.triage_layer,
                 status="filed",
             )
-            number, url, error = await file_issue(build_issue(body_report, verdict))
+            user = await db.get(User, report.user_id)
+            previous_error = report.transport_error
+            number, url, error = await file_issue(
+                build_issue(body_report, verdict, user=user)
+            )
             if number is not None:
                 report.status = "filed"
                 report.issue_number = number
                 report.issue_url = url
-                report.transport_error = None
+                report.transport_error = (
+                    f"re-filed; previous: {previous_error}"
+                    if previous_error
+                    else None
+                )
                 seen[seen_key] = SimpleNamespace(
                     id=report.id, issue_number=number, issue_url=url
                 )

@@ -97,6 +97,18 @@ class CoaResolver(dict[str, str]):
             for code, name, account_class in accounts
         )
 
+    def name_for(self, code: str) -> str | None:
+        """The book's normalised name for ``code``, or ``None`` when unknown.
+
+        Payment legs use this to distinguish a cash account ("Cash on Hand",
+        "Petty Cash") from another current asset such as trade debtors: the
+        class alone cannot tell them apart.
+        """
+        for row_code, name, _account_class in self._role_rows:
+            if row_code == code:
+                return name
+        return None
+
     def role_code(self, role: str) -> str | None:
         """The book's code for ``role``, or ``None`` when it has no such account.
 

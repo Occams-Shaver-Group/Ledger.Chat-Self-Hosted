@@ -306,6 +306,7 @@ async def test_a_clean_report_is_filed_and_emailed(no_rate_limit, no_duplicate) 
     assert report.emailed_at is not None
     assert report.transport_error is None
     assert len(calls) == 1
+    assert '"status": "filed"' in calls[0]["body"]
     mock_mail.assert_awaited_once()
 
 
@@ -433,3 +434,12 @@ def test_the_failed_request_keeps_the_reason_the_browser_captured() -> None:
     assert "the seller has no address" in body
     assert "hunter2secret" not in body
     assert "password=<redacted>" in body
+
+
+def test_fine_grained_github_tokens_are_redacted() -> None:
+    token = "github_pat_11ABCDEFG0123456789_abcdefghijklmnopqrstuvwxyz"
+
+    out = svc.redact(f"token {token}")
+
+    assert token not in out
+    assert "<redacted-github-token>" in out

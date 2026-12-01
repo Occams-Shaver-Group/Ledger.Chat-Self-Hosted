@@ -1218,8 +1218,8 @@ def test_error_card_purchase_wrong_account_class() -> None:
 
 
 def test_error_card_purchase_wrong_bank_account_class() -> None:
-    """The credit leg must be Asset (Bank) — any other class is a
-    ConstructorError (verifier fix-list D4)."""
+    """The credit leg must be a Bank or named cash account — any other class
+    is a ConstructorError (verifier fix-list D4)."""
     codes = _template_codes()
     facts = parse_facts("card-purchase", {
         "purchase_date": "2026-10-01",
