@@ -1869,7 +1869,7 @@ async function sendBugReport() {
         app_version: APP_BUILD,
         user_agent: navigator.userAgent,
         entity_id: (typeof AppState !== 'undefined' && AppState.entityId) || null,
-        chat_session_id: (typeof chatSessionId !== 'undefined' ? chatSessionId : null),
+        chat_session_id: (typeof chatSessionId !== 'undefined' && chatSessionId) || null,
         console: BugCapture.console.slice(-40).map(redactClient),
         requests: BugCapture.requests.slice(-20),
         reported_at: new Date().toISOString()
@@ -2017,6 +2017,8 @@ async function loadEntitiesFromAPI() {
       // F63-5 — the first paint is already in the active company's currency.
       setCurrencyFor(currentEntity());
       syncEntitySelect();
+      // F73 — restore the first company's own chat transcript.
+      loadChatScope();
       return items;
     }
     // Issue #9 — deleting the last company must clear the switcher, not
@@ -2026,6 +2028,7 @@ async function loadEntitiesFromAPI() {
     renderEntitySelect([]);
     AppState.entityId = null;
     syncEntitySelect();
+    loadChatScope();
     return [];
   } catch(e) {
     var entityLabel = document.getElementById('entity-label');
@@ -2058,11 +2061,22 @@ function syncEntitySelect() {
 }
 
 function switchEntity(entityId) {
+  // A reply is built against the scope that sent it. Switching mid-flight
+  // would append that reply to the new company's transcript, so hold the
+  // switch until the turn finishes (the select snaps back).
+  if (isProcessing) {
+    syncEntitySelect();
+    setPreviewStatus('Wait for the current reply before switching company.', 'working');
+    return;
+  }
   AppState.entityId = entityId || null;
   // F63-5 — every money render in this page reads CURRENCY, so the symbol
   // (and the locale that groups its digits) changes with the company.
   setCurrencyFor(currentEntity());
   syncEntitySelect();
+  // F73 — the chat transcript is pinned to the selected company: show that
+  // company's saved conversation and use its own audit session from here on.
+  loadChatScope();
   // One scope, full fan-out: the preview is cleared and every pane
   // (pending, reports, books) re-fetches under the new entity.
   renderPreview(null);
@@ -2368,7 +2382,7 @@ function setIsProcessing(processing) {
   }
 }
 
-function addMessage(role, content, isError) {
+function _appendMessageText(role, content, isError) {
   isError = isError || false;
   var div = document.createElement('div');
   div.className = 'msg ' + role + (isError ? ' error' : '');
@@ -2380,9 +2394,22 @@ function addMessage(role, content, isError) {
   scrollDown();
 }
 
+function addMessage(role, content, isError) {
+  _appendMessageText(role, content, isError);
+  if (_chatReplaying) return;
+  chatMessages.push({
+    kind: 'text',
+    role: role,
+    content: String(content == null ? '' : content),
+    isError: !!isError
+  });
+  chatMessages = chatMessages.slice(-60);
+  persistChat();
+}
+
 // Pre-rendered, already-escaped HTML (e.g. answer tables). Never feed it
 // raw user/LLM text — every dynamic fragment must pass esc()/fmtMoney first.
-function addMessageHtml(role, html) {
+function _appendMessageHtml(role, html) {
   var div = document.createElement('div');
   div.className = 'msg ' + role;
   var bubble = document.createElement('div');
@@ -2391,6 +2418,18 @@ function addMessageHtml(role, html) {
   div.appendChild(bubble);
   chat.appendChild(div);
   scrollDown();
+}
+
+function addMessageHtml(role, html) {
+  _appendMessageHtml(role, html);
+  if (_chatReplaying) return;
+  chatMessages.push({
+    kind: 'html',
+    role: role,
+    content: String(html == null ? '' : html)
+  });
+  chatMessages = chatMessages.slice(-60);
+  persistChat();
 }
 
 function addTyping() {
@@ -2604,7 +2643,7 @@ async function uploadDocument(file) {
     var form = new FormData();
     form.append('file', file, file.name);
     if (AppState.entityId) form.append('entity_id', AppState.entityId);
-    form.append('session_id', chatSessionId);
+    form.append('session_id', ensureChatSession());
     if (chatHistory.length) form.append('history', JSON.stringify(chatHistory));
     var resp = await fetch('/api/orchestrator/document', { method: 'POST', body: form });
     var data = await resp.json().catch(function() { return null; });
@@ -2679,26 +2718,95 @@ var OrchState = { transactionId: null };
 // only ever sees ONE message, so the UI carries the last few turns and
 // sends them with each request — without this the clarification loop
 // "forgets" what was already agreed and re-asks endlessly.
+//
+// F71/F73 — the transcript AND its LLM context belong to the selected
+// company. Switching from the EU demo to the US demo must not carry the
+// German conversation (or its session id) into the US book, and switching
+// back must restore it. State is stored per entity in localStorage, so it
+// survives both a company switch and a reload.
 var chatHistory = [];
-// F71 — one stable id per tab, so the server keeps the audit trail of this
-// conversation and a draft can be traced to the words that produced it.
-var chatSessionId = (function() {
+var chatMessages = [];
+var chatSessionId = '';
+var CHAT_STORE_PREFIX = 'aa.chat.v1.';
+var _chatReplaying = false;
+
+function newChatSessionId() {
   try {
-    var existing = sessionStorage.getItem('aa.chat.session');
-    if (existing) return existing;
-    var id = (window.crypto && crypto.randomUUID)
-      ? crypto.randomUUID().replace(/-/g, '')
-      : String(Date.now()) + Math.random().toString(16).slice(2);
-    sessionStorage.setItem('aa.chat.session', id);
-    return id;
+    if (window.crypto && crypto.randomUUID) {
+      return crypto.randomUUID().replace(/-/g, '');
+    }
+  } catch (e) { /* fall through to the timestamp id */ }
+  return String(Date.now()) + Math.random().toString(16).slice(2);
+}
+
+function chatScope() {
+  return AppState.entityId ? String(AppState.entityId) : '__legacy__';
+}
+
+function chatStorageKey() {
+  return CHAT_STORE_PREFIX + chatScope();
+}
+
+function loadChatScope() {
+  var stored = null;
+  try {
+    var raw = localStorage.getItem(chatStorageKey());
+    stored = raw ? JSON.parse(raw) : null;
   } catch (e) {
-    return String(Date.now()) + Math.random().toString(16).slice(2);
+    stored = null;
   }
-})();
+  chatMessages = (stored && Array.isArray(stored.messages))
+    ? stored.messages.slice(-60)
+    : [];
+  chatHistory = (stored && Array.isArray(stored.history))
+    ? stored.history.slice(-14)
+    : [];
+  chatSessionId = (stored && typeof stored.session === 'string' && stored.session)
+    ? stored.session
+    : newChatSessionId();
+  renderChatTranscript();
+  persistChat();
+}
+
+function persistChat() {
+  if (!chatSessionId) chatSessionId = newChatSessionId();
+  try {
+    localStorage.setItem(chatStorageKey(), JSON.stringify({
+      messages: chatMessages.slice(-60),
+      history: chatHistory.slice(-14),
+      session: chatSessionId
+    }));
+  } catch (e) { /* private mode / quota: the conversation still works in memory */ }
+}
+
+function ensureChatSession() {
+  if (!chatSessionId) {
+    chatSessionId = newChatSessionId();
+    persistChat();
+  }
+  return chatSessionId;
+}
+
+function renderChatTranscript() {
+  if (!chat) return;
+  chat.innerHTML = '';
+  _chatReplaying = true;
+  chatMessages.slice(-60).forEach(function(m) {
+    if (m && m.kind === 'html') {
+      _appendMessageHtml(m.role, m.content);
+    } else if (m) {
+      _appendMessageText(m.role, m.content, !!m.isError);
+    }
+  });
+  _chatReplaying = false;
+  scrollDown();
+}
+
 function pushChatHistory(role, content) {
   if (!content) return;
   chatHistory.push({ role: role, content: String(content).slice(0, 20000) });
   if (chatHistory.length > 14) chatHistory = chatHistory.slice(chatHistory.length - 14);
+  persistChat();
 }
 
 function setPreviewStatus(text, tone) {
@@ -2954,7 +3062,7 @@ async function requestOrchestratorPreview(text) {
     var body = { message: text };
     if (chatHistory.length) body.history = chatHistory;
     if (AppState.entityId) body.entity_id = AppState.entityId;
-    body.session_id = chatSessionId;
+    body.session_id = ensureChatSession();
     var resp = await fetch('/api/orchestrator/message', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },

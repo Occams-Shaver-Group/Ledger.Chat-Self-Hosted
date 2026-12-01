@@ -3735,3 +3735,37 @@ def test_issue15_the_company_tab_never_stamps_a_us_company_as_uk() -> None:
     assert "e.fiscal_year_start" in fiscal_year
     assert "'04-06'" not in fiscal_year
     assert "country:" in save
+
+
+def test_f73_chat_transcript_is_pinned_to_the_selected_entity() -> None:
+    """The transcript and its LLM context are stored per entity.
+
+    Switching from the EU demo to the US demo must show the US company's own
+    conversation (and use its own audit session), and switching back must
+    restore the EU one.
+    """
+    html = CHATUI_INDEX.read_text(encoding="utf-8")
+
+    assert "var CHAT_STORE_PREFIX = 'aa.chat.v1.';" in html
+    assert "function chatScope()" in html
+    assert "CHAT_STORE_PREFIX + chatScope()" in html
+    assert "function loadChatScope()" in html
+    assert "function renderChatTranscript()" in html
+
+    switch = html.split("function switchEntity(entityId) {", 1)[1].split(
+        "// ═", 1
+    )[0]
+    assert "if (isProcessing)" in switch
+    assert "loadChatScope();" in switch
+
+    persist = html.split("function persistChat() {", 1)[1].split(
+        "function ensureChatSession", 1
+    )[0]
+    assert "messages: chatMessages.slice(-60)" in persist
+    assert "history: chatHistory.slice(-14)" in persist
+    assert "session: chatSessionId" in persist
+
+    add_text = html.split("function addMessage(role, content, isError) {", 1)[1]
+    assert "persistChat();" in add_text.split("\n}", 1)[0]
+    add_html = html.split("function addMessageHtml(role, html) {", 1)[1]
+    assert "persistChat();" in add_html.split("\n}", 1)[0]

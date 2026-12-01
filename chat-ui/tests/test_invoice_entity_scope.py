@@ -90,6 +90,8 @@ var document = {
   createElement: function(){ return mkEl('__created__'); }
 };
 var AppState = { entityId: 'uk-entity' };
+var isProcessing = false;
+function loadChatScope(){}
 var contactCache = {};
 var OrchState = { transactionId: null };
 var InvoiceState = {
