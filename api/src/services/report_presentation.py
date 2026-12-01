@@ -1,6 +1,6 @@
 """The words a report and an invoice print — Contract F63-6.
 
-Two curated tables, no heuristics:
+Three curated tables, no heuristics:
 
 * :data:`FRAMEWORK_LABELS` names the lines of a P&L / balance sheet in the
   reporting framework the entity keeps. A framework changes WORDS only — the
@@ -12,11 +12,16 @@ Two curated tables, no heuristics:
   ``Registration No`` / ``VAT ID``. The fields themselves do not change
   (``company_number`` still carries the registration number, ``vat_number``
   the tax number) — only what they are called.
+* :data:`TAX_LABELS` names the tax itself: a VAT book's rate, number, scheme
+  and registration, or the US ``Sales tax`` equivalents. This is the word the
+  Company Details form, the invoice composer and the rendered PDF all print
+  (issue #17) — the columns used to say ``VAT`` for every company, so a US
+  LLC created on ``sales_tax`` read as a UK book.
 
 Unknown framework / jurisdiction falls back to the legacy book (``uk-gaap``
-wording, GB identity wording). There is no per-entity column here and no I/O:
-this module is pure data plus pure lookups, so the service and the tests read
-the same table.
+wording, GB identity wording, ``VAT`` tax wording). There is no per-entity
+column here and no I/O: this module is pure data plus pure lookups, so the
+service and the tests read the same table.
 """
 
 from __future__ import annotations
@@ -112,6 +117,68 @@ def identity_labels_for(
         region = DEFAULT_IDENTITY_REGION
     table = IDENTITY_LABELS.get(region, IDENTITY_LABELS[DEFAULT_IDENTITY_REGION])
     return dict(table)
+
+
+# ---------------------------------------------------------------------------
+# Tax system → the word for the tax itself (issue #17)
+# ---------------------------------------------------------------------------
+
+# Keyed by TAX SYSTEM, not jurisdiction: the words describe the tax, and every
+# jurisdiction with the same system prints the same words (GB and all four EU
+# members say VAT; the US says Sales tax). A jurisdiction that somehow carries
+# a system the table does not know keeps the legacy UK wording — never a guess.
+TAX_LABELS: dict[str, dict[str, str]] = {
+    "vat": {
+        "tax": "VAT",
+        "rate": "VAT rate",
+        "number": "VAT number",
+        "scheme": "VAT scheme",
+        "registered": "VAT registered",
+        "registration": "VAT registration",
+    },
+    "sales_tax": {
+        "tax": "Sales tax",
+        "rate": "Sales tax rate",
+        "number": "Sales tax permit",
+        "scheme": "Sales tax scheme",
+        "registered": "Sales tax registered",
+        "registration": "Sales tax registration",
+    },
+    # A book with neither: the generic word is still better than a UK one.
+    "none": {
+        "tax": "Tax",
+        "rate": "Tax rate",
+        "number": "Tax number",
+        "scheme": "Tax scheme",
+        "registered": "Tax registered",
+        "registration": "Tax registration",
+    },
+}
+
+DEFAULT_TAX_SYSTEM = "vat"
+
+
+def tax_labels_for(
+    jurisdiction: str | None,
+    tax_system: str | None = None,
+) -> dict[str, str]:
+    """Return the tax vocabulary a jurisdiction prints (issue #17).
+
+    ``tax_system`` is authoritative when it names a system the table carries;
+    otherwise the jurisdiction profile supplies it — that is what makes the
+    Company Details form and the invoice composer say ``Sales tax`` for a US
+    company and ``VAT`` for a GB/EU one. An unknown or missing jurisdiction
+    keeps the legacy UK wording, exactly like :func:`identity_labels_for`.
+
+    The result is a copy: the curated table cannot be mutated by a caller.
+    """
+    key = (tax_system or "").strip().lower() if isinstance(tax_system, str) else ""
+    if key not in TAX_LABELS:
+        try:
+            key = profile_for(jurisdiction or "").tax_system
+        except (JurisdictionProfileError, TypeError, AttributeError):
+            key = DEFAULT_TAX_SYSTEM
+    return dict(TAX_LABELS.get(key, TAX_LABELS[DEFAULT_TAX_SYSTEM]))
 
 
 def postal_country_for(jurisdiction: str | None, stated: str | None) -> str:

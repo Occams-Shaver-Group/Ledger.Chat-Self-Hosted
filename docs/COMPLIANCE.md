@@ -32,7 +32,7 @@ framework, currency, fiscal-year default and registration shape.
 Charts resolve server-side from country, legal type and registration (`jurisdiction_profiles.py:193-238`; 11 templates in `api/src/coa_templates/`); one generic EU chart, not per
 country. Legal types are per region — GB `limited_company|sole_trader|partnership|micro_entity|property_landlord|other`, US `llc|s_corp|c_corp|sole_prop`, EU `eu_limited|eu_sole_trader`
 (`jurisdiction_profiles.py:17-20`) — and invoice registration labels are regional too: "Company No" / "VAT" (UK), "EIN" / "Sales tax permit" (US), "Registration No" / "VAT ID" (EU)
-(`api/src/services/report_presentation.py:86-92`).
+(`api/src/services/report_presentation.py:90-95`).
 
 **Rates are seeded defaults: 14 rows, never overwritten, never fed.** GB 20/5/0/exempt; US OH/CA/NY/TX/FL/WA as one blended state+local
 figure each; DE 19, FR 20, IE 23, NL 21 (`tax_jurisdiction_seed.py:51-77`). The seed runs at API startup, is idempotent and never updates an
@@ -93,8 +93,8 @@ exists in `api/src` (no `retention`, `legal_hold` or `purge` path). Nothing enfo
   transmission to any state (`tax_return_service.py:603-700`; `api/src/routes/tax.py:122-160`).
 - **US sales tax is never recoverable.** The recoverable-tax table has an entry for VAT only (`api/src/services/tax_rate_service.py:78-96`) and the seeded US rows carry `recoverable=False`
   (`tax_jurisdiction_seed.py:60-68`).
-- **Invoice labels are not permit numbers.** The label table prints "EIN" and "Sales tax permit" (`api/src/services/report_presentation.py:86-92`), but the tax line renders only when
-  `seller.vat_registered` and a number exist (`api/src/templates/invoice_template.html:214-217`), and no permit number is ever stored. A typical US invoice prints its EIN and no tax registration.
+- **Invoice labels are not permit numbers.** The label table prints "EIN" and "Sales tax permit" (`api/src/services/report_presentation.py:90-95`), but the tax line renders only when
+  `seller.vat_registered` and a number exist (`api/src/templates/invoice_template.html:217-218`), and no permit number is ever stored. A typical US invoice prints its EIN and no tax registration.
 
 ## 5. European Union
 

@@ -16,6 +16,8 @@ enforced by validators and by the posting service before insert — see
 **New here?** [`FEATURES.md`](FEATURES.md) is a one-page table of what this
 system can do, where to do it, and — just as important — what it cannot do yet.
 
+If you install and you like the new accounting experience, please leave a github STAR, thank you.
+
 ---
 
 ## Project status (2026-11-30)

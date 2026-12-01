@@ -260,21 +260,25 @@
                 </p>
                 {% endif %}
                 {% if invoice.contact.country %}<p>{{ invoice.contact.country }}</p>{% endif %}
-                {% if invoice.contact.vat_number %}<p>VAT: {{ invoice.contact.vat_number }}</p>{% endif %}
+                {% if invoice.contact.vat_number %}<p>{{ tax_labels.tax }}: {{ invoice.contact.vat_number }}</p>{% endif %}
             {% endif %}
         </div>
     </div>
 
     <!-- Line Items -->
+    {# Issue #17 — the tax columns speak the seller's jurisdiction: a UK/EU
+       invoice prints "VAT Rate" / "VAT", a US invoice "Sales tax rate" /
+       "Sales tax". The word comes from the same table as the seller's
+       identity lines; the numbers and the layout do not change. #}
     <table class="line-items">
         <thead>
             <tr>
                 <th class="col-description">Description</th>
-                <th class="col-vat">VAT Rate</th>
+                <th class="col-vat">{{ tax_labels.rate }}</th>
                 <th class="col-qty">Qty</th>
                 <th class="col-unit">Unit Price</th>
                 <th class="col-net">Net</th>
-                <th class="col-vat-amount">VAT</th>
+                <th class="col-vat-amount">{{ tax_labels.tax }}</th>
                 <th class="col-net">Total</th>
             </tr>
         </thead>
@@ -301,7 +305,7 @@
                 <td class="value">{{ currency_symbol }}{{ pence_to_pounds(invoice.subtotal) }}</td>
             </tr>
             <tr class="vat">
-                <td class="label">VAT</td>
+                <td class="label">{{ tax_labels.tax }}</td>
                 <td class="value">{{ currency_symbol }}{{ pence_to_pounds(invoice.vat_total) }}</td>
             </tr>
             <tr class="grand-total">
@@ -314,7 +318,7 @@
     <!-- Reverse charge (F63-4): a reverse-charged supply must say so. -->
     {% if has_reverse_charge %}
     <div class="notes">
-        <p class="reverse-charge">Reverse charge: VAT to be accounted for by the recipient.</p>
+        <p class="reverse-charge">Reverse charge: {{ tax_labels.tax }} to be accounted for by the recipient.</p>
     </div>
     {% endif %}
 

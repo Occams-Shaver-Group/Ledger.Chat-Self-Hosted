@@ -266,6 +266,13 @@ class EntityResponse(BaseModel):
     company_number: Optional[str] = None
     email: Optional[str] = None
     phone: Optional[str] = None
+    # Issue #17 — presentation only. The words this jurisdiction prints for
+    # its tax (VAT / Sales tax) and for its registration numbers (Company No /
+    # EIN), both derived below from jurisdiction + tax_system. The Company
+    # Details form and the invoice composer read them from GET /entities
+    # instead of holding a UK copy, so the form and the PDF cannot disagree.
+    tax_labels: dict[str, str] = Field(default_factory=dict)
+    identity_labels: dict[str, str] = Field(default_factory=dict)
 
     model_config = {"from_attributes": True}
 
@@ -296,6 +303,26 @@ class EntityResponse(BaseModel):
         currency = currency_for(self.currency)
         self.currency_symbol = currency.symbol
         self.currency_locale = currency.locale
+        return self
+
+    @model_validator(mode="after")
+    def _fill_tax_language(self) -> EntityResponse:
+        """Fill the tax and identity words from the jurisdiction (issue #17).
+
+        Derived on every response for the same reason as the currency pair:
+        one stored fact (``jurisdiction`` / ``tax_system``), one place that
+        turns it into words. Imported here for the same circular-import
+        reason as ``currency_for`` above.
+        """
+        from src.services.report_presentation import (
+            identity_labels_for,
+            tax_labels_for,
+        )
+
+        self.tax_labels = tax_labels_for(self.jurisdiction, self.tax_system)
+        self.identity_labels = identity_labels_for(
+            self.jurisdiction, self.tax_system
+        )
         return self
 
 

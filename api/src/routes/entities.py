@@ -24,6 +24,7 @@ from src.services.jurisdiction_profiles import (
     resolve_template_name,
     setup_options,
 )
+from src.services.report_presentation import tax_labels_for
 from src.services.setup_service import (
     SetupError,
     get_entity_status,
@@ -266,7 +267,9 @@ async def setup_options_route(db: AsyncSession = Depends(get_db)) -> list[dict]:
 
     States come from ``tax_jurisdictions`` (the profile has no database), are
     attached only where ``tax_registration == "states"``, and are ordered by
-    state code so the list is stable.
+    state code so the list is stable. Every option also carries
+    ``tax_labels`` — the words its tax fields print (issue #17), from the
+    same table the invoice PDF renders from.
     """
     result = await db.execute(
         select(
@@ -286,6 +289,10 @@ async def setup_options_route(db: AsyncSession = Depends(get_db)) -> list[dict]:
 
     options = setup_options()
     for option in options:
+        # Issue #17 — the Add Company form labels its tax fields from here,
+        # before any entity exists: "VAT scheme" for GB, "Sales tax permit"
+        # for the US. The same table the invoice PDF renders from.
+        option["tax_labels"] = tax_labels_for(option["code"], option["tax_system"])
         if option["tax_registration"] == "states":
             option["states"] = states_by_country.get(option["code"], [])
     return options
