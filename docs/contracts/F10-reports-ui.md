@@ -22,12 +22,24 @@ Registered in `api/src/index.py` (one include):
   422; ReportEngineError → 422 {type, message}; no report is ever returned
   with broken identities (engine raises first).
 
+  **Issue #22 — a ledger that cannot be READ is a 503, not a 500.** When the
+  engine's Formance read fails (the ledger service is down, the ledger name
+  does not exist, or its answer is not JSON) the route answers
+  `503 {type: "ledger_unavailable", message}` and logs the traceback. Before
+  this, the exception escaped as `500 {"detail": "Internal Server Error"}` —
+  exactly the failed request the bug report attached — with nothing a user
+  could act on. The chart-of-accounts report keeps its documented degrade
+  (balances empty, `used` from Postgres) because it has rows without the
+  ledger; the five computed reports do not.
+
 ## Part B — chat-ui
 
 1. `chat-ui/server.py` — one forwarding endpoint
    `GET /api/reports/formance/{report_type}` → proxies to
    `${API_BASE_URL}/api/v1/reports/formance/{report_type}` with query params
-   pass-through; 502 on upstream failure; NO mock fallback.
+   pass-through; 502 on upstream failure; NO mock fallback. A 2xx that is not
+   JSON is an upstream protocol error (502 `upstream_bad_body`), never a fake
+   success (issue #22).
 2. `chat-ui/index.html` — a reports pane with stable DOM ids:
    `#reports-pane`, `#report-type-select`, `#report-period-start`,
    `#report-period-end`, `#report-as-at`, `#report-fetch`, `#report-output`,

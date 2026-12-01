@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import shutil
 import subprocess
 import sys
@@ -194,15 +195,61 @@ def test_upstream_not_found_passthrough(client: TestClient, monkeypatch) -> None
     assert resp.json() == {"detail": "Transaction not found"}
 
 
-def test_upstream_non_json_body_wrapped_as_detail(client: TestClient, monkeypatch) -> None:
+def test_upstream_non_json_success_is_an_upstream_protocol_error(
+    client: TestClient, monkeypatch
+) -> None:
+    """Issue #22 — a 2xx body we cannot read is NOT a success.
+
+    The message route is JSON-only.  Wrapping a non-JSON 2xx as
+    ``200 {"detail": ...}`` handed the browser a "successful" response with no
+    ``status``, so the page could only say "Unexpected orchestrator response
+    (200)" — the exact sentence in the bug report — while discarding the body
+    that explained it.  An unreadable upstream success is a 502 with a type
+    and a bounded excerpt.
+    """
     def handler(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(200, content=b"plain upstream text")
+        return httpx.Response(200, content=b"<html>plain upstream text</html>")
 
     _set_transport(monkeypatch, handler)
     resp = client.get("/api/orchestrator/pending")
 
-    assert resp.status_code == 200
-    assert resp.json() == {"detail": "plain upstream text"}
+    assert resp.status_code == 502
+    body = resp.json()
+    assert body["status"] == "error"
+    assert body["type"] == "upstream_bad_body"
+    assert "plain upstream text" in body["message"]
+
+
+def test_message_non_json_success_is_reported_not_passed_through(
+    client: TestClient, monkeypatch
+) -> None:
+    """The reported request: POST /api/orchestrator/message answered non-JSON."""
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, text="<html>not the orchestrator</html>")
+
+    _set_transport(monkeypatch, handler)
+    resp = client.post("/api/orchestrator/message", json=MESSAGE_BODY)
+
+    assert resp.status_code == 502
+    body = resp.json()
+    assert body["type"] == "upstream_bad_body"
+    # The excerpt is bounded: it lands in a UI message.
+    assert "<html>not the orchestrator</html>" in body["message"]
+    assert len(body["message"]) < 500
+
+
+def test_upstream_error_with_non_json_body_keeps_its_status(
+    client: TestClient, monkeypatch
+) -> None:
+    """An upstream 5xx with an HTML body still reports the upstream status."""
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(500, content=b"<html>upstream exploded</html>")
+
+    _set_transport(monkeypatch, handler)
+    resp = client.get("/api/orchestrator/pending")
+
+    assert resp.status_code == 500
+    assert resp.json() == {"detail": "<html>upstream exploded</html>"}
 
 
 # ---------------------------------------------------------------------------
@@ -1796,6 +1843,104 @@ def test_accounts_crud_upstream_unreachable_returns_502(
 
 
 # ---------------------------------------------------------------------------
+# Issue #22 — "Unexpected orchestrator response (200)"
+#
+# The page printed that sentence and nothing else: a successful response had
+# a status label it did not know (F66 added "advice"), so the answer was
+# thrown away.  The page now renders any body that carries an answer and, for
+# anything else, prints what the server actually said.
+# ---------------------------------------------------------------------------
+
+
+def test_issue22_an_answer_body_is_rendered_whatever_its_status_label() -> None:
+    """Any 2xx carrying markdown is an answer, even from a newer API."""
+    html = CHATUI_INDEX.read_text(encoding="utf-8")
+
+    assert "function isAnswerBody(data)" in html
+    assert "function renderAdviceAnswer(data)" in html
+    # The advice branch and the forward-compatible branch are the same one.
+    assert "if (data.status === 'advice' || isAnswerBody(data))" in html
+    # The document path uses it too.
+    assert "if (isAnswerBody(data)) {" in html
+    # The four statuses the API is documented to return are still handled.
+    for status in ("advice", "answer", "preview", "clarification"):
+        assert "data.status === '" + status + "'" in html
+
+
+def test_issue22_unknown_success_names_the_response_not_just_200() -> None:
+    """Execute the page's OWN fallback builder (issue #22).
+
+    The reported page showed "Unexpected orchestrator response (200)" and
+    discarded the body.  The builder must return the server's own sentence
+    when there is one, and name the stale page when the success body is
+    unreadable — never a bare status code.
+    """
+    html = CHATUI_INDEX.read_text(encoding="utf-8")
+    assert "function orchestratorUnexpectedMessage(data, resp, endpoint)" in html
+    assert "The server answered in a form this page does not recognise" in html
+    assert "orchestratorUnexpectedMessage(\n      data, resp, '/api/orchestrator/document')" in html
+
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node not installed")
+
+    start = html.index("// Any body carrying an answer is an answer")
+    end = html.index("async function requestOrchestratorPreview(text)")
+    body = (
+        "const f = new Function(" + json.dumps(html[start:end])
+        + " + '\\nreturn [orchestratorUnexpectedMessage, isAnswerBody];')();\n"
+        + "const [msg, answer] = f;\n"
+        + "const at = '/api/orchestrator/message';\n"
+        + "const res = (status, ok) => ({ status: status, ok: ok });\n"
+        + "const cases = [\n"
+        + "  [{detail: 'Multiple active entities — choose one'}, res(409, false),\n"
+        + "   'Multiple active entities — choose one'],\n"
+        + "  [{type: 'security_check_unavailable', message: 'retry'}, res(503, false),\n"
+        + "   'retry'],\n"
+        + "  [{type: 'upstream_bad_body', message: 'not JSON'}, res(502, false),\n"
+        + "   'not JSON'],\n"
+        + "  [{detail: [{msg: 'field required'}]}, res(422, false),\n"
+        + "   'field required']\n"
+        + "];\n"
+        + "for (const [data, resp, want] of cases) {\n"
+        + "  const got = msg(data, resp, at);\n"
+        + "  if (!got.includes(want)) throw new Error(got + ' !includes ' + want);\n"
+        + "  if (!got.includes('HTTP ' + resp.status)) throw new Error(got);\n"
+        + "  if (!got.includes(at)) throw new Error(got);\n"
+        + "}\n"
+        + "for (const data of [{}, null, []]) {\n"
+        + "  const got = msg(data, res(200, true), at);\n"
+        + "  if (!got.includes('out of date')) throw new Error(got);\n"
+        + "  if (!got.includes('HTTP 200')) throw new Error(got);\n"
+        + "}\n"
+        + "// A known answer status with no answer (the F66 empty-content case)\n"
+        + "// says so instead of echoing the label.\n"
+        + "const empty = msg({status: 'advice', markdown: ''}, res(200, true), at);\n"
+        + "if (!empty.includes('empty answer')) throw new Error(empty);\n"
+        + "if (answer({status: 'preview'}) !== false) throw new Error('preview');\n"
+        + "if (answer({markdown: ''}) !== false) throw new Error('empty md');\n"
+        + "if (answer({markdown: '## Answer'}) !== true) throw new Error('md');\n"
+        + "console.log('ok');\n"
+    )
+    result = subprocess.run(
+        [node, "-e", body], capture_output=True, text=True, timeout=30
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "ok"
+
+
+def test_issue22_the_reports_pane_shows_the_servers_reason() -> None:
+    """A 503 from the reports proxy carries a sentence; the pane shows it."""
+    html = CHATUI_INDEX.read_text(encoding="utf-8")
+
+    assert (
+        "var reportErr = (data && (data.message || data.type)) || ('HTTP ' + resp.status);"
+        in html
+    )
+    assert "throw new Error(reportErr);" in html
+
+
+# ---------------------------------------------------------------------------
 # Contract F42 — static frontend contract strings: the counterparty columns
 # and the editable-contact modal that drives the PATCH proxy above.
 # ---------------------------------------------------------------------------
@@ -2639,9 +2784,14 @@ def test_f56_inline_script_parses(tmp_path) -> None:
     if not node:
         pytest.skip("node not installed")
     html = CHATUI_INDEX.read_text(encoding="utf-8")
-    script = html.split("<script>", 1)[1].rsplit("</script>", 1)[0]
+    # The page carries TWO <script> blocks (the vendored html2canvas and the
+    # app). Splitting on the first "<script>" and the last "</script>" glued
+    # the HTML between them into the file, so node reported "Unexpected token
+    # '<'" at line 9 on a healthy page. Check the app block itself.
+    blocks = re.findall(r"<script>(.*?)</script>", html, re.S)
+    assert blocks, "the page has no inline <script> block"
     path = tmp_path / "inline.js"
-    path.write_text(script, encoding="utf-8")
+    path.write_text(blocks[-1], encoding="utf-8")
     result = subprocess.run(
         [node, "--check", str(path)], capture_output=True, text=True, timeout=30
     )

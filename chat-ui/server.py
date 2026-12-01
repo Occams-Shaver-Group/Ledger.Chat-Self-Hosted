@@ -662,6 +662,40 @@ def _get_llm_upstream_client() -> httpx.AsyncClient:
     return _llm_upstream_client
 
 
+def _relay_upstream_json(resp: httpx.Response, *, endpoint: str) -> JSONResponse:
+    """Relay an upstream JSON answer; an unreadable 2xx becomes a 502.
+
+    Issue #22 — these proxies used to wrap a non-JSON body as
+    ``{"detail": <text>}`` and keep the upstream status.  For a 2xx that
+    invented a *successful* response with nothing the page can render: the
+    chat could only print "Unexpected orchestrator response (200)" — the
+    exact sentence in the bug report — and the reports pane drew an empty
+    report.  A 2xx that is not JSON means the upstream broke its own
+    contract, so it is answered as 502 ``upstream_bad_body`` with a bounded
+    excerpt; an upstream *error* status keeps its status so the page can
+    still show the refusal.
+    """
+    try:
+        payload = resp.json()
+    except ValueError:
+        text = " ".join((resp.text or "").split())[:300]
+        if 200 <= resp.status_code < 300:
+            return JSONResponse(
+                status_code=502,
+                content={
+                    "status": "error",
+                    "type": "upstream_bad_body",
+                    "message": (
+                        "The accounting API answered "
+                        f"{resp.status_code} with something that is not JSON "
+                        f"at {endpoint}: {text or '<empty body>'}"
+                    ),
+                },
+            )
+        payload = {"detail": resp.text}
+    return JSONResponse(status_code=resp.status_code, content=payload)
+
+
 async def _forward_orchestrator(
     action: str,
     body: dict | None,
@@ -698,11 +732,7 @@ async def _forward_orchestrator(
                 "message": f"Accounting API unreachable: {exc}",
             },
         )
-    try:
-        payload = resp.json()
-    except ValueError:
-        payload = {"detail": resp.text}
-    return JSONResponse(status_code=resp.status_code, content=payload)
+    return _relay_upstream_json(resp, endpoint=spec["path"])
 
 
 @app.post("/api/orchestrator/message")
@@ -744,11 +774,7 @@ async def orchestrator_document(request: Request):
                 "message": f"Accounting API unreachable: {exc}",
             },
         )
-    try:
-        payload = resp.json()
-    except ValueError:
-        payload = {"detail": resp.text}
-    return JSONResponse(status_code=resp.status_code, content=payload)
+    return _relay_upstream_json(resp, endpoint="/api/v1/orchestrator/document")
 
 
 @app.post("/api/orchestrator/approve")
@@ -1392,11 +1418,9 @@ async def forward_formance_report(report_type: str, request: Request):
                 "message": f"Accounting API unreachable: {exc}",
             },
         )
-    try:
-        payload = resp.json()
-    except ValueError:
-        payload = {"detail": resp.text}
-    return JSONResponse(status_code=resp.status_code, content=payload)
+    return _relay_upstream_json(
+        resp, endpoint=f"/api/v1/reports/formance/{report_type}"
+    )
 
 
 # ---------------------------------------------------------------------------

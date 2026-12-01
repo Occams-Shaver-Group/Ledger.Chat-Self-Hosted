@@ -94,3 +94,33 @@ def _authenticated_by_default():
             app.dependency_overrides.pop(get_current_user, None)
         else:
             app.dependency_overrides[get_current_user] = previous
+
+
+@pytest.fixture(autouse=True)
+def _chat_gate_passes_by_default(monkeypatch):
+    """Route unit tests must not call JEV.
+
+    F66 put the chat gate (a JEV decision call) in front of
+    ``/orchestrator/message`` and ``/orchestrator/document``.  The route
+    suites test the ROUTE's mapping — preview, answer, 422, 409 — never the
+    gate, so without this stub they require a configured JEV broker and fail
+    ``503 security_check_unavailable`` on a clean machine (the gate's own
+    behaviour is tested in ``test_chat_gate_service.py`` and
+    ``test_egress_policy.py``, which call the service directly).  A test that
+    wants the gate answers can still patch ``screen_message`` itself.
+    """
+    from src.routes import orchestrator as orchestrator_routes
+    from src.services.chat_gate_service import ChatScreening, REQUEST_TX
+
+    async def _screen_as_transaction(_text: str) -> ChatScreening:
+        return ChatScreening(request_type=REQUEST_TX, injection_score=None)
+
+    async def _injection_passes(_text: str) -> float:
+        return 0.0
+
+    monkeypatch.setattr(
+        orchestrator_routes, "screen_message", _screen_as_transaction
+    )
+    monkeypatch.setattr(
+        orchestrator_routes, "screen_injection", _injection_passes
+    )

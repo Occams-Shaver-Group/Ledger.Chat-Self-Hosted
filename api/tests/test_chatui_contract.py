@@ -12,6 +12,7 @@ removed, this fails.
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 import pytest
@@ -173,6 +174,48 @@ def test_required_dom_id_present(html: str, dom_id: str) -> None:
 @pytest.mark.parametrize("endpoint", ORCHESTRATOR_ENDPOINTS)
 def test_js_references_orchestrator_endpoint(html: str, endpoint: str) -> None:
     assert endpoint in html
+
+
+# Issue #22 — the page and the API must agree on the statuses of a successful
+# /orchestrator/message.  F66 added "advice" to the API while a page built
+# before the deploy could only print "Unexpected orchestrator response (200)".
+# Every 2xx status the route can return must have a renderer in the page (and
+# the page's answer fallback covers a future one, which this pins).
+
+ORCHESTRATOR_ROUTE = (
+    Path(__file__).resolve().parents[1] / "src" / "routes" / "orchestrator.py"
+)
+
+
+def _message_statuses() -> list[str]:
+    """The status values the /message route can put in a 200 body."""
+    source = ORCHESTRATOR_ROUTE.read_text(encoding="utf-8")
+    # The message route's own 200 branches, plus the clarification branch in
+    # _error_response (also a 200), and nothing else.
+    start = source.index("async def message(")
+    end = source.index("async def document(")
+    message_body = source[start:end]
+    error_response = source[source.index("def _error_response("):start]
+    statuses = set(re.findall(r'"status":\s*"([a-z_]+)"', message_body))
+    statuses |= set(re.findall(r'"status":\s*"([a-z_]+)"', error_response))
+    return sorted(statuses)
+
+
+def test_every_orchestrator_message_status_is_rendered_by_the_page() -> None:
+    """Issue #22 — adding a status to the API must not strand the page."""
+    statuses = _message_statuses()
+    assert {"advice", "answer", "preview", "clarification"} <= set(statuses)
+
+    html = CHATUI_INDEX.read_text(encoding="utf-8")
+    for status in statuses:
+        assert "data.status === '" + status + "'" in html, (
+            f"the API can answer status {status!r} but chat-ui/index.html has "
+            "no branch for it — the page would show 'Unexpected orchestrator "
+            "response (200)'"
+        )
+    # And a status this page has never heard of still renders an answer body.
+    assert "function isAnswerBody(data)" in html
+    assert "if (data.status === 'advice' || isAnswerBody(data))" in html
 
 
 @pytest.mark.parametrize("dom_id", REPORT_DOM_IDS)

@@ -21,6 +21,7 @@ import uuid
 from datetime import date
 from typing import Any, Optional
 
+import httpx
 from fastapi import APIRouter, Depends, Query
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse
@@ -77,6 +78,43 @@ COA_CROSS_CHECK_NOTE = (
     "CoA rows are the Postgres source of record; balances are read from "
     "the Formance ledger."
 )
+
+#: A ledger read that fails for environmental reasons — the ledger server is
+#: down, the ledger name does not exist, or its answer is not JSON.  The
+#: report cannot be computed, but the request itself is fine: 503, never 500.
+#: ``ValueError`` covers ``json.JSONDecodeError`` from a non-JSON ledger page.
+LEDGER_READ_ERRORS = (httpx.HTTPError, ValueError)
+
+
+def _ledger_unavailable(exc: Exception) -> JSONResponse:
+    """Map a ledger read failure to a structured 503 (issue #22).
+
+    Before this mapping, an unreachable ledger (or a ledger name the ledger
+    server does not know — the legacy ``"main"`` name a multi-entity book
+    never creates) escaped the route as an unhandled exception and surfaced
+    as ``500 {"detail": "Internal Server Error"}``: the exact failed request
+    the issue attached, with no sentence a user or the reports pane could
+    show.  The failure is logged with its traceback and answered as a 503
+    with a ``type`` the UI renders.
+    """
+    logger.warning(
+        "formance report: ledger read failed (%s): %s",
+        exc.__class__.__name__,
+        exc,
+        exc_info=True,
+    )
+    return JSONResponse(
+        status_code=503,
+        content={
+            "type": "ledger_unavailable",
+            "message": (
+                "The ledger could not be read, so this report was not "
+                "produced. Retry in a moment; if it persists, check the "
+                "ledger service and the book's ledger name. "
+                f"({exc.__class__.__name__})"
+            ),
+        },
+    )
 
 
 async def _resolve_scope(
@@ -172,6 +210,8 @@ async def _run_aging_report(
             status_code=422,
             content={"type": "report_engine_error", "message": str(exc)},
         )
+    except LEDGER_READ_ERRORS as exc:
+        return _ledger_unavailable(exc)
 
     return JSONResponse(
         status_code=200,
@@ -498,6 +538,8 @@ async def formance_report(
             status_code=422,
             content={"type": "report_engine_error", "message": str(exc)},
         )
+    except LEDGER_READ_ERRORS as exc:
+        return _ledger_unavailable(exc)
 
     if report_type == "pl" or report_type in BALANCE_TYPES:
         if report_type == "pl" and not basis_known:

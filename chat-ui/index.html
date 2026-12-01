@@ -2619,6 +2619,12 @@ async function uploadDocument(file) {
       renderAnswer(data);   // defensive: a document normally previews
       return;
     }
+    if (isAnswerBody(data)) {
+      // Issue #22 — the same forward compatibility as the message path: a
+      // 2xx carrying an answer is rendered even when its status is newer.
+      renderAdviceAnswer(data);
+      return;
+    }
     if (data && data.status === 'preview') {
       var pDoc = data.preview || {};
       if (pDoc.invoice_id) {
@@ -2650,8 +2656,8 @@ async function uploadDocument(file) {
       addMessage('system', clarDoc);
       return;
     }
-    var msgUnexpected = (data && data.error && data.error.message) ||
-      ('Unexpected orchestrator response (' + resp.status + ')');
+    var msgUnexpected = orchestratorUnexpectedMessage(
+      data, resp, '/api/orchestrator/document');
     setPreviewStatus(msgUnexpected, 'error');
     renderPreview(null);
     addMessage('system', msgUnexpected, true);
@@ -2931,6 +2937,71 @@ async function openChatSaleInvoice(invoiceId) {
   }
 }
 
+// ── Issue #22 — a successful response is never reduced to a status code ──
+// The reported failure: the chat answered HTTP 200 and the page printed
+// "Unexpected orchestrator response (200)" — no answer, no server sentence,
+// no clue. A tab left open across a deploy talks to a NEWER API than the
+// code it loaded, so a status it does not know (F66's "advice") must still
+// render when the body carries an answer, and anything else must say what
+// the server actually returned.
+
+// Any body carrying an answer is an answer, whatever its status label says.
+// A preview or query-answer body has no markdown, so this cannot hijack them.
+function isAnswerBody(data) {
+  return !!(data && typeof data.markdown === 'string' && data.markdown.trim());
+}
+
+function renderAdviceAnswer(data) {
+  // F66 — an accounting answer grounded in this entity's own COA.
+  var adviceMd = (data && data.markdown) || '';
+  addMessageHtml('assistant', renderMarkdown(adviceMd));
+  pushChatHistory('assistant', adviceMd);
+  renderPreview(null);
+  setPreviewStatus(
+    data && data.kind === 'refusal'
+      ? "Outside the assistant's remit — no draft created."
+      : 'Answered from your chart of accounts — no draft created.',
+    'ready'
+  );
+}
+
+function orchestratorUnexpectedMessage(data, resp, endpoint) {
+  // The server's own words, in the order the API uses them: the structured
+  // {type, message} error, FastAPI's {detail}, then any status it named.
+  var detail = '';
+  if (data) {
+    if (data.error && (data.error.message || data.error.type)) {
+      detail = data.error.message || data.error.type;
+    } else if (typeof data.detail === 'string') {
+      detail = data.detail;
+    } else if (Array.isArray(data.detail)) {
+      detail = data.detail.map(function (item) {
+        return (item && (item.msg || item.type)) || String(item);
+      }).join('; ');
+    } else if (data.message || data.type) {
+      detail = data.message || data.type;
+    } else if (data.status === 'advice') {
+      // A known answer status with no answer: the model came back empty.
+      // Say that, rather than echoing the word "advice".
+      detail = 'The assistant returned an empty answer — please retry.';
+    } else if (typeof data.status === 'string') {
+      detail = data.status;
+    }
+  }
+  detail = String(detail || '').replace(/\s+/g, ' ').trim();
+  if (detail) {
+    return detail + ' (HTTP ' + resp.status + ' from ' + endpoint + ')';
+  }
+  if (resp.ok) {
+    // A success this page cannot read: the page predates the server it is
+    // talking to. Say so, instead of printing a number and stopping.
+    return 'The server answered in a form this page does not recognise, so ' +
+      'this page is probably out of date. Reload the page (Cmd/Ctrl+Shift+R) ' +
+      'and try again. (HTTP ' + resp.status + ' from ' + endpoint + ')';
+  }
+  return 'Unexpected orchestrator response (' + resp.status + ' from ' + endpoint + ')';
+}
+
 async function requestOrchestratorPreview(text) {
   try {
     setPreviewStatus('Classifying & constructing draft…', 'working');
@@ -2951,18 +3022,8 @@ async function requestOrchestratorPreview(text) {
       addMessage('system', msg422, true);
       return;
     }
-    if (data.status === 'advice') {
-      // F66 — an accounting answer grounded in this entity's own COA.
-      var adviceMd = data.markdown || '';
-      addMessageHtml('assistant', renderMarkdown(adviceMd));
-      pushChatHistory('assistant', adviceMd);
-      renderPreview(null);
-      setPreviewStatus(
-        data.kind === 'refusal'
-          ? "Outside the assistant's remit — no draft created."
-          : 'Answered from your chart of accounts — no draft created.',
-        'ready'
-      );
+    if (data.status === 'advice' || isAnswerBody(data)) {
+      renderAdviceAnswer(data);
       return;
     }
     if (data.status === 'answer') {
@@ -3010,7 +3071,7 @@ async function requestOrchestratorPreview(text) {
       addMessage('system', clar);
       return;
     }
-    var msg = (data.error && data.error.message) || data.message || ('Unexpected orchestrator response (' + resp.status + ')');
+    var msg = orchestratorUnexpectedMessage(data, resp, '/api/orchestrator/message');
     setPreviewStatus(msg, 'error');
     renderPreview(null);
     addMessage('system', msg, true);
@@ -3415,7 +3476,12 @@ async function loadFormanceReport() {
       out.innerHTML = '<div class="report-error">' + esc(err) + '</div>';
       return;
     }
-    if (!resp.ok) throw new Error('HTTP ' + resp.status);
+    if (!resp.ok) {
+      // Issue #22 — a 503 names WHY the ledger could not be read; replacing
+      // it with "HTTP 503" hides the one sentence that helps the owner.
+      var reportErr = (data && (data.message || data.type)) || ('HTTP ' + resp.status);
+      throw new Error(reportErr);
+    }
     renderFormanceReport(data);
     renderCrossCheck(data.cross_check);
   } catch (e) {
