@@ -65,6 +65,12 @@ LLM_MODEL=llama3.1
 # LLM_VAULT_URL must be empty
 ```
 
+For the systemd deployment (`aa-api`/`aa-ui`), `EnvironmentFile=` carries the
+toggle and `start-api.sh`/`start-ui.sh` export the LLM URL. Air-gapped setup
+requires editing both scripts to the local endpoint, removing
+`LLM_VAULT_URL` from `/etc/ledger-chat/api.env` and `ui.env`, and supplying a
+non-empty placeholder `LLM_API_KEY` when the local server ignores auth.
+
 The startup error names the offending value and the fix; it never prints a
 key. `is_local_host()` accepts loopback and private/link-local IPv4/IPv6,
 `localhost`, `*.local`, Docker Desktop's host aliases and single-label

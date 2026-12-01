@@ -446,6 +446,14 @@ LLM_MODEL=llama3.1
 # LLM_VAULT_URL must be empty
 ```
 
+If you run the systemd deployment (`start-api.sh` / `start-ui.sh`), those
+scripts export `LLM_API_URL` themselves. For air-gapped mode, edit both to
+export your local endpoint, remove `LLM_VAULT_URL` from
+`/etc/ledger-chat/api.env` and `/etc/ledger-chat/ui.env`, and add
+`DISABLE_EXTERNAL_EGRESS=true` to both env files. The scripts also require a
+non-empty `LLM_API_KEY` when no vault is set, so give a local server that
+ignores auth a placeholder such as `local`.
+
 Scope: this switch covers the app's own JEV, bug-report, LLM and
 capability-broker paths. It does not reconfigure integrations you add
 yourself (for example an open-banking provider, FX rates or HMRC MTD
