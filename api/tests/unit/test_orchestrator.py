@@ -985,8 +985,13 @@ async def test_approve_missing_transaction_raises(mock_db: AsyncMock) -> None:
 @pytest.mark.asyncio
 async def test_reject_discards_draft(mock_db: AsyncMock) -> None:
     draft = _draft_transaction()
-    # 1: discard_draft's load, 2: the invoice-ownership check (no invoice).
-    mock_db.execute.side_effect = [_result(scalar=draft), _result(scalar=None)]
+    # 1: cancel any pending approval, 2: discard_draft's load,
+    # 3: the invoice-ownership check (no invoice).
+    mock_db.execute.side_effect = [
+        _result(),
+        _result(scalar=draft),
+        _result(scalar=None),
+    ]
 
     result = await reject_entry(mock_db, draft.id)
 
@@ -1033,10 +1038,11 @@ async def test_reject_entry_matching_entity_scope_discards(
     entity_id = uuid.uuid4()
     draft = _draft_transaction()
     draft.entity_id = entity_id
-    # 1: the entity-scope ownership read, 2: discard_draft's load,
-    # 3: the invoice-ownership check (no invoice).
+    # 1: the entity-scope ownership read, 2: cancel any pending approval,
+    # 3: discard_draft's load, 4: the invoice-ownership check (no invoice).
     mock_db.execute.side_effect = [
         _result(scalar=draft),
+        _result(),
         _result(scalar=draft),
         _result(scalar=None),
     ]
@@ -1098,12 +1104,16 @@ async def test_reject_entry_null_scope_legacy_unchanged(
     """
     draft = _draft_transaction()
     draft.entity_id = uuid.uuid4()  # even a stamped draft discards unscoped
-    mock_db.execute.side_effect = [_result(scalar=draft), _result(scalar=None)]
+    mock_db.execute.side_effect = [
+        _result(),
+        _result(scalar=draft),
+        _result(scalar=None),
+    ]
 
     result = await reject_entry(mock_db, draft.id)
 
     assert result.status == "discarded"
-    assert mock_db.execute.call_count == 2  # discard_draft's load + invoice check
+    assert mock_db.execute.call_count == 3  # cancel + load + invoice check
     mock_db.delete.assert_called_once_with(draft)
 
 

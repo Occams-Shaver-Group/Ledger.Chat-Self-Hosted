@@ -80,13 +80,15 @@ def upgrade() -> None:
         ["session_id", "created_at"],
     )
 
-    op.drop_constraint("ck_accounts_vat_rate", "accounts", type_="check")
+    op.execute("ALTER TABLE accounts DROP CONSTRAINT IF EXISTS ck_accounts_vat_rate")
     op.create_check_constraint(
         "ck_accounts_vat_rate", "accounts", OPTIONAL_VAT_RATE_CHECK
     )
-    op.drop_constraint("ck_vat_lines_rate", "vat_lines", type_="check")
+    op.execute("ALTER TABLE vat_lines DROP CONSTRAINT IF EXISTS ck_vat_lines_rate")
     op.create_check_constraint("ck_vat_lines_rate", "vat_lines", VAT_RATE_CHECK)
-    op.drop_constraint("ck_rt_vat_rate", "recurring_transactions", type_="check")
+    op.execute(
+        "ALTER TABLE recurring_transactions DROP CONSTRAINT IF EXISTS ck_rt_vat_rate"
+    )
     op.create_check_constraint(
         "ck_rt_vat_rate", "recurring_transactions", OPTIONAL_VAT_RATE_CHECK
     )
@@ -148,19 +150,21 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    op.drop_constraint("ck_rt_vat_rate", "recurring_transactions", type_="check")
+    op.execute(
+        "ALTER TABLE recurring_transactions DROP CONSTRAINT IF EXISTS ck_rt_vat_rate"
+    )
     op.create_check_constraint(
         "ck_rt_vat_rate",
         "recurring_transactions",
         "vat_rate IS NULL OR vat_rate = ANY(ARRAY['20%', '5%', '0%', 'exempt'])",
     )
-    op.drop_constraint("ck_vat_lines_rate", "vat_lines", type_="check")
+    op.execute("ALTER TABLE vat_lines DROP CONSTRAINT IF EXISTS ck_vat_lines_rate")
     op.create_check_constraint(
         "ck_vat_lines_rate",
         "vat_lines",
         "vat_rate = ANY(ARRAY['20%', '5%', '0%', 'exempt'])",
     )
-    op.drop_constraint("ck_accounts_vat_rate", "accounts", type_="check")
+    op.execute("ALTER TABLE accounts DROP CONSTRAINT IF EXISTS ck_accounts_vat_rate")
     op.create_check_constraint(
         "ck_accounts_vat_rate",
         "accounts",

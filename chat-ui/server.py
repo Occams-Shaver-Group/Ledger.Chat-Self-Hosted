@@ -711,6 +711,28 @@ async def orchestrator_message(data: dict):
     return await _forward_orchestrator("message", data)
 
 
+@app.get("/api/orchestrator/sessions/{session_id}")
+async def orchestrator_session(session_id: str):
+    """GET → /api/v1/orchestrator/sessions/{id} (F71 audit trail)."""
+    url = f"{API_BASE_URL}/api/v1/orchestrator/sessions/{session_id}"
+    try:
+        resp = await _get_upstream_client().get(url)
+    except httpx.HTTPError as exc:
+        return JSONResponse(
+            status_code=502,
+            content={
+                "status": "error",
+                "type": "upstream_unreachable",
+                "message": f"Accounting API unreachable: {exc}",
+            },
+        )
+    try:
+        payload = resp.json()
+    except ValueError:
+        payload = {"detail": resp.text}
+    return JSONResponse(status_code=resp.status_code, content=payload)
+
+
 @app.post("/api/orchestrator/document")
 async def orchestrator_document(request: Request):
     """POST → /api/v1/orchestrator/document (multipart upload passthrough).

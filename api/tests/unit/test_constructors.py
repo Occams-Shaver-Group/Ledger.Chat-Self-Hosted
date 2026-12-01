@@ -1364,3 +1364,31 @@ def test_card_purchase_requires_exactly_one_amount() -> None:
             "gross_pence": 119,
             "vat_rate": "19%",
         })
+
+
+def test_us_sales_invoice_credits_sales_tax_payable_not_uk_vat() -> None:
+    """A US sale uses the US tax system's own liability account (2200)."""
+    from src.constructors import construct
+
+    accounts = json.loads(
+        (REPO_ROOT / "api" / "src" / "coa_templates" / "us_c_corp_accrual.json")
+        .read_text(encoding="utf-8")
+    )
+    codes = resolve_from_coa(accounts)
+    facts = parse_facts("sales-invoice", {
+        "customer_name": "Acme",
+        "invoice_ref": "SO-1",
+        "invoice_date": "2026-12-01",
+        "lines": [{
+            "description": "Consulting",
+            "net_pence": 100000,
+            "vat_rate": "8.75%",
+            "revenue_account_code": "4000",
+        }],
+    })
+    entry = construct(
+        "sales-invoice", facts, codes, currency="USD", tax_system="sales_tax"
+    )
+    legs = {(leg.account, leg.debit_amount, leg.credit_amount) for leg in entry.legs}
+    assert ("2200", 0, 8750) in legs
+    assert not any(leg[0] == "2210" for leg in legs)

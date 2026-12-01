@@ -34,8 +34,17 @@ from src.config.database import Base
 VALID_STATUSES = ("pending", "approved", "rejected", "cancelled")
 VALID_STEP_STATUSES = ("pending", "approved", "rejected")
 
-#: How the requirement on a request was arrived at.
-VALID_MODES = ("auto", "single", "dual", "triple")
+#: How the requirement on a request was arrived at. ``auto`` is retained for
+#: rows written before the narrative was made explicit; new requests use
+#: ``not_required`` or ``self_authorised`` rather than implying zero signers.
+VALID_MODES = (
+    "not_required",
+    "self_authorised",
+    "auto",
+    "single",
+    "dual",
+    "triple",
+)
 
 #: The settings row is a singleton; one id keeps it that way.
 SETTINGS_ID = 1

@@ -21,6 +21,7 @@ import re
 import uuid
 from typing import Literal, Mapping
 
+from src.services.tax_rate_service import input_tax_code, tax_liability_code
 from src.services.transaction_service import build_formance_postings
 from src.services.vat_math import vat_from_gross, vat_from_net
 from src.validators.transaction import PostingCreate
@@ -74,6 +75,27 @@ _CASH_NAME_RE = re.compile(r"\bcash\b", re.IGNORECASE)
 def _uuid_for(code: str) -> uuid.UUID:
     """Deterministic fake account UUID keyed by code (F1 mirroring)."""
     return uuid.uuid5(_FORMANCE_NS, code)
+
+
+def _input_tax_account(tax_system: str | None) -> str:
+    """The recoverable input-tax account for this entity's tax system."""
+    code = input_tax_code(tax_system) if tax_system else "2220"
+    if not code:
+        raise ConstructorError(
+            f"this entity's tax system ({tax_system}) has no recoverable "
+            "input-tax account; book the purchase without VAT"
+        )
+    return code
+
+
+def _output_tax_account(tax_system: str | None) -> str:
+    """The collected output-tax account for this entity's tax system."""
+    code = tax_liability_code(tax_system) if tax_system else "2210"
+    if not code:
+        raise ConstructorError(
+            f"this entity's tax system ({tax_system}) has no output-tax account"
+        )
+    return code
 
 
 def _dr(code: str, cls: str, amount: int, description: str) -> Leg:
@@ -274,6 +296,7 @@ def card_purchase(
     codes: Mapping[str, str],
     *,
     currency: str = "GBP",
+    tax_system: str | None = None,
 ) -> ConstructedEntry:
     """Cash-basis purchase paid immediately by cash, card or bank transfer (F36b).
 
@@ -315,13 +338,14 @@ def card_purchase(
         _dr(facts.account_code, account_cls, net, "Purchase (net)")
     ]
     if vat > 0:
+        vat_code = _input_tax_account(tax_system)
         vat_cls = _resolve(
             codes,
-            "2220",
+            vat_code,
             {"Liability (CurrentLiability)"},
             "card-purchase input VAT",
         )
-        legs.append(_dr("2220", vat_cls, vat, f"Input VAT {rate}"))
+        legs.append(_dr(vat_code, vat_cls, vat, f"Input VAT {rate}"))
     legs.append(_cr(facts.bank_account_code, payment_cls, gross, "Card payment"))
     checks.append(
         "at most one 2220 Input VAT Dr leg (rate group); 0%/exempt/no-VAT "
@@ -707,6 +731,7 @@ def prepayment(
     stage: Literal["initial", "release"] = "initial",
     period_index: int = 0,
     currency: str = "GBP",
+    tax_system: str | None = None,
 ) -> ConstructedEntry:
     checks: list[str] = []
     if facts.total_pence <= 0:
@@ -760,10 +785,11 @@ def prepayment(
         if stage == "initial":
             legs = [_dr("1110", prepay_cls, net, "Prepayment (net of VAT)")]
             if vat:
+                vat_code = _input_tax_account(tax_system)
                 vat_cls = _resolve(
-                    codes, "2220", {"Liability (CurrentLiability)"}, "input VAT"
+                    codes, vat_code, {"Liability (CurrentLiability)"}, "input VAT"
                 )
-                legs.append(_dr("2220", vat_cls, vat, "Input VAT on prepayment"))
+                legs.append(_dr(vat_code, vat_cls, vat, "Input VAT on prepayment"))
             legs.append(_cr(
                 facts.bank_account_code, bank_cls, facts.total_pence,
                 "Prepayment paid",
@@ -789,10 +815,11 @@ def prepayment(
                 "Deferred income received",
             )]
             if vat:
+                vat_code = _output_tax_account(tax_system)
                 vat_cls = _resolve(
-                    codes, "2210", {"Liability (CurrentLiability)"}, "output VAT"
+                    codes, vat_code, {"Liability (CurrentLiability)"}, "output VAT"
                 )
-                legs.append(_cr("2210", vat_cls, vat, "Output VAT on deferred income"))
+                legs.append(_cr(vat_code, vat_cls, vat, "Output VAT on deferred income"))
             legs.append(_cr("2020", deferred_cls, net, "Deferred income (net of VAT)"))
         else:
             assert share is not None
@@ -823,6 +850,7 @@ def sales_invoice(
     codes: Mapping[str, str],
     *,
     currency: str = "GBP",
+    tax_system: str | None = None,
 ) -> ConstructedEntry:
     """A sale on credit: Dr AR gross / Cr revenue per account / Cr VAT 2210.
 
@@ -845,8 +873,12 @@ def sales_invoice(
     ar_cls = _resolve(
         codes, "1100", {"Asset (CurrentAsset)"}, "sales-invoice trade debtors"
     )
+    output_tax_code = _output_tax_account(tax_system)
     vat_cls = _resolve(
-        codes, "2210", {"Liability (CurrentLiability)"}, "sales-invoice output VAT"
+        codes,
+        output_tax_code,
+        {"Liability (CurrentLiability)"},
+        "sales-invoice output VAT",
     )
     revenue_by_code: dict[str, int] = {}
     revenue_cls_by_code: dict[str, str] = {}
@@ -879,7 +911,7 @@ def sales_invoice(
         legs.append(_cr(code, revenue_cls_by_code[code], revenue_by_code[code], "Sales (net)"))
     for rate, amount in vat_by_rate.items():
         if amount > 0:
-            legs.append(_cr("2210", vat_cls, amount, f"Output VAT {rate}"))
+            legs.append(_cr(output_tax_code, vat_cls, amount, f"Output VAT {rate}"))
     checks.append(
         "exactly one 2210 Output VAT Cr leg per rate group; zero/exempt lines "
         "contribute none"
@@ -901,15 +933,13 @@ def supplier_invoice(
     codes: Mapping[str, str],
     *,
     currency: str = "GBP",
+    tax_system: str | None = None,
 ) -> ConstructedEntry:
     checks: list[str] = []
     if not facts.lines:
         raise ConstructorError("supplier-invoice: at least one line is required")
     creditor_cls = _resolve(
         codes, "2000", {"Liability (CurrentLiability)"}, "supplier-invoice trade creditors"
-    )
-    vat_cls = _resolve(
-        codes, "2220", {"Liability (CurrentLiability)"}, "supplier-invoice input VAT"
     )
     expense_by_code: dict[str, int] = {}
     expense_cls_by_code: dict[str, str] = {}
@@ -942,7 +972,14 @@ def supplier_invoice(
         legs.append(_dr(code, expense_cls_by_code[code], expense_by_code[code], "Purchase (net)"))
     for rate, amount in vat_by_rate.items():
         if amount > 0:
-            legs.append(_dr("2220", vat_cls, amount, f"Input VAT {rate}"))
+            input_code = _input_tax_account(tax_system)
+            vat_cls = _resolve(
+                codes,
+                input_code,
+                {"Liability (CurrentLiability)"},
+                "supplier-invoice input VAT",
+            )
+            legs.append(_dr(input_code, vat_cls, amount, f"Input VAT {rate}"))
     legs.append(_cr("2000", creditor_cls, total_gross, f"Supplier invoice {facts.invoice_ref}"))
     checks.append(
         "exactly one 2220 Input VAT Dr leg per rate group; zero/exempt lines "

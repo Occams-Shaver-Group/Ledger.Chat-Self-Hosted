@@ -25,7 +25,7 @@ from datetime import UTC, date, datetime, timezone
 from typing import Any
 
 import httpx
-from sqlalchemy import select
+from sqlalchemy import select, update
 from pydantic import ValidationError
 
 from src.constructors import (
@@ -41,6 +41,7 @@ from src.constructors.facts import (
     parse_facts,
 )
 from src.models.entity import Entity
+from src.models.approval import ApprovalRequest
 from src.models.transaction import Transaction
 from src.services.coa_service import CoaService
 from src.services.contact_service import SIMILAR_CONTACT_THRESHOLD, ContactService
@@ -1219,6 +1220,7 @@ async def orchestrate_message(
         accounts=accounts,
         transport=transport,
         vat_labels={row.label for row in vat_rates} or None,
+        tax_system=(tax_profile or {}).get("tax_system"),
     )
 
 
@@ -1277,6 +1279,7 @@ async def orchestrate_document(
         transport=transport,
         document_text=text,
         vat_labels={row.label for row in vat_rates} or None,
+        tax_system=(tax_profile or {}).get("tax_system"),
     )
     if result.status == "preview":
         result.source_text = text.strip()[:DOCUMENT_SOURCE_TEXT_CHARS]
@@ -1473,6 +1476,7 @@ async def _classify_and_preview(
     description: str | None = None,
     document_text: str | None = None,
     vat_labels: set[str] | None = None,
+    tax_system: str | None = None,
 ) -> OrchestrateResult:
     """The shared classify → construct → contact → preview path (F38).
 
@@ -1593,7 +1597,13 @@ async def _classify_and_preview(
                     # The posting path uppercases the base currency; the
                     # preview must name the same Formance asset.
                     currency = stored.strip().upper()
-            entry = construct(skill_id, facts, codes, currency=currency)
+            entry = construct(
+                skill_id,
+                facts,
+                codes,
+                currency=currency,
+                tax_system=tax_system,
+            )
         except ConstructorError as exc:
             return OrchestrateResult.failure("constructor_error", str(exc))
 
@@ -2201,5 +2211,17 @@ async def reject_entry(
             raise TransactionNotFoundError(transaction_id)
         if draft.entity_id != entity_id:
             raise EntityScopeError(transaction_id, draft.entity_id, entity_id)
+    # A discarded draft must not leave a pending approval request behind: it
+    # would name a transaction that no longer exists and keep appearing in the
+    # approvals queue as an undecidable orphan. The discard below commits both
+    # the cancellation and the delete in one transaction.
+    await db.execute(
+        update(ApprovalRequest)
+        .where(
+            ApprovalRequest.transaction_id == transaction_id,
+            ApprovalRequest.status == "pending",
+        )
+        .values(status="cancelled", updated_at=datetime.now(UTC))
+    )
     await TransactionService.discard_draft(db, transaction_id)
     return RejectResult(transaction_id=transaction_id)

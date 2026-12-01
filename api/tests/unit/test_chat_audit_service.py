@@ -75,3 +75,11 @@ def test_editing_a_turn_breaks_the_chain() -> None:
 def test_reordering_turns_breaks_the_chain() -> None:
     turns = _chain()
     assert verify_session([turns[1], turns[0]]) is False
+
+
+def test_audit_references_are_not_foreign_keys() -> None:
+    """Deleting a draft must not rewrite (and so invalidate) its audit row."""
+    from src.models.chat_turn import OrchestratorTurn
+
+    for column in ("user_id", "entity_id", "transaction_id"):
+        assert not OrchestratorTurn.__table__.c[column].foreign_keys

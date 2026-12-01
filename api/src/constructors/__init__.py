@@ -274,14 +274,21 @@ def construct(
     codes: Mapping[str, str],
     *,
     currency: str = "GBP",
+    tax_system: str | None = None,
 ) -> ConstructedEntry:
     """Dispatch by skill id, forwarding the entity currency (F63-5).
 
     One dispatcher so a caller cannot forget the currency: the preview's
     Formance postings must name the entity's currency, not a fixed GBP. The
-    default keeps every pre-F63 caller byte-identical.
+    default keeps every pre-F63 caller byte-identical. ``tax_system`` is
+    forwarded to the constructors that post a tax line, so a US sales invoice
+    credits ``2200 Sales Tax Payable`` rather than the UK VAT account.
     """
     constructor = CONSTRUCTORS.get(skill_id)
     if constructor is None:
         raise ConstructorError(f"unknown skill id {skill_id!r}")
+    if skill_id in {"card-purchase", "prepayment", "sales-invoice", "supplier-invoice"}:
+        return constructor(
+            facts, codes, currency=currency, tax_system=tax_system
+        )
     return constructor(facts, codes, currency=currency)
