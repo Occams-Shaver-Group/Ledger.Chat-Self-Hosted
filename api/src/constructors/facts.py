@@ -69,7 +69,7 @@ class BankTransferFacts(BaseModel):
 
 
 class CardPurchaseFacts(ForeignCurrencyFacts):
-    """Contract F36b — a purchase paid immediately by card / bank transfer.
+    """Contract F36b — a purchase paid immediately by card / bank / cash.
 
     Cash (debit) basis: the expense or asset is recognised AND paid in the
     same entry — no creditor involved.  ``account_code`` is the expense or
@@ -78,7 +78,13 @@ class CardPurchaseFacts(ForeignCurrencyFacts):
     """
 
     purchase_date: date
-    bank_account_code: str
+    bank_account_code: str = Field(
+        description=(
+            "4-digit COA code the money left: a bank/card account "
+            "(Asset (Bank)) or, for a cash purchase, the book's own cash "
+            "account — e.g. 1020 Cash on Hand, 1010 Petty Cash"
+        )
+    )
     account_code: str
     net_pence: int  # integer pence, > 0 (enforced by the constructor)
     vat_rate: VatRate | None = None

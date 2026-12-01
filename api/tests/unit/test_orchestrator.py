@@ -385,6 +385,64 @@ async def test_orchestrate_card_purchase_preview_with_supplier_contact(
 
 
 @pytest.mark.asyncio
+async def test_orchestrate_cash_purchase_credits_the_cash_account(
+    mock_db: AsyncMock, coa: dict[str, Account]
+) -> None:
+    """Issue #21 — "cash purchase of toilet paper for €20" must preview.
+
+    The LLM classifies the message as ``card-purchase`` (the only
+    immediate-payment skill) and names the book's cash account, 1020 Cash
+    on Hand, as the payer.  ``1020`` is ``Asset (CurrentAsset)`` in the
+    shipped templates, so the constructor used to return
+    "card-purchase bank: account '1020' has class 'Asset (CurrentAsset)',
+    expected one of ['Asset (Bank)']" (422).  A cash purchase is a real
+    payment: it posts Dr expense / Cr 1020, never a bank account the money
+    never left.
+    """
+    cash = _account("1020", "Cash on Hand", "Asset", "CurrentAsset")
+    accounts = {**coa, "1020": cash}
+    llm = await _llm_returning(
+        '{"skill_id": "card-purchase", "facts": {'
+        '"purchase_date": "2026-10-05", "bank_account_code": "1020", '
+        '"account_code": "5000", "net_pence": 2000, "vat_rate": null, '
+        '"description": "Toilet paper"}}'
+    )
+    # _suggest_counterparty reads the last contact on the expense account;
+    # none here (a cash purchase from a shop has no named supplier).
+    suggestion = MagicMock()
+    suggestion.first.return_value = None
+    mock_db.execute.side_effect = [
+        _result(scalars=[]),  # resolve_entity_scope — no entities (legacy)
+        _result(scalars=list(accounts.values())),  # list_accounts
+        _result(scalar=coa["5000"]),  # Dr expense (net)
+        _result(scalar=cash),  # Cr 1020 Cash on Hand (gross)
+        suggestion,  # _suggest_counterparty — none
+        _result(scalar=None),  # idempotency check
+        _result(scalars=[coa["5000"], cash]),  # validate accounts
+    ]
+
+    result = await orchestrate_message(
+        mock_db, "cash purchase of toilet paper for €20", llm=llm
+    )
+
+    assert result.status == "preview", result.error
+    assert result.skill_id == "card-purchase"
+    assert result.transaction_id is not None
+    assert result.total_pence == 2000
+    assert [(l.code, l.debit_pence, l.credit_pence) for l in result.legs] == [
+        ("5000", 2000, 0),
+        ("1020", 0, 2000),
+    ]
+    assert result.legs[1].name == "Cash on Hand"
+    assert result.formance_preview == [
+        {"source": "1020", "destination": "5000", "amount": "20.00", "asset": "GBP/2"}
+    ]
+    drafts = [o for o in mock_db.added if isinstance(o, Transaction)]
+    assert len(drafts) == 1
+    assert drafts[0].status == "draft"
+
+
+@pytest.mark.asyncio
 async def test_orchestrate_bank_transfer_preview(
     mock_db: AsyncMock, coa: dict[str, Account]
 ) -> None:

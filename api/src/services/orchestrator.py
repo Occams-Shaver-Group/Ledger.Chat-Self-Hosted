@@ -92,7 +92,7 @@ LLM_MAX_TOKENS: int = int(os.getenv("LLM_MAX_TOKENS", "2048"))
 # Human-readable skill names (from each SKILL.md front-matter) for the prompt.
 SKILL_DESCRIPTIONS: dict[str, str] = {
     "bank-transfer": "Transfer between own bank accounts",
-    "card-purchase": "Purchase paid immediately by card or bank transfer (expense or asset)",
+    "card-purchase": "Purchase paid immediately by card, bank transfer or cash (expense or asset)",
     "customer-receipt": "Receive an AR balance into bank",
     "depreciation": "Monthly straight-line depreciation",
     "journal-accrual": "Accrued expense / provision journal",

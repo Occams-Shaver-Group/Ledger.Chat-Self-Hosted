@@ -1,27 +1,32 @@
 ---
 id: card-purchase
-name: Purchase paid immediately by card or bank transfer (expense or asset)
+name: Purchase paid immediately by card, bank transfer or cash (expense or asset)
 category: transaction
 frameworks: [uk-gaap, ifrs, us-gaap]
 version: 0.1.0
 status: v0
 ---
 
-# Purchase paid immediately by card or bank transfer
+# Purchase paid immediately by card, bank transfer or cash
 
 Records a purchase paid at the point of sale — company debit card,
-contactless payment, or an immediate bank transfer. Cash (debit) basis: the
-expense or asset is recognised AND settled in the same entry, so no trade
-creditor is ever created. Two VAT variants: standard/reduced-rated (input
-VAT split out to `2220`) and no-VAT (zero-rated, exempt, or no separate VAT
-rate — full net leaves the bank).
+contactless payment, an immediate bank transfer, or cash out of the till.
+Cash (debit) basis: the expense or asset is recognised AND settled in the
+same entry, so no trade creditor is ever created. Two VAT variants:
+standard/reduced-rated (input VAT split out to `2220`) and no-VAT
+(zero-rated, exempt, or no separate VAT rate — full net leaves the
+bank/cash account).
 
 ## When to use
 
 - "I paid £X for Y with the company card", "bought Z on the debit card",
   "paid immediately from the Revolut/bank account"
-- A purchase that leaves the bank account at the same moment it is
-  recognised: card payments, contactless, online checkout, instant transfer
+- "cash purchase of X", "paid £X out of petty cash" — the money leaves the
+  book's own cash account (`1020` Cash on Hand / Cash in Hand / Petty Cash,
+  or `1010` Petty Cash depending on the template)
+- A purchase that leaves the bank or cash account at the same moment it is
+  recognised: card payments, contactless, online checkout, instant
+  transfer, cash at the till
 - Both expense purchases (office supplies, materials, travel) and asset
   purchases (computers, equipment, vehicles)
 - Do NOT use for: purchases on credit (use `supplier-invoice`), paying an
@@ -32,14 +37,14 @@ rate — full net leaves the bank).
 
 | field | type | required | notes |
 |-------|------|----------|-------|
-| purchase_date | date | yes | posting date; the payment left the bank that day |
-| bank_account_code | string | yes | the bank/debit account the money left, e.g. `1000` |
+| purchase_date | date | yes | posting date; the payment left the bank/cash account that day |
+| bank_account_code | string | yes | the bank/debit/cash account the money left, e.g. `1000` Bank Current Account or `1020` Cash on Hand |
 | account_code | string | yes | the expense or asset account hit, e.g. `6050` Office Supplies, `1320` Computer Equipment |
 | net_pence | integer | yes | net amount in integer pence, > 0 |
 | vat_rate | enum | no | `20%` \| `5%` \| `0%` \| `exempt`, or absent for a no-VAT purchase (engine enum `VALID_VAT_RATES`) |
 | description | string | no | what was purchased (informational) |
 | supplier_name | string | no | counterparty trade name, informational — the orchestrator resolves/creates the supplier contact |
-| gross_pence | integer | derived | net + VAT — the amount that leaves the bank |
+| gross_pence | integer | derived | net + VAT — the amount that leaves the bank/cash account |
 
 Money is ALWAYS integer pence. VAT = round_half_up(net × rate); for 20% this
 is exactly net ÷ 5 in pence, for 5% exactly net ÷ 20.
@@ -55,18 +60,24 @@ Standard / reduced-rated (20% / 5%) variant:
 | Dr | Asset (FixedAsset) | net | capitalised purchases, e.g. `1320` Computer Equipment — same shape, debit class Asset |
 | Dr | Liability (CurrentLiability) | vat | `2220` Input VAT — contra-liability carrying a debit balance (reclaim from HMRC); standard/reduced-rated purchases only |
 | Cr | Asset (Bank) | gross | the card/bank account the money left, e.g. `1000` Bank Current Account |
+| Cr | Asset (CurrentAsset) | gross | the book's own CASH account when the purchase was paid in cash — `1020` Cash on Hand / Cash in Hand / Petty Cash. Identified by name, never any CurrentAsset: a debtor (`1100`) is not a payer |
 
 Zero-rated / exempt / no-VAT variant:
 
 | leg | account class | amount | notes |
 |-----|---------------|--------|-------|
 | Dr | Expense (Expense) | net | e.g. `6030` Insurance (exempt), `6020` Water Rates (0%) |
-| Cr | Asset (Bank) | net | the full net leaves the bank — no `2220` leg |
+| Cr | Asset (Bank) | net | the full net leaves the bank — no `2220` leg (the cash account takes the same credit for a cash purchase) |
 
 There is never a creditor leg: the payment is immediate, so the entry is
-Dr expense/asset (+ Dr `2220` if rated) / Cr bank, and it always balances.
-A flat-rate-scheme entity books the gross to the expense/asset account
-(no input VAT reclaim) — one Dr leg, one Cr leg.
+Dr expense/asset (+ Dr `2220` if rated) / Cr bank or cash, and it always
+balances. A flat-rate-scheme entity books the gross to the expense/asset
+account (no input VAT reclaim) — one Dr leg, one Cr leg.
+
+The credit leg is the account the money actually left: an `Asset (Bank)`
+account, or — for a cash purchase — the book's own cash account (an
+`Asset (CurrentAsset)` named Cash on Hand / Cash in Hand / Petty Cash).
+A cash purchase is never pushed onto a bank account it never touched.
 
 ## VAT treatment
 
@@ -164,7 +175,8 @@ Debits 25000 == credits 25000. One Formance posting:
   and absent rates contribute none
 - every account code exists in the COA and is active; `account_code` must
   be an Expense (Expense / DirectCost) or Asset (FixedAsset) account and
-  `bank_account_code` an Asset (Bank) account
+  `bank_account_code` an Asset (Bank) account or the book's cash account
+  (an Asset (CurrentAsset) named Cash on Hand / Cash in Hand / Petty Cash)
 - no creditor (`2000`) leg — the purchase is paid at the point of sale
 
 ## Edge cases
@@ -173,6 +185,10 @@ Debits 25000 == credits 25000. One Formance posting:
   multiple of 5 pence — otherwise round half-up
 - Capitalised purchase (asset): debit `Asset (FixedAsset)` (1300–1350)
   instead of Expense; the VAT split is unchanged
+- Cash purchase (issue #21): paid out of petty cash / cash in hand — the
+  credit leg is the book's cash account (`1020` Cash on Hand / Cash in
+  Hand / Petty Cash, or `1010` Petty Cash), identified by name. The VAT
+  split and the amounts are identical to a card purchase
 - A personal card used for a business purchase: the engine has no
   card-liability account in v0 — record the purchase against the bank
   account when the company reimburses (out of scope)

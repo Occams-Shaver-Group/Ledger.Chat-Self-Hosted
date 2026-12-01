@@ -34,6 +34,7 @@ __all__ = [
     "ROLE_ACCOUNT_NAMES",
     "canonical_class",
     "construct",
+    "is_role_account",
     "resolve_from_coa",
     "role_account_code",
     "CONSTRUCTORS",
@@ -53,6 +54,11 @@ class ConstructorError(Exception):
 ROLE_ACCOUNT_NAMES: dict[str, tuple[str, ...]] = {
     "depreciation_expense": ("depreciation expense", "depreciation"),
     "accumulated_depreciation": ("accumulated depreciation",),
+    # Issue #21 — money paid out of the till still leaves the book: every
+    # shipped template's cash account is ``Asset (CurrentAsset)`` (1020
+    # Cash on Hand / Cash in Hand / Petty Cash, 1010 Petty Cash), so an
+    # immediate-payment skill must accept it as a payer alongside a bank.
+    "cash": ("cash on hand", "cash in hand", "petty cash", "cash"),
 }
 
 #: The canonical class each role account must have. A same-named account in
@@ -60,6 +66,7 @@ ROLE_ACCOUNT_NAMES: dict[str, tuple[str, ...]] = {
 ROLE_ACCOUNT_CLASSES: dict[str, frozenset[str]] = {
     "depreciation_expense": frozenset({"Expense (Expense)"}),
     "accumulated_depreciation": frozenset({"Asset (FixedAsset)"}),
+    "cash": frozenset({"Asset (CurrentAsset)"}),
 }
 
 
@@ -124,6 +131,28 @@ class CoaResolver(dict[str, str]):
             if qualified:
                 return qualified[0]
         return None
+
+    def is_role(self, code: str, role: str) -> bool:
+        """True when ``code`` ITSELF is an account carrying ``role``.
+
+        :meth:`role_code` answers "which account plays this role?" and picks
+        ONE. This answers about a code the caller already holds, so a book
+        that keeps both "Petty Cash" and "Cash on Hand" can pay from either
+        (issue #21). The class must still match the role — a Revenue account
+        named "Cash" is not the till.
+        """
+        names = ROLE_ACCOUNT_NAMES.get(role, ())
+        classes = ROLE_ACCOUNT_CLASSES.get(role)
+        for row_code, name, account_class in self._role_rows:
+            if row_code != code:
+                continue
+            if classes is not None and account_class not in classes:
+                return False
+            return any(
+                name == wanted or name.startswith(f"{wanted} ")
+                for wanted in names
+            )
+        return False
 
 
 @dataclass(frozen=True)
@@ -237,6 +266,18 @@ def role_account_code(
             "in the chart of accounts and retry"
         )
     return canonical
+
+
+def is_role_account(codes: Mapping[str, str], role: str, code: str) -> bool:
+    """True when ``code`` itself is an account carrying ``role``.
+
+    The code a caller already holds is checked by NAME and class against the
+    role (:meth:`CoaResolver.is_role`), so every cash account a book keeps
+    can pay — not just the one :func:`role_account_code` would pick. A plain
+    ``codes`` mapping has no names and therefore never claims a role.
+    """
+    checker = getattr(codes, "is_role", None)
+    return bool(callable(checker) and checker(code, role))
 
 
 from . import entry_constructors as _entry  # noqa: E402  (import after definitions)

@@ -242,6 +242,9 @@ _SQLITE_SCHEMA = [
 
 COA_SEED = [
     ("1000", "Bank Current", "Asset", "Bank"),
+    # Issue #21 — the book's cash account: Asset (CurrentAsset), like every
+    # shipped template's 1020 Cash on Hand / Petty Cash.
+    ("1020", "Cash on Hand", "Asset", "CurrentAsset"),
     ("1100", "Trade Debtors", "Asset", "CurrentAsset"),
     ("2000", "Trade Creditors", "Liability", "CurrentLiability"),
     ("2030", "PAYE/NI Payable", "Liability", "CurrentLiability"),
@@ -534,6 +537,50 @@ async def test_card_purchase_roundtrip(ctx) -> None:
     assert mirror["reference"] == "JE-2026-0001"
     assert mirror["metadata"]["transaction_id"] == str(preview.transaction_id)
     assert mirror["postings"] == preview.formance_preview
+
+
+async def test_a_cash_purchase_posts_from_the_cash_account(ctx) -> None:
+    """Issue #21 — €20 of toilet paper paid out of 1020 Cash on Hand.
+
+    The reporter's message died inside the constructor
+    ("account '1020' has class 'Asset (CurrentAsset)', expected one of
+    ['Asset (Bank)']").  The whole round trip must now work: preview
+    Dr expense / Cr 1020, approval posts it, and the Formance mirror names
+    1020 as the source — the purchase never touches a bank account.
+    """
+    db, fake = ctx["db"], ctx["fake"]
+    raw = (
+        '{"skill_id": "card-purchase", "facts": {'
+        '"purchase_date": "2026-10-05", "bank_account_code": "1020", '
+        '"account_code": "5000", "net_pence": 2000, "vat_rate": null, '
+        '"description": "Toilet paper", "supplier_name": "Corner Shop"}}'
+    )
+
+    preview = await orchestrate_message(
+        db,
+        "cash purchase of toilet paper for €20",
+        llm=make_fake_llm({"cash purchase": raw}),
+    )
+
+    assert preview.status == "preview", preview.error
+    assert preview.skill_id == "card-purchase"
+    assert preview.total_pence == 2000
+    assert [(l.code, l.debit_pence, l.credit_pence) for l in preview.legs] == [
+        ("5000", 2000, 0),
+        ("1020", 0, 2000),
+    ]
+    assert preview.legs[1].name == "Cash on Hand"
+    assert preview.formance_preview == [
+        {"source": "1020", "destination": "5000", "amount": "20.00", "asset": GBP}
+    ]
+
+    post = await approve_entry(db, preview.transaction_id)
+
+    assert post.transaction.status == "posted"
+    assert post.parity_ok is True
+    assert post.parity_report.leg_mismatches == []
+    assert len(fake.transactions) == 1
+    assert fake.transactions[0]["postings"] == preview.formance_preview
 
 
 async def test_a_foreign_card_purchase_previews_and_stores_base(ctx) -> None:

@@ -24,7 +24,7 @@ from src.services.transaction_service import build_formance_postings
 from src.services.vat_math import vat_from_gross, vat_from_net
 from src.validators.transaction import PostingCreate
 
-from . import ConstructorError, ConstructedEntry, Leg, role_account_code
+from . import ConstructorError, ConstructedEntry, Leg, is_role_account, role_account_code
 from .facts import (
     BankTransferFacts,
     CardPurchaseFacts,
@@ -137,6 +137,36 @@ def _formance_postings(legs: list[Leg], currency: str = "GBP") -> list[dict[str,
     return build_formance_postings(postings, currency=currency, codes=codes)
 
 
+def _payment_account_class(
+    codes: Mapping[str, str],
+    code: str,
+    context: str,
+) -> str:
+    """Resolve the account money is paid FROM — bank or the book's cash.
+
+    A purchase paid at the point of sale leaves either a bank account
+    (``Asset (Bank)``) or the book's own cash account.  Every shipped
+    template types its cash account as ``Asset (CurrentAsset)`` — ``1020
+    Cash on Hand`` / ``Cash in Hand`` / ``Petty Cash``, ``1010 Petty
+    Cash`` — so a class-only ``Asset (Bank)`` check rejected a legitimate
+    cash purchase (issue #21).  The cash account is identified by NAME
+    through the COA resolver, never as "any CurrentAsset": ``1100 Trade
+    Receivables`` is also ``Asset (CurrentAsset)``, and crediting a debtor
+    for a purchase would book a different, wrong entry.
+    """
+    cls = codes.get(code)
+    if cls is None:
+        raise ConstructorError(
+            f"{context}: account code {code!r} is not in the COA resolver"
+        )
+    if cls == "Asset (Bank)" or is_role_account(codes, "cash", code):
+        return cls
+    raise ConstructorError(
+        f"{context}: account {code!r} has class {cls!r}, expected one of "
+        "['Asset (Bank)'] or the book's cash account"
+    )
+
+
 def _finish(
     skill_id: str,
     legs: list[Leg],
@@ -233,19 +263,19 @@ def card_purchase(
     *,
     currency: str = "GBP",
 ) -> ConstructedEntry:
-    """Cash-basis purchase paid immediately by card / bank transfer (F36b).
+    """Cash-basis purchase paid immediately by card, bank transfer or cash.
 
     Dr the expense/asset account net; standard/reduced-rated purchases add
-    Dr 2220 Input VAT; Cr the bank account gross.  ``0%`` / ``exempt`` /
-    ``None`` produce no VAT leg (the full net is the cost).
+    Dr 2220 Input VAT; Cr the bank or cash account gross.  ``0%`` /
+    ``exempt`` / ``None`` produce no VAT leg (the full net is the cost).
     """
     checks: list[str] = []
     if facts.net_pence <= 0:
         raise ConstructorError(
             f"card-purchase: net_pence must be > 0, got {facts.net_pence}"
         )
-    bank_cls = _resolve(
-        codes, facts.bank_account_code, {"Asset (Bank)"}, "card-purchase bank"
+    payment_cls = _payment_account_class(
+        codes, facts.bank_account_code, "card-purchase bank"
     )
     account_cls = _resolve(
         codes,
@@ -271,14 +301,18 @@ def card_purchase(
             "card-purchase input VAT",
         )
         legs.append(_dr("2220", vat_cls, vat, f"Input VAT {facts.vat_rate.value}"))
-    legs.append(_cr(facts.bank_account_code, bank_cls, gross, "Card payment"))
+    # The credit leg names what actually left the book: a cash purchase is
+    # not a "Card payment" (issue #21).
+    payment_label = "Cash payment" if payment_cls != "Asset (Bank)" else "Card payment"
+    legs.append(_cr(facts.bank_account_code, payment_cls, gross, payment_label))
     checks.append(
         "at most one 2220 Input VAT Dr leg (rate group); 0%/exempt/no-VAT "
         "purchases contribute none"
     )
     checks.append(
-        "credit leg is Asset (Bank); debit legs are Expense or Asset "
-        "(FixedAsset) for capitalised purchases — no creditor leg (cash basis)"
+        "credit leg is Asset (Bank) or the book's cash account; debit legs "
+        "are Expense or Asset (FixedAsset) for capitalised purchases — no "
+        "creditor leg (cash basis)"
     )
     return _finish("card-purchase", legs, checks, {
         "gross_pence": gross,

@@ -51,6 +51,15 @@ class ConstructedEntry:
   1330/1340/1350/1360, so a literal would refuse every non-UK-VAT book
   (issue #18). A book without the role account is refused with the account
   name to add, never a code the user never chose.
+- Payer accounts: a skill whose money leaves the book (card-purchase)
+  accepts an `Asset (Bank)` account OR the book's CASH account — every
+  shipped template types 1020 Cash on Hand / Cash in Hand / Petty Cash and
+  1010 Petty Cash as `Asset (CurrentAsset)`, so a class-only bank check
+  refused a legitimate cash purchase (issue #21). The cash account is
+  identified by NAME and class through the resolver
+  (`is_role_account(codes, "cash", code)`), never as "any CurrentAsset":
+  crediting Trade Receivables for a purchase would be a different, wrong
+  entry. The credit leg is always the account the money actually left.
 
 ## Deliverables
 

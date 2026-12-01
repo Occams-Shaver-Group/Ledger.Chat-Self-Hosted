@@ -31,6 +31,7 @@ from src.constructors import (
     ConstructorError,
     ConstructedEntry,
     Leg,
+    is_role_account,
     resolve_from_coa,
 )
 from src.constructors.facts import parse_facts
@@ -38,6 +39,9 @@ from src.constructors.facts import parse_facts
 REPO_ROOT = Path(__file__).resolve().parents[3]
 SKILLS_DIR = REPO_ROOT / "skills" / "catalog" / "transactions"
 VAT_TEMPLATE = REPO_ROOT / "api" / "src" / "coa_templates" / "uk_limited_company_vat.json"
+#: Issue #21 — the EU template's cash account is 1020 Cash on Hand
+#: (Asset (CurrentAsset)), not an ``Asset (Bank)``.
+EU_TEMPLATE = REPO_ROOT / "api" / "src" / "coa_templates" / "eu_generic_ifrs.json"
 
 DRCR_FENCE_RE = re.compile(r"^```dr-cr\s*$(.*?)^```\s*$", re.MULTILINE | re.DOTALL)
 JSON_FENCE_RE = re.compile(r"```json\s*\n(.*?)```", re.DOTALL)
@@ -1243,6 +1247,142 @@ def test_error_card_purchase_unknown_account_code() -> None:
     })
     with pytest.raises(ConstructorError):
         CONSTRUCTORS["card-purchase"](facts, codes)
+
+
+# ---------------------------------------------------------------------------
+# Issue #21 — a CASH purchase pays from the book's own cash account
+# ---------------------------------------------------------------------------
+
+
+def _eu_template_codes() -> dict[str, str]:
+    """Code -> class resolver from the EU template (1020 Cash on Hand)."""
+    accounts = json.loads(EU_TEMPLATE.read_text(encoding="utf-8"))
+    return resolve_from_coa(accounts)
+
+
+def test_card_purchase_paid_from_cash_on_hand_account() -> None:
+    """Issue #21 — €20 of toilet paper bought for cash out of 1020.
+
+    ``1020 Cash on Hand`` is ``Asset (CurrentAsset)`` in the shipped EU
+    template, so the payer check that accepted only ``Asset (Bank)``
+    rejected a legitimate cash purchase with
+    "account '1020' has class 'Asset (CurrentAsset)', expected one of
+    ['Asset (Bank)']".  The money really did leave the cash account, so
+    the entry is Dr expense / Cr 1020 — never a bank account the purchase
+    never touched.
+    """
+    codes = _eu_template_codes()
+    assert codes["1020"] == "Asset (CurrentAsset)"
+
+    facts = parse_facts("card-purchase", {
+        "purchase_date": "2026-10-05",
+        "bank_account_code": "1020",
+        "account_code": "6040",  # Office Supplies
+        "net_pence": 2000,
+        "vat_rate": None,
+        "description": "Toilet paper",
+    })
+    entry = CONSTRUCTORS["card-purchase"](facts, codes)
+
+    assert [(l.account, l.debit_amount, l.credit_amount) for l in entry.legs] == [
+        ("6040", 2000, 0),
+        ("1020", 0, 2000),
+    ]
+    assert entry.legs[1].account_class == "Asset (CurrentAsset)"
+    # The preview says what happened: cash, not a card that was never used.
+    assert entry.legs[1].description == "Cash payment"
+    assert entry.formance_postings == [
+        {"source": "1020", "destination": "6040", "amount": "20.00", "asset": "GBP/2"}
+    ]
+
+
+def test_card_purchase_cash_payer_keeps_the_vat_split() -> None:
+    """A rated cash purchase splits input VAT exactly like a card one —
+    only the payer's class changes, never the arithmetic."""
+    codes = _eu_template_codes()
+    facts = parse_facts("card-purchase", {
+        "purchase_date": "2026-10-05",
+        "bank_account_code": "1020",
+        "account_code": "6040",
+        "net_pence": 2000,
+        "vat_rate": "20%",
+    })
+    entry = CONSTRUCTORS["card-purchase"](facts, codes)
+    assert [(l.account, l.debit_amount, l.credit_amount) for l in entry.legs] == [
+        ("6040", 2000, 0),
+        ("2220", 400, 0),
+        ("1020", 0, 2400),
+    ]
+
+
+def test_card_purchase_rejects_a_non_cash_current_asset_as_payer() -> None:
+    """Only the CASH account joins ``Asset (Bank)`` as a payer.
+
+    ``1100 Trade Receivables`` and ``1200 Inventories`` are also
+    ``Asset (CurrentAsset)``; crediting one of them for a purchase would
+    book a different, wrong entry.  The widened rule therefore identifies
+    the book's cash account by NAME, not by class alone.
+    """
+    codes = _eu_template_codes()
+    for account_code in ("1100", "1200"):
+        facts = parse_facts("card-purchase", {
+            "purchase_date": "2026-10-05",
+            "bank_account_code": account_code,
+            "account_code": "6040",
+            "net_pence": 2000,
+            "vat_rate": None,
+        })
+        with pytest.raises(ConstructorError):
+            CONSTRUCTORS["card-purchase"](facts, codes)
+
+
+def test_card_purchase_pays_from_either_of_two_cash_accounts() -> None:
+    """A book may keep both Petty Cash and Cash on Hand — either can pay.
+
+    The payer check must ask "is THIS code a cash account?", not "is it the
+    one cash account a role lookup happens to pick first".
+    """
+    codes = resolve_from_coa([
+        {"code": "1010", "name": "Petty Cash", "category": "Asset", "type": "CurrentAsset"},
+        {"code": "1020", "name": "Cash on Hand", "category": "Asset", "type": "CurrentAsset"},
+        {"code": "6040", "name": "Office Supplies", "category": "Expense", "type": "Expense"},
+    ])
+    for account_code in ("1010", "1020"):
+        facts = parse_facts("card-purchase", {
+            "purchase_date": "2026-10-05",
+            "bank_account_code": account_code,
+            "account_code": "6040",
+            "net_pence": 2000,
+            "vat_rate": None,
+        })
+        legs = CONSTRUCTORS["card-purchase"](facts, codes).legs
+        assert (legs[-1].account, legs[-1].credit_amount) == (account_code, 2000)
+
+
+def test_cash_role_needs_the_cash_class_and_a_named_resolver() -> None:
+    """The cash role is name AND class, and a plain mapping has no names.
+
+    A Revenue account called "Cash" is not the till; a bare
+    ``{code: class}`` dict cannot know which code is the book's cash
+    account, so the payer check fails closed rather than trusting a class
+    alone.
+    """
+    revenue_cash = resolve_from_coa([
+        {"code": "4000", "name": "Cash", "category": "Revenue", "type": "Revenue"},
+    ])
+    assert is_role_account(revenue_cash, "cash", "4000") is False
+
+    plain = {"1020": "Asset (CurrentAsset)", "6040": "Expense (Expense)"}
+    assert is_role_account(plain, "cash", "1020") is False
+    facts = parse_facts("card-purchase", {
+        "purchase_date": "2026-10-05",
+        "bank_account_code": "1020",
+        "account_code": "6040",
+        "net_pence": 2000,
+        "vat_rate": None,
+    })
+    with pytest.raises(ConstructorError):
+        CONSTRUCTORS["card-purchase"](facts, plain)
 
 
 # ---------------------------------------------------------------------------

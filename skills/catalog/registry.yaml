@@ -67,7 +67,7 @@
   status: v0
   path: transactions/opening-balances/SKILL.md
 - id: card-purchase
-  name: Purchase paid immediately by card or bank transfer (expense or asset)
+  name: Purchase paid immediately by card, bank transfer or cash (expense or asset)
   category: transaction
   frameworks: [uk-gaap, ifrs, us-gaap]
   status: v0
