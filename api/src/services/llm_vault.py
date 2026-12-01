@@ -37,6 +37,19 @@ from typing import Any
 
 import httpx
 
+try:  # API package import
+    from src.services.egress_policy import (
+        EgressBlocked,
+        external_egress_disabled,
+        require_local_url,
+    )
+except ImportError:  # chat-ui loads this file as a plain module
+    from egress_policy import (  # type: ignore[no-redef]
+        EgressBlocked,
+        external_egress_disabled,
+        require_local_url,
+    )
+
 DEFAULT_KEY_FILE = "~/.katra/keys/katra-shoshin.key"
 DEFAULT_SECRET_ID = "team:my-team/DEEPSEEK_API_KEY"
 DEFAULT_SERVICE = "deepseek"
@@ -179,7 +192,17 @@ async def post_chat(
     Katra and must never be sent from here.
     """
     if vault_enabled():
+        if external_egress_disabled():
+            raise LLMTransportError(
+                "DISABLE_EXTERNAL_EGRESS=true forbids the LLM vault; use a "
+                "local LLM_API_URL instead"
+            )
         return await _post_via_vault(api_url, payload, timeout)
+
+    try:
+        require_local_url(api_url, "LLM call")
+    except EgressBlocked as exc:
+        raise LLMTransportError(str(exc)) from exc
 
     headers: dict[str, str] = {"Content-Type": "application/json"}
     if api_key:

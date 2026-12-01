@@ -43,6 +43,9 @@ from src.routes.tools import router as tools_router
 from src.routes.transactions import router as transactions_router
 from src.routes.vat import router as vat_router
 from src.services.ledger_outbox import LedgerOutboxService
+from src.services import llm_vault
+from src.services.egress_policy import validate_llm_endpoint
+from src.services.llm_config import get_api_url
 from src.services.tax_jurisdiction_seed import seed_tax_jurisdictions_safely
 from src.scheduler.service import (
     run_forever as run_scheduled_reports,
@@ -62,6 +65,8 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     one more delivery attempt. It never blocks boot — the replay catches
     its own errors and the rows stay pending for the next run.
     """
+    # F68: an air-gapped deployment must not boot pointed at a public LLM.
+    validate_llm_endpoint(get_api_url(), vault_enabled=llm_vault.vault_enabled())
     if os.getenv("FORNANCE_LEDGER_URL"):
         await LedgerOutboxService.replay_pending_safely()
     # The default tax rates are a service, not a migration. Seed them on boot

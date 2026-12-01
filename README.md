@@ -45,7 +45,7 @@ The short version:
 | Reports | Reversed originals are included, so a reversal nets to zero; the Postgres balance sheet carries current-period profit and balances. Line **wording follows the framework** (uk-gaap Turnover / us-gaap Revenue / IFRS Revenue) with identical numbers; a **cash-basis** company's P&L is computed from settled cash (the accrual column and the realisation trail are shown beside it); its balance sheet and aging are still refused with 409 (their cash semantics are not designed yet), while the trial balance stays available on both bases |
 | Invoice generation | The seller's own identity prints on the PDF, taken from the entity, under the jurisdiction's labels — Company No/VAT (GB), EIN (US; a state sales-tax permit number is not captured), Registration No/VAT ID (EU), each line only when the value exists; the invoice is **refused** rather than printed with a wrong company |
 | Invoice approval | An invoice's DR/CR goes through the approval gate (approve → posted → download/send); its credit note and cancel reversal do not. `send` no longer posts; it archives the copy it issues |
-| In-app bug reporting | A 🐞 button in the topbar captures notes, console lines, failed requests (with a bounded redacted error detail), the commit and a screenshot; the buffer survives a reload. Every report is **triaged before publication** (a deterministic pre-screen plus JEV) — note the JEV call itself sends the notes and up to 4,000 characters of console to OpenRouter. A quarantined or held report is published nowhere |
+| In-app bug reporting | A 🐞 button in the topbar captures notes, console lines, failed requests (with a bounded redacted error detail), the commit and a screenshot; the buffer survives a reload. Every report is **triaged before publication** (a deterministic pre-screen plus JEV) — note the JEV call itself sends the notes and up to 4,000 characters of console to OpenRouter. A quarantined or held report is published nowhere. `DISABLE_EXTERNAL_EGRESS=true` forbids that call entirely (see [Air-gapped operation](#air-gapped-operation-disable_external_egress)) |
 | Automated bug fixing | A worker picks up `auto-fix` issues every 30 minutes (oldest first), fixes one in its own clone and opens a **pull request a human merges** — there is no code path that pushes to `main`. It asks the agent to run both suites; it does not run or gate them itself |
 | Approvals on a single-user book | A request no one else can decide is **decided and recorded** (self-authorised), instead of stranding the entry |
 | Documents | Uploaded bills are stored in Postgres with a SHA-256 content address (25 MiB cap); a bill's supplier number is kept and a second entry of the same bill is refused |
@@ -419,6 +419,40 @@ tool contracts, scope-mismatched approvals).
   the UI to `127.0.0.1` by default, requires every secret
   (`${VAR:?…}`, see `.env.example`) and defines API/gateway healthchecks.
 
+### Air-gapped operation (`DISABLE_EXTERNAL_EGRESS`)
+
+Set `DISABLE_EXTERNAL_EGRESS=true` for a local-LLM deployment that must make
+no third-party calls:
+
+- **JEV is never called.** Bug reports are stored and **held locally** —
+  nothing is filed or emailed. The chat gate skips JEV: the free local
+  pre-screen still runs, and messages take the transaction/query path (JEV's
+  advice/non-accounting routing is unavailable in this mode).
+- **No GitHub issue and no notification email** — `file_issue` and
+  `send_email` are skipped, and a held report stays in the database.
+- **The LLM stays on the host.** The API refuses to start unless
+  `LLM_API_URL` is loopback/private/`.local` (for example
+  `http://localhost:11434/v1/chat/completions`), and `LLM_VAULT_URL` must be
+  unset — the vault is a capability broker. The shared transport re-checks
+  every call, so a runtime settings change cannot point it back out.
+- **Capability-broker calls are checked too:** any `*_VAULT_URL` or upstream
+  target that is not local is refused, so JEV/GitHub cannot leak through a
+  broker that happens to be reachable.
+
+```bash
+DISABLE_EXTERNAL_EGRESS=true
+LLM_API_URL=http://localhost:11434/v1/chat/completions
+LLM_MODEL=llama3.1
+# LLM_VAULT_URL must be empty
+```
+
+Scope: this switch covers the app's own JEV, bug-report, LLM and
+capability-broker paths. It does not reconfigure integrations you add
+yourself (for example an open-banking provider, FX rates or HMRC MTD
+submissions) or Katra memory; leave `KATRA_ENABLED=false` for a hard
+air-gap. For a network-level guarantee, run the stack with no outbound
+route — the switch is the application-level belt to that braces.
+
 ## Documentation
 
 - [`FEATURES.md`](FEATURES.md) — the capability table, in plain language,
@@ -431,10 +465,11 @@ tool contracts, scope-mismatched approvals).
   “unverified/aspirational” describe intended behaviour, not current code.
 - [`MCP_DOCUMENTATION.md`](MCP_DOCUMENTATION.md) — protocol detail and the
   original tool reference.
-- [`docs/contracts/`](docs/contracts/) — 33 feature contracts (F0–F62),
+- [`docs/contracts/`](docs/contracts/) — 34 feature contracts (F0–F68),
   including [`F43`](docs/contracts/F43-katra-vault-llm.md) for vault-backed
-  LLM keys and [`F62`](docs/contracts/F62-bug-reporting.md) for bug reporting
-  and the triage gate.
+  LLM keys, [`F62`](docs/contracts/F62-bug-reporting.md) for bug reporting
+  and the triage gate, and
+  [`F68`](docs/contracts/F68-external-egress.md) for air-gapped operation.
 - [`docs/loop/`](docs/loop/) — the plan and boundaries for earlier work:
   attachments F47–F51, invoice generation F52–F54, the invoice approval
   flow F55–F56, and [`docs/loop/f63/`](docs/loop/f63/) for the F63

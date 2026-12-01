@@ -38,6 +38,7 @@ from typing import Any, Optional
 
 import httpx
 
+from src.services.egress_policy import external_egress_disabled
 from src.services.vault_capability import CapabilityError, capability_configured, post_json
 
 #: The broker prefix: JEV_VAULT_URL / JEV_VAULT_SECRET_ID / JEV_VAULT_SERVICE.
@@ -102,7 +103,9 @@ def _direct_key() -> str:
 
 def configured() -> bool:
     """True when JEV could actually be asked."""
-    return bool(_direct_key()) or capability_configured(PREFIX)
+    return not external_egress_disabled() and (
+        bool(_direct_key()) or capability_configured(PREFIX)
+    )
 
 
 def _clamp(text: str, limit: int) -> str:
@@ -198,6 +201,10 @@ async def ask_jev(
     payload: dict[str, Any], *, timeout: float = 30.0
 ) -> tuple[int, str]:
     """Ask JEV once through the direct key or the capability broker."""
+    if external_egress_disabled():
+        raise CapabilityError(
+            "external egress disabled (DISABLE_EXTERNAL_EGRESS=true)"
+        )
     key = _direct_key()
     if key:
         return await _post_direct(key, payload)
@@ -219,6 +226,17 @@ async def triage(
             score=1.0,
             layer="prescreen",
             note=f"pre-screen marker fired: {marker}",
+        )
+
+    if external_egress_disabled():
+        return TriageVerdict(
+            decision="hold",
+            score=None,
+            layer="egress",
+            note=(
+                "external egress disabled (DISABLE_EXTERNAL_EGRESS=true); "
+                "report held locally"
+            ),
         )
 
     if not configured():

@@ -9,6 +9,7 @@ RUN pip install --no-cache-dir fastapi uvicorn httpx websockets
 COPY chat-ui/server.py chat-ui/index.html chat-ui/sandbox.html ./
 COPY chat-ui/vendor/ ./vendor/
 COPY api/src/services/llm_vault.py ./
+COPY api/src/services/egress_policy.py ./
 COPY api/src/services/currency.py ./
 EXPOSE 3000
 CMD ["uvicorn", "server:app", "--host", "0.0.0.0", "--port", "3000", "--ws-ping-interval", "20", "--ws-ping-timeout", "20"]

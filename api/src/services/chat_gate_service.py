@@ -26,6 +26,7 @@ from dataclasses import dataclass
 from typing import Any, Optional
 
 from src.services import triage_service
+from src.services.egress_policy import external_egress_disabled
 from src.services.vault_capability import CapabilityError
 
 REQUEST_TX = "tx"
@@ -164,6 +165,10 @@ async def screen_injection(text: str) -> float:
     if marker is not None:
         raise ChatGateError(422, "prompt_injection", INJECTION_MESSAGE)
 
+    # Air-gapped deployments keep the free local pre-screen but never call JEV.
+    if external_egress_disabled():
+        return 0.0
+
     if not triage_service.configured():
         raise ChatGateError(503, "security_check_unavailable", UNAVAILABLE_MESSAGE)
 
@@ -187,7 +192,16 @@ async def screen_injection(text: str) -> float:
 
 
 async def screen_message(text: str) -> ChatScreening:
-    """Run both gates and return the request type and injection score."""
+    """Run both gates and return the request type and injection score.
+
+    With ``DISABLE_EXTERNAL_EGRESS=true`` the JEV calls are skipped. Advice and
+    non-accounting classification need JEV, so every message takes the
+    existing transaction/query path; the local pre-screen still runs.
+    """
+    if external_egress_disabled():
+        score = await screen_injection(text)
+        return ChatScreening(request_type=REQUEST_TX, injection_score=score)
+
     score = await screen_injection(text)
 
     payload = {

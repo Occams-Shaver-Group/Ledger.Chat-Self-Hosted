@@ -138,6 +138,9 @@ services:
       LLM_API_KEY: ${LLM_API_KEY:-}
       LLM_MODEL: ${LLM_MODEL:-deepseek-flash}
       LLM_TEMPERATURE: ${LLM_TEMPERATURE:-0.1}
+      # F68: true forbids JEV, GitHub/email publication and the LLM vault;
+      # LLM_API_URL must then be loopback/private/.local.
+      DISABLE_EXTERNAL_EGRESS: ${DISABLE_EXTERNAL_EGRESS:-false}
       # Auth: generate with scripts/gen-jwt-keys.sh and paste the two
       # one-line values into .env (\n escapes are expanded by the app).
       JWT_PRIVATE_KEY: ${JWT_PRIVATE_KEY:?JWT_PRIVATE_KEY is required (run scripts/gen-jwt-keys.sh; see .env.example)}
@@ -301,6 +304,11 @@ services:
     environment:
       API_BASE_URL: http://accounting-api:8000
       WS_URL: ws://accounting-api:8000/ws
+      # The books explanation calls the LLM directly; keep it on the same
+      # endpoint as the API so the air-gapped guard applies here too.
+      LLM_API_URL: ${LLM_API_URL:-https://api.deepseek.com/v1/chat/completions}
+      LLM_MODEL: ${LLM_MODEL:-deepseek-flash}
+      DISABLE_EXTERNAL_EGRESS: ${DISABLE_EXTERNAL_EGRESS:-false}
     volumes:
       - chat_ui_data:/app/data
     depends_on:

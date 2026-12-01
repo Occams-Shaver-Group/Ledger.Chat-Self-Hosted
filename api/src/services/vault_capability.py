@@ -30,6 +30,8 @@ from typing import Any, Optional
 
 import httpx
 
+from src.services.egress_policy import EgressBlocked, require_local_url
+
 CAPABILITY_PATH = "/api/v1/vault/capability/http"
 DEFAULT_KEY_FILE = "~/.katra/keys/katra-shoshin.key"
 SNIPPET_CHARS = 300
@@ -71,6 +73,11 @@ async def post_json(
     vault_url = _setting(prefix, "VAULT_URL")
     secret_id = _setting(prefix, "VAULT_SECRET_ID")
     service = _setting(prefix, "VAULT_SERVICE")
+    try:
+        require_local_url(url, f"{prefix} capability target")
+        require_local_url(vault_url, f"{prefix} capability broker")
+    except EgressBlocked as exc:
+        raise CapabilityError(str(exc)) from exc
     key_file = Path(
         os.path.expanduser(_setting(prefix, "VAULT_KEY_FILE") or DEFAULT_KEY_FILE)
     )

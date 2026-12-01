@@ -31,6 +31,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from src.models.bug_report import BugReport
 from src.models.user import User
 from src.scheduler.mailer import MailerNotConfiguredError, send_email
+from src.services.egress_policy import external_egress_disabled
 from src.services.triage_service import TriageVerdict, triage
 from src.services.vault_capability import CapabilityError, capability_configured, post_json
 
@@ -244,6 +245,8 @@ def build_issue(
 
 async def file_issue(payload: dict[str, Any]) -> tuple[Optional[int], Optional[str], Optional[str]]:
     """Create the issue through the broker. Returns (number, url, error)."""
+    if external_egress_disabled():
+        return None, None, "external egress disabled; issue not filed"
     if not github_configured():
         return None, None, "GitHub is not configured (GITHUB_VAULT_* unset)"
     url = ISSUES_URL.format(repo=repo_slug())
@@ -382,7 +385,7 @@ async def submit(
     if error:
         report.transport_error = error
 
-    if report.issue_number:
+    if report.issue_number and not external_egress_disabled():
         try:
             subject, body = build_email(report, verdict)
             await send_email(notify_email(), subject, body, inline_attachment=False)
