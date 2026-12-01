@@ -51,6 +51,7 @@ from src.services.entity_service import (
 )
 from src.services.formance_reports import generate_tb
 from src.services.ledger_parity import ParityReport, verify_parity
+from src.services.tax_rate_service import entity_vat_rates
 from src.services import llm_config as llm_cfg
 from src.services import llm_vault
 from src.services.transaction_service import (
@@ -324,12 +325,14 @@ class RejectResult:
 def build_system_prompt(
     history: list[dict[str, Any]] | None = None,
     coa: list[dict[str, Any]] | None = None,
+    tax_profile: dict[str, Any] | None = None,
+    vat_rates: list[Any] | None = None,
 ) -> str:
     """System prompt listing all 10 skills with their Facts JSON schemas.
 
     Schemas come from the F4 pydantic models via ``.model_json_schema()``;
-    rules enforce integer pence, ISO dates, the vat_rate enum, and the
-    closest-skill-or-clarification fallback.  When ``coa`` rows are
+    rules enforce integer pence, ISO dates, the entity's own tax rate labels,
+    and the closest-skill-or-clarification fallback.  When ``coa`` rows are
     provided (code/name/category/type), they are listed as the ONLY valid
     account codes so the LLM never hallucinates one.
     """
@@ -374,13 +377,48 @@ def build_system_prompt(
             + "\n\n"
         )
 
+    # The entity's own jurisdiction and registered rates: a German book must
+    # not be told that UK VAT is the only truth, and a US book has no VAT at
+    # all. The labels come from tax_jurisdictions, never from a fixed enum.
+    tax_lines: list[str] = []
+    if tax_profile:
+        for key in ("jurisdiction", "currency", "tax_system", "framework"):
+            value = tax_profile.get(key)
+            if value:
+                tax_lines.append(f"- {key}: `{value}`")
+    rate_labels = [str(row.label) for row in (vat_rates or [])]
+    if rate_labels:
+        tax_lines.append(
+            "- available vat_rate values: "
+            + ", ".join(f"`{label}`" for label in rate_labels)
+        )
+    tax_section = ""
+    if tax_lines:
+        tax_section = (
+            "## Tax profile (this entity)\n\n"
+            + "\n".join(tax_lines)
+            + "\n\n"
+        )
+
+    if rate_labels:
+        vat_rule = (
+            "4. vat_rate MUST be one of the available values listed in the "
+            "Tax profile above, or null when the transaction has no VAT. "
+            "Never use a rate that is not listed.\n"
+        )
+    else:
+        vat_rule = (
+            "4. vat_rate MUST be a percentage label (for example 20%) or "
+            "\"exempt\", or null when the transaction has no VAT.\n"
+        )
+
     # Contract F23: ground the prompt in the REAL current date so the LLM
     # never hallucinates a stale date (drafts were being dated 2024-01-01).
     today = datetime.now(timezone.utc).date()
 
     return (
         "You are the transaction orchestrator for Agentic Accounting, a "
-        "double-entry accounting system for UK small businesses.\n\n"
+        "double-entry accounting system.\n\n"
         "Your ONLY job is to classify the user's message into ONE of the "
         "skills below — a transaction skill (record an entry) or the query "
         "skill (answer a question about the books) — and extract the facts "
@@ -391,6 +429,7 @@ def build_system_prompt(
         "## Skills and their Facts JSON schemas\n\n"
         f"{skills_json}\n\n"
         f"{coa_section}"
+        f"{tax_section}"
         "## Rules\n"
         "1. Respond with a single JSON object and nothing else:\n"
         '   {"skill_id": "<one of the skill ids above>", "facts": {<matching schema>}}\n'
@@ -398,8 +437,7 @@ def build_system_prompt(
         "  pounds or dollars. 50.00 -> 5000. Never use floats or decimals for\n"
         "  money.\n"
         f"3. Dates are ISO 8601 (YYYY-MM-DD). Today is {today}.\n"
-        '4. vat_rate must be one of the enum values in the schema: '
-        '"20%", "5%", "0%", "exempt".\n'
+        f"{vat_rule}"
         "5. Account codes go ONLY into the facts fields that carry account "
         "codes (e.g. bank_account_code, expense_account_code). They MUST "
         "come from the Chart of accounts section above — NEVER invent a "
@@ -435,7 +473,14 @@ def build_system_prompt(
         "respond with {\"skill_id\": null, \"clarification\": \"<that a "
         "single-line sale is all the chat records, and that the extra lines "
         "must be added in the Invoices tab or the invoice started "
-        "there>\"}. ONE line is captured normally.\n\n"
+        "there>\"}. ONE line is captured normally.\n"
+        "11. If the user states a VAT-inclusive total (for example "
+        "\"2,500 including 19% VAT\"), put that total in gross_pence and set "
+        "vat_rate; leave net_pence empty. NEVER split the tax yourself. If "
+        "the user states a net amount, put it in net_pence and leave "
+        "gross_pence empty.\n"
+        "12. The entity's jurisdiction and tax system are stated in the Tax "
+        "profile above. Do not assume UK VAT, GBP or 20%.\n\n"
         "## Conversation history\n\n"
         f"{context}"
     )
@@ -466,6 +511,8 @@ def build_document_system_prompt(
     filename: str,
     text: str,
     coa: list[dict[str, Any]] | None = None,
+    tax_profile: dict[str, Any] | None = None,
+    vat_rates: list[Any] | None = None,
 ) -> str:
     """The chat system prompt PLUS the uploaded document's extracted text.
 
@@ -474,7 +521,9 @@ def build_document_system_prompt(
     :data:`DOCUMENT_TEXT_CHAR_LIMIT`) so the LLM classifies ONE
     transaction from it — the text, never an image, goes to the model.
     """
-    base = build_system_prompt(history, coa=coa)
+    base = build_system_prompt(
+        history, coa=coa, tax_profile=tax_profile, vat_rates=vat_rates
+    )
     document_text = (text or "").strip()[:DOCUMENT_TEXT_CHAR_LIMIT]
     return (
         base
@@ -1075,6 +1124,47 @@ async def _answer_query(
 # ---------------------------------------------------------------------------
 
 
+async def _tax_context(
+    db: Any, scope_id: uuid.UUID | None
+) -> tuple[dict[str, Any] | None, list[Any]]:
+    """The entity's jurisdiction/profile and its registered VAT rate labels."""
+    if scope_id is None:
+        return None, []
+    entity = await db.get(Entity, scope_id)
+    if entity is None:
+        return None, []
+
+    def _text(value: Any) -> str | None:
+        return value if isinstance(value, str) and value.strip() else None
+
+    profile = {
+        "jurisdiction": _text(getattr(entity, "jurisdiction", None))
+        or _text(getattr(entity, "country", None)),
+        "currency": _text(getattr(entity, "currency", None)),
+        "tax_system": _text(getattr(entity, "tax_system", None)),
+        "framework": _text(getattr(entity, "framework", None)),
+    }
+    rates = await entity_vat_rates(
+        db,
+        country=profile.get("jurisdiction"),
+        tax_system=profile.get("tax_system"),
+    )
+    return {k: v for k, v in profile.items() if v}, rates
+
+
+def _stated_vat_rates(facts: Any) -> list[str]:
+    """Every vat_rate label the model returned, including invoice lines."""
+    rates: list[str] = []
+    rate = getattr(facts, "vat_rate", None)
+    if isinstance(rate, str):
+        rates.append(rate)
+    for line in getattr(facts, "lines", None) or []:
+        line_rate = getattr(line, "vat_rate", None)
+        if isinstance(line_rate, str):
+            rates.append(line_rate)
+    return rates
+
+
 async def orchestrate_message(
     db: Any,
     message: str,
@@ -1115,7 +1205,10 @@ async def orchestrate_message(
         {"code": a.code, "name": a.name, "category": a.category, "type": a.type}
         for a in accounts
     ]
-    system_prompt = build_system_prompt(history, coa=coa_rows)
+    tax_profile, vat_rates = await _tax_context(db, scope_id)
+    system_prompt = build_system_prompt(
+        history, coa=coa_rows, tax_profile=tax_profile, vat_rates=vat_rates
+    )
 
     # ---- 1) the shared classify → construct → preview path (Contract F38)
     return await _classify_and_preview(
@@ -1125,6 +1218,7 @@ async def orchestrate_message(
         scope_id=scope_id,
         accounts=accounts,
         transport=transport,
+        vat_labels={row.label for row in vat_rates} or None,
     )
 
 
@@ -1164,8 +1258,14 @@ async def orchestrate_document(
         {"code": a.code, "name": a.name, "category": a.category, "type": a.type}
         for a in accounts
     ]
+    tax_profile, vat_rates = await _tax_context(db, scope_id)
     system_prompt = build_document_system_prompt(
-        history, filename=filename, text=text, coa=coa_rows
+        history,
+        filename=filename,
+        text=text,
+        coa=coa_rows,
+        tax_profile=tax_profile,
+        vat_rates=vat_rates,
     )
 
     result = await _classify_and_preview(
@@ -1176,6 +1276,7 @@ async def orchestrate_document(
         accounts=accounts,
         transport=transport,
         document_text=text,
+        vat_labels={row.label for row in vat_rates} or None,
     )
     if result.status == "preview":
         result.source_text = text.strip()[:DOCUMENT_SOURCE_TEXT_CHARS]
@@ -1371,6 +1472,7 @@ async def _classify_and_preview(
     transport: LLMTransport,
     description: str | None = None,
     document_text: str | None = None,
+    vat_labels: set[str] | None = None,
 ) -> OrchestrateResult:
     """The shared classify → construct → contact → preview path (F38).
 
@@ -1440,6 +1542,21 @@ async def _classify_and_preview(
         facts = parse_facts(skill_id, facts_raw)
     except ConstructorError as exc:
         return OrchestrateResult.failure("invalid_facts", str(exc))
+
+    # ---- 2b) the rate must be one this entity is actually registered for.
+    # A 19% German purchase must not be booked with a UK-only label, and a
+    # hallucinated rate must not silently become a zero-tax entry.
+    if vat_labels:
+        unregistered = [
+            rate for rate in _stated_vat_rates(facts) if rate not in vat_labels
+        ]
+        if unregistered:
+            allowed = ", ".join(sorted(vat_labels))
+            return OrchestrateResult.failure(
+                "invalid_facts",
+                f"VAT rate {unregistered[0]!r} is not registered for this "
+                f"entity; use one of: {allowed}",
+            )
 
     # ---- 3) constructor = CONSTRUCTORS[skill_id] (F4) ---------------------
     # F57: a sales-invoice does NOT take the ledger-only branch. It becomes

@@ -182,7 +182,7 @@ async def test_create_account_invalid_vat_rate(client: TestClient) -> None:
         "name": "Test",
         "category": "Asset",
         "type": "Bank",
-        "vat_rate": "15%",  # invalid
+        "vat_rate": "not-a-rate",  # invalid
     })
 
     assert response.status_code == 422
@@ -262,7 +262,7 @@ async def test_set_vat_rate_success(client: TestClient) -> None:
 @pytest.mark.asyncio
 async def test_set_vat_rate_invalid(client: TestClient) -> None:
     """Should return 422 for invalid VAT rate."""
-    response = client.put(f"/api/v1/coa/{ACCOUNT_ID}/vat-rate", json={"vat_rate": "50%"})
+    response = client.put(f"/api/v1/coa/{ACCOUNT_ID}/vat-rate", json={"vat_rate": "not-a-rate"})
     assert response.status_code == 422
 
 

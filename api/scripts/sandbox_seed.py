@@ -102,6 +102,9 @@ class CompanySpec:
     template: str
     bank_name: str
     company_number: str
+    address_line1: str
+    city: str
+    postcode: str
 
     @property
     def vat_registered(self) -> bool:
@@ -125,6 +128,9 @@ COMPANIES: tuple[CompanySpec, ...] = (
         template="us_c_corp_accrual",
         bank_name="Demo US Bank",
         company_number="DEMO-US",
+        address_line1="1 Market Street",
+        city="San Francisco",
+        postcode="94105",
     ),
     CompanySpec(
         key="uk",
@@ -141,6 +147,9 @@ COMPANIES: tuple[CompanySpec, ...] = (
         template="uk_limited_company_vat",
         bank_name="Demo UK Bank",
         company_number="DEMO-UK",
+        address_line1="1 Finsbury Avenue",
+        city="London",
+        postcode="EC2M 2PF",
     ),
     CompanySpec(
         key="eu",
@@ -157,6 +166,9 @@ COMPANIES: tuple[CompanySpec, ...] = (
         template="eu_generic_ifrs",
         bank_name="Demo EU Bank",
         company_number="DEMO-EU",
+        address_line1="Friedrichstraße 1",
+        city="Berlin",
+        postcode="10117",
     ),
 )
 
@@ -227,9 +239,9 @@ def company_payload(spec: CompanySpec) -> dict[str, Any]:
         "currency": spec.currency,
         "vat_registered": spec.vat_registered,
         "company_number": spec.company_number,
-        "address_line1": ADDRESS_LINE1,
-        "city": CITY,
-        "postcode": POSTCODE,
+        "address_line1": spec.address_line1,
+        "city": spec.city,
+        "postcode": spec.postcode,
         "email": EMAIL,
         "phone": PHONE,
         "setup": setup_payload(spec),

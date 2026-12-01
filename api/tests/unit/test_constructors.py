@@ -978,7 +978,7 @@ def test_error_unknown_vat_rate_raises_constructor_error() -> None:
             "lines": [{
                 "description": "d",
                 "net_pence": 1000,
-                "vat_rate": "25%",
+                "vat_rate": "twenty%",
                 "revenue_account_code": "4000",
             }],
         })
@@ -1328,3 +1328,39 @@ def test_card_purchase_exempt_needs_no_input_vat_account() -> None:
     })
     with pytest.raises(ConstructorError):
         CONSTRUCTORS["card-purchase"](vat_facts, codes)
+
+
+def test_card_purchase_splits_a_vat_inclusive_total_at_the_entity_rate() -> None:
+    """A German €2,500 gross at 19% books net + Vorsteuer, not gross as net."""
+    facts = parse_facts("card-purchase", {
+        "purchase_date": "2026-12-01",
+        "bank_account_code": "1000",
+        "account_code": "6040",
+        "gross_pence": 250000,
+        "vat_rate": "19%",
+    })
+    entry = CONSTRUCTORS["card-purchase"](
+        facts, _template_codes(), currency="EUR"
+    )
+
+    legs = {
+        (leg.account, leg.debit_amount, leg.credit_amount)
+        for leg in entry.legs
+    }
+    assert legs == {
+        ("6040", 210085, 0),
+        ("2220", 39915, 0),
+        ("1000", 0, 250000),
+    }
+
+
+def test_card_purchase_requires_exactly_one_amount() -> None:
+    with pytest.raises(ConstructorError):
+        parse_facts("card-purchase", {
+            "purchase_date": "2026-12-01",
+            "bank_account_code": "1000",
+            "account_code": "6040",
+            "net_pence": 100,
+            "gross_pence": 119,
+            "vat_rate": "19%",
+        })

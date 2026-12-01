@@ -58,44 +58,56 @@ SEED: tuple[dict, ...] = (
     _row("US", "TX", "Texas (state + local, blended)", 825, False),
     _row("US", "FL", "Florida (state + local, blended)", 700, False),
     _row("US", "WA", "Washington (state + local, blended)", 890, False),
-    # EU standard VAT rates.
-    _row("DE", None, "EU standard — Germany", 1900, True),
-    _row("FR", None, "EU standard — France", 2000, True),
-    _row("IE", None, "EU standard — Ireland", 2300, True),
-    _row("NL", None, "EU standard — Netherlands", 2100, True),
+    # EU VAT — the label IS the rate, so the entity-scoped prompt and the
+    # facts validator can offer these directly. Germany also carries its
+    # reduced and zero rates; a German book must not be told only UK rates.
+    _row("DE", None, "19%", 1900, True),
+    _row("DE", None, "7%", 700, True),
+    _row("DE", None, "0%", 0, True),
+    _row("DE", None, "exempt", 0, False),
+    _row("FR", None, "20%", 2000, True),
+    _row("IE", None, "23%", 2300, True),
+    _row("NL", None, "21%", 2100, True),
 )
 
 
-def _scope(country: str, state: str | None, locality: str | None) -> tuple[str, str, str]:
+def _scope(
+    country: str, state: str | None, locality: str | None, label: str
+) -> tuple[str, str, str, str]:
     """The unique key, with "no state" and "no locality" as values.
 
     This is the same COALESCE rule as the ``ux_tax_jurisdictions_scope``
-    index: a country-level row and a state-level row are different rows, but
-    the country-level row can exist only once.
+    index, which also includes ``label``: a country has several rates, and a
+    new rate (Germany's 7%) must still be inserted when the country already
+    has rows. Matching without the label silently skipped every added rate.
     """
-    return country, state or "", locality or ""
+    return country, state or "", locality or "", label
 
 
 async def seed_tax_jurisdictions(db: AsyncSession) -> tuple[int, int]:
     """Insert any missing seed rows; return ``(inserted, already_present)``.
 
     Idempotent: matching is on ``(country, COALESCE(state,''),
-    COALESCE(locality,''))``, so running it again inserts nothing and reports
-    every row as already present. Existing rows are never updated — a company
-    that edited its rate keeps its edit.
+    COALESCE(locality,''), label)``, so running it again inserts nothing and
+    reports every row as already present. Existing rows are never updated — a
+    company that edited its rate keeps its edit.
     """
     result = await db.execute(
         select(
             TaxJurisdiction.country,
             TaxJurisdiction.state,
             TaxJurisdiction.locality,
+            TaxJurisdiction.label,
         )
     )
-    existing = {_scope(country, state, locality) for country, state, locality in result.all()}
+    existing = {
+        _scope(country, state, locality, label)
+        for country, state, locality, label in result.all()
+    }
 
     inserted = 0
     for row in SEED:
-        key = _scope(row["country"], row["state"], row["locality"])
+        key = _scope(row["country"], row["state"], row["locality"], row["label"])
         if key in existing:
             continue
         db.add(TaxJurisdiction(**row))

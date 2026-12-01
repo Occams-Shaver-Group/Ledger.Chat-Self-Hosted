@@ -208,3 +208,41 @@ def uk_label_to_bp(label: str | None) -> int | None:
     zero rate) from ``'19%'`` (unknown, do not silently charge nothing).
     """
     return UK_LABEL_BP.get(label) if label is not None else None
+
+
+async def entity_vat_rates(
+    db: AsyncSession,
+    *,
+    country: str | None,
+    tax_system: str | None,
+) -> list[TaxJurisdiction]:
+    """The VAT rates registered for an entity's own country, as rate labels.
+
+    A VAT entity carries one country-level set of rates (Germany: 19%, 7%,
+    0%, exempt); a sales-tax entity has none — its rates are state-scoped and
+    belong to the invoice path, not to ``vat_rate``. Rows whose label is not
+    a rate (a legacy descriptive label) are ignored rather than guessed at.
+    """
+    if (tax_system or "").strip().lower() != "vat":
+        return []
+    code = (country or "").strip().upper()
+    if not code:
+        return []
+    stmt = (
+        select(TaxJurisdiction)
+        .where(
+            TaxJurisdiction.country == code,
+            TaxJurisdiction.state.is_(None),
+            TaxJurisdiction.locality.is_(None),
+        )
+        .order_by(TaxJurisdiction.rate_bp.desc(), TaxJurisdiction.label)
+    )
+    rows = list((await db.execute(stmt)).scalars().all())
+    rates: list[TaxJurisdiction] = []
+    for row in rows:
+        try:
+            parse_rate_label(row.label)
+        except UnknownTaxRateError:
+            continue
+        rates.append(row)
+    return rates

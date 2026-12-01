@@ -1,4 +1,4 @@
-"""F63-2 — the tax jurisdiction seed: 14 rows, inserted exactly once.
+"""F63-2 — the tax jurisdiction seed: 17 rows, inserted exactly once.
 
 Covers success criterion 6 of ``docs/loop/f63/CONTRACT-F63-2.md``, plus the
 table's own shape (the rates and labels the contract fixes). No database: the
@@ -38,7 +38,7 @@ class FakeSeedSession:
         self.commits += 1
 
     async def execute(self, stmt) -> _Rows:
-        return _Rows([(row.country, row.state, row.locality) for row in self.rows])
+        return _Rows([(row.country, row.state, row.locality, row.label) for row in self.rows])
 
 
 # ---------------------------------------------------------------------------
@@ -49,11 +49,11 @@ class FakeSeedSession:
 async def test_seeding_twice_inserts_the_rows_once() -> None:
     db = FakeSeedSession()
 
-    assert await seed_tax_jurisdictions(db) == (14, 0)
-    assert await seed_tax_jurisdictions(db) == (0, 14)
+    assert await seed_tax_jurisdictions(db) == (17, 0)
+    assert await seed_tax_jurisdictions(db) == (0, 17)
 
-    assert len(db.rows) == 14
-    assert len(db.added) == 14
+    assert len(db.rows) == 17
+    assert len(db.added) == 17
     # The second run had nothing to insert, so nothing was committed.
     assert db.commits == 1
 
@@ -62,15 +62,15 @@ async def test_seeding_a_partially_seeded_database_inserts_only_the_gap() -> Non
     db = FakeSeedSession()
     db.add(TaxJurisdiction(**SEED[4]))  # Ohio is already there
 
-    assert await seed_tax_jurisdictions(db) == (13, 1)
-    assert len(db.rows) == 14
+    assert await seed_tax_jurisdictions(db) == (16, 1)
+    assert len(db.rows) == 17
 
 
 async def test_seeding_keeps_an_edited_row_instead_of_overwriting_it() -> None:
     edited = TaxJurisdiction(**{**SEED[4], "rate_bp": 700})
     db = FakeSeedSession((edited,))
 
-    assert await seed_tax_jurisdictions(db) == (13, 1)
+    assert await seed_tax_jurisdictions(db) == (16, 1)
     assert edited.rate_bp == 700
     assert db.added[0] is not edited
 
@@ -79,7 +79,7 @@ async def test_seeding_an_already_seeded_database_does_not_touch_it() -> None:
     db = FakeSeedSession()
     await seed_tax_jurisdictions(db)
 
-    assert await seed_tax_jurisdictions(db) == (0, 14)
+    assert await seed_tax_jurisdictions(db) == (0, 17)
     assert db.commits == 1
 
 
@@ -88,25 +88,28 @@ async def test_seeding_an_already_seeded_database_does_not_touch_it() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_the_seed_has_fourteen_rows() -> None:
-    assert len(SEED) == 14
+def test_the_seed_has_seventeen_rows() -> None:
+    assert len(SEED) == 17
 
 
 def test_the_four_uk_labels_share_one_country_level_scope() -> None:
-    """A conflict with the F63-1 index, pinned here so it cannot be missed.
+    """The UK's four rates are four rows at the same place, split by label.
 
     ``ux_tax_jurisdictions_scope`` is unique on ``(country,
-    COALESCE(state,''), COALESCE(locality,''))``. All four UK labels are
-    country-level, so on a real database only the first of them can be
-    inserted — the seed's counts are exact, the storage is not. Fixing it is
-    an index/model change outside this contract.
+    COALESCE(state,''), COALESCE(locality,''), label)``: a rate is identified
+    by its label as well as its place, which is what lets one country carry
+    several rates.
     """
-    keys = {(row["country"], row["state"] or "", row["locality"] or "") for row in SEED}
+    keys = {
+        (row["country"], row["state"] or "", row["locality"] or "", row["label"])
+        for row in SEED
+    }
     gb = [row for row in SEED if row["country"] == "GB"]
 
-    assert len(keys) == 11
+    assert len(keys) == len(SEED)
     assert len(gb) == 4
     assert {(row["state"], row["locality"]) for row in gb} == {(None, None)}
+    assert {row["label"] for row in gb} == {"20%", "5%", "0%", "exempt"}
 
 
 def test_every_seed_row_is_a_whole_rate_in_basis_points() -> None:
@@ -163,18 +166,35 @@ def test_the_us_rows_are_blended_state_defaults_and_not_recoverable() -> None:
 
 
 def test_the_eu_rows_are_country_level_standard_rates() -> None:
-    eu = {row["country"]: row for row in SEED if row["country"] in {"DE", "FR", "IE", "NL"}}
+    eu = {
+        (row["country"], row["label"]): row
+        for row in SEED
+        if row["country"] in {"DE", "FR", "IE", "NL"}
+    }
 
-    assert {code: row["rate_bp"] for code, row in eu.items()} == {
-        "DE": 1900,
-        "FR": 2000,
-        "IE": 2300,
-        "NL": 2100,
+    # The label IS the rate: the entity-scoped prompt and the facts validator
+    # read it directly, so a descriptive label cannot be offered as a rate.
+    assert set(eu) == {
+        ("DE", "19%"),
+        ("DE", "7%"),
+        ("DE", "0%"),
+        ("DE", "exempt"),
+        ("FR", "20%"),
+        ("IE", "23%"),
+        ("NL", "21%"),
+    }
+    assert {key: row["rate_bp"] for key, row in eu.items()} == {
+        ("DE", "19%"): 1900,
+        ("DE", "7%"): 700,
+        ("DE", "0%"): 0,
+        ("DE", "exempt"): 0,
+        ("FR", "20%"): 2000,
+        ("IE", "23%"): 2300,
+        ("NL", "21%"): 2100,
     }
     for row in eu.values():
         assert row["state"] is None
         assert row["locality"] is None
-        assert row["recoverable"] is True
 
 
 def test_the_module_says_the_rates_are_approximate() -> None:

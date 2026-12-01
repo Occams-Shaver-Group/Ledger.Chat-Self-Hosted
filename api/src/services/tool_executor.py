@@ -161,8 +161,8 @@ def _pending_approval(transaction: Any, exc: Any) -> dict[str, Any]:
     levels = max(1, int(getattr(exc, "levels", 1)))
     if solo:
         next_step = (
-            "You are the only user on this account, so your own approval "
-            "completes the request; approving the draft then posts it."
+            "This book has a single signer, so your own approval is the one "
+            "required decision; approving the draft then posts it."
         )
     elif levels > 1:
         next_step = (
@@ -182,8 +182,8 @@ def _pending_approval(transaction: Any, exc: Any) -> dict[str, Any]:
         "levels_required": levels,
         "solo_approver": solo,
         "message": (
-            "Created as a DRAFT. It is at or above the auto-approval "
-            f"threshold, so it needs an approved request before it can post. "
+            "Created as a DRAFT. It is at or above the approval threshold, "
+            "so it needs an approved request before it can post. "
             f"{next_step} Request id: {exc.approval_id}."
         ),
     }

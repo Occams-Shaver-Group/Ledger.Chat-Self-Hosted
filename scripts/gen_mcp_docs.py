@@ -24,8 +24,8 @@ MCP_DOC = REPO / "MCP_DOCUMENTATION.md"
 SKILL_DOC = REPO / "SKILL.md"
 
 #: The API's surface at the time of writing; a test pins the OpenAPI count.
-API_OPERATIONS = 154
-API_PATHS = 127
+API_OPERATIONS = 155
+API_PATHS = 128
 
 CATEGORY_ORDER = [
     "Business",

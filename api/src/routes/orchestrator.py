@@ -53,6 +53,7 @@ from src.services.entity_service import (
 )
 from src.middleware.auth import get_current_user
 from src.models.user import User
+from src.services import chat_audit_service
 from src.services.orchestrator import (
     EntityScopeError,
     LLMError,
@@ -235,6 +236,7 @@ def _preview_content(result: OrchestrateResult) -> dict[str, Any]:
 )
 async def message(
     data: MessageRequest,
+    current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> JSONResponse:
     """Run classify → construct → draft. Nothing is posted.
@@ -245,14 +247,49 @@ async def message(
     ambiguous entity scope maps to 409 {type: ambiguous_entity}; a bill
     whose supplier invoice number is already on a draft/posted entry maps
     to 409 {type: duplicate_document} and creates nothing (F48).
+
+    F71: both turns are appended to ``orchestrator_turns`` so the chat behind
+    a draft can be rebuilt and verified later.
     """
+    session_id = (data.session_id or uuid.uuid4().hex)[:128]
     try:
         scope_id = await _resolve_scope(db, data.entity_id)
     except AmbiguousEntityError as exc:
-        return _ambiguous_response(exc)
+        return await _audited_response(
+            db,
+            session_id=session_id,
+            user_id=current_user.id,
+            entity_id=None,
+            message=data.message,
+            response=_ambiguous_response(exc),
+        )
     except EntityNotFoundError as exc:
-        return _entity_not_found_response(exc)
+        return await _audited_response(
+            db,
+            session_id=session_id,
+            user_id=current_user.id,
+            entity_id=None,
+            message=data.message,
+            response=_entity_not_found_response(exc),
+        )
 
+    response = await _message_response(data, db, scope_id)
+    return await _audited_response(
+        db,
+        session_id=session_id,
+        user_id=current_user.id,
+        entity_id=scope_id,
+        message=data.message,
+        response=response,
+    )
+
+
+async def _message_response(
+    data: MessageRequest,
+    db: AsyncSession,
+    scope_id: Optional[uuid.UUID],
+) -> JSONResponse:
+    """The screening/orchestrator body of POST /message."""
     # F66 — screen the input before the LLM sees it, then route by type.
     # tx (including ledger/report lookups) keeps the existing pipeline;
     # advice answers from the entity's own COA; non-accounting refuses.
@@ -318,6 +355,48 @@ async def message(
         )
 
     return _error_response(result)
+
+
+async def _audited_response(
+    db: AsyncSession,
+    *,
+    session_id: str,
+    user_id: Optional[uuid.UUID],
+    entity_id: Optional[uuid.UUID],
+    message: str,
+    response: JSONResponse,
+) -> JSONResponse:
+    """Append the user and assistant turns, then return the response.
+
+    A failed audit write is logged, never allowed to turn a successful
+    capture into an error. ``db`` is accepted for symmetry with the route's
+    dependencies; the service writes through its own session.
+    """
+    try:
+        body = json.loads(response.body)
+    except Exception:  # noqa: BLE001 — audit must not break the response
+        body = {"raw": response.body.decode("utf-8", "replace")[:4000]}
+    transaction_id: Optional[uuid.UUID] = None
+    preview = body.get("preview")
+    if isinstance(preview, dict) and preview.get("transaction_id"):
+        try:
+            transaction_id = uuid.UUID(str(preview["transaction_id"]))
+        except (ValueError, TypeError):
+            transaction_id = None
+    try:
+        await chat_audit_service.record_exchange(
+            session_id=session_id,
+            user_id=user_id,
+            entity_id=entity_id,
+            message=message,
+            response=body,
+            status_code=response.status_code,
+            transaction_id=transaction_id,
+        )
+    except Exception:  # noqa: BLE001 — audit must not break the response
+        logger.warning("chat audit write failed for session %s", session_id, exc_info=True)
+    response.headers["X-Chat-Session"] = session_id
+    return response
 
 
 # ---------------------------------------------------------------------------
@@ -397,6 +476,42 @@ def _parse_history_form(history: str) -> tuple[list[dict[str, Any]] | None, JSON
     return parsed, None
 
 
+async def _audit_document_response(
+    response: JSONResponse,
+    *,
+    session_id: str,
+    user_id: Optional[uuid.UUID],
+    entity_id: Optional[uuid.UUID],
+    filename: str,
+) -> JSONResponse:
+    """Audit an uploaded document's parsed result (F71)."""
+    try:
+        body = json.loads(response.body)
+    except Exception:  # noqa: BLE001
+        body = {"raw": response.body.decode("utf-8", "replace")[:4000]}
+    transaction_id: Optional[uuid.UUID] = None
+    preview = body.get("preview")
+    if isinstance(preview, dict) and preview.get("transaction_id"):
+        try:
+            transaction_id = uuid.UUID(str(preview["transaction_id"]))
+        except (ValueError, TypeError):
+            transaction_id = None
+    try:
+        await chat_audit_service.record_exchange(
+            session_id=session_id,
+            user_id=user_id,
+            entity_id=entity_id,
+            message=f"[document] {filename}",
+            response=body,
+            status_code=response.status_code,
+            transaction_id=transaction_id,
+        )
+    except Exception:  # noqa: BLE001 — audit must not break the upload
+        logger.warning("chat audit write failed for document %s", filename, exc_info=True)
+    response.headers["X-Chat-Session"] = session_id
+    return response
+
+
 @router.post(
     "/document",
     summary="Extract the text from an uploaded document and preview a draft",
@@ -423,6 +538,10 @@ async def document(
     history: str | None = Form(
         None, description="Conversation history as a JSON string"
     ),
+    session_id: str | None = Form(
+        None, description="Client chat session id for the audit trail (F71)"
+    ),
+    current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> JSONResponse:
     """Multipart upload → extract text → store the copy → preview.
@@ -437,6 +556,7 @@ async def document(
     posts here.
     """
     filename = file.filename or ""
+    audit_session = (session_id or uuid.uuid4().hex)[:128]
     if not _document_type_supported(filename, file.content_type or ""):
         return JSONResponse(
             status_code=415,
@@ -547,30 +667,42 @@ async def document(
             )
 
     if result.status == "preview":
-        return JSONResponse(
-            status_code=200,
-            content={
-                "status": "preview",
-                "preview": _preview_content(result),
-                "source_text": result.source_text,
-                "filename": filename,
-                # F47 — the stored copy (NULL when storage failed).
-                "document_id": document_id,
-            },
+        return await _audit_document_response(
+            JSONResponse(
+                status_code=200,
+                content={
+                    "status": "preview",
+                    "preview": _preview_content(result),
+                    "source_text": result.source_text,
+                    "filename": filename,
+                    # F47 — the stored copy (NULL when storage failed).
+                    "document_id": document_id,
+                },
+            ),
+            session_id=audit_session,
+            user_id=current_user.id,
+            entity_id=scope_id,
+            filename=filename,
         )
 
     if result.status == "answer":
-        return JSONResponse(
-            status_code=200,
-            content={
-                "status": "answer",
-                "query_type": result.query_type,
-                "data": result.data,
-                "contact": result.contact,
-                "source_text": result.source_text,
-                "filename": filename,
-                "document_id": document_id,
-            },
+        return await _audit_document_response(
+            JSONResponse(
+                status_code=200,
+                content={
+                    "status": "answer",
+                    "query_type": result.query_type,
+                    "data": result.data,
+                    "contact": result.contact,
+                    "source_text": result.source_text,
+                    "filename": filename,
+                    "document_id": document_id,
+                },
+            ),
+            session_id=audit_session,
+            user_id=current_user.id,
+            entity_id=scope_id,
+            filename=filename,
         )
 
     return _error_response(result)
@@ -753,4 +885,54 @@ async def pending(
             TransactionService._transaction_to_response(t) for t in transactions
         ],
         "total": total,
+    }
+
+
+# ---------------------------------------------------------------------------
+# GET /sessions/{session_id} — the durable chat audit trail (F71)
+# ---------------------------------------------------------------------------
+
+
+@router.get(
+    "/sessions/{session_id}",
+    summary="Read a chat session and verify its hash chain",
+)
+async def session_history(
+    session_id: str,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    """Every turn of one chat session, oldest first.
+
+    The hash chain is verified on read, so the response itself says whether
+    the transcript is intact. A non-admin may only read a session whose turns
+    are all their own.
+    """
+    turns = await chat_audit_service.session_turns(db, session_id)
+    if not turns:
+        raise HTTPException(status_code=404, detail="unknown chat session")
+    if current_user.role not in ("owner", "admin") and any(
+        turn.user_id != current_user.id for turn in turns
+    ):
+        raise HTTPException(
+            status_code=403, detail="this chat session belongs to another user"
+        )
+    return {
+        "session_id": session_id,
+        "verified": chat_audit_service.verify_session(turns),
+        "turns": [
+            {
+                "id": str(turn.id),
+                "role": turn.role,
+                "content": turn.content,
+                "payload": turn.payload,
+                "transaction_id": (
+                    str(turn.transaction_id) if turn.transaction_id else None
+                ),
+                "created_at": turn.created_at.isoformat(),
+                "prev_hash": turn.prev_hash,
+                "hash": turn.hash,
+            }
+            for turn in turns
+        ],
     }

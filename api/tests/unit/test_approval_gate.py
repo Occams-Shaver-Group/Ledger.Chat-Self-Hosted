@@ -129,7 +129,7 @@ async def test_a_solo_account_records_its_own_decision_instead_of_blocking() -> 
     assert steps[0].level == 1
     assert steps[0].approval_request_id == requests[0].id
     assert requests[0].total_levels == 1
-    assert requests[0].approval_mode == "single"
+    assert requests[0].approval_mode == "self_authorised"
     # ... and it is decided, honestly.
     assert requests[0].solo_approver is True
     assert requests[0].status == "approved"

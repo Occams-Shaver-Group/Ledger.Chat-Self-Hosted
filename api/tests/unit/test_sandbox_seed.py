@@ -470,10 +470,15 @@ def test_company_payloads_carry_only_the_fictional_identity() -> None:
     assert uk_payload["vat_number"] == "GB999999999"
     assert "tax_registrations" not in uk_payload["setup"]
 
+    addresses = {
+        "DEMO — US Inc.": ("1 Market Street", "San Francisco", "94105"),
+        "DEMO — UK Ltd": ("1 Finsbury Avenue", "London", "EC2M 2PF"),
+    }
     for payload in (us_payload, uk_payload):
-        assert payload["address_line1"] == "1 Demo Street"
-        assert payload["city"] == "Demo City"
-        assert payload["postcode"] == "00000"
+        line1, city, postcode = addresses[payload["name"]]
+        assert payload["address_line1"] == line1
+        assert payload["city"] == city
+        assert payload["postcode"] == postcode
         assert payload["email"] == "demo@ledger-chat.com"
         assert payload["phone"] == "+00 0000 0000"
         assert payload["company_number"].startswith("DEMO-")

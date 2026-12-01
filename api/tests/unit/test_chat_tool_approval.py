@@ -185,7 +185,7 @@ def test_pending_approval_tells_a_sole_user_they_can_finish_it() -> None:
 
     assert payload["solo_approver"] is True
     assert payload["levels_required"] == 1
-    assert "only user" in payload["message"]
+    assert "single signer" in payload["message"]
     assert str(exc.approval_id) in payload["message"]
 
 

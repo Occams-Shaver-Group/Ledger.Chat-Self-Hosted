@@ -8,10 +8,9 @@ Field names, types and requiredness mirror each SKILL.md ``## Facts`` table
 from __future__ import annotations
 
 from datetime import date
-from enum import Enum
-from typing import Any, Literal, Mapping
+from typing import Annotated, Any, Literal, Mapping
 
-from pydantic import BaseModel, Field, ValidationError, model_validator
+from pydantic import AfterValidator, BaseModel, Field, ValidationError, model_validator
 
 __all__ = [
     "VatRate",
@@ -37,13 +36,27 @@ __all__ = [
 ]
 
 
-class VatRate(str, Enum):
-    """Engine VAT rates (``VALID_VAT_RATES``)."""
+def _validate_vat_label(value: str) -> str:
+    """A percentage label (``19%``, ``8.25%``) or ``exempt``.
 
-    STANDARD = "20%"
-    REDUCED = "5%"
-    ZERO = "0%"
-    EXEMPT = "exempt"
+    The label is not restricted to the UK's four rates: the entity's own
+    registered jurisdictions decide which labels are offered, and this only
+    rejects text that cannot be a rate at all.
+    """
+    from src.services.tax_rate_service import UnknownTaxRateError, parse_rate_label
+
+    text = value.strip()
+    try:
+        parse_rate_label(text)
+    except UnknownTaxRateError as exc:
+        raise ValueError(str(exc)) from exc
+    return text
+
+
+#: A VAT/sales-tax rate label, validated for shape (percentage or ``exempt``).
+#: Which labels an entity may use is decided from its registrations, not from
+#: a fixed UK-only enum.
+VatRate = Annotated[str, AfterValidator(_validate_vat_label)]
 
 
 class ForeignCurrencyFacts(BaseModel):
@@ -73,17 +86,40 @@ class CardPurchaseFacts(ForeignCurrencyFacts):
 
     Cash (debit) basis: the expense or asset is recognised AND paid in the
     same entry — no creditor involved.  ``account_code`` is the expense or
-    asset account hit; ``net_pence`` is the net amount (integer pence) and
-    ``vat_rate`` follows the engine rates (``None`` = no VAT split).
+    asset account hit. Exactly ONE amount is stated: ``net_pence`` when the
+    user gave a net figure, or ``gross_pence`` when the figure is
+    VAT-inclusive (the constructor removes the tax at ``vat_rate``).
     """
 
     purchase_date: date
     bank_account_code: str
     account_code: str
-    net_pence: int  # integer pence, > 0 (enforced by the constructor)
+    net_pence: int | None = Field(
+        default=None,
+        description=(
+            "Net amount in integer minor units; exactly one of net_pence or "
+            "gross_pence must be supplied"
+        ),
+    )
+    gross_pence: int | None = Field(
+        default=None,
+        description=(
+            "VAT-inclusive amount in integer minor units; use this when the "
+            "user states a total that already includes tax"
+        ),
+    )
     vat_rate: VatRate | None = None
     description: str = ""
     supplier_name: str | None = None
+
+    @model_validator(mode="after")
+    def _exactly_one_amount(self) -> "CardPurchaseFacts":
+        stated = [v for v in (self.net_pence, self.gross_pence) if v is not None]
+        if len(stated) != 1:
+            raise ValueError(
+                "exactly one of net_pence or gross_pence is required"
+            )
+        return self
 
 
 class CustomerReceiptFacts(BaseModel):

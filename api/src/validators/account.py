@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import uuid
 from datetime import datetime
-from typing import Literal, Optional
+from typing import Annotated, Literal, Optional
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import AfterValidator, BaseModel, Field, model_validator
 
 Category = Literal["Asset", "Liability", "Equity", "Revenue", "Expense"]
 AccountType = Literal[
@@ -20,7 +20,20 @@ AccountType = Literal[
     "DirectCost",
     "Expense",
 ]
-VatRate = Literal["20%", "5%", "0%", "exempt"]
+#: A rate LABEL ("20%", "19%", "8.25%", "exempt"), never basis points. The
+#: entity's registered jurisdictions decide which labels are offered.
+def _validate_vat_rate(value: str) -> str:
+    from src.services.tax_rate_service import UnknownTaxRateError, parse_rate_label
+
+    text = value.strip()
+    try:
+        parse_rate_label(text)
+    except UnknownTaxRateError as exc:
+        raise ValueError(str(exc)) from exc
+    return text
+
+
+VatRate = Annotated[str, AfterValidator(_validate_vat_rate)]
 
 
 class AccountCreate(BaseModel):

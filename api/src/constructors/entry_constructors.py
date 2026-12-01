@@ -284,9 +284,18 @@ def card_purchase(
     ``None`` produce no VAT leg (the full net is the cost).
     """
     checks: list[str] = []
-    if facts.net_pence <= 0:
+    rate = facts.vat_rate
+    if facts.gross_pence is not None:
+        net, vat = _gross_split(facts.gross_pence, rate)
+        gross = facts.gross_pence
+    else:
+        assert facts.net_pence is not None
+        net = facts.net_pence
+        vat = vat_from_net(net, rate)
+        gross = net + vat
+    if net <= 0:
         raise ConstructorError(
-            f"card-purchase: net_pence must be > 0, got {facts.net_pence}"
+            f"card-purchase: net amount must be > 0, got {net}"
         )
     payment_cls = _payment_account_class(
         codes,
@@ -299,24 +308,20 @@ def card_purchase(
         {"Expense (Expense)", "Expense (DirectCost)", "Asset (FixedAsset)"},
         "card-purchase expense or asset",
     )
-    vat = vat_from_net(facts.net_pence, facts.vat_rate.value) if facts.vat_rate else 0
-    gross = facts.net_pence + vat
     checks.append(
-        f"gross {gross} == net {facts.net_pence} + VAT {vat} (rate "
-        f"{facts.vat_rate.value if facts.vat_rate else None})"
+        f"gross {gross} == net {net} + VAT {vat} (rate {rate})"
     )
     legs: list[Leg] = [
-        _dr(facts.account_code, account_cls, facts.net_pence, "Purchase (net)")
+        _dr(facts.account_code, account_cls, net, "Purchase (net)")
     ]
     if vat > 0:
-        assert facts.vat_rate is not None
         vat_cls = _resolve(
             codes,
             "2220",
             {"Liability (CurrentLiability)"},
             "card-purchase input VAT",
         )
-        legs.append(_dr("2220", vat_cls, vat, f"Input VAT {facts.vat_rate.value}"))
+        legs.append(_dr("2220", vat_cls, vat, f"Input VAT {rate}"))
     legs.append(_cr(facts.bank_account_code, payment_cls, gross, "Card payment"))
     checks.append(
         "at most one 2220 Input VAT Dr leg (rate group); 0%/exempt/no-VAT "
@@ -845,13 +850,13 @@ def sales_invoice(
     )
     revenue_by_code: dict[str, int] = {}
     revenue_cls_by_code: dict[str, str] = {}
-    vat_by_rate: dict[str, int] = {"20%": 0, "5%": 0}
+    vat_by_rate: dict[str, int] = {}
     for line in lines:
         if line.net_pence <= 0:
             raise ConstructorError(
                 f"sales-invoice: line net_pence must be > 0, got {line.net_pence}"
             )
-        vat = vat_from_net(line.net_pence, line.vat_rate.value)
+        vat = vat_from_net(line.net_pence, line.vat_rate)
         checks.append(
             f"line {line.description!r}: gross {line.net_pence + vat} == net "
             f"{line.net_pence} + VAT {vat}"
@@ -866,15 +871,15 @@ def sales_invoice(
         revenue_by_code[line.revenue_account_code] = (
             revenue_by_code.get(line.revenue_account_code, 0) + line.net_pence
         )
-        if line.vat_rate in ("20%", "5%"):
-            vat_by_rate[line.vat_rate.value] += vat
+        if vat > 0:
+            vat_by_rate[line.vat_rate] = vat_by_rate.get(line.vat_rate, 0) + vat
     total_gross = sum(l.net_pence for l in lines) + sum(vat_by_rate.values())
     legs = [_dr("1100", ar_cls, total_gross, f"Sales invoice {facts.invoice_ref}")]
     for code in revenue_by_code:
         legs.append(_cr(code, revenue_cls_by_code[code], revenue_by_code[code], "Sales (net)"))
-    for rate in ("20%", "5%"):
-        if vat_by_rate[rate] > 0:
-            legs.append(_cr("2210", vat_cls, vat_by_rate[rate], f"Output VAT {rate}"))
+    for rate, amount in vat_by_rate.items():
+        if amount > 0:
+            legs.append(_cr("2210", vat_cls, amount, f"Output VAT {rate}"))
     checks.append(
         "exactly one 2210 Output VAT Cr leg per rate group; zero/exempt lines "
         "contribute none"
@@ -908,13 +913,13 @@ def supplier_invoice(
     )
     expense_by_code: dict[str, int] = {}
     expense_cls_by_code: dict[str, str] = {}
-    vat_by_rate: dict[str, int] = {"20%": 0, "5%": 0}
+    vat_by_rate: dict[str, int] = {}
     for line in facts.lines:
         if line.net_pence <= 0:
             raise ConstructorError(
                 f"supplier-invoice: line net_pence must be > 0, got {line.net_pence}"
             )
-        vat = vat_from_net(line.net_pence, line.vat_rate.value)
+        vat = vat_from_net(line.net_pence, line.vat_rate)
         checks.append(
             f"line {line.description!r}: gross {line.net_pence + vat} == net "
             f"{line.net_pence} + VAT {vat}"
@@ -929,15 +934,15 @@ def supplier_invoice(
         expense_by_code[line.expense_account_code] = (
             expense_by_code.get(line.expense_account_code, 0) + line.net_pence
         )
-        if line.vat_rate in ("20%", "5%"):
-            vat_by_rate[line.vat_rate.value] += vat
+        if vat > 0:
+            vat_by_rate[line.vat_rate] = vat_by_rate.get(line.vat_rate, 0) + vat
     total_gross = sum(l.net_pence for l in facts.lines) + sum(vat_by_rate.values())
     legs: list[Leg] = []
     for code in expense_by_code:
         legs.append(_dr(code, expense_cls_by_code[code], expense_by_code[code], "Purchase (net)"))
-    for rate in ("20%", "5%"):
-        if vat_by_rate[rate] > 0:
-            legs.append(_dr("2220", vat_cls, vat_by_rate[rate], f"Input VAT {rate}"))
+    for rate, amount in vat_by_rate.items():
+        if amount > 0:
+            legs.append(_dr("2220", vat_cls, amount, f"Input VAT {rate}"))
     legs.append(_cr("2000", creditor_cls, total_gross, f"Supplier invoice {facts.invoice_ref}"))
     checks.append(
         "exactly one 2220 Input VAT Dr leg per rate group; zero/exempt lines "

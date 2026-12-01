@@ -219,7 +219,7 @@ class RecurringTransaction(Base):
     __table_args__ = (
         CheckConstraint("amount_pence > 0", name="ck_rt_amount_positive"),
         CheckConstraint(
-            f"vat_rate IS NULL OR vat_rate = ANY(ARRAY[{', '.join(repr(v) for v in VALID_VAT_RATES)}])",
+            r"vat_rate IS NULL OR vat_rate ~ '^[0-9]+(\.[0-9]{1,2})?%$' OR vat_rate = 'exempt'",
             name="ck_rt_vat_rate",
         ),
         Index("ix_rt_template_id", "template_id", unique=True),

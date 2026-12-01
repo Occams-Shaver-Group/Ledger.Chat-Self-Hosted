@@ -28,6 +28,7 @@ Required approvers per tier:
 from __future__ import annotations
 
 import logging
+import os
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -182,21 +183,36 @@ class ApprovalPlan:
     mode: str
 
 
+def single_signer_book() -> bool:
+    """True when the deployment is a trial book with exactly one human signer.
+
+    The sandbox is a shared demo: every visitor gets an ephemeral user row, so
+    counting rows in ``users`` makes a one-person trial look like a committee
+    and re-introduces a second signature that no one can ever give. The
+    environment says what the book is; the policy must not infer it from the
+    number of generated demo accounts.
+    """
+    return os.getenv("SANDBOX_MODE", "").strip().lower() in ("1", "true", "yes")
+
+
 def plan_levels(
     amount_pence: int,
     *,
     dual_enabled: bool = False,
     threshold_pence: int = AUTO_APPROVE_THRESHOLD,
     independent_approvers: int = 0,
+    single_signer: bool = False,
 ) -> ApprovalPlan:
     """Decide what the account can and should require for this amount.
 
     Pure: no database, no session. The caller supplies the policy and the
     number of independent approvers, which is what makes the rule testable
-    without inventing users.
+    without inventing users. ``single_signer`` states that the book has one
+    human decision-maker by design (a trial), so no other approver exists
+    regardless of how many account rows the deployment created.
     """
     amount = max(0, int(amount_pence))
-    others = max(0, int(independent_approvers))
+    others = 0 if single_signer else max(0, int(independent_approvers))
     threshold = max(1, int(threshold_pence))
 
     if not dual_enabled:
@@ -215,11 +231,18 @@ def plan_levels(
     auto_approve = amount < auto_line and levels == 1
     solo_approver = (not auto_approve) and levels == 1 and others == 0
 
+    if auto_approve:
+        mode = "not_required"
+    elif solo_approver:
+        mode = "self_authorised"
+    else:
+        mode = _mode_for_levels(levels)
+
     return ApprovalPlan(
         levels=levels,
         auto_approve=auto_approve,
         solo_approver=solo_approver,
-        mode="auto" if auto_approve else _mode_for_levels(levels),
+        mode=mode,
     )
 
 
@@ -314,6 +337,7 @@ class ApprovalService:
             dual_enabled=settings.dual_approval_enabled,
             threshold_pence=settings.dual_approval_threshold_pence,
             independent_approvers=others,
+            single_signer=single_signer_book(),
         )
 
     # ------------------------------------------------------------------
@@ -408,9 +432,16 @@ class ApprovalService:
 
         await db.commit()
 
-        # Auto-approve if within auto-approve threshold
+        # No human decision is required below the approval threshold.
         if plan.auto_approve:
-            return await ApprovalService.auto_approve(db, approval_request.id)
+            return await ApprovalService.auto_approve(
+                db,
+                approval_request.id,
+                reason=(
+                    "No approval required — the amount is below the approval "
+                    "threshold"
+                ),
+            )
 
         # A SOLO request has exactly one possible decision: the requester's
         # own. Leaving it pending asks a question only they can answer, and
@@ -431,8 +462,8 @@ class ApprovalService:
                     db,
                     approval_request.id,
                     reason=(
-                        "Self-authorised — no other approver exists on this "
-                        "account; recorded, not a second signature"
+                        "Self-authorised — this book has a single signer; "
+                        "recorded as the one required decision"
                     ),
                     approver_id=requested_by,
                 )
@@ -693,16 +724,17 @@ class ApprovalService:
         db: AsyncSession,
         approval_id: uuid.UUID,
         *,
-        reason: str = "Auto-approved — below £500 threshold",
+        reason: str = "No approval required — the amount is below the approval threshold",
         approver_id: uuid.UUID | None = None,
     ) -> ApprovalResponse:
         """Approve an approval request without a separate decision.
 
-        Two callers, both honest about why: an amount below the auto-approve
-        line, and a SOLO request (no other approver exists, so the requester's
-        own click is the only possible decision). ``reason`` is recorded on
-        every step, and ``approver_id`` names the person whose decision it was
-        — the requester, for a solo request.
+        Two callers, both honest about why: an amount below the approval
+        threshold (no decision is required), and a SOLO request (the book has
+        one signer, so the requester's own click is the only possible
+        decision). ``reason`` is recorded on every step, and ``approver_id``
+        names the person whose decision it was — the requester, for a solo
+        request.
 
         Marks the request as 'approved' and all steps as 'approved'.
         """

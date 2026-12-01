@@ -640,7 +640,9 @@ async def test_auto_approve(mock_db: AsyncMock) -> None:
 
     assert result.status == "approved"
     assert step.status == "approved"
-    assert step.comment == "Auto-approved — below £500 threshold"
+    assert step.comment == (
+        "No approval required — the amount is below the approval threshold"
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -695,7 +697,7 @@ def test_plan_levels_single_user_is_solo() -> None:
     assert plan.levels == 1
     assert plan.auto_approve is False
     assert plan.solo_approver is True
-    assert plan.mode == "single"
+    assert plan.mode == "self_authorised"
 
 
 def test_plan_levels_dual_on_two_approvers_is_two_levels() -> None:
@@ -740,7 +742,20 @@ def test_plan_levels_low_amount_auto_approves() -> None:
     plan = plan_levels(40000, dual_enabled=True, independent_approvers=3)
     assert plan.auto_approve is True
     assert plan.levels == 1
-    assert plan.mode == "auto"
+    assert plan.mode == "not_required"
+
+
+def test_plan_levels_single_signer_ignores_generated_demo_users() -> None:
+    """The sandbox trial has one human however many user rows it creates."""
+    plan = plan_levels(
+        250000,
+        dual_enabled=False,
+        independent_approvers=3,
+        single_signer=True,
+    )
+    assert plan.levels == 1
+    assert plan.solo_approver is True
+    assert plan.mode == "self_authorised"
 
 
 @pytest.mark.asyncio

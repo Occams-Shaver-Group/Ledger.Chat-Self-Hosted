@@ -219,7 +219,8 @@ def test_build_system_prompt_lists_all_skills_with_schemas() -> None:
     assert "properties" in prompt  # JSON schema content
     assert "INTEGER MINOR UNITS" in prompt
     assert "YYYY-MM-DD" in prompt
-    assert '"20%", "5%", "0%", "exempt"' in prompt
+    assert "vat_rate MUST" in prompt
+    assert "gross_pence" in prompt
     assert '"skill_id": null, "clarification"' in prompt
     assert "[user] hi" in prompt
 
@@ -680,7 +681,7 @@ async def test_orchestrate_invalid_facts_structured_error(mock_db: AsyncMock) ->
         '{"skill_id": "supplier-invoice", "facts": {'
         '"supplier_name": "Acme", "invoice_ref": "INV-1", "invoice_date": "2026-10-01", '
         '"lines": [{"description": "x", "net_pence": 1000, '
-        '"vat_rate": "25%", "expense_account_code": "5000"}]}}'
+        '"vat_rate": "twenty%", "expense_account_code": "5000"}]}}'
     )
     mock_db.execute.side_effect = [
         _result(scalars=[]),  # resolve_entity_scope — no entities (legacy)

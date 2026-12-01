@@ -1869,6 +1869,7 @@ async function sendBugReport() {
         app_version: APP_BUILD,
         user_agent: navigator.userAgent,
         entity_id: (typeof AppState !== 'undefined' && AppState.entityId) || null,
+        chat_session_id: (typeof chatSessionId !== 'undefined' ? chatSessionId : null),
         console: BugCapture.console.slice(-40).map(redactClient),
         requests: BugCapture.requests.slice(-20),
         reported_at: new Date().toISOString()
@@ -2603,6 +2604,7 @@ async function uploadDocument(file) {
     var form = new FormData();
     form.append('file', file, file.name);
     if (AppState.entityId) form.append('entity_id', AppState.entityId);
+    form.append('session_id', chatSessionId);
     if (chatHistory.length) form.append('history', JSON.stringify(chatHistory));
     var resp = await fetch('/api/orchestrator/document', { method: 'POST', body: form });
     var data = await resp.json().catch(function() { return null; });
@@ -2678,6 +2680,21 @@ var OrchState = { transactionId: null };
 // sends them with each request — without this the clarification loop
 // "forgets" what was already agreed and re-asks endlessly.
 var chatHistory = [];
+// F71 — one stable id per tab, so the server keeps the audit trail of this
+// conversation and a draft can be traced to the words that produced it.
+var chatSessionId = (function() {
+  try {
+    var existing = sessionStorage.getItem('aa.chat.session');
+    if (existing) return existing;
+    var id = (window.crypto && crypto.randomUUID)
+      ? crypto.randomUUID().replace(/-/g, '')
+      : String(Date.now()) + Math.random().toString(16).slice(2);
+    sessionStorage.setItem('aa.chat.session', id);
+    return id;
+  } catch (e) {
+    return String(Date.now()) + Math.random().toString(16).slice(2);
+  }
+})();
 function pushChatHistory(role, content) {
   if (!content) return;
   chatHistory.push({ role: role, content: String(content).slice(0, 20000) });
@@ -2937,6 +2954,7 @@ async function requestOrchestratorPreview(text) {
     var body = { message: text };
     if (chatHistory.length) body.history = chatHistory;
     if (AppState.entityId) body.entity_id = AppState.entityId;
+    body.session_id = chatSessionId;
     var resp = await fetch('/api/orchestrator/message', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },

@@ -131,7 +131,7 @@ class Account(Base):
             name="ck_accounts_type",
         ),
         CheckConstraint(
-            f"vat_rate IS NULL OR vat_rate = ANY(ARRAY[{', '.join(repr(v) for v in VALID_VAT_RATES)}])",
+            r"vat_rate IS NULL OR vat_rate ~ '^[0-9]+(\.[0-9]{1,2})?%$' OR vat_rate = 'exempt'",
             name="ck_accounts_vat_rate",
         ),
         # Multi-entity scoping (F18): a code must be unique within its

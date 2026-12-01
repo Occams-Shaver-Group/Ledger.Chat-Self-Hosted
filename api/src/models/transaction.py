@@ -315,7 +315,7 @@ class VATLine(Base):
 
     __table_args__ = (
         CheckConstraint(
-            f"vat_rate = ANY(ARRAY[{', '.join(repr(v) for v in VALID_VAT_RATES)}])",
+            r"vat_rate ~ '^[0-9]+(\.[0-9]{1,2})?%$' OR vat_rate = 'exempt'",
             name="ck_vat_lines_rate",
         ),
         CheckConstraint(
