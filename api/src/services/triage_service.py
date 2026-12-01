@@ -189,6 +189,21 @@ async def _post_direct(key: str, payload: dict[str, Any]) -> tuple[int, str]:
     return response.status_code, response.text
 
 
+def injection_question() -> dict[str, Any]:
+    """The single compound injection question, shared with the chat gate."""
+    return _question()
+
+
+async def ask_jev(
+    payload: dict[str, Any], *, timeout: float = 30.0
+) -> tuple[int, str]:
+    """Ask JEV once through the direct key or the capability broker."""
+    key = _direct_key()
+    if key:
+        return await _post_direct(key, payload)
+    return await post_json(DECISIONS_URL, payload, prefix=PREFIX, timeout=timeout)
+
+
 async def triage(
     notes: str, context: Optional[dict[str, Any]] = None
 ) -> TriageVerdict:
@@ -216,13 +231,7 @@ async def triage(
 
     payload = {"model": MODEL, "state": _state(notes, context), "questions": _question()}
     try:
-        key = _direct_key()
-        if key:
-            status, body = await _post_direct(key, payload)
-        else:
-            status, body = await post_json(
-                DECISIONS_URL, payload, prefix=PREFIX, timeout=30.0
-            )
+        status, body = await ask_jev(payload)
     except (CapabilityError, JevUnavailable) as exc:
         return TriageVerdict(
             decision="hold", score=None, layer="jev", note=f"JEV unavailable: {exc}"

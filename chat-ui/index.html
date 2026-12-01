@@ -2905,6 +2905,20 @@ async function requestOrchestratorPreview(text) {
       addMessage('system', msg422, true);
       return;
     }
+    if (data.status === 'advice') {
+      // F66 — an accounting answer grounded in this entity's own COA.
+      var adviceMd = data.markdown || '';
+      addMessageHtml('assistant', renderMarkdown(adviceMd));
+      pushChatHistory('assistant', adviceMd);
+      renderPreview(null);
+      setPreviewStatus(
+        data.kind === 'refusal'
+          ? "Outside the assistant's remit — no draft created."
+          : 'Answered from your chart of accounts — no draft created.',
+        'ready'
+      );
+      return;
+    }
     if (data.status === 'answer') {
       // Contract F29 — a deterministic query answer (no draft, no LLM maths).
       renderAnswer(data);
@@ -2950,7 +2964,7 @@ async function requestOrchestratorPreview(text) {
       addMessage('system', clar);
       return;
     }
-    var msg = (data.error && data.error.message) || ('Unexpected orchestrator response (' + resp.status + ')');
+    var msg = (data.error && data.error.message) || data.message || ('Unexpected orchestrator response (' + resp.status + ')');
     setPreviewStatus(msg, 'error');
     renderPreview(null);
     addMessage('system', msg, true);

@@ -37,6 +37,14 @@ from src.services.document_extract import (
     extract_document_text,
 )
 from src.services.document_service import DocumentService
+from src.services.advice_service import answer_question
+from src.services.chat_gate_service import (
+    REQUEST_ADVICE,
+    REQUEST_NON_ACCOUNTING,
+    ChatGateError,
+    screen_injection,
+    screen_message,
+)
 from src.services.entity_service import (
     AmbiguousEntityError,
     EntityNotFoundError,
@@ -47,6 +55,7 @@ from src.middleware.auth import get_current_user
 from src.models.user import User
 from src.services.orchestrator import (
     EntityScopeError,
+    LLMError,
     OrchestrateResult,
     ApprovalRequiredError,
     CounterpartyRequiredError,
@@ -244,6 +253,46 @@ async def message(
     except EntityNotFoundError as exc:
         return _entity_not_found_response(exc)
 
+    # F66 — screen the input before the LLM sees it, then route by type.
+    # tx (including ledger/report lookups) keeps the existing pipeline;
+    # advice answers from the entity's own COA; non-accounting refuses.
+    try:
+        screening = await screen_message(data.message)
+    except ChatGateError as exc:
+        return JSONResponse(
+            status_code=exc.status_code,
+            content={"type": exc.error_type, "message": exc.message},
+        )
+
+    if screening.request_type == REQUEST_NON_ACCOUNTING:
+        return JSONResponse(
+            status_code=200,
+            content={
+                "status": "advice",
+                "kind": "refusal",
+                "markdown": "Sorry that's outside my current remit.",
+            },
+        )
+
+    if screening.request_type == REQUEST_ADVICE:
+        try:
+            markdown = await answer_question(
+                db, scope_id, data.message, data.history
+            )
+        except LLMError as exc:
+            logger.warning("advice LLM failed: %s", exc)
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "type": "advice_unavailable",
+                    "message": "The accounting assistant is unavailable; please retry.",
+                },
+            )
+        return JSONResponse(
+            status_code=200,
+            content={"status": "advice", "kind": "answer", "markdown": markdown},
+        )
+
     result = await orchestrate_message(
         db, data.message, history=data.history, entity_id=scope_id
     )
@@ -432,6 +481,16 @@ async def document(
         return JSONResponse(
             status_code=422,
             content={"type": exc.type, "message": exc.message},
+        )
+
+    # F66 — the extracted text reaches the same LLM, so it gets the same
+    # injection screen. A document is always a tx request; no type call.
+    try:
+        await screen_injection(text)
+    except ChatGateError as exc:
+        return JSONResponse(
+            status_code=exc.status_code,
+            content={"type": exc.error_type, "message": exc.message},
         )
 
     # F47 — keep the bill that justifies the entry.  Bytes are already in
