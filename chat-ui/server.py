@@ -650,11 +650,12 @@ _llm_upstream_client: httpx.AsyncClient | None = None
 def _get_llm_upstream_client() -> httpx.AsyncClient:
     """Client for the LLM-bearing forward (message) — the classify call can
     take ~30s (deepseek-flash + the prose retry); the shared 10s client
-    would 502 mid-classify (Contract F36)."""
+    would 502 mid-classify (Contract F36).  F69: the advice call may take up
+    to 180s, so this client waits 180s."""
     global _llm_upstream_client
     if _llm_upstream_client is None:
         _llm_upstream_client = httpx.AsyncClient(
-            timeout=65.0,
+            timeout=180.0,
             transport=_ColdBootRetryTransport(),
             event_hooks={"request": [_inject_session]},
         )

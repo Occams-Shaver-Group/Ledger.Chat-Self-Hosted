@@ -148,6 +148,14 @@ services:
       # Read access for the fix worker (X-Bugfix-Worker-Token). Unset closes it.
       BUGFIX_WORKER_TOKEN: ${BUGFIX_WORKER_TOKEN:-}
       LLM_TIMEOUT: ${LLM_TIMEOUT:-60}
+      # F69: the advice path only — a long-form answer, 180s wait, 0.2
+      # temperature and a full-COA snapshot. Transaction paths unaffected.
+      ADVICE_LLM_MAX_TOKENS: ${ADVICE_LLM_MAX_TOKENS:-16000}
+      ADVICE_LLM_TIMEOUT: ${ADVICE_LLM_TIMEOUT:-180.0}
+      ADVICE_LLM_TEMPERATURE: ${ADVICE_LLM_TEMPERATURE:-0.2}
+      ADVICE_LLM_CONTEXT_CHARS: ${ADVICE_LLM_CONTEXT_CHARS:-60000}
+      ADVICE_LLM_HISTORY_TURN_CHARS: ${ADVICE_LLM_HISTORY_TURN_CHARS:-20000}
+      ADVICE_LLM_HISTORY_TOTAL_CHARS: ${ADVICE_LLM_HISTORY_TOTAL_CHARS:-40000}
     volumes:
       - ./api:/app
       - ./api/src/coa_templates:/app/coa_templates:ro

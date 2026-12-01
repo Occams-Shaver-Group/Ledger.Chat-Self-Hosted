@@ -310,6 +310,51 @@ async def test_a_clean_report_is_filed_and_emailed(no_rate_limit, no_duplicate) 
 
 
 @pytest.mark.asyncio
+async def test_an_unconfigured_github_holds_the_report_instead_of_claiming_it_was_filed(
+    no_rate_limit, no_duplicate
+) -> None:
+    """F70 — no issue number means nothing was filed, whatever the intent was."""
+    db = FakeDB()
+
+    async def _issue(payload):
+        return None, None, "GitHub is not configured (GITHUB_VAULT_* unset)"
+
+    with patch.object(svc, "triage", AsyncMock(return_value=_verdict())), patch.object(
+        svc, "file_issue", _issue
+    ), patch.object(svc, "send_email", AsyncMock()) as mock_mail:
+        report = await svc.submit(
+            db, user=_user(), notes="The invoice list does not refresh", context=None
+        )
+
+    assert report.status == "held"
+    assert report.issue_number is None
+    assert report.issue_url is None
+    assert report.transport_error == "GitHub is not configured (GITHUB_VAULT_* unset)"
+    mock_mail.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_report_with_issue_number_nineteen_is_filed(no_rate_limit, no_duplicate) -> None:
+    db = FakeDB()
+
+    async def _issue(payload):
+        return 19, "https://github.com/x/y/issues/19", None
+
+    with patch.object(svc, "triage", AsyncMock(return_value=_verdict())), patch.object(
+        svc, "file_issue", _issue
+    ), patch.object(svc, "send_email", AsyncMock()) as mock_mail:
+        report = await svc.submit(
+            db, user=_user(), notes="The invoice list does not refresh", context=None
+        )
+
+    assert report.status == "filed"
+    assert report.issue_number == 19
+    assert report.issue_url == "https://github.com/x/y/issues/19"
+    assert report.transport_error is None
+    mock_mail.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 async def test_a_repeat_of_the_same_failure_comments_nowhere_new(no_rate_limit) -> None:
     """Duplicates point at the existing issue; they do not multiply."""
     db = FakeDB()

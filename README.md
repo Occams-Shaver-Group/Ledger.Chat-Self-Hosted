@@ -143,6 +143,16 @@ because a plain-HTTP page makes Chrome block the invoice PDF download.
   client omits `template_name`, the template is resolved **server-side** from
   country + legal type + tax registration; an explicit `template_name` is
   accepted if the file exists, so a script can still choose a chart.
+- Accounting advice (F69): a complex accounting question — for example a COA
+  review for monthly fixed-asset depreciation — is answered from the entity's
+  full chart of accounts, framework, jurisdiction and accounting basis.
+  `deepseek-flash` gets a senior-accountant brief, a 60,000-character snapshot,
+  a 16,000-token completion budget (reasoning + answer) and up to 180 seconds;
+  it presents accounting-policy
+  options for the owner to choose and returns the standards basis, a COA
+  gap-analysis table and the posting pattern. The transaction/JEV path keeps
+  its 2,048-token, zero-temperature budget. Tune with `ADVICE_LLM_*` in
+  `.env.example`.
 - Multi-jurisdiction setup (F63): Add Company takes a country
   (GB/US/DE/FR/IE/NL) and offers only that country's legal types, frameworks,
   currency and tax registration; the currency, framework and tax system

@@ -2680,7 +2680,7 @@ var OrchState = { transactionId: null };
 var chatHistory = [];
 function pushChatHistory(role, content) {
   if (!content) return;
-  chatHistory.push({ role: role, content: String(content).slice(0, 500) });
+  chatHistory.push({ role: role, content: String(content).slice(0, 20000) });
   if (chatHistory.length > 14) chatHistory = chatHistory.slice(chatHistory.length - 14);
 }
 

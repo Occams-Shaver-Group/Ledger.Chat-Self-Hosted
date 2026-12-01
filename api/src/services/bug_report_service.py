@@ -316,6 +316,7 @@ async def _recent_duplicate(
             BugReport.user_id == user_id,
             BugReport.fingerprint == fp,
             BugReport.status == "filed",
+            BugReport.issue_number.is_not(None),
             BugReport.issue_url.is_not(None),
             BugReport.created_at >= since,
         )
@@ -377,15 +378,15 @@ async def submit(
         await db.refresh(report)
         return report
 
-    report.status = "filed"
     payload = build_issue(report, verdict, user=user)
     number, url, error = await file_issue(payload)
     report.issue_number = number
     report.issue_url = url
     if error:
         report.transport_error = error
+    report.status = "filed" if number is not None else "held"
 
-    if report.issue_number and not external_egress_disabled():
+    if report.issue_number is not None and not external_egress_disabled():
         try:
             subject, body = build_email(report, verdict)
             await send_email(notify_email(), subject, body, inline_attachment=False)

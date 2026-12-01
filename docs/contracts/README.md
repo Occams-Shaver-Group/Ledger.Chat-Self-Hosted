@@ -40,10 +40,12 @@ the code and `README.md` describe what exists now.
 | [F46](F46-counterparty.md) | A purchase always names its counterparty |
 | [F62](F62-bug-reporting.md) | Bug reporting, triage before publication, and the fixing worker |
 | [F68](F68-external-egress.md) | External egress switch for air-gapped/local-LLM deployments |
+| [F69](F69-advice-harness.md) | Accounting-advice harness: full COA snapshot, long-form answer, policy options |
+| [F70](F70-bug-report-status.md) | Honest bug-report status when GitHub filing fails |
 
 ## Gap
 
-**34 contract files exist** (F0–F68 — the notation skips numbers that were merged or dropped; the table above lists every file).
+**36 contract files exist** (F0–F70 — the notation skips numbers that were merged or dropped; the table above lists every file).
 The code references numbers that have **no document here**: F39 (COA entity
 scoping, `api/src/routes/coa.py`), F40 (balance sheet prior-period profit,
 `api/src/services/report_service.py`) and F41 (Postgres retained earnings,

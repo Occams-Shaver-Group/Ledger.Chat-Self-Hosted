@@ -492,16 +492,27 @@ def build_document_system_prompt(
 # ---------------------------------------------------------------------------
 
 
-async def call_llm(system_prompt: str, user_message: str) -> str:
+async def call_llm(
+    system_prompt: str,
+    user_message: str,
+    *,
+    max_tokens: int | None = None,
+    timeout: float | None = None,
+    temperature: float = 0.0,
+) -> str:
     """Call the OpenAI-compatible LLM endpoint and return the raw content.
 
     Raises :class:`LLMError` when the endpoint is unreachable or the
     response shape is unexpected — never a raw httpx exception.
+
+    F69: the advice harness passes its own keyword-only budget. The
+    defaults keep the transaction path exactly as it was — ``LLM_MAX_TOKENS``
+    (2048), ``LLM_TIMEOUT`` and temperature 0.
     """
     payload = {
         "model": llm_cfg.get_model(),
-        "temperature": 0,
-        "max_tokens": LLM_MAX_TOKENS,
+        "temperature": temperature,
+        "max_tokens": LLM_MAX_TOKENS if max_tokens is None else max_tokens,
         "messages": [
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_message},
@@ -512,12 +523,21 @@ async def call_llm(system_prompt: str, user_message: str) -> str:
         response = await llm_vault.post_chat(
             llm_cfg.get_api_url(),
             payload,
-            timeout=LLM_TIMEOUT,
+            timeout=LLM_TIMEOUT if timeout is None else timeout,
             api_key=llm_cfg.get_api_key(),
         )
         response.raise_for_status()
         data = response.json()
-        content = data["choices"][0]["message"]["content"]
+        choice = data["choices"][0]
+        content = choice["message"]["content"]
+        finish_reason = choice.get("finish_reason")
+        if finish_reason == "length" or not str(content).strip():
+            logger.warning(
+                "LLM returned finish_reason=%s content_chars=%d usage=%s",
+                finish_reason,
+                len(str(content)),
+                data.get("usage"),
+            )
         return str(content).strip()
     except (llm_vault.LLMTransportError, httpx.HTTPError) as exc:
         logger.error("Orchestrator LLM API call failed: %s", exc)
