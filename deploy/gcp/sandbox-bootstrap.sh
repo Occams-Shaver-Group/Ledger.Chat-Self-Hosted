@@ -43,6 +43,9 @@ LLM_API_KEY="$(secret sandbox-llm-api-key)"
 # capability broker, so a direct provider key is used when this exists. A
 # missing secret is not fatal: triage then fails closed (reports held).
 JEV_API_KEY="$(secret sandbox-jev-api-key 2>/dev/null || true)"
+# Optional: the sandbox's own GitHub issue-filing token. The VM cannot reach
+# thebrick's tailnet broker; a missing secret is not fatal (reports stay held).
+BUG_REPORT_GITHUB_TOKEN="$(secret sandbox-github-token 2>/dev/null || true)"
 
 # The app expands literal \n in a one-line env value; keep the PEMs on one
 # line so Compose's env parser cannot truncate them.
@@ -77,6 +80,7 @@ LLM_API_URL=https://api.deepseek.com/v1/chat/completions
 LLM_MODEL=deepseek-flash
 LLM_TIMEOUT=60
 JEV_API_KEY=${JEV_API_KEY}
+BUG_REPORT_GITHUB_TOKEN=${BUG_REPORT_GITHUB_TOKEN}
 DISABLE_EXTERNAL_EGRESS=${DISABLE_EXTERNAL_EGRESS:-false}
 SCHEDULER_ENABLED=0
 KATRA_ENABLED=false

@@ -6,8 +6,10 @@ The order is deliberate and load-bearing:
    owner reported, and a quarantined report exists nowhere else.
 2. **Triage** (``triage_service``). Quarantined and held reports stop here:
    no issue, no email, nothing published.
-3. **File the issue** through the capability broker, so the GitHub token lives
-   in the vault and never enters this process.
+3. **File the issue** through the capability broker, or through a direct
+   ``BUG_REPORT_GITHUB_TOKEN`` on deployments that cannot reach the broker
+   (the public sandbox VM cannot reach thebrick's tailnet vault). A direct
+   token is read from the environment and never logged.
 4. **Email the owner** a copy with the issue link. Email failure is recorded,
    not raised — the issue is already the durable artefact.
 
@@ -20,11 +22,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import re
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
+import httpx
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -35,8 +39,12 @@ from src.services.egress_policy import external_egress_disabled
 from src.services.triage_service import TriageVerdict, triage
 from src.services.vault_capability import CapabilityError, capability_configured, post_json
 
+logger = logging.getLogger(__name__)
+
 #: The broker prefix: GITHUB_VAULT_URL / GITHUB_VAULT_SECRET_ID / …_SERVICE.
 GITHUB_PREFIX = "GITHUB"
+#: A direct token for deployments that cannot reach the capability broker.
+DIRECT_TOKEN_ENV = "BUG_REPORT_GITHUB_TOKEN"
 ISSUES_URL = "https://api.github.com/repos/{repo}/issues"
 
 DEFAULT_REPO = "Occams-Shaver-Group/Ledger.Chat-Self-Hosted"
@@ -155,8 +163,14 @@ def notify_email() -> str:
     return (os.getenv("BUG_REPORT_EMAIL") or DEFAULT_EMAIL).strip() or DEFAULT_EMAIL
 
 
+def github_token() -> str:
+    """The direct GitHub token, if the deployment carries one."""
+    return (os.getenv(DIRECT_TOKEN_ENV) or "").strip()
+
+
 def github_configured() -> bool:
-    return capability_configured(GITHUB_PREFIX)
+    """True when either the broker or a direct token can file an issue."""
+    return bool(github_token()) or capability_configured(GITHUB_PREFIX)
 
 
 def build_issue(
@@ -244,28 +258,80 @@ def build_issue(
 
 
 async def file_issue(payload: dict[str, Any]) -> tuple[Optional[int], Optional[str], Optional[str]]:
-    """Create the issue through the broker. Returns (number, url, error)."""
+    """Create the issue. Returns (number, url, error).
+
+    A direct token wins when set; otherwise the Katra capability broker is
+    used. The direct path exists for the public sandbox, which cannot reach
+    thebrick's tailnet vault; both paths return the same tuple and never raise.
+    """
     if external_egress_disabled():
         return None, None, "external egress disabled; issue not filed"
-    if not github_configured():
-        return None, None, "GitHub is not configured (GITHUB_VAULT_* unset)"
     url = ISSUES_URL.format(repo=repo_slug())
-    try:
-        status, body = await post_json(
-            url,
-            payload,
-            prefix=GITHUB_PREFIX,
-            extra_headers={"accept": "application/vnd.github+json", "user-agent": "ledger-chat-bug-report"},
-        )
-    except CapabilityError as exc:
-        return None, None, f"GitHub unavailable: {exc}"
+    token = github_token()
+    if token:
+        try:
+            async with httpx.AsyncClient(timeout=30.0) as client:
+                response = await client.post(
+                    url,
+                    json=payload,
+                    headers={
+                        "Authorization": f"Bearer {token}",
+                        "accept": "application/vnd.github+json",
+                        "user-agent": "ledger-chat-bug-report",
+                    },
+                )
+        except httpx.HTTPError as exc:
+            error = f"GitHub unavailable: {exc.__class__.__name__}: {exc}"
+            logger.warning("bug_report_github transport=direct error=%s", error)
+            return None, None, error
+        status, body = response.status_code, response.text
+        transport = "direct"
+    elif github_configured():
+        try:
+            status, body = await post_json(
+                url,
+                payload,
+                prefix=GITHUB_PREFIX,
+                extra_headers={"accept": "application/vnd.github+json", "user-agent": "ledger-chat-bug-report"},
+            )
+        except CapabilityError as exc:
+            error = f"GitHub unavailable: {exc}"
+            logger.warning("bug_report_github transport=vault error=%s", error)
+            return None, None, error
+        transport = "vault"
+    else:
+        error = "GitHub is not configured (set BUG_REPORT_GITHUB_TOKEN or GITHUB_VAULT_*)"
+        logger.warning("bug_report_github transport=none error=%s", error)
+        return None, None, error
     if status not in (200, 201):
-        return None, None, f"GitHub refused the issue ({status}): {body[:300]}"
+        error = f"GitHub refused the issue ({status}): {body[:300]}"
+        logger.warning(
+            "bug_report_github transport=%s status=%s error=%s",
+            transport,
+            status,
+            error,
+        )
+        return None, None, error
     try:
         data = json.loads(body)
-        return int(data["number"]), str(data.get("html_url") or ""), None
+        number = int(data["number"])
+        issue_url = str(data.get("html_url") or "")
+        logger.info(
+            "bug_report_github transport=%s status=%s issue_number=%s",
+            transport,
+            status,
+            number,
+        )
+        return number, issue_url, None
     except (KeyError, TypeError, ValueError) as exc:
-        return None, None, f"GitHub answer unreadable ({exc.__class__.__name__})"
+        error = f"GitHub answer unreadable ({exc.__class__.__name__})"
+        logger.warning(
+            "bug_report_github transport=%s status=%s error=%s",
+            transport,
+            status,
+            error,
+        )
+        return None, None, error
 
 
 def build_email(report: BugReport, verdict: TriageVerdict) -> tuple[str, str]:

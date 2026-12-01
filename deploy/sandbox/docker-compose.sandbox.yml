@@ -43,6 +43,11 @@ services:
       # broker. Empty keeps the broker path; the triage gate fails closed.
       # Set from Secret Manager by sandbox-bootstrap.sh.
       JEV_API_KEY: ${JEV_API_KEY:-}
+      # Direct GitHub token for issue filing. This VM cannot reach thebrick's
+      # tailnet capability broker; set from Secret Manager by
+      # set-github-token.sh / sandbox-bootstrap.sh. Empty keeps the broker path
+      # and leaves reports held rather than pretending they were filed.
+      BUG_REPORT_GITHUB_TOKEN: ${BUG_REPORT_GITHUB_TOKEN:-}
       BUG_REPORT_GITHUB_REPO: "Occams-Shaver-Group/Ledger.Chat-Self-Hosted"
       BUG_REPORT_LABELS: "bug,auto-fix,sandbox"
       BUG_REPORT_EMAIL: "support@ledger-chat.com"

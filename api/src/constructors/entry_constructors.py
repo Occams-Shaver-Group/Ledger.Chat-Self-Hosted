@@ -56,6 +56,12 @@ __all__ = [
 
 _FORMANCE_NS = uuid.UUID("f40e1a6a-9f2b-4d8c-9c3d-2b7a5e6f8c10")
 
+#: A payment may leave a bank account or a cash account. The shipped charts
+#: have no Cash type — cash is Asset (CurrentAsset), e.g. 1020 Cash on Hand —
+#: so a Bank-only gate makes every cash purchase unpostable. Bank transfers
+#: stay Bank-to-Bank; the payment legs use this set.
+PAYMENT_ACCOUNT_CLASSES = {"Asset (Bank)", "Asset (CurrentAsset)"}
+
 
 # ---------------------------------------------------------------------------
 # Shared helpers
@@ -233,10 +239,12 @@ def card_purchase(
     *,
     currency: str = "GBP",
 ) -> ConstructedEntry:
-    """Cash-basis purchase paid immediately by card / bank transfer (F36b).
+    """Cash-basis purchase paid immediately by cash, card or bank transfer (F36b).
 
     Dr the expense/asset account net; standard/reduced-rated purchases add
-    Dr 2220 Input VAT; Cr the bank account gross.  ``0%`` / ``exempt`` /
+    Dr 2220 Input VAT; Cr the payment account gross. The payment account may
+    be a bank account or a cash account (the COAs classify cash as
+    Asset (CurrentAsset); there is no Cash type). ``0%`` / ``exempt`` /
     ``None`` produce no VAT leg (the full net is the cost).
     """
     checks: list[str] = []
@@ -244,8 +252,11 @@ def card_purchase(
         raise ConstructorError(
             f"card-purchase: net_pence must be > 0, got {facts.net_pence}"
         )
-    bank_cls = _resolve(
-        codes, facts.bank_account_code, {"Asset (Bank)"}, "card-purchase bank"
+    payment_cls = _resolve(
+        codes,
+        facts.bank_account_code,
+        PAYMENT_ACCOUNT_CLASSES,
+        "card-purchase payment",
     )
     account_cls = _resolve(
         codes,
@@ -271,14 +282,15 @@ def card_purchase(
             "card-purchase input VAT",
         )
         legs.append(_dr("2220", vat_cls, vat, f"Input VAT {facts.vat_rate.value}"))
-    legs.append(_cr(facts.bank_account_code, bank_cls, gross, "Card payment"))
+    legs.append(_cr(facts.bank_account_code, payment_cls, gross, "Card payment"))
     checks.append(
         "at most one 2220 Input VAT Dr leg (rate group); 0%/exempt/no-VAT "
         "purchases contribute none"
     )
     checks.append(
-        "credit leg is Asset (Bank); debit legs are Expense or Asset "
-        "(FixedAsset) for capitalised purchases — no creditor leg (cash basis)"
+        "credit leg is the payment account, Asset (Bank) or Asset "
+        "(CurrentAsset); debit legs are Expense or Asset (FixedAsset) for "
+        "capitalised purchases — no creditor leg (cash basis)"
     )
     return _finish("card-purchase", legs, checks, {
         "gross_pence": gross,
@@ -303,7 +315,10 @@ def customer_receipt(
             f"customer-receipt: amount_pence must be > 0, got {facts.amount_pence}"
         )
     bank_cls = _resolve(
-        codes, facts.bank_account_code, {"Asset (Bank)"}, "customer-receipt bank"
+        codes,
+        facts.bank_account_code,
+        PAYMENT_ACCOUNT_CLASSES,
+        "customer-receipt payment",
     )
     ar_cls = _resolve(
         codes, "1100", {"Asset (CurrentAsset)"}, "customer-receipt trade debtors"
@@ -568,7 +583,9 @@ def payroll(
     paye_cls = _resolve(
         codes, "2030", {"Liability (CurrentLiability)"}, "payroll PAYE/NI payable"
     )
-    bank_cls = _resolve(codes, facts.bank_account_code, {"Asset (Bank)"}, "payroll bank")
+    bank_cls = _resolve(
+        codes, facts.bank_account_code, PAYMENT_ACCOUNT_CLASSES, "payroll payment"
+    )
     pension_payable_cls: str | None = None
     if facts.pension_payable_account_code:
         pension_payable_cls = _resolve(
@@ -674,7 +691,9 @@ def prepayment(
             f"prepayment: period_index {period_index} out of range 0..{periods - 1}"
         )
     net, vat = _gross_split(facts.total_pence, facts.vat_rate)
-    bank_cls = _resolve(codes, facts.bank_account_code, {"Asset (Bank)"}, "prepayment bank")
+    bank_cls = _resolve(
+        codes, facts.bank_account_code, PAYMENT_ACCOUNT_CLASSES, "prepayment payment"
+    )
     share: int | None = None
     if stage == "release":
         share = _month_share(net, periods, period_index)
@@ -920,7 +939,10 @@ def supplier_payment(
         codes, "2000", {"Liability (CurrentLiability)"}, "supplier-payment trade creditors"
     )
     bank_cls = _resolve(
-        codes, facts.bank_account_code, {"Asset (Bank)"}, "supplier-payment bank"
+        codes,
+        facts.bank_account_code,
+        PAYMENT_ACCOUNT_CLASSES,
+        "supplier-payment payment",
     )
     checks.append(
         f"exactly two legs: Dr AP (2000, {ap_cls}), Cr bank "
