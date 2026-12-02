@@ -1,16 +1,34 @@
-"""AST-based tenancy inventory (T1), route declarations (T2) and entity scope (T3).
+"""Tenancy: inventory (T1), route declarations (T2), entity scope (T3), attribution (T5a).
 
 Re-exports the public surface of :mod:`src.tenancy.inventory` -- the read-only scanner --
 of :mod:`src.tenancy.scope` -- the ``@isolated`` decorator that records a route's
-intended isolation contract -- and of :mod:`src.tenancy.scope_enforcement` -- the
-``EntityScoped`` mixin and the inert-unless-armed session hook.  Importing this package
-reads no application state, builds no database engine and makes no network call: the
-scanner is pure ``ast`` over source files, the decorator only attaches metadata, and the
-scope hook does nothing until ``ENTITY_SCOPE_MODE`` is set away from ``off``.
+intended isolation contract -- of :mod:`src.tenancy.scope_enforcement` -- the
+``EntityScoped`` mixin and the inert-unless-armed session hook -- and of
+:mod:`src.tenancy.attribution` -- the ``AttributedMixin`` and the ``created_by``
+stamping hook.  Importing this package reads no application state, builds no database
+engine and makes no network call: the scanner is pure ``ast`` over source files, the
+decorator only attaches metadata, and both session hooks are harmless without an
+explicit mode/actor.
+
+Attribution's ``violations``/``clear_violations`` mirror T3's names and are therefore
+re-exported as ``attribution_violations``/``clear_attribution_violations``; import them
+from :mod:`src.tenancy.attribution` directly to use the unprefixed names.
 """
 
 from __future__ import annotations
 
+from .attribution import (
+    VALID_ATTRIBUTION_MODES,
+    AttributedMixin,
+    AttributionMode,
+    AttributionViolation,
+    MissingActor,
+    actor_scope,
+    attribution_mode,
+    current_actor,
+)
+from .attribution import clear_violations as clear_attribution_violations
+from .attribution import violations as attribution_violations
 from .inventory import (
     Inventory,
     ModelInfo,
@@ -48,11 +66,16 @@ __all__ = [
     "ACCESS_VALUES",
     "AUTH_VALUES",
     "SCOPE_VALUES",
+    "VALID_ATTRIBUTION_MODES",
     "VALID_SCOPE_MODES",
+    "AttributedMixin",
+    "AttributionMode",
+    "AttributionViolation",
     "Auth",
     "EntityScoped",
     "Inventory",
     "Isolation",
+    "MissingActor",
     "ModelInfo",
     "RouteInfo",
     "RouterInfo",
@@ -61,9 +84,14 @@ __all__ = [
     "ScopeMode",
     "ScopeViolation",
     "UnscopedQuery",
+    "actor_scope",
     "as_json",
+    "attribution_mode",
+    "attribution_violations",
     "clear",
+    "clear_attribution_violations",
     "clear_violations",
+    "current_actor",
     "current_entity_scope",
     "entity_scope",
     "isolated",

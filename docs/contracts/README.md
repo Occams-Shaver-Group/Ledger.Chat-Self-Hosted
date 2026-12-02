@@ -58,6 +58,7 @@ rather than record shipped work.
 | [T3-entity-scope.md](T3-entity-scope.md) | Slice T3, delivered: entity scope mechanism — mixin, session hook that injects the entity predicate into reads and writes, migration 053. Inert until T6 arms it. |
 | [T3b-entity-scope-remaining.md](T3b-entity-scope-remaining.md) | Slice T3b, delivered: the six ledger tables T3's module scan missed, including `postings` and `vat_lines`. Migration 054. |
 | [T4-permissions.md](T4-permissions.md) | Slice T4, delivered: permissions enforced from each route's own declaration. A `viewer` can no longer post, reverse or file VAT. |
+| [T5a-attribution.md](T5a-attribution.md) | Slice T5a, delivered: every new transaction, posting, invoice and credit note records who created it. Migration 055. Membership/invite is T5b. |
 
 ## Gap
 

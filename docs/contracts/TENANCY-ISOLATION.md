@@ -117,10 +117,11 @@ Tests 3 and 4 are the ones that matter; the rest is hygiene around them.
 |---|---|---|
 | **T1** | Isolation inventory (AST audit tool, read-only) | Reports every route, every router's auth status, every model's entity column; self-consistent against the source; zero behaviour change |
 | T2 | `@isolated` decorator + golden manifest + deny-by-default test | A new undeclared route fails the build |
-| T3 | `EntityScoped` mixin + tripwire + the 5 missing columns | An unscoped entity query raises |
-| T4 | `require_module_access` wired on every write router | `viewer` cannot post |
-| T5 | `created_by` on transactions/postings/invoices + membership/invite | Every write records an actor |
-| T6 | Tenant resolver, DB-per-tenant provisioning, Alembic fan-out | A tenant can be provisioned and dropped |
+| T3 | `EntityScoped` mixin + session hook + the columns | **Delivered** (T3: 15 tables, migration 053; T3b: the 6 ledger tables T3's module scan missed, migration 054) |
+| T4 | Permissions enforced from each route's declaration | **Delivered.** `viewer` cannot post; matrix covers all 27 declared modules |
+| T5a | `created_by` on transactions, postings, invoices, credit_notes + actor stamping | **Delivered.** `log` is the default because schedulers and importers have no user |
+| T5b | Membership and invite flow | An owner can add a bookkeeper without sharing a password |
+| T6 | Tenant resolver, DB-per-tenant provisioning, Alembic fan-out, **arm `ENTITY_SCOPE_MODE`** | A tenant can be provisioned and dropped; entity scoping starts filtering |
 | T7 | Trust boundary: entities list scoping, documents, CORS, login throttle, JWT refresh | Companion proofs above |
 | T8 | Adversarial matrix (tests 3–4) generated from the manifest | Zero leaks |
 

@@ -222,6 +222,7 @@ _SQLITE_SCHEMA = [
     """,
     """
     CREATE TABLE IF NOT EXISTS transactions (
+        created_by CHAR(36),
         id CHAR(36) PRIMARY KEY NOT NULL DEFAULT (gen_random_uuid()),
         entity_id CHAR(36) REFERENCES entities(id) ON DELETE SET NULL,
         reference VARCHAR(14) UNIQUE,

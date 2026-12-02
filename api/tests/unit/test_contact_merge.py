@@ -60,6 +60,7 @@ _SQLITE_SCHEMA = [
     """,
     """
     CREATE TABLE IF NOT EXISTS transactions (
+        created_by CHAR(36),
         id CHAR(36) PRIMARY KEY NOT NULL,
         reference VARCHAR(14) UNIQUE,
         description TEXT,
@@ -81,6 +82,7 @@ _SQLITE_SCHEMA = [
     """,
     """
     CREATE TABLE IF NOT EXISTS postings (
+        created_by CHAR(36),
         entity_id CHAR(36),
         id CHAR(36) PRIMARY KEY NOT NULL,
         transaction_id CHAR(36) NOT NULL,
@@ -136,6 +138,7 @@ _SQLITE_SCHEMA = [
     "ON contacts (vat_number)",
     """
     CREATE TABLE IF NOT EXISTS invoices (
+        created_by CHAR(36),
         id CHAR(36) PRIMARY KEY NOT NULL,
         contact_id CHAR(36) NOT NULL,
         transaction_id CHAR(36),
@@ -163,6 +166,7 @@ _SQLITE_SCHEMA = [
     """,
     """
     CREATE TABLE IF NOT EXISTS credit_notes (
+        created_by CHAR(36),
         entity_id CHAR(36),
         id CHAR(36) PRIMARY KEY NOT NULL,
         contact_id CHAR(36) NOT NULL

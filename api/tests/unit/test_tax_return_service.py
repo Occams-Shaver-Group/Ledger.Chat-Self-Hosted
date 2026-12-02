@@ -643,6 +643,7 @@ _SQLITE_LEDGER_SCHEMA = [
     """,
     """
     CREATE TABLE IF NOT EXISTS transactions (
+        created_by CHAR(36),
         id CHAR(36) PRIMARY KEY NOT NULL,
         reference VARCHAR(14) UNIQUE,
         description TEXT,
@@ -661,6 +662,7 @@ _SQLITE_LEDGER_SCHEMA = [
     """,
     """
     CREATE TABLE IF NOT EXISTS postings (
+        created_by CHAR(36),
         entity_id CHAR(36),
         id CHAR(36) PRIMARY KEY NOT NULL,
         transaction_id CHAR(36) NOT NULL,

@@ -23,6 +23,7 @@ from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from src.config.database import Base
+from src.tenancy.attribution import AttributedMixin
 from src.tenancy.scope_enforcement import EntityScoped
 
 VALID_STATUSES = ("draft", "posted", "reversed")
@@ -30,7 +31,7 @@ VALID_VAT_RATES = ("20%", "5%", "0%", "exempt")
 VALID_VAT_TYPES = ("input", "output")
 
 
-class Transaction(Base):
+class Transaction(AttributedMixin, Base):
     """A double-entry journal entry with 2+ postings.
 
     Created in Draft status.  Must be validated and posted before it
@@ -183,7 +184,7 @@ class Transaction(Base):
         )
 
 
-class Posting(EntityScoped, Base):
+class Posting(EntityScoped, AttributedMixin, Base):
     """A single leg of a double-entry transaction.
 
     Each posting must have exactly one of debit_amount or credit_amount > 0.

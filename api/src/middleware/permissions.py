@@ -31,13 +31,25 @@ An unknown value raises ``ValueError`` naming it, exactly as ``ENTITY_SCOPE_MODE
 does in :mod:`src.tenancy.scope_enforcement`.
 
 Public routes (``auth == "public"``) and routes with no declaration at all --
-FastAPI's own ``/docs`` and ``/openapi.json`` among them -- get no dependency.
+FastAPI's own ``/docs`` and ``/openapi.json`` among them -- get no dependency,
+and therefore no attribution actor either.
+
+ATTRIBUTION RIDES THE SAME PATH
+-------------------------------
+An authenticated route also gets :func:`request_actor`, a dependency with a
+``yield`` that installs the caller's id in
+:data:`src.tenancy.attribution.current_actor` for the duration of the request
+and resets it afterwards (exception included).  It is added exactly where a
+permission dependency is added -- the only place a user is resolved -- so a
+handler that creates a row stamps the person who asked for it.  Public routes
+get nothing: there is no user to attribute, and a contextvar set there would
+leak into whatever the worker handled next.
 """
 
 from __future__ import annotations
 
 import os
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
 from typing import Any, Literal, cast
 
@@ -51,6 +63,7 @@ from src.middleware.auth import (
     strict_module_permission,
 )
 from src.models.user import User
+from src.tenancy.attribution import actor_scope
 
 PermissionMode = Literal["off", "log", "enforce"]
 
@@ -113,6 +126,21 @@ denials = would_be_denials
 clear = clear_would_be_denials
 
 
+async def request_actor(
+    current_user: User = Depends(get_current_user),
+) -> AsyncIterator[User]:
+    """Install the authenticated caller as the attribution actor for this request.
+
+    A dependency *with a yield*, not a bare set: the token is reset when the
+    request ends -- including when the handler raises -- so the actor cannot
+    leak into the next request the worker serves.  Added by
+    :class:`PermissionRoute`, so it exists exactly where a user is resolved and
+    never on a public route.
+    """
+    with actor_scope(current_user.id):
+        yield current_user
+
+
 def _recording_module_access(module: str, access: str, path: str) -> Callable[..., Any]:
     """Dependency that records a would-be denial and allows the request."""
 
@@ -165,6 +193,14 @@ class PermissionRoute(APIRoute):
                 )
             # ``off`` adds nothing at all.
 
+            if mode != "off":
+                # Attribution rides the same authenticated path: the user is
+                # resolved here, so this is the one place the actor can be set
+                # without threading it through every handler.  In ``off`` a
+                # user is never resolved, so there is no actor to install --
+                # and ``off`` keeps its documented "append nothing" meaning.
+                added.append(Depends(request_actor))
+
         if added:
             dependencies = list(kwargs.get("dependencies") or [])
             dependencies.extend(added)
@@ -182,5 +218,6 @@ __all__ = [
     "clear_would_be_denials",
     "denials",
     "permission_mode",
+    "request_actor",
     "would_be_denials",
 ]

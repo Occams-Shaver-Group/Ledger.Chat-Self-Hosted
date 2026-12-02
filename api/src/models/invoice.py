@@ -27,12 +27,13 @@ from sqlalchemy.orm import Mapped, column_property, mapped_column, relationship
 from src.config.database import Base
 from src.models.document import Document
 from src.models.transaction import Transaction
+from src.tenancy.attribution import AttributedMixin
 from src.tenancy.scope_enforcement import EntityScoped
 
 VALID_INVOICE_STATUSES = ("draft", "sent", "viewed", "paid", "overdue", "cancelled")
 
 
-class Invoice(Base):
+class Invoice(AttributedMixin, Base):
     """Sales invoice with status lifecycle and PDF generation support.
 
     Amounts stored in INTEGER pence. Immutable after Sent status.
@@ -368,7 +369,7 @@ class InvoiceLine(EntityScoped, Base):
         )
 
 
-class CreditNote(EntityScoped, Base):
+class CreditNote(EntityScoped, AttributedMixin, Base):
     """Credit note offsetting an invoice (negative total)."""
 
     __tablename__ = "credit_notes"

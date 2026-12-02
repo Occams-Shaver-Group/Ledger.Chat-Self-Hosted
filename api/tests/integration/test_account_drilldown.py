@@ -47,6 +47,7 @@ _SQLITE_SCHEMA = [
     """,
     """
     CREATE TABLE IF NOT EXISTS transactions (
+        created_by CHAR(36),
         id CHAR(36) PRIMARY KEY NOT NULL DEFAULT (gen_random_uuid()),
         reference VARCHAR(14) UNIQUE,
         description TEXT,
@@ -68,6 +69,7 @@ _SQLITE_SCHEMA = [
     """,
     """
     CREATE TABLE IF NOT EXISTS postings (
+        created_by CHAR(36),
         entity_id CHAR(36),
         id CHAR(36) PRIMARY KEY NOT NULL DEFAULT (gen_random_uuid()),
         transaction_id CHAR(36) NOT NULL REFERENCES transactions(id) ON DELETE CASCADE,
