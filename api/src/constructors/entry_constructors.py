@@ -924,6 +924,146 @@ def sales_invoice(
 
 
 # ---------------------------------------------------------------------------
+# payout (ecommerce marketplace settlement)
+# ---------------------------------------------------------------------------
+
+
+def payout(
+    facts: PayoutFacts,
+    codes: Mapping[str, str],
+    *,
+    currency: str = "GBP",
+) -> ConstructedEntry:
+    """A marketplace payout: gross sales, less fees and refunds, one bank credit.
+
+    Dr bank (net) + Dr fees + Dr refunds = Cr revenue (net of tax) + Cr VAT.
+
+    WHY THIS IS A CORRECTOR AND NOT SIX ENTRIES
+    -------------------------------------------
+    A marketplace sends one bank credit covering dozens of sales. Recording each
+    sale and each fee as its own journal is arithmetically fine and
+    operationally useless: the bank statement has one line and the ledger has
+    sixty, and reconciling them is manual work forever. This posts the payout as
+    what it is -- one settlement with an explicit breakdown -- so the bank line
+    and the journal line correspond.
+
+    WHY REFUNDS ARE A DEBIT TO A REVENUE ACCOUNT
+    --------------------------------------------
+    A refund is contra-revenue, not an expense: it reverses a sale rather than
+    buying something. Posting it as an expense inflates both revenue and costs
+    and misstates gross margin, which is the number an ecommerce operator
+    actually watches.
+    """
+    checks: list[str] = []
+    if facts.gross_pence <= 0:
+        raise ConstructorError(
+            f"payout: gross_pence must be > 0, got {facts.gross_pence}"
+        )
+    if facts.fees_pence < 0 or facts.refunds_pence < 0:
+        raise ConstructorError("payout: fees and refunds cannot be negative")
+    if facts.vat_pence < 0 or facts.vat_pence >= facts.gross_pence:
+        raise ConstructorError(
+            f"payout: vat_pence must be >= 0 and below gross, got {facts.vat_pence}"
+        )
+    net = facts.net_pence
+    if net <= 0:
+        raise ConstructorError(
+            f"payout: fees + refunds ({facts.fees_pence + facts.refunds_pence}) "
+            f"must be less than gross ({facts.gross_pence})"
+        )
+    revenue_net = facts.gross_pence - facts.vat_pence
+    if revenue_net <= 0:
+        raise ConstructorError("payout: revenue after tax must be > 0")
+
+    bank_cls = _payment_account_class(
+        codes, facts.bank_account_code, "payout settlement"
+    )
+    revenue_cls = _resolve(
+        codes, facts.revenue_account_code, {"Revenue (Revenue)"}, "payout revenue"
+    )
+    fees_cls = _resolve(
+        codes, facts.fees_account_code, {"Expense (Expense)"}, "payout fees"
+    )
+    refunds_cls = _resolve(
+        codes,
+        facts.refunds_account_code,
+        {"Revenue (Revenue)"},
+        "payout refunds (contra-revenue)",
+    )
+
+    legs = [
+        _dr(
+            facts.bank_account_code,
+            bank_cls,
+            net,
+            f"{facts.platform} payout net",
+        )
+    ]
+    if facts.fees_pence:
+        legs.append(
+            _dr(
+                facts.fees_account_code,
+                fees_cls,
+                facts.fees_pence,
+                f"{facts.platform} fees",
+            )
+        )
+    if facts.refunds_pence:
+        legs.append(
+            _dr(
+                facts.refunds_account_code,
+                refunds_cls,
+                facts.refunds_pence,
+                f"{facts.platform} refunds",
+            )
+        )
+    legs.append(
+        _cr(
+            facts.revenue_account_code,
+            revenue_cls,
+            revenue_net,
+            f"{facts.platform} gross sales",
+        )
+    )
+    if facts.vat_pence:
+        vat_cls = _resolve(
+            codes,
+            facts.vat_account_code,
+            {"Liability (CurrentLiability)"},
+            "payout output tax",
+        )
+        legs.append(
+            _cr(
+                facts.vat_account_code,
+                vat_cls,
+                facts.vat_pence,
+                f"{facts.platform} output tax",
+            )
+        )
+    checks.append(
+        f"Dr bank ({net}) + Dr fees ({facts.fees_pence}) + Dr refunds "
+        f"({facts.refunds_pence}) = Cr revenue ({revenue_net}) + Cr VAT "
+        f"({facts.vat_pence}) = {facts.gross_pence}"
+    )
+    checks.append(
+        "refunds are contra-revenue (a Revenue-class debit), never an expense"
+    )
+    return _finish(
+        "payout",
+        legs,
+        checks,
+        {
+            "gross_pence": facts.gross_pence,
+            "net_pence": net,
+            "fees_pence": facts.fees_pence,
+            "refunds_pence": facts.refunds_pence,
+            "vat_pence": facts.vat_pence,
+        },
+        currency=currency,
+    )
+
+
+# ---------------------------------------------------------------------------
 # supplier-invoice
 # ---------------------------------------------------------------------------
 

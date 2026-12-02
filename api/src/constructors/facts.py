@@ -131,6 +131,37 @@ class CustomerReceiptFacts(BaseModel):
     allocated_pence: list[int] = Field(default_factory=list)
 
 
+class PayoutFacts(BaseModel):
+    """One marketplace payout: many sales, less fees and refunds, one bank credit.
+
+    Every constructor takes account CODES rather than assuming a template's
+    chart, and this one is no exception: ``fees_account_code`` and
+    ``refunds_account_code`` are supplied by the caller's own COA. That is the
+    clearing convention -- a payout may land in a clearing/undeposited account
+    instead of the bank by naming it as ``bank_account_code``, and the fees and
+    refunds are explicit named accounts rather than an unexplained net.
+
+    ``net_pence`` is DERIVED, never passed: a payout whose components do not add
+    up is a reconciliation error, not a rounding difference.
+    """
+
+    platform: str
+    payout_date: date
+    gross_pence: int
+    bank_account_code: str
+    revenue_account_code: str
+    fees_account_code: str
+    refunds_account_code: str
+    fees_pence: int = 0
+    refunds_pence: int = 0
+    vat_pence: int = 0
+    vat_account_code: str = "2210"
+
+    @property
+    def net_pence(self) -> int:
+        return self.gross_pence - self.fees_pence - self.refunds_pence
+
+
 class DepreciationFacts(BaseModel):
     asset_account_code: str
     cost_pence: int

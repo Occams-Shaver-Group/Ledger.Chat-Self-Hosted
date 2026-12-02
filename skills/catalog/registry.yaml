@@ -30,6 +30,12 @@
   frameworks: [uk-gaap, ifrs, us-gaap]
   status: v0
   path: transactions/customer-receipt/SKILL.md
+- id: payout
+  name: Record a marketplace payout
+  category: transaction
+  frameworks: [uk-gaap, ifrs, us-gaap]
+  status: v0
+  path: transactions/payout/SKILL.md
 - id: bank-transfer
   name: Transfer between own bank accounts
   category: transaction

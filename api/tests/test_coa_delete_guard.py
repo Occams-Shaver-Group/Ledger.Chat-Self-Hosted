@@ -316,7 +316,7 @@ async def test_list_account_transactions_normalises_like_list_transactions() -> 
 
     call_args = mock_client.__aenter__.return_value.get.call_args
     assert call_args.args[0] == (
-        "http://formance:3068/main/accounts/1000/transactions"
+        "http://formance:3068/v2/main/accounts/1000/transactions"
     )
     assert call_args.kwargs["params"] == {"pageSize": 1}
     assert len(result["data"]) == 1

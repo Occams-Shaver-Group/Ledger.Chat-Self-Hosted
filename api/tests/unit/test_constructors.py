@@ -1253,7 +1253,9 @@ def test_error_card_purchase_unknown_account_code() -> None:
 def test_registry_covers_every_catalog_skill() -> None:
     skill_ids = {path.parent.name for path in SKILLS_DIR.glob("*/SKILL.md")}
     assert set(CONSTRUCTORS) == skill_ids
-    assert len(CONSTRUCTORS) == 11
+    # 12 since T8's coverage investigation added `payout` (a marketplace
+    # settlement could not be expressed at all before it).
+    assert len(CONSTRUCTORS) == 12
     for skill_id, constructor in CONSTRUCTORS.items():
         assert callable(constructor), f"{skill_id} constructor is not callable"
 

@@ -260,6 +260,7 @@ CONSTRUCTORS: dict[str, Any] = {
     "depreciation": _entry.depreciation,
     "journal-accrual": _entry.journal_accrual,
     "opening-balances": _entry.opening_balances,
+    "payout": _entry.payout,
     "payroll": _entry.payroll,
     "prepayment": _entry.prepayment,
     "sales-invoice": _entry.sales_invoice,

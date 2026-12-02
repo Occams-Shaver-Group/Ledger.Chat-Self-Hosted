@@ -195,6 +195,36 @@ parity verifier, the outbox replay and the whole mirror path are tested against
 fakes. The 27 standing failures include the orchestrator tests that would exercise
 the sale path end to end.
 
+## 4b. Progress since the investigation (2026-12-02)
+
+| Point | State |
+|---|---|
+| 1. Mirror proven end to end | **Done.** `api/scripts/verify_live_mirror.py` drives the real builder + real client against v2.3.21 and compares postings and balances. It immediately found a fourth defect: `create_ledger` posted to `{base}/v2/{ledger}` while every other method used `{base}/{ledger}`, so one of the two was always wrong; the base URL is now normalised once. |
+| 2. Payout as a first-class journal | **Done.** `payout` corrector + `PayoutFacts` + catalogue skill; 17 tests. A marketplace settlement now posts as one balanced entry: Dr settlement + Dr fees + Dr contra-revenue refunds = Cr revenue + Cr VAT, with `net = gross - fees - refunds` **derived**, never supplied. |
+| 4. Clearing-account convention | **Done, as the existing design's own mechanism**: payout takes `bank_account_code`, so naming a clearing account (e.g. `1210`) models settlement lag without a flag. No template change was needed — every constructor already resolves codes from the caller's COA. Suggesting `1210 Undeposited Funds` in the shipped templates is still worth doing. |
+| 3. Partial settlement + partial credit | **Not started.** Needs schema + service work (`InvoiceSettlement` is one-per-invoice; credit notes are full-invoice). |
+| 5. Multi-asset postings | **Not started.** Now known feasible (live probe: two assets in one transaction → 200). Needs per-leg `asset`, a conversion leg, and changes to `Transaction`, the mirror and parity together. |
+| 6. COGS on sale | **Gated**, as stated: needs stock tracking, which does not exist. |
+
+### The payout immediately demonstrated F3 on a real ledger
+
+Posting the five-leg worked example to v2.3.21 produced:
+
+```
+4000 -> 1000   833.33 GBP/2
+2210 -> 1000    87.67 GBP/2
+2210 -> 5000    29.00 GBP/2
+2210 -> 4900    50.00 GBP/2
+```
+
+Every balance is right (`1000 +921.00`, `2210 -166.67`, `4000 -833.33`, `5000 +29.00`,
+`4900 +50.00`), but the narrative says **the VAT account paid the fees and the
+refunds**. That is F3 not as a theory but as the first real payout. It is why the
+catalogue's worked example uses a deduction-free settlement: the harness compares
+postings exactly, and a multi-leg entry cannot be made to match a hand-written
+pairing while the encoder pairs greedily. Any MCP wrapper that wants to answer
+"what was in this payout?" from the ledger must fix this first.
+
 ## 5. What an eCommerce event needs — coverage today
 
 | Event | Covered? | Blocker |

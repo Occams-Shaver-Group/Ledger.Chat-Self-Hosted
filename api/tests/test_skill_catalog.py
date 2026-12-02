@@ -54,6 +54,7 @@ REQUIRED_SKILL_IDS = {
     "payroll",
     "opening-balances",
     "card-purchase",
+    "payout",
 }
 
 REQUIRED_SECTIONS = [
@@ -197,10 +198,10 @@ def _code_to_class() -> dict[str, tuple[str, str]]:
 
 def test_registry_is_complete_and_bidirectional() -> None:
     registry = [e for e in _registry() if e.get("category") == "transaction"]
-    assert len(registry) == 11, "catalog must contain exactly 11 transaction skills"
+    assert len(registry) == 12, "catalog must contain exactly 12 transaction skills"
 
     reg_ids = [entry["id"] for entry in registry]
-    assert len(set(reg_ids)) == 11, "registry ids must be unique"
+    assert len(set(reg_ids)) == 12, "registry ids must be unique"
     assert set(reg_ids) == REQUIRED_SKILL_IDS, "registry ids mismatch contract"
 
     dir_ids = {p.parent.name for p in TRANSACTIONS_DIR.glob("*/SKILL.md")}
