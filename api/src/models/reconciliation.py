@@ -21,6 +21,7 @@ from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from src.config.database import Base
+from src.tenancy.scope_enforcement import EntityScoped
 
 # Ensure referenced models are registered with Base for relationship resolution
 import src.models.bank_account as _bank_mod  # noqa: F401
@@ -30,7 +31,7 @@ VALID_SESSION_STATUSES = ("open", "closed")
 VALID_MATCH_TYPES = ("one_to_one", "one_to_many", "partial", "new_entry")
 
 
-class ReconciliationSession(Base):
+class ReconciliationSession(EntityScoped, Base):
     """A manual reconciliation session for a bank account within a date range."""
 
     __tablename__ = "reconciliation_sessions"
@@ -133,7 +134,7 @@ class ReconciliationSession(Base):
         )
 
 
-class ReconciliationMatch(Base):
+class ReconciliationMatch(EntityScoped, Base):
     """A single match between a bank transaction and one or more ledger entries."""
 
     __tablename__ = "reconciliation_matches"

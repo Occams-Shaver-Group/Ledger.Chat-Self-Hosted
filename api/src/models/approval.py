@@ -30,6 +30,7 @@ from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from src.config.database import Base
+from src.tenancy.scope_enforcement import EntityScoped
 
 VALID_STATUSES = ("pending", "approved", "rejected", "cancelled")
 VALID_STEP_STATUSES = ("pending", "approved", "rejected")
@@ -51,7 +52,7 @@ SETTINGS_ID = 1
 
 
 
-class ApprovalRequest(Base):
+class ApprovalRequest(EntityScoped, Base):
     """Multi-level approval request for transactions, invoices, or VAT returns.
 
     Auto-calculates approval levels based on threshold_amount.
@@ -199,7 +200,7 @@ class ApprovalRequest(Base):
         )
 
 
-class ApprovalStep(Base):
+class ApprovalStep(EntityScoped, Base):
     """A single approval step within a multi-level approval request.
 
     Each step is assigned to a specific level and optionally a specific

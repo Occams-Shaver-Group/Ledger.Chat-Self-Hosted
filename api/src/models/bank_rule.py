@@ -19,6 +19,7 @@ from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
 from src.config.database import Base
+from src.tenancy.scope_enforcement import EntityScoped
 
 
 VALID_CONDITION_FIELDS = ("description", "amount", "reference")
@@ -26,7 +27,7 @@ VALID_CONDITION_OPERATORS = ("contains", "equals", "starts_with", "regex", "grea
 VALID_ACTION_TYPES = ("set_category", "set_contact", "set_account")
 
 
-class BankRule(Base):
+class BankRule(EntityScoped, Base):
     """A rule for auto-categorizing imported bank transactions."""
 
     __tablename__ = "bank_rules"

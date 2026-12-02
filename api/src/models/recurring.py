@@ -22,6 +22,7 @@ from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from src.config.database import Base
+from src.tenancy.scope_enforcement import EntityScoped
 
 VALID_FREQUENCIES = ("daily", "weekly", "bi_weekly", "monthly", "quarterly", "annual")
 VALID_TEMPLATE_TYPES = ("transaction", "invoice")
@@ -29,7 +30,7 @@ VALID_END_TYPES = ("never", "after_count", "until_date")
 VALID_VAT_RATES = ("20%", "5%", "0%", "exempt")
 
 
-class RecurringTemplate(Base):
+class RecurringTemplate(EntityScoped, Base):
     """Template for recurring transactions or invoices.
 
     Each template defines the schedule, end conditions, and is linked
@@ -153,7 +154,7 @@ class RecurringTemplate(Base):
         )
 
 
-class RecurringTransaction(Base):
+class RecurringTransaction(EntityScoped, Base):
     """Detail model for recurring templates of type 'transaction'.
 
     Defines the double-entry transaction to be created on each recurrence.
@@ -234,7 +235,7 @@ class RecurringTransaction(Base):
         )
 
 
-class RecurringInvoice(Base):
+class RecurringInvoice(EntityScoped, Base):
     """Detail model for recurring templates of type 'invoice'.
 
     Defines the invoice to be created on each recurrence with line items

@@ -219,6 +219,7 @@ _SQLITE_SCHEMA = [
     """
     CREATE TABLE IF NOT EXISTS documents (
         id CHAR(36) PRIMARY KEY NOT NULL DEFAULT (gen_random_uuid()),
+        entity_id CHAR(36),
         invoice_id CHAR(36),
         created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
     )

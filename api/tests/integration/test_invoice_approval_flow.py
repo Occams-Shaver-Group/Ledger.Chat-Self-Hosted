@@ -258,6 +258,7 @@ _SQLITE_SCHEMA = [
     """
     CREATE TABLE IF NOT EXISTS documents (
         id CHAR(36) PRIMARY KEY NOT NULL DEFAULT (gen_random_uuid()),
+        entity_id CHAR(36),
         filename VARCHAR(255) NOT NULL,
         content_type VARCHAR(127) NOT NULL,
         file_size INTEGER NOT NULL,
@@ -290,6 +291,7 @@ _SQLITE_SCHEMA = [
     """
     CREATE TABLE IF NOT EXISTS approval_requests (
         id CHAR(36) PRIMARY KEY NOT NULL DEFAULT (gen_random_uuid()),
+        entity_id CHAR(36),
         transaction_id CHAR(36) REFERENCES transactions(id) ON DELETE SET NULL,
         invoice_id CHAR(36),
         vat_return_id CHAR(36),
@@ -308,6 +310,7 @@ _SQLITE_SCHEMA = [
     """
     CREATE TABLE IF NOT EXISTS approval_steps (
         id CHAR(36) PRIMARY KEY NOT NULL DEFAULT (gen_random_uuid()),
+        entity_id CHAR(36),
         approval_request_id CHAR(36) NOT NULL
             REFERENCES approval_requests(id) ON DELETE CASCADE,
         level INTEGER NOT NULL,

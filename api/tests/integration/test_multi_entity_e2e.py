@@ -84,6 +84,7 @@ _SQLITE_SCHEMA = [
     """
     CREATE TABLE IF NOT EXISTS approval_requests (
         id CHAR(36) PRIMARY KEY NOT NULL,
+        entity_id CHAR(36),
         transaction_id CHAR(36) REFERENCES transactions(id) ON DELETE SET NULL,
         invoice_id CHAR(36),
         vat_return_id CHAR(36),
@@ -116,6 +117,7 @@ _SQLITE_SCHEMA = [
     """
     CREATE TABLE IF NOT EXISTS approval_steps (
         id CHAR(36) PRIMARY KEY NOT NULL,
+        entity_id CHAR(36),
         approval_request_id CHAR(36) NOT NULL REFERENCES approval_requests(id) ON DELETE CASCADE,
         level INTEGER NOT NULL,
         status VARCHAR(20) NOT NULL DEFAULT 'pending',

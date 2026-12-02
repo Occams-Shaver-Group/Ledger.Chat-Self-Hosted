@@ -196,6 +196,7 @@ from sqlalchemy import Column
 from sqlalchemy.orm import mapped_column
 
 from src.config.database import Base
+from src.tenancy.scope_enforcement import EntityScoped
 
 
 class WithEntity(Base):
@@ -226,6 +227,12 @@ class LegacyColumnEntity(Base):
     __tablename__ = "legacy_column"
 
     entity_id = Column(nullable=True)
+
+
+class InheritsEntityScope(EntityScoped, Base):
+    __tablename__ = "inherits_entity_scope"
+
+    name = mapped_column()
 
 
 class NotAModel:
@@ -547,6 +554,15 @@ def test_column_style_entity_id_is_detected(synthetic: Inventory) -> None:
     assert model.entity_id_nullable is True
 
 
+def test_inherited_entity_scoped_mixin_is_detected(synthetic: Inventory) -> None:
+    """A class gets entity_id from the base list, not only from its own body."""
+    model = _model(synthetic, "InheritsEntityScope")
+    assert model.module == "src/models/thing.py"
+    assert model.has_entity_id is True
+    # No literal ``nullable=`` exists in the class body, so nullability is unknown.
+    assert model.entity_id_nullable is None
+
+
 def test_non_base_class_is_ignored(synthetic: Inventory) -> None:
     assert not [model for model in synthetic.models if model.class_name == "NotAModel"]
 
@@ -690,11 +706,26 @@ def test_real_transaction_model_has_entity_id(real: Inventory) -> None:
     assert models[0].entity_id_nullable is True
 
 
-def test_real_vat_models_have_no_entity_id(real: Inventory) -> None:
+def test_real_vat_models_inherit_entity_id(real: Inventory) -> None:
+    """T3 put these three on the ``EntityScoped`` mixin; the scanner follows the base.
+
+    This test replaces ``test_real_vat_models_have_no_entity_id``, which asserted the
+    opposite.  That test kept passing after T3 because the scanner only looked inside class
+    bodies -- a green test describing code that no longer existed.
+    """
     vat_models = [model for model in real.models if model.module == "src/models/vat.py"]
     assert {model.class_name for model in vat_models} == {"VatPeriod", "VatReturn",
                                                           "VatAdjustment"}
-    assert all(model.has_entity_id is False for model in vat_models)
+    assert all(model.has_entity_id is True for model in vat_models)
+    assert all(model.entity_id_nullable is None for model in vat_models)
+
+
+def test_real_approval_settings_has_no_entity_id(real: Inventory) -> None:
+    """``approval_settings`` stays tenant-level by the T2 taxonomy: no mixin, no column."""
+    models = [model for model in real.models if model.class_name == "ApprovalSettings"]
+    assert len(models) == 1
+    assert models[0].has_entity_id is False
+    assert models[0].entity_id_nullable is None
 
 
 def test_real_summarise_is_deterministic(real: Inventory) -> None:

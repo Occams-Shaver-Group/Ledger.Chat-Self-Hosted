@@ -22,12 +22,13 @@ from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from src.config.database import Base
+from src.tenancy.scope_enforcement import EntityScoped
 
 VALID_SCHEMES = ("standard", "cash", "flat_rate")
 VALID_STATUSES = ("open", "closed")
 
 
-class VatPeriod(Base):
+class VatPeriod(EntityScoped, Base):
     """A UK VAT return period (typically quarterly).
 
     Supports three schemes: standard (accrual), cash (payment-based),
@@ -113,7 +114,7 @@ class VatPeriod(Base):
         )
 
 
-class VatReturn(Base):
+class VatReturn(EntityScoped, Base):
     """A 9-box UK VAT return for a given period.
 
     All monetary amounts stored in INTEGER PENCE.
@@ -264,7 +265,7 @@ class VatReturn(Base):
         )
 
 
-class VatAdjustment(Base):
+class VatAdjustment(EntityScoped, Base):
     """Manual adjustment to a VAT return box figure.
 
     Tracks changes to any box with reason and digital link to original source.

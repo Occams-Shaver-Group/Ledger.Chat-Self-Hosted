@@ -21,13 +21,14 @@ from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from src.config.database import Base
+from src.tenancy.scope_enforcement import EntityScoped
 
 VALID_SCHEDULES = ("daily", "weekly", "monthly", "quarterly")
 VALID_FORMATS = ("json", "csv", "html", "pdf")
 VALID_CATEGORIES = ("financial", "tax", "management", "other")
 
 
-class ReportTemplate(Base):
+class ReportTemplate(EntityScoped, Base):
     """Template definition for a report type (P&L, Balance Sheet, Trial Balance, etc.).
 
     The parameters_schema JSONB column defines which parameters the report accepts
@@ -102,7 +103,7 @@ class ReportTemplate(Base):
         )
 
 
-class ScheduledReport(Base):
+class ScheduledReport(EntityScoped, Base):
     """Scheduled report configuration — when and how to auto-generate a report."""
 
     __tablename__ = "scheduled_reports"

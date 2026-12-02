@@ -21,9 +21,10 @@ from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
 from src.config.database import Base
+from src.tenancy.scope_enforcement import EntityScoped
 
 
-class ChatMemoryTurn(Base):
+class ChatMemoryTurn(EntityScoped, Base):
     """One conversation turn, durable across Redis expiry."""
 
     __tablename__ = "chat_memory_turns"

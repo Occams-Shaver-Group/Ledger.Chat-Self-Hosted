@@ -20,11 +20,12 @@ from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
 from src.config.database import Base
+from src.tenancy.scope_enforcement import EntityScoped
 
 VALID_DOCUMENT_STATUSES = ("uploaded", "extracting", "extracted", "reviewed", "failed")
 
 
-class Document(Base):
+class Document(EntityScoped, Base):
     """A receipt or invoice document uploaded for OCR extraction.
 
     The uploaded bytes live in ``content`` (Postgres-backed storage) and

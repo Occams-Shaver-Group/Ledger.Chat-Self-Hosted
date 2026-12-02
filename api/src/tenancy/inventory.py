@@ -32,10 +32,18 @@ INTERPRETIVE NOTES
   itself uses.  A router reachable only through another router's ``include_router`` (the
   composite in ``src/routes/transactions.py``) counts as included and inherits the
   authentication of the path that reaches it.
+* ``entity_id`` is detected in **two** declaration styles, because T3 made the second one
+  real: an assignment in the class body (``mapped_column``/``Column``) or inheritance from a
+  base literally named ``EntityScoped``, T3's declarative mixin.  The base is read from the
+  AST's base list; the model is never imported.  This matters: 15 models became entity-scoped
+  without a single ``entity_id`` line of their own, and a body-only scan would keep reporting
+  them as unscoped -- a report that contradicts the code is worse than no report.
 * ``entity_id_nullable`` is read only from an explicit literal ``nullable=`` keyword.  When
   the keyword is absent the value is ``None``: SQLAlchemy would infer nullability from the
   annotation, but this scanner deliberately does not guess, because a wrong inferred answer
-  is worse than an admitted unknown.
+  is worse than an admitted unknown.  An inherited ``entity_id`` therefore reports ``None``:
+  the class body carries no literal, and reading the mixin's source to fill it in would add
+  a second, unaudited source of truth.
 * ``auth_required`` on a route or router means "the include path carries router-level
   ``dependencies``", NOT "the endpoint authenticates": ``bug_reports_router`` and
   ``chat_ws_router`` authenticate inside the route and are reported ``False``.
@@ -64,6 +72,7 @@ _HTTP_METHODS = frozenset(HTTP_METHODS)
 _WS_METHODS = frozenset({"websocket", "websocket_route"})
 _ISOLATION_DECORATOR = "isolated"
 _ENTITY_ID = "entity_id"
+_ENTITY_SCOPED_MIXIN = "EntityScoped"
 _APP_INCLUDE_MODULE = "src/index.py"
 
 
@@ -123,7 +132,13 @@ class RouteInfo:
 
 @dataclass(frozen=True)
 class ModelInfo:
-    """One SQLAlchemy ``Base`` subclass under ``src/models/``."""
+    """One SQLAlchemy ``Base`` subclass under ``src/models/``.
+
+    ``has_entity_id`` is ``True`` when the class body declares the column or the class
+    inherits ``EntityScoped``.  ``entity_id_nullable`` is ``None`` for an inherited column:
+    no literal is declared in the class body, so the scanner reports unknown rather than
+    importing the mixin to guess.
+    """
 
     module: str
     class_name: str
@@ -328,7 +343,10 @@ def _table_name(node: ast.ClassDef) -> str:
 
 
 def _entity_column(node: ast.ClassDef) -> tuple[bool, bool | None]:
-    """Return ``(has_entity_id, nullable)``; nullable is ``None`` when not declared."""
+    """Return ``(has_entity_id, nullable)`` for a column declared in the class body.
+
+    ``nullable`` is ``None`` when the keyword is not a literal bool.
+    """
     for stmt in node.body:
         assigned = _assigned_name(stmt)
         if assigned is None or assigned[0] != _ENTITY_ID:
@@ -349,6 +367,25 @@ def _entity_column(node: ast.ClassDef) -> tuple[bool, bool | None]:
                 nullable = argument.value
         return True, nullable
     return False, None
+
+
+def _inherits_entity_scope(node: ast.ClassDef) -> bool:
+    """Return whether ``node`` inherits the ``EntityScoped`` mixin.
+
+    Only the base's *name* is read, from the AST: importing the model to ask
+    ``issubclass`` would drag in the database engine and defeat the point of a
+    scan that runs on a bare checkout.  A base spelled ``EntityScoped`` or
+    ``something.EntityScoped`` counts; an aliased import
+    (``... import EntityScoped as ES``) is not resolved, which can only make the
+    report pessimistic -- a class it fails to recognise is listed as a gap for a
+    human to look at, never silently cleared.
+    """
+    for base in node.bases:
+        if isinstance(base, ast.Name) and base.id == _ENTITY_SCOPED_MIXIN:
+            return True
+        if isinstance(base, ast.Attribute) and base.attr == _ENTITY_SCOPED_MIXIN:
+            return True
+    return False
 
 
 def _import_aliases(tree: ast.Module) -> dict[str, tuple[str, str]]:
@@ -568,6 +605,8 @@ def scan(app_dir: Path) -> Inventory:
                 if not isinstance(node, ast.ClassDef) or not _has_base(node):
                     continue
                 has_entity_id, nullable = _entity_column(node)
+                if not has_entity_id and _inherits_entity_scope(node):
+                    has_entity_id, nullable = True, None
                 models.append(
                     ModelInfo(
                         module=module,
