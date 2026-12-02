@@ -48,6 +48,7 @@ from src.validators.invoice import (
     InvoiceResponse,
     InvoiceSettle,
     InvoiceSettlementResponse,
+    InvoiceSettlementsResponse,
     InvoiceUpdate,
 )
 
@@ -1778,39 +1779,100 @@ class InvoiceService:
         invoice: Invoice,
         credit_total: int,
     ) -> None:
-        """Reverse the invoice's ledger entry when it is credited in full.
+        """Reverse the CREDITED PORTION of the invoice's ledger entry.
 
         Without this the AR, revenue and output VAT stay on the books after a
         credit note (review finding 28). F57: the mirror is built from the
-        SAME posting builder as the approval, debit and credit swapped, so a
-        sale split across several revenue accounts is reversed on exactly
-        those accounts — never all on 4000.
+        SAME posting builder as the approval, so a sale split across several
+        revenue accounts is reversed on exactly those accounts — never all on
+        4000. P3: a credit need not cover the whole invoice, so each credit
+        leg gets its proportional share of the credited base and the AR leg is
+        credited that same total. The largest leg takes the division's residue,
+        which is what makes the reversal's debits and credits equal to the
+        penny without a plug account.
+
+        A foreign invoice's credited base is ``round_half_up(|credit_total| ×
+        rate)`` — the document total on the credit note is not the ledger
+        amount. The legs from the builder are already base, so the journal is
+        created with ``postings_in_base`` and is never translated twice.
         """
-        from src.validators.transaction import PostingCreate, TransactionCreate
+        from src.services import fx
         from src.services.transaction_service import (
             TransactionService,
             TransactionServiceError,
         )
+        from src.validators.transaction import PostingCreate, TransactionCreate
 
         gross = invoice.subtotal + invoice.vat_total
-        if abs(credit_total) < gross:
+        credited_document = abs(int(credit_total))
+        if credited_document <= 0:
             raise InvoiceServiceError(
-                "partial credit notes are not supported; the credit must cover "
-                "the whole invoice",
+                f"Invoice {invoice.id} cannot be credited by a zero amount; "
+                "a credit note must reverse something.",
                 status_code=422,
+                error_type="invoice_credit_amount_invalid",
+            )
+        if credited_document > gross:
+            raise InvoiceServiceError(
+                f"Invoice {invoice.id} has only {gross} document minor units "
+                f"to credit; a credit note of {credited_document} would "
+                "exceed it.",
+                status_code=422,
+                error_type="invoice_over_credited",
             )
 
-        entity_id = await InvoiceService._invoice_entity_scope(db, invoice)
+        rate_e8 = getattr(invoice, "exchange_rate_e8", None)
+        credited_base = fx.translate(credited_document, rate_e8)
+        source = await InvoiceService.build_invoice_postings(db, invoice)
+        credit_legs = [p for p in source if p.credit_amount > 0]
+        ar_leg = next((p for p in source if p.debit_amount > 0), None)
+        if not credit_legs or ar_leg is None:
+            raise InvoiceServiceError(
+                f"Invoice {invoice.id} journal has no revenue/AR legs to "
+                "reverse; refusing to credit a malformed entry.",
+                status_code=422,
+                error_type="invoice_journal_malformed",
+            )
+        leg_total = sum(p.credit_amount for p in credit_legs)
+        if credited_base > leg_total:
+            raise InvoiceServiceError(
+                f"Invoice {invoice.id} reverses to {credited_base} base but "
+                f"its credited legs carry only {leg_total}; refusing to "
+                "reverse more than the journal holds.",
+                status_code=422,
+                error_type="invoice_journal_malformed",
+            )
+
+        shares = [
+            credited_base * p.credit_amount // leg_total
+            for p in credit_legs
+        ]
+        largest = max(
+            range(len(credit_legs)),
+            key=lambda index: credit_legs[index].credit_amount,
+        )
+        shares[largest] += credited_base - sum(shares)
+
         postings = [
             PostingCreate(
-                account_id=p.account_id,
-                debit_amount=p.credit_amount,  # swapped
-                credit_amount=p.debit_amount,  # swapped
-                description=f"Credit note reversal of {p.description}",
+                account_id=ar_leg.account_id,
+                credit_amount=credited_base,
+                description=(
+                    f"Credit note reversal of {ar_leg.description}"
+                ),
             )
-            for p in await InvoiceService.build_invoice_postings(db, invoice)
         ]
+        postings.extend(
+            PostingCreate(
+                account_id=leg.account_id,
+                debit_amount=share,
+                description=f"Credit note reversal of {leg.description}",
+            )
+            for leg, share in zip(credit_legs, shares)
+            if share > 0
+        )
 
+        entity_id = await InvoiceService._invoice_entity_scope(db, invoice)
         ref = invoice.reference or "INV"
         tx = TransactionCreate(
             idempotency_key=uuid.uuid4(),
@@ -1832,11 +1894,9 @@ class InvoiceService:
                 # F64-3: the builder's legs are already base; the reversal
                 # must not be translated a second time (or refused for a
                 # missing rate on a foreign invoice).
-                postings_in_base=getattr(invoice, "exchange_rate_e8", None)
-                is not None,
-                rate_e8=getattr(invoice, "exchange_rate_e8", None),
-                document_total=getattr(invoice, "subtotal", 0)
-                + getattr(invoice, "vat_total", 0),
+                postings_in_base=rate_e8 is not None,
+                rate_e8=rate_e8,
+                document_total=credited_document,
             )
             await TransactionService.post_transaction(db, created.id)
         except TransactionServiceError as exc:
@@ -1967,11 +2027,18 @@ class InvoiceService:
         if invoice is None:
             return None
         try:
+            # An invoice may now have several settlements (P3); the invoice
+            # read keeps exposing the FIRST, exactly like get_settlement, so
+            # an old client still receives one allocation and no 500.
             settlement = (
                 await db.execute(
-                    select(InvoiceSettlement).where(
-                        InvoiceSettlement.invoice_id == invoice.id
+                    select(InvoiceSettlement)
+                    .where(InvoiceSettlement.invoice_id == invoice.id)
+                    .order_by(
+                        InvoiceSettlement.settled_on,
+                        InvoiceSettlement.created_at,
                     )
+                    .limit(1)
                 )
             ).scalar_one_or_none()
         except (OperationalError, ProgrammingError, StopAsyncIteration) as exc:
@@ -2041,18 +2108,23 @@ class InvoiceService:
             try:
                 rows = (
                     await db.execute(
-                        select(InvoiceSettlement).where(
+                        select(InvoiceSettlement)
+                        .where(
                             InvoiceSettlement.invoice_id.in_(
                                 [invoice.id for invoice in invoices]
                             )
                         )
+                        .order_by(
+                            InvoiceSettlement.settled_on,
+                            InvoiceSettlement.created_at,
+                        )
                     )
                 ).scalars().all()
-                settlements = {
-                    row.invoice_id: row
-                    for row in rows
-                    if isinstance(row, InvoiceSettlement)
-                }
+                # The list response keeps its old single-settlement field:
+                # the FIRST allocation wins, never the last one inserted.
+                for row in rows:
+                    if isinstance(row, InvoiceSettlement):
+                        settlements.setdefault(row.invoice_id, row)
             except (OperationalError, ProgrammingError, StopAsyncIteration) as exc:
                 if not _settlement_lookup_unavailable(exc):
                     raise
@@ -2109,7 +2181,7 @@ class InvoiceService:
         db: AsyncSession,
         invoice_id: uuid.UUID,
     ) -> InvoiceResponse:
-        """Mark invoice as paid: Sent/Viewed/Overdue → Paid.
+        """Mark invoice as paid: Sent/Viewed/Overdue/Partially paid → Paid.
 
         Raises:
             InvoiceNotFoundError if invoice does not exist.
@@ -2123,7 +2195,10 @@ class InvoiceService:
         if invoice is None:
             raise InvoiceNotFoundError(str(invoice_id))
 
-        allowed = {"sent", "viewed", "overdue"}
+        # ``partially_paid`` is the same receivable with less cash against it;
+        # declaring the balance paid by hand must not require a fake receipt
+        # first (P3).
+        allowed = {"sent", "viewed", "overdue", "partially_paid"}
         if invoice.status not in allowed:
             raise InvoiceLifecycleError(invoice_id, invoice.status, "paid")
 
@@ -2149,17 +2224,71 @@ class InvoiceService:
         db: AsyncSession,
         invoice_id: uuid.UUID,
     ) -> Optional[InvoiceSettlementResponse]:
-        """The stored allocation for an invoice, or None (F64-3b)."""
+        """The FIRST stored allocation for an invoice, or None (F64-3b).
+
+        An invoice may now carry several settlements; this single-settlement
+        read keeps its old shape for clients that predate
+        ``GET /{invoice_id}/settlements``. "First" is the settlement-date
+        order the ledger actually happened in, not insertion order.
+        """
         settlement = (
             await db.execute(
-                select(InvoiceSettlement).where(
-                    InvoiceSettlement.invoice_id == invoice_id
+                select(InvoiceSettlement)
+                .where(InvoiceSettlement.invoice_id == invoice_id)
+                .order_by(
+                    InvoiceSettlement.settled_on,
+                    InvoiceSettlement.created_at,
                 )
+                .limit(1)
             )
-        ).scalar_one_or_none()
+        ).scalars().first()
         if not isinstance(settlement, InvoiceSettlement):
             return None
         return _settlement_to_response(settlement)
+
+    @staticmethod
+    async def list_settlements(
+        db: AsyncSession,
+        invoice_id: uuid.UUID,
+    ) -> InvoiceSettlementsResponse:
+        """Every allocation against an invoice, with the document's balance.
+
+        The totals come from the SAME ordered rows the response carries, so a
+        client summing the list and reading the header can never disagree.
+        ``amount_document_outstanding`` is floored at zero: legacy data whose
+        settlements predate ``amount_document`` (backfilled at the invoice
+        total) can, at worst, read as fully settled, never as negative due.
+        """
+        invoice = await db.get(Invoice, invoice_id)
+        if invoice is None:
+            raise InvoiceNotFoundError(str(invoice_id))
+
+        rows = (
+            await db.execute(
+                select(InvoiceSettlement)
+                .where(InvoiceSettlement.invoice_id == invoice_id)
+                .order_by(
+                    InvoiceSettlement.settled_on,
+                    InvoiceSettlement.created_at,
+                )
+            )
+        ).scalars().all()
+        settlements = [
+            row for row in rows if isinstance(row, InvoiceSettlement)
+        ]
+        settled_document = sum(row.amount_document for row in settlements)
+        return InvoiceSettlementsResponse(
+            invoice_id=invoice.id,
+            status=invoice.status,
+            amount_document_settled=settled_document,
+            amount_document_outstanding=max(
+                0, invoice.total - settled_document
+            ),
+            amount_base_settled=sum(row.amount_base for row in settlements),
+            settlements=[
+                _settlement_to_response(row) for row in settlements
+            ],
+        )
 
     @staticmethod
     async def settle_invoice(
@@ -2167,14 +2296,26 @@ class InvoiceService:
         invoice_id: uuid.UUID,
         data: InvoiceSettle,
     ) -> InvoiceSettlementResponse:
-        """Settle a foreign invoice in full and post the realised difference.
+        """Allocate one receipt to an invoice and post its clearings.
 
-        The invoice journal carried AR at the invoice-date rate (F64-3a); the
-        bank credits base cash. The entry is DR bank ``amount_base``; CR AR
-        ``ar_base``; the signed difference to Exchange Gain (4900) or
-        Exchange Loss (5900). One full settlement per invoice; a retry
-        reuses the deterministic receipt and returns the stored allocation
-        instead of posting twice.
+        The invoice journal carried AR at the invoice-date rate (F64-3a) in
+        base; the bank credits base cash. Each settlement posts DR bank
+        ``amount_base``; CR AR ``ar_base``; the signed difference to Exchange
+        Gain (4900) or Exchange Loss (5900). ``amount_document`` is the
+        portion of the INVOICE's own total this receipt settles, so the sum
+        over an invoice's settlements can never pass its total — the journal
+        AR is only ever cleared once.
+
+        A foreign invoice allocates ``ar_base`` at its stored rate; the
+        settlement that closes the invoice takes ``journal AR − Σ existing
+        ar_base`` instead, so the allocations sum to the journal's AR leg
+        EXACTLY and no rounding residue is left behind. A same-currency
+        invoice has rate 1: ``ar_base == amount_document`` and the realised
+        difference is zero, which is why the cash must equal the document
+        portion — a discount is not an exchange difference.
+
+        A retry reuses the deterministic receipt for its position in the
+        sequence and returns the stored allocation instead of posting twice.
 
         The receipt posts directly, like mark-as-paid: it records a base cash
         fact the bank already made. The DOCUMENT passed the approval gate when
@@ -2182,6 +2323,7 @@ class InvoiceService:
         """
         from src.models.entity import Entity
         from src.models.transaction import Transaction
+        from src.services import fx
         from src.services.coa_service import CoaService
         from src.services.transaction_service import (
             IdempotencyConflictError,
@@ -2211,22 +2353,21 @@ class InvoiceService:
                 error_type="invoice_cancelled",
             )
 
-        existing = (
+        settlement_rows = (
             await db.execute(
-                select(InvoiceSettlement).where(
-                    InvoiceSettlement.invoice_id == invoice.id
+                select(InvoiceSettlement)
+                .where(InvoiceSettlement.invoice_id == invoice.id)
+                .order_by(
+                    InvoiceSettlement.settled_on,
+                    InvoiceSettlement.created_at,
                 )
             )
-        ).scalar_one_or_none()
-        if existing is not None and not isinstance(existing, InvoiceSettlement):
-            existing = None
-        if existing is not None:
-            raise InvoiceServiceError(
-                f"Invoice {invoice_id} is already settled by transaction "
-                f"{existing.transaction_id} on {existing.settled_on.isoformat()}.",
-                status_code=409,
-                error_type="invoice_already_settled",
-            )
+        ).scalars().all()
+        settlements = [
+            row for row in settlement_rows
+            if isinstance(row, InvoiceSettlement)
+        ]
+        settled_document = sum(row.amount_document for row in settlements)
 
         # A credited invoice has already had its receivable reversed by the
         # credit note's journal; settling it would clear the same AR twice.
@@ -2243,14 +2384,19 @@ class InvoiceService:
                 error_type="invoice_credited",
             )
 
-        if getattr(invoice, "exchange_rate_e8", None) is None:
+        # The invoice's own total is the cap: a settlement allocates document
+        # minor units, and the ledger can only clear what the invoice states.
+        outstanding_document = invoice.total - settled_document
+        amount_document = int(data.amount_document)
+        if amount_document > outstanding_document:
             raise InvoiceServiceError(
-                f"Invoice {invoice_id} is in the entity's own currency, so "
-                "there is no carrying difference to realise — record an "
-                "ordinary receipt instead.",
+                f"Invoice {invoice_id} has {outstanding_document} document "
+                f"minor units outstanding; a settlement of {amount_document} "
+                "would exceed it.",
                 status_code=422,
-                error_type="fx_settlement_requires_foreign",
+                error_type="invoice_over_settled",
             )
+
         if invoice.transaction_id is None:
             raise InvoiceServiceError(
                 f"Invoice {invoice_id} has no journal entry; approve it before "
@@ -2260,6 +2406,35 @@ class InvoiceService:
             )
 
         entity_id = await InvoiceService._invoice_entity_scope(db, invoice)
+        # Same-currency is a rate of 1, not a missing rate: the invoice's
+        # currency is compared with the entity's, exactly as the posting
+        # builder does, so a legacy NULL entity reads as the request's base.
+        entity = await db.get(Entity, entity_id) if entity_id is not None else None
+        stored_currency = (
+            getattr(entity, "currency", None) if entity is not None else None
+        )
+        entity_currency = (
+            stored_currency.strip().upper()
+            if isinstance(stored_currency, str) and stored_currency.strip()
+            else None
+        )
+        invoice_currency = (invoice.currency or "").upper() or (
+            entity_currency or "GBP"
+        )
+        rate_e8 = getattr(invoice, "exchange_rate_e8", None)
+        foreign = (
+            entity_currency is not None
+            and invoice_currency != entity_currency
+        )
+        if foreign and rate_e8 is None:
+            raise InvoiceServiceError(
+                f"Invoice {invoice_id} is in {invoice_currency} and the entity "
+                f"keeps its books in {entity_currency}, but the invoice stores "
+                "no exchange rate — a foreign settlement is never translated "
+                "at a guess.",
+                status_code=422,
+                error_type="fx_rate_required",
+            )
         journal = await db.get(
             Transaction,
             invoice.transaction_id,
@@ -2277,7 +2452,13 @@ class InvoiceService:
                 ),
             )
 
-        if invoice.status not in {"sent", "viewed", "overdue", "paid"}:
+        # ``paid`` stays reachable for a legacy one-shot row whose stored
+        # ``amount_document`` (backfilled at the invoice total) still leaves
+        # document outstanding; the over-settlement cap above is what stops a
+        # paid invoice being settled again.
+        if invoice.status not in {
+            "sent", "viewed", "overdue", "partially_paid", "paid"
+        }:
             raise InvoiceServiceError(
                 f"Invoice {invoice_id} is {invoice.status!r}; settle it only "
                 "after it has been issued (send it first).",
@@ -2328,14 +2509,14 @@ class InvoiceService:
         ar_account = await CoaService.get_account_by_code(
             db, "1100", entity_id=entity_id
         )
-        ar_base = 0
+        journal_ar_total = 0
         if ar_account is not None:
-            ar_base = sum(
+            journal_ar_total = sum(
                 p.debit_amount - p.credit_amount
                 for p in journal.postings
                 if p.account_id == ar_account.id
             )
-        if ar_account is None or ar_base <= 0:
+        if ar_account is None or journal_ar_total <= 0:
             raise InvoiceServiceError(
                 f"Invoice {invoice_id} journal has no receivable to clear "
                 "(no 1100 debit); refusing to settle a malformed entry.",
@@ -2344,6 +2525,44 @@ class InvoiceService:
             )
 
         amount_base = int(data.amount_base)
+        allocated_ar = (
+            fx.translate(amount_document, rate_e8)
+            if foreign
+            else amount_document
+        )
+        # Same currency is rate 1 and no realised difference: the cash and
+        # the document portion are the same fact, so a mismatch is a client
+        # error (a discount belongs in a credit note, not an FX gain/loss).
+        if not foreign and amount_base != amount_document:
+            raise InvoiceServiceError(
+                f"Invoice {invoice_id} is in the entity's own currency; the "
+                f"receipt of {amount_base} must equal the document portion "
+                f"{amount_document} settled (there is no exchange difference "
+                "to realise).",
+                status_code=422,
+                error_type="invoice_settlement_amount_mismatch",
+            )
+
+        # The journal's AR leg is the source of truth: the closing settlement
+        # takes the residue, so Σ ar_base == journal AR to the penny even when
+        # the rate rounds every earlier share up.
+        ar_remaining = journal_ar_total - sum(
+            row.ar_base for row in settlements
+        )
+        closes_invoice = settled_document + amount_document == invoice.total
+        if closes_invoice:
+            ar_base = ar_remaining
+        else:
+            ar_base = min(allocated_ar, ar_remaining)
+        if ar_base <= 0:
+            raise InvoiceServiceError(
+                f"Invoice {invoice_id} journal's receivable is already fully "
+                "allocated by existing settlements; refusing to allocate "
+                "more than remains.",
+                status_code=422,
+                error_type="invoice_journal_malformed",
+            )
+
         difference = amount_base - ar_base
         fx_account = None
         if difference > 0:
@@ -2417,14 +2636,13 @@ class InvoiceService:
                 )
             )
 
-        entity = await db.get(Entity, entity_id) if entity_id is not None else None
-        stored = getattr(entity, "currency", None) if entity is not None else None
-        base_currency = (
-            journal.base_currency
-            or (stored.strip().upper() if isinstance(stored, str) and stored.strip() else "GBP")
-        )
+        base_currency = journal.base_currency or entity_currency or "GBP"
+        # One deterministic key per POSITION in the sequence, not per invoice:
+        # a retried partial reuses its own receipt, and the next partial can
+        # post a new one without colliding.
         idempotency_key = uuid.uuid5(
-            uuid.NAMESPACE_URL, f"invoice-settlement:{invoice.id}"
+            uuid.NAMESPACE_URL,
+            f"invoice-settlement:{invoice.id}:{len(settlements)}",
         )
         try:
             receipt = await TransactionService.create_transaction(
@@ -2510,31 +2728,38 @@ class InvoiceService:
             invoice_id=invoice.id,
             transaction_id=receipt.id,
             entity_id=entity_id,
+            amount_document=amount_document,
             amount_base=amount_base,
             ar_base=ar_base,
             fx_difference=difference,
             settled_on=data.settled_on,
         )
         db.add(settlement)
-        invoice.status = "paid"
-        # The contract says paid AT the settlement date, not at the moment
-        # the row was keyed in (a backdated receipt must not move revenue
-        # into today's period through the declared-paid path).
-        invoice.paid_at = datetime.combine(
-            data.settled_on, datetime.min.time(), tzinfo=timezone.utc
-        )
+        # The status is a fact about the DOCUMENT, derived from the cumulative
+        # allocation: a receipt that leaves any of it unsettled is partial.
+        # ``paid_at`` is the closing receipt's date, not the moment the row
+        # was keyed in (a backdated receipt must not move revenue into
+        # today's period through the declared-paid path).
+        if settled_document + amount_document == invoice.total:
+            invoice.status = "paid"
+            invoice.paid_at = datetime.combine(
+                data.settled_on, datetime.min.time(), tzinfo=timezone.utc
+            )
+        else:
+            invoice.status = "partially_paid"
+            invoice.paid_at = None
         invoice.updated_at = datetime.now(timezone.utc)
         try:
             await db.commit()
         except IntegrityError:
-            # Two callers raced the same invoice: the unique invoice_id won
-            # for the other one. Return what was stored — never a 500 after
-            # the receipt it may share was already posted.
+            # Two callers raced the same receipt: the unique transaction_id
+            # won for the other one. Return what was stored — never a 500
+            # after the receipt it may share was already posted.
             await db.rollback()
             existing = (
                 await db.execute(
                     select(InvoiceSettlement).where(
-                        InvoiceSettlement.invoice_id == invoice.id
+                        InvoiceSettlement.transaction_id == receipt.id
                     )
                 )
             ).scalar_one_or_none()
@@ -2742,15 +2967,24 @@ class InvoiceService:
         reason: Optional[str] = None,
         lines: Optional[list[InvoiceLineCreate]] = None,
     ) -> CreditNoteResponse:
-        """Create a credit note for an invoice and mark the original as cancelled.
+        """Credit an invoice, in full or in part.
 
         The credit note total is the negative of the original invoice total
-        (or calculated from provided lines). Only sent/viewed/paid/overdue
+        (or calculated from provided lines). Only issued/part-paid/paid
         invoices can be credited (not draft or already cancelled).
+
+        The cap is the invoice's GROSS (subtotal + VAT) in document currency,
+        summed over every credit note already on the invoice: crediting more
+        than was invoiced would reverse revenue the books never recognised.
+        The status follows the cumulative credit rather than the latest note:
+        the invoice becomes ``cancelled`` only when the credits equal its
+        gross, so a partial credit leaves a ``paid`` invoice paid.
 
         Raises:
             InvoiceNotFoundError if invoice does not exist.
             InvoiceLifecycleError if invoice cannot be credited.
+            InvoiceServiceError (422 ``invoice_over_credited``) when the
+            cumulative credit would exceed the invoice gross.
         """
         invoice = await db.get(
             Invoice,
@@ -2786,6 +3020,30 @@ class InvoiceService:
             # Default: full reversal of original invoice total
             cn_total = -invoice.total
 
+        # Credit notes may be issued in instalments, so the cap is their sum,
+        # not "has this invoice been credited at all" (P3).
+        gross = invoice.subtotal + invoice.vat_total
+        existing_rows = (
+            await db.execute(
+                select(CreditNote).where(CreditNote.invoice_id == invoice_id)
+            )
+        ).scalars().all()
+        credited_before = sum(
+            abs(row.total)
+            for row in existing_rows
+            if isinstance(row, CreditNote)
+        )
+        credited_after = credited_before + abs(cn_total)
+        if credited_after > gross:
+            raise InvoiceServiceError(
+                f"Invoice {invoice_id} has only "
+                f"{max(0, gross - credited_before)} document minor units "
+                f"left to credit; this note of {abs(cn_total)} would exceed "
+                "the invoice gross.",
+                status_code=422,
+                error_type="invoice_over_credited",
+            )
+
         reference = await InvoiceService._generate_cn_reference(db)
 
         credit_note = CreditNote(
@@ -2797,9 +3055,11 @@ class InvoiceService:
         )
         db.add(credit_note)
 
-        # Mark original invoice as cancelled
-        invoice.status = "cancelled"
-        invoice.updated_at = datetime.now(timezone.utc)
+        # Only a credit that closes the invoice cancels it; a partial credit
+        # leaves the lifecycle where it was (a paid invoice stays paid).
+        if credited_after == gross:
+            invoice.status = "cancelled"
+            invoice.updated_at = datetime.now(timezone.utc)
 
         # The row and the reversing journal commit together. ``flush`` gives
         # the credit note its id without committing it, so a journal the

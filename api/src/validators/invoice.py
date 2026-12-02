@@ -258,7 +258,14 @@ class InvoiceUpdate(BaseModel):
 
 
 class InvoiceSettle(BaseModel):
-    """F64-3b — settle a foreign invoice with the cash the bank received."""
+    """One receipt's allocation against an invoice (F64-3b, partial from P3).
+
+    ``amount_document`` is what this receipt settles of the invoice's own
+    total; ``amount_base`` is the cash the bank actually received. They are
+    two facts, not one rate: a foreign invoice's cash can differ from the
+    document portion by the realised exchange difference, and a same-currency
+    invoice must state them equal because there is nothing to realise.
+    """
 
     settled_on: date = Field(
         ...,
@@ -270,6 +277,14 @@ class InvoiceSettle(BaseModel):
         description=(
             "Base minor units actually received — the bank's fact, not a "
             "rate applied to the document"
+        ),
+    )
+    amount_document: int = Field(
+        ...,
+        gt=0,
+        description=(
+            "Document minor units this receipt settles; the sum over an "
+            "invoice's settlements never exceeds its total"
         ),
     )
     bank_account_code: str = Field(
@@ -286,12 +301,29 @@ class InvoiceSettlementResponse(BaseModel):
     id: uuid.UUID
     invoice_id: uuid.UUID
     transaction_id: uuid.UUID
+    amount_document: int
     amount_base: int
     ar_base: int
     fx_difference: int
     settled_on: date
 
     model_config = {"from_attributes": True}
+
+
+class InvoiceSettlementsResponse(BaseModel):
+    """Every receipt allocated to one invoice, with the remaining document.
+
+    ``amount_document_outstanding`` is the invoice's total minus what the
+    settlements cover — the figure a client shows as "still due", not a
+    recomputation from the receipt dates.
+    """
+
+    invoice_id: uuid.UUID
+    status: str
+    amount_document_settled: int
+    amount_document_outstanding: int
+    amount_base_settled: int
+    settlements: list[InvoiceSettlementResponse]
 
 
 class InvoiceResponse(BaseModel):

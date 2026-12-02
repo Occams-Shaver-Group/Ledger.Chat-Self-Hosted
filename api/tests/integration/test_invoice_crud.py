@@ -412,7 +412,9 @@ class TestCreditNoteScenarios:
         monkeypatch.setattr(
             InvoiceService, "_post_credit_note_to_gl", _AsyncMock()
         )
-        invoice = _make_invoice(status="paid", total=50000)
+        invoice = _make_invoice(
+            status="paid", subtotal=42000, vat_total=8000, total=50000
+        )
         db = AsyncMock()
         db.add = MagicMock()
         db.commit = AsyncMock()

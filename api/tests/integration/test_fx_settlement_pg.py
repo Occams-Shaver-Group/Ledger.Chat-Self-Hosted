@@ -99,6 +99,7 @@ async def _settle(db, invoice, amount_base):
         invoice.id,
         InvoiceSettle(
             settled_on=date(2026, 2, 10),
+            amount_document=invoice.total,
             amount_base=amount_base,
             bank_account_code="1010",
         ),
@@ -206,9 +207,10 @@ async def test_the_cash_basis_view_pins_the_receipt_on_real_postgres(db) -> None
 
 
 @pytest.mark.asyncio
-async def test_settling_twice_is_refused_on_real_postgres(db) -> None:
+async def test_settling_past_the_invoice_total_is_refused_on_real_postgres(
+    db,
+) -> None:
     from src.services.invoice_service import InvoiceServiceError
-    from src.validators.invoice import InvoiceSettle
 
     entity, contact, _, _, _, _ = await _seed_fx_accounts(db)
     invoice = await _issued_invoice(db, entity, contact)
@@ -216,5 +218,5 @@ async def test_settling_twice_is_refused_on_real_postgres(db) -> None:
 
     with pytest.raises(InvoiceServiceError) as refused:
         await _settle(db, invoice, 1060)
-    assert refused.value.status_code == 409
-    assert refused.value.error_type == "invoice_already_settled"
+    assert refused.value.status_code == 422
+    assert refused.value.error_type == "invoice_over_settled"

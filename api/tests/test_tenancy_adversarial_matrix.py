@@ -136,12 +136,12 @@ def _binding_refusal(response: Any) -> bool:
 
 def test_the_matrix_is_generated_and_non_trivial() -> None:
     """A matrix that quietly stopped generating would pass forever."""
-    # 127 entity-scoped HTTP routes + 32 others = the 159 HTTP routes; the 160th
+    # 128 entity-scoped HTTP routes + 32 others = the 160 HTTP routes; the 161st
     # manifest entry is the chat WebSocket, which is exercised by its own tests
     # because a socket has no HTTP status to assert.
-    assert len(ENTITY_ROUTES) == 127, len(ENTITY_ROUTES)
+    assert len(ENTITY_ROUTES) == 128, len(ENTITY_ROUTES)
     assert len(NON_ENTITY_ROUTES) == 32, len(NON_ENTITY_ROUTES)
-    assert len(ENTITY_ROUTES) + len(NON_ENTITY_ROUTES) == 159
+    assert len(ENTITY_ROUTES) + len(NON_ENTITY_ROUTES) == 160
 
 
 @pytest.mark.parametrize(

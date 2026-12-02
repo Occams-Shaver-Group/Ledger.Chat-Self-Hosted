@@ -85,10 +85,13 @@ class _FakeSession:
     async def execute(self, stmt):
         self.execute_calls += 1
         if self.invoice.status != "draft":
-            # credit note: 1) CN reference count, 2) idempotency, 3) accounts
+            # credit note: 1) existing credit notes, 2) CN reference count,
+            # 3) idempotency, 4) accounts
             if self.execute_calls == 1:
-                return _Result(scalar=0)
+                return _Result(rows=[])
             if self.execute_calls == 2:
+                return _Result(scalar=0)
+            if self.execute_calls == 3:
                 return _Result(scalar=None)
             return _Result(rows=self.accounts)
         # cancel: 1) idempotency, 2) account validation
@@ -255,6 +258,8 @@ async def test_a_normal_gbp_invoice_still_credits() -> None:
     db = AsyncMock()
     db.add = MagicMock()
     db.get = AsyncMock(return_value=invoice)
+    # No existing credit notes on this invoice.
+    db.execute = AsyncMock(return_value=_Result(rows=[]))
     created = SimpleNamespace(id=uuid.uuid4())
 
     async def _refresh(obj):

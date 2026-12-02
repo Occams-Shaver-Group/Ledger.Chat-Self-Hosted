@@ -7,7 +7,7 @@
 ## At a glance
 
 - **44 tools in 9 categories.** The API exposes
-  159 operations over 131 paths, so the gateway is a
+  160 operations over 132 paths, so the gateway is a
   curated subset — not a wrapper around the whole API. The gaps are listed
   below, deliberately.
 - **Transport:** MCP over HTTP + SSE. `GET /sse` opens the event stream;

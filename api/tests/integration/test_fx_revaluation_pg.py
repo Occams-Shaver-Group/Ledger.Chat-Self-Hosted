@@ -206,6 +206,7 @@ async def test_settlement_respects_the_revaluation_date(db) -> None:
             invoice.id,
             InvoiceSettle(
                 settled_on=PERIOD_END,
+                amount_document=1200,
                 amount_base=1080,
                 bank_account_code="1010",
             ),
@@ -217,6 +218,7 @@ async def test_settlement_respects_the_revaluation_date(db) -> None:
         invoice.id,
         InvoiceSettle(
             settled_on=date(2026, 2, 3),
+            amount_document=1200,
             amount_base=1050,
             bank_account_code="1010",
         ),

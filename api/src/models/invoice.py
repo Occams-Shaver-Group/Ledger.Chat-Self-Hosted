@@ -30,7 +30,15 @@ from src.models.transaction import Transaction
 from src.tenancy.attribution import AttributedMixin
 from src.tenancy.scope_enforcement import EntityScoped
 
-VALID_INVOICE_STATUSES = ("draft", "sent", "viewed", "paid", "overdue", "cancelled")
+VALID_INVOICE_STATUSES = (
+    "draft",
+    "sent",
+    "viewed",
+    "partially_paid",
+    "paid",
+    "overdue",
+    "cancelled",
+)
 
 
 class Invoice(AttributedMixin, Base):
@@ -436,12 +444,15 @@ class CreditNote(EntityScoped, AttributedMixin, Base):
 
 
 class InvoiceSettlement(Base):
-    """F64-3b — the explicit settlement of a foreign invoice.
+    """F64-3b — one receipt's allocation against an invoice.
 
-    The allocation the ledger did not have: which receipt cleared which
-    invoice, for how much base cash, and the realised exchange difference
-    between that cash and the base AR the invoice journal carried. One full
-    settlement per invoice (partial allocations are a later iteration).
+    The ledger did not have the allocation: which receipt cleared which
+    invoice, how much of the DOCUMENT it settled, for how much base cash, and
+    the realised exchange difference between that cash and the base AR the
+    receipt clears. An invoice may be settled by more than one receipt (a
+    deposit, then the balance), so ``invoice_id`` is indexed rather than
+    unique; the receipt journal itself is still unique — one cash movement
+    can only be allocated once.
     """
 
     __tablename__ = "invoice_settlements"
@@ -455,7 +466,7 @@ class InvoiceSettlement(Base):
         UUID(as_uuid=True),
         ForeignKey("invoices.id", ondelete="CASCADE"),
         nullable=False,
-        comment="The invoice this receipt clears (one full settlement each)",
+        comment="The invoice this receipt clears",
     )
     transaction_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True),
@@ -469,6 +480,11 @@ class InvoiceSettlement(Base):
         nullable=True,
         comment="Owning entity; NULL = legacy/global scope",
     )
+    amount_document: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        comment="Document minor units this receipt settles",
+    )
     amount_base: Mapped[int] = mapped_column(
         Integer,
         nullable=False,
@@ -477,7 +493,7 @@ class InvoiceSettlement(Base):
     ar_base: Mapped[int] = mapped_column(
         Integer,
         nullable=False,
-        comment="Base AR the invoice journal carried at its rate",
+        comment="Base AR this receipt clears (the journal's share)",
     )
     fx_difference: Mapped[int] = mapped_column(
         Integer,
@@ -497,11 +513,9 @@ class InvoiceSettlement(Base):
 
     __table_args__ = (
         UniqueConstraint(
-            "invoice_id", name="uq_invoice_settlements_invoice_id"
-        ),
-        UniqueConstraint(
             "transaction_id", name="uq_invoice_settlements_transaction_id"
         ),
+        Index("ix_invoice_settlements_invoice_id", "invoice_id"),
         Index("ix_invoice_settlements_entity_id", "entity_id"),
     )
 

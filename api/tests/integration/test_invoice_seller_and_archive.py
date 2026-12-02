@@ -181,11 +181,12 @@ _SQLITE_SCHEMA = [
     """
     CREATE TABLE IF NOT EXISTS invoice_settlements (
         id CHAR(36) PRIMARY KEY NOT NULL DEFAULT (gen_random_uuid()),
-        invoice_id CHAR(36) NOT NULL UNIQUE
+        invoice_id CHAR(36) NOT NULL
             REFERENCES invoices(id) ON DELETE CASCADE,
         transaction_id CHAR(36) NOT NULL UNIQUE
             REFERENCES transactions(id) ON DELETE RESTRICT,
         entity_id CHAR(36) REFERENCES entities(id) ON DELETE SET NULL,
+        amount_document INTEGER NOT NULL,
         amount_base INTEGER NOT NULL,
         ar_base INTEGER NOT NULL,
         fx_difference INTEGER NOT NULL,

@@ -119,11 +119,13 @@ async def test_a_gain_settlement_posts_bank_ar_and_exchange_gain(world) -> None:
         invoice.id,
         InvoiceSettle(
             settled_on=TODAY + timedelta(days=10),
+            amount_document=120000,  # the invoice's whole €1,200.00
             amount_base=105000,  # £1,050.00 received against £1,020.00 AR
             bank_account_code="1010",
         ),
     )
 
+    assert settlement.amount_document == 120000
     assert settlement.amount_base == 105000
     assert settlement.ar_base == 102000  # €1,200.00 × 0.85
     assert settlement.fx_difference == 3000
@@ -159,6 +161,7 @@ async def test_a_loss_settlement_debits_exchange_loss(world) -> None:
         invoice.id,
         InvoiceSettle(
             settled_on=TODAY + timedelta(days=10),
+            amount_document=120000,
             amount_base=99000,
             bank_account_code="1010",
         ),
@@ -172,22 +175,156 @@ async def test_a_loss_settlement_debits_exchange_loss(world) -> None:
     }
 
 
-async def test_settling_twice_is_refused(world) -> None:
+async def test_two_partial_settlements_then_the_closing_one(world) -> None:
+    """P3: the allocations sum to the journal's AR leg EXACTLY, and the
+    status follows the cumulative document rather than the last receipt."""
     invoice = await _issued_foreign_invoice(world)
-    data = InvoiceSettle(
-        settled_on=TODAY + timedelta(days=10),
-        amount_base=105000,
-        bank_account_code="1010",
+
+    first = await InvoiceService.settle_invoice(
+        world.db,
+        invoice.id,
+        InvoiceSettle(
+            settled_on=TODAY + timedelta(days=5),
+            amount_document=50000,
+            amount_base=42500,  # 0.85 exactly
+            bank_account_code="1010",
+        ),
     )
-    await InvoiceService.settle_invoice(world.db, invoice.id, data)
+    assert (first.amount_document, first.ar_base) == (50000, 42500)
+    assert first.fx_difference == 0
+    stored = await world.db.get(Invoice, invoice.id)
+    assert stored.status == "partially_paid"
+    assert stored.paid_at is None
+
+    second = await InvoiceService.settle_invoice(
+        world.db,
+        invoice.id,
+        InvoiceSettle(
+            settled_on=TODAY + timedelta(days=6),
+            amount_document=40000,
+            amount_base=34000,
+            bank_account_code="1010",
+        ),
+    )
+    assert second.ar_base == 34000
+    stored = await world.db.get(Invoice, invoice.id)
+    assert stored.status == "partially_paid"
+
+    closing = await InvoiceService.settle_invoice(
+        world.db,
+        invoice.id,
+        InvoiceSettle(
+            settled_on=TODAY + timedelta(days=7),
+            amount_document=30000,
+            amount_base=26000,
+            bank_account_code="1010",
+        ),
+    )
+    # 102000 − 42500 − 34000: the residue belongs to the closing receipt.
+    assert closing.ar_base == 25500
+    assert closing.fx_difference == 500
+    stored = await world.db.get(Invoice, invoice.id)
+    assert stored.status == "paid"
+    assert stored.paid_at is not None
+
+    rows = (
+        await world.db.execute(
+            select(InvoiceSettlement)
+            .where(InvoiceSettlement.invoice_id == invoice.id)
+            .order_by(InvoiceSettlement.settled_on)
+        )
+    ).scalars().all()
+    assert [row.amount_document for row in rows] == [50000, 40000, 30000]
+    assert sum(row.ar_base for row in rows) == 102000
+
+    listing = await InvoiceService.list_settlements(world.db, invoice.id)
+    assert listing.status == "paid"
+    assert listing.amount_document_settled == 120000
+    assert listing.amount_document_outstanding == 0
+    assert listing.amount_base_settled == 102500
+    assert [row.settled_on for row in listing.settlements] == [
+        TODAY + timedelta(days=5),
+        TODAY + timedelta(days=6),
+        TODAY + timedelta(days=7),
+    ]
+
+    # The single-settlement read stays backwards compatible: it is the first
+    # allocation in settlement-date order.
+    first_read = await InvoiceService.get_settlement(world.db, invoice.id)
+    assert first_read.id == first.id
+
+
+async def test_the_closing_allocation_absorbs_the_rounding_residue(world) -> None:
+    """At a rate that rounds, the closing share is the journal AR minus what
+    the earlier shares took — never a fourth rounding."""
+    invoice = await _issued_foreign_invoice(world, rate="0.855")
+    # Journal AR = 120000 × 0.855 = 102600 exactly.
+    for amount_document in (33333, 33333):
+        share = await InvoiceService.settle_invoice(
+            world.db,
+            invoice.id,
+            InvoiceSettle(
+                settled_on=TODAY + timedelta(days=5),
+                amount_document=amount_document,
+                amount_base=28500,  # round(33333 × 0.855)
+                bank_account_code="1010",
+            ),
+        )
+        assert share.ar_base == 28500
+
+    closing = await InvoiceService.settle_invoice(
+        world.db,
+        invoice.id,
+        InvoiceSettle(
+            settled_on=TODAY + timedelta(days=6),
+            amount_document=53334,
+            amount_base=45600,
+            bank_account_code="1010",
+        ),
+    )
+    # 102600 − 28500 − 28500; round(53334 × 0.855) alone would be 45601.
+    assert closing.ar_base == 45600
+    assert closing.fx_difference == 0
+    rows = (
+        await world.db.execute(
+            select(InvoiceSettlement).where(
+                InvoiceSettlement.invoice_id == invoice.id
+            )
+        )
+    ).scalars().all()
+    assert sum(row.ar_base for row in rows) == 102600
+
+
+async def test_settling_past_the_invoice_total_is_refused(world) -> None:
+    invoice = await _issued_foreign_invoice(world)
+    await InvoiceService.settle_invoice(
+        world.db,
+        invoice.id,
+        InvoiceSettle(
+            settled_on=TODAY + timedelta(days=5),
+            amount_document=100000,
+            amount_base=85000,
+            bank_account_code="1010",
+        ),
+    )
 
     with pytest.raises(InvoiceServiceError) as refused:
-        await InvoiceService.settle_invoice(world.db, invoice.id, data)
-    assert refused.value.status_code == 409
-    assert refused.value.error_type == "invoice_already_settled"
+        await InvoiceService.settle_invoice(
+            world.db,
+            invoice.id,
+            InvoiceSettle(
+                settled_on=TODAY + timedelta(days=6),
+                amount_document=30000,
+                amount_base=25500,
+                bank_account_code="1010",
+            ),
+        )
+    assert refused.value.status_code == 422
+    assert refused.value.error_type == "invoice_over_settled"
+    assert "20000" in refused.value.message
 
 
-async def test_a_same_currency_invoice_has_no_settlement(world) -> None:
+async def test_a_same_currency_invoice_settles_at_rate_one(world) -> None:
     created = await InvoiceService.create_invoice(
         world.db,
         InvoiceCreate(
@@ -203,17 +340,38 @@ async def test_a_same_currency_invoice_has_no_settlement(world) -> None:
     invoice.status = "sent"
     await world.db.commit()
 
+    settlement = await InvoiceService.settle_invoice(
+        world.db,
+        invoice.id,
+        InvoiceSettle(
+            settled_on=TODAY,
+            amount_document=60000,
+            amount_base=60000,
+            bank_account_code="1010",
+        ),
+    )
+    assert (settlement.ar_base, settlement.fx_difference) == (60000, 0)
+    assert await _postings(world, settlement.transaction_id) == {
+        "1010": 60000,
+        "1100": -60000,
+    }
+    stored = await world.db.get(Invoice, invoice.id)
+    assert stored.status == "partially_paid"
+
+    # Same currency has no carrying difference, so cash MUST be the document
+    # portion: a discount is a credit note, not an exchange loss.
     with pytest.raises(InvoiceServiceError) as refused:
         await InvoiceService.settle_invoice(
             world.db,
             invoice.id,
             InvoiceSettle(
                 settled_on=TODAY,
-                amount_base=120000,
+                amount_document=60000,
+                amount_base=59000,
                 bank_account_code="1010",
             ),
         )
-    assert refused.value.error_type == "fx_settlement_requires_foreign"
+    assert refused.value.error_type == "invoice_settlement_amount_mismatch"
 
 
 async def test_the_cash_basis_view_recognises_the_document_and_the_gain(
@@ -225,6 +383,7 @@ async def test_the_cash_basis_view_recognises_the_document_and_the_gain(
         invoice.id,
         InvoiceSettle(
             settled_on=TODAY + timedelta(days=10),
+            amount_document=120000,
             amount_base=105000,
             bank_account_code="1010",
         ),
@@ -260,6 +419,7 @@ async def test_a_missing_exchange_account_is_refused_by_name(world) -> None:
             invoice.id,
             InvoiceSettle(
                 settled_on=TODAY + timedelta(days=10),
+                amount_document=120000,
                 amount_base=105000,
                 bank_account_code="1010",
             ),
@@ -276,6 +436,7 @@ async def test_an_unknown_bank_account_is_refused_by_name(world) -> None:
             invoice.id,
             InvoiceSettle(
                 settled_on=TODAY,
+                amount_document=120000,
                 amount_base=105000,
                 bank_account_code="9999",
             ),
@@ -302,6 +463,7 @@ async def test_an_unissued_invoice_cannot_be_settled(world) -> None:
             created.id,
             InvoiceSettle(
                 settled_on=TODAY,
+                amount_document=120000,
                 amount_base=105000,
                 bank_account_code="1010",
             ),
@@ -316,7 +478,22 @@ def test_the_settlement_amount_must_be_positive() -> None:
 
     with pytest.raises(ValidationError):
         InvoiceSettle(
-            settled_on=TODAY, amount_base=0, bank_account_code="1010"
+            settled_on=TODAY,
+            amount_document=120000,
+            amount_base=0,
+            bank_account_code="1010",
+        )
+
+
+def test_the_settled_document_portion_must_be_positive() -> None:
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError):
+        InvoiceSettle(
+            settled_on=TODAY,
+            amount_document=0,
+            amount_base=1,
+            bank_account_code="1010",
         )
 
 
@@ -343,6 +520,7 @@ async def test_a_credited_invoice_cannot_be_settled(world) -> None:
             invoice.id,
             InvoiceSettle(
                 settled_on=TODAY + timedelta(days=10),
+                amount_document=120000,
                 amount_base=105000,
                 bank_account_code="1010",
             ),
@@ -374,7 +552,10 @@ async def test_a_cancelled_invoice_cannot_be_settled(world) -> None:
             world.db,
             invoice.id,
             InvoiceSettle(
-                settled_on=TODAY, amount_base=105000, bank_account_code="1010"
+                settled_on=TODAY,
+                amount_document=120000,
+                amount_base=105000,
+                bank_account_code="1010",
             ),
         )
     assert refused.value.error_type == "invoice_cancelled"
@@ -395,7 +576,9 @@ async def test_a_crashed_attempt_with_a_different_amount_is_a_named_conflict(
     bank = (
         await world.db.execute(select(Account).where(Account.code == "1010"))
     ).scalar_one()
-    key = uuid.uuid5(uuid.NAMESPACE_URL, f"invoice-settlement:{invoice.id}")
+    key = uuid.uuid5(
+        uuid.NAMESPACE_URL, f"invoice-settlement:{invoice.id}:0"
+    )
     await TransactionService.create_transaction(
         world.db,
         TransactionCreate(
@@ -417,7 +600,10 @@ async def test_a_crashed_attempt_with_a_different_amount_is_a_named_conflict(
             world.db,
             invoice.id,
             InvoiceSettle(
-                settled_on=TODAY, amount_base=105000, bank_account_code="1010"
+                settled_on=TODAY,
+                amount_document=120000,
+                amount_base=105000,
+                bank_account_code="1010",
             ),
         )
     assert refused.value.status_code == 409
@@ -438,7 +624,10 @@ async def test_a_gain_account_of_the_wrong_type_is_refused(world) -> None:
             world.db,
             invoice.id,
             InvoiceSettle(
-                settled_on=TODAY, amount_base=105000, bank_account_code="1010"
+                settled_on=TODAY,
+                amount_document=120000,
+                amount_base=105000,
+                bank_account_code="1010",
             ),
         )
     assert refused.value.error_type == "invoice_fx_account_missing"
@@ -458,6 +647,7 @@ async def test_a_legacy_null_entity_invoice_still_pins_its_receipt(world) -> Non
         invoice.id,
         InvoiceSettle(
             settled_on=TODAY + timedelta(days=10),
+            amount_document=120000,
             amount_base=105000,
             bank_account_code="1010",
         ),
@@ -474,3 +664,80 @@ async def test_a_legacy_null_entity_invoice_still_pins_its_receipt(world) -> Non
     )
     assert revenue == 88000
     assert settlement.ar_base == 102000
+
+
+# ---------------------------------------------------------------------------
+# P3 — partial credit notes
+# ---------------------------------------------------------------------------
+
+
+def _credit_line(unit_price: int) -> InvoiceLineCreate:
+    return InvoiceLineCreate(
+        description="Partial refund",
+        quantity=1,
+        unit_price=unit_price,
+        vat_rate="20%",
+        revenue_account_code="4000",
+    )
+
+
+async def _credit_note_journal(world, invoice: Invoice) -> Transaction:
+    return (
+        await world.db.execute(
+            select(Transaction).where(
+                Transaction.description
+                == f"Credit note for {invoice.reference}"
+            )
+        )
+    ).scalars().one()
+
+
+async def test_a_partial_credit_reverses_only_its_portion(world) -> None:
+    """A €360.00 credit on a €1,200.00 invoice reverses 30% of each posting
+    leg in base (£306.00), and leaves the invoice's status untouched."""
+    invoice = await _issued_foreign_invoice(world)
+
+    credit = await InvoiceService.create_credit_note(
+        world.db, invoice.id, reason="partial refund", lines=[_credit_line(30000)]
+    )
+
+    assert credit.total == -36000
+    stored = await world.db.get(Invoice, invoice.id)
+    assert stored.status == "sent"
+
+    journal = await _credit_note_journal(world, invoice)
+    assert await _postings(world, journal.id) == {
+        "1100": -30600,
+        "4000": 25500,
+        "2210": 5100,
+    }
+
+
+async def test_a_second_partial_credit_that_closes_cancels(world) -> None:
+    invoice = await _issued_foreign_invoice(world)
+    await InvoiceService.create_credit_note(
+        world.db, invoice.id, lines=[_credit_line(30000)]
+    )
+    stored = await world.db.get(Invoice, invoice.id)
+    assert stored.status == "sent"
+
+    await InvoiceService.create_credit_note(
+        world.db, invoice.id, lines=[_credit_line(70000)]
+    )
+    stored = await world.db.get(Invoice, invoice.id)
+    assert stored.status == "cancelled"
+
+
+async def test_crediting_past_the_invoice_gross_is_refused(world) -> None:
+    invoice = await _issued_foreign_invoice(world)
+    await InvoiceService.create_credit_note(
+        world.db, invoice.id, lines=[_credit_line(50000)]
+    )  # €600.00 of the €1,200.00 gross
+
+    with pytest.raises(InvoiceServiceError) as refused:
+        await InvoiceService.create_credit_note(
+            world.db, invoice.id, lines=[_credit_line(50834)]
+        )  # €610.00 would pass the gross by €10.00
+    assert refused.value.status_code == 422
+    assert refused.value.error_type == "invoice_over_credited"
+    assert "60000" in refused.value.message

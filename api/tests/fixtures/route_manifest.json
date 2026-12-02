@@ -922,6 +922,16 @@
   {
     "access": "read",
     "auth": "authenticated",
+    "function": "list_settlements",
+    "method": "GET",
+    "module": "src/routes/invoices.py",
+    "path": "/api/v1/invoices/{invoice_id}/settlements",
+    "perm_module": "invoices",
+    "scope": "entity:required"
+  },
+  {
+    "access": "read",
+    "auth": "authenticated",
     "function": "get_settlement",
     "method": "GET",
     "module": "src/routes/invoices.py",

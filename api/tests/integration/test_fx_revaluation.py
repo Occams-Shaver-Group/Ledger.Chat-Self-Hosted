@@ -218,7 +218,10 @@ async def test_a_settled_invoice_is_not_revalued(world) -> None:
         world.db,
         invoice.id,
         InvoiceSettle(
-            settled_on=TODAY, amount_base=105000, bank_account_code="1010"
+            settled_on=TODAY,
+            amount_document=120000,
+            amount_base=105000,
+            bank_account_code="1010"
         ),
     )
 
@@ -247,7 +250,10 @@ async def test_settling_on_the_revaluation_date_is_refused(world) -> None:
             world.db,
             invoice.id,
             InvoiceSettle(
-                settled_on=TODAY, amount_base=108000, bank_account_code="1010"
+                settled_on=TODAY,
+                amount_document=120000,
+                amount_base=108000,
+                bank_account_code="1010"
             ),
         )
     assert refused.value.status_code == 409
@@ -260,6 +266,7 @@ async def test_settling_on_the_revaluation_date_is_refused(world) -> None:
         invoice.id,
         InvoiceSettle(
             settled_on=TODAY + timedelta(days=1),
+            amount_document=120000,
             amount_base=105000,
             bank_account_code="1010",
         ),

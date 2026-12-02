@@ -46,6 +46,7 @@ from src.validators.invoice import (
     InvoiceResponse,
     InvoiceSettle,
     InvoiceSettlementResponse,
+    InvoiceSettlementsResponse,
     InvoiceUpdate,
 )
 from src.tenancy.scope import isolated
@@ -471,13 +472,14 @@ async def mark_as_paid(
 @router.post(
     "/{invoice_id}/settle",
     response_model=InvoiceSettlementResponse,
-    summary="Settle a foreign invoice and post its realised exchange difference",
+    summary="Allocate a receipt to an invoice and post its clearings",
     status_code=status.HTTP_201_CREATED,
     responses={
         404: {"description": "Invoice not found"},
-        409: {"description": "The invoice is already settled"},
+        409: {"description": "The settlement receipt already exists"},
         422: {"description": (
-            "Not issued/approved, same-currency, or a missing COA account"
+            "Not issued/approved, over-settled, credited, or a missing "
+            "COA account"
         )},
     },
 )
@@ -488,10 +490,28 @@ async def settle_invoice(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> InvoiceSettlementResponse:
-    """F64-3b: full settlement at the cash the bank actually received."""
+    """F64-3b/P3: one receipt, the document portion it settles, its cash."""
     try:
         return await InvoiceService.settle_invoice(db, invoice_id, data)
     except (InvoiceNotFoundError, InvoiceServiceError) as exc:
+        raise _invoice_error(exc) from exc
+
+
+@router.get(
+    "/{invoice_id}/settlements",
+    response_model=InvoiceSettlementsResponse,
+    summary="Read every settlement and the invoice's remaining document",
+    responses={404: {"description": "Invoice not found"}},
+)
+@isolated(auth="authenticated", scope="entity:required", module="invoices", access="read")
+async def list_settlements(
+    invoice_id: uuid.UUID,
+    db: AsyncSession = Depends(get_db),
+) -> InvoiceSettlementsResponse:
+    """All allocations in settlement-date order, with the document balance."""
+    try:
+        return await InvoiceService.list_settlements(db, invoice_id)
+    except InvoiceNotFoundError as exc:
         raise _invoice_error(exc) from exc
 
 
