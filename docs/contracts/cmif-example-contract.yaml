@@ -22,6 +22,13 @@ contract:
   functional_currency: GBP
   tolerance: "0.00"                   # accounting is exact to the penny
   grade: certified                    # certified | single_source (see §3 A1)
+  # Machine-readable limitations, printed on the certificate AND rendered in the app.
+  # This entity holds stock (account 1200) and v1 has no inventory engine (D8), so
+  # COGS is journaled by hand and gross margin is not trustworthy until it is:
+  #  - the P&L / gross-margin report carries a visible caveat
+  #  - the continuity seal's stock control check is `unverified`, never `passed`
+  #  - [] means no qualification
+  qualifications: [unmanaged_inventory]
 
 # -----------------------------------------------------------------------------
 # Anchor: what was extracted, and proof the source stopped moving.
