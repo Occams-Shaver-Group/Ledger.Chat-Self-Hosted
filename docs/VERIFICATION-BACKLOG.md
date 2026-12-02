@@ -122,13 +122,24 @@ Status values: `open` (never run), `blocked` (cannot run here), `partial`
 
 | | |
 |---|---|
-| **Claim** | Zero cross-tenant and cross-entity leaks. |
-| **Slice** | T8 (`TENANCY-ISOLATION.md` §5, tests 3–4) |
-| **Status** | `open` |
-| **What was run** | Nothing. Individual tests exist (resolution, unspoofability, entity filtering) but the matrix is not generated from the manifest. |
-| **What remains unproven** | The systematic form: for every entity-scoped route in the manifest, a caller scoped to A cannot reach B. |
-| **To prove it** | Generate the matrix from `tests/fixtures/route_manifest.json` and run it. |
-| **Blocks** | The programme's acceptance criterion. |
+| **Claim** | Every declared isolation property is enforced, on every route. |
+| **Slice** | T8 (`T8-adversarial-matrix.md`) |
+| **Status** | `verified` for the no-database half; **root isolation is V10** |
+| **What was run** | 281 generated cases from `tests/fixtures/route_manifest.json`: 127 entity-scoped HTTP routes refuse a malformed `X-Entity-Id` with 400; 126 of them refuse a *missing* entity with 400; 32 non-entity routes are **not** refused, proving the binding follows the declaration rather than applying globally. No database is needed because the binding runs before body validation and before any session opens — verified directly (`POST /api/v1/coa/` → 400, not 422). |
+| **What it found** | T7 §5 claimed `documents` was the only `tenant`-scoped surface over an entity-scoped model. A second existed: `GET /entities/{entity_id}/tax-registrations` took the entity in the path, filtered correctly, and bound no scope — so `enforce` would have 500'd it. Fixed by teaching the binding to accept a path parameter and reclassifying the route. |
+| **What remains** | That a scoped request cannot *reach* another entity's rows. The matrix proves enforcement is wired, not that roots are disjoint. |
+
+## V10 — Root isolation at scale
+
+| | |
+|---|---|
+| **Claim** | A request scoped to entity A cannot read or write entity B's rows, on any route. |
+| **Slice** | T8's behavioural half |
+| **Status** | `blocked` — needs: postgres |
+| **What was run** | One end-to-end instance: T6a drives a real request through a real `AsyncSession` over SQLite with a synthetic model and shows entity A sees only A's rows while `off` sees all three. |
+| **What remains unproven** | The same, generalised to the real handlers. They need Postgres-only constructs (`gen_random_uuid()`, `JSONB`, the invitation CHECK), so they cannot be mounted on SQLite. |
+| **To prove it** | With Postgres up: seed two entities with a row each per table, drive every entity-scoped route once per entity, and assert zero overlap — the T8 matrix, run with a database instead of an overridden `get_current_user`. |
+| **Blocks** | The programme's acceptance criterion in its strong form ("zero leaks"). V9 gives "zero unenforced declarations"; this gives "zero reachable rows". |
 
 ---
 

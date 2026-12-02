@@ -707,7 +707,7 @@
     "module": "src/routes/entities.py",
     "path": "/api/v1/entities/{entity_id}/tax-registrations",
     "perm_module": "entities",
-    "scope": "tenant"
+    "scope": "entity:required"
   },
   {
     "access": "write",

@@ -336,7 +336,7 @@ async def get_entity_route(
     status_code=status.HTTP_200_OK,
     responses={404: {"description": "Entity not found"}},
 )
-@isolated(auth="authenticated", scope="tenant", module="entities", access="read")
+@isolated(auth="authenticated", scope="entity:required", module="entities", access="read")
 async def entity_tax_registrations_route(
     entity_id: uuid.UUID,
     current_user: User = Depends(get_current_user),

@@ -199,7 +199,7 @@ def test_conflicting_signals_are_refused(monkeypatch: pytest.MonkeyPatch) -> Non
         params={ENTITY_QUERY_PARAM: str(OTHER_ENTITY)},
     )
     assert response.status_code == 400
-    assert "different entities" in response.json()["detail"]
+    assert "more than one entity" in response.json()["detail"]
 
 
 @pytest.mark.parametrize("mode", ["log", "enforce"])
@@ -337,9 +337,14 @@ def test_the_socket_binds_its_own_entity_scope() -> None:
 
 
 def test_every_entity_scoped_route_in_the_manifest_is_bound() -> None:
-    """115 of 160 routes is a number a reader should be able to check."""
+    """A number a reader should be able to check, and to see move.
+
+    128 = the 127 HTTP entity routes plus the chat WebSocket; it was 127 before
+    the T8 matrix moved ``/entities/{entity_id}/tax-registrations`` out of
+    ``tenant`` once the binding learned to read a path parameter.
+    """
     scoped = [r for r in _manifest() if r["scope"] in ENTITY_SCOPES]
-    assert len(scoped) == 127, len(scoped)
+    assert len(scoped) == 128, len(scoped)
     assert {r["scope"] for r in scoped} == {"entity:required", "entity:optional"}
 
 
@@ -487,3 +492,67 @@ def test_an_enforced_route_refuses_before_touching_the_database(
 
     assert response.status_code == 400
     assert ENTITY_HEADER in response.json()["detail"]
+
+
+# ---------------------------------------------------------------------------
+# A path parameter named entity_id is a third signal
+# ---------------------------------------------------------------------------
+#
+# Found by the T8 matrix: ``GET /entities/{entity_id}/tax-registrations`` takes
+# the entity in the URL. It filtered correctly with its own predicate and never
+# leaked, but it bound no scope -- so ``enforce`` would have raised on its query.
+# Accepting the path as a signal lets it declare the truth instead of being
+# exempted.
+
+
+def _path_app() -> FastAPI:
+    router = APIRouter(route_class=PermissionRoute)
+
+    @router.get("/rows/{entity_id}")
+    @isolated(auth="authenticated", scope="entity:required", module="coa", access="read")
+    async def by_path(entity_id: str) -> dict[str, Any]:
+        return {"entity": str(current_entity_scope.get())}
+
+    app = FastAPI()
+    app.router.route_class = PermissionRoute
+    app.include_router(router)
+    app.dependency_overrides[get_current_user] = _owner
+    return app
+
+
+def test_a_path_entity_is_bound(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ENTITY_SCOPE_MODE", "log")
+    response = TestClient(_path_app()).get(f"/rows/{ENTITY}")
+    assert response.status_code == 200
+    assert response.json()["entity"] == str(ENTITY)
+
+
+def test_a_path_entity_satisfies_a_required_route(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The whole point: ``entity:required`` and a path value is not "missing"."""
+    monkeypatch.setenv("ENTITY_SCOPE_MODE", "enforce")
+    response = TestClient(_path_app()).get(f"/rows/{ENTITY}")
+    assert response.status_code == 200
+    assert response.json()["entity"] == str(ENTITY)
+
+
+def test_a_header_that_disagrees_with_the_path_is_refused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Three signals, one entity. A differing header is a widening attempt."""
+    monkeypatch.setenv("ENTITY_SCOPE_MODE", "log")
+    response = TestClient(_path_app()).get(
+        f"/rows/{ENTITY}", headers={ENTITY_HEADER: str(OTHER_ENTITY)}
+    )
+    assert response.status_code == 400
+    assert "more than one entity" in response.json()["detail"]
+
+
+def test_a_header_that_agrees_with_the_path_is_accepted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ENTITY_SCOPE_MODE", "enforce")
+    response = TestClient(_path_app()).get(
+        f"/rows/{ENTITY}", headers={ENTITY_HEADER: str(ENTITY)}
+    )
+    assert response.status_code == 200
+    assert response.json()["entity"] == str(ENTITY)

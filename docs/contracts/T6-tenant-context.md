@@ -21,9 +21,11 @@ Two signals, and **they must agree**:
 |---|---|
 | `X-Entity-Id` header | Canonical. Uniform; works on every route. |
 | `entity_id` query parameter | Already how callers pass it (F39). Kept so there is no flag day. |
+| `entity_id` path parameter | Added in T8: several routes spell the entity into the URL (`/entities/{entity_id}/tax-registrations`). Without this signal they had to stay `tenant`-scoped and were therefore unbound. |
 
-If both are present and name different entities the request is refused with
-**400**. Choosing one would be a policy a caller could exploit by sending both;
+If **any two** are present and name different entities the request is refused
+with **400** — the check is over however many signals a request carries, not
+over a pair. Choosing one would be a policy a caller could exploit by sending both;
 refusing is the only answer that cannot smuggle a second entity past a client
 that believes it is bound to the first.
 

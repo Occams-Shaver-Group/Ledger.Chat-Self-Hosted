@@ -108,6 +108,15 @@ TAXONOMY_OVERRIDES: dict[tuple[str, str], tuple[str, str]] = {
     ("auth", "/api/v1/auth/invites/accept"): ("self", "public"),
     ("entities", "/api/v1/entities/setup-options"): ("tenant", "public"),
     ("chat", "/api/v1/ws/chat/{session_id}"): ("entity:required", "public"),
+    # T8 matrix finding: this route takes the entity in the PATH and queries
+    # entity_tax_registrations, an entity-scoped table. It declared ``tenant``
+    # -- correct by its own predicate, but unbound, so ``enforce`` would have
+    # raised on its query. Once the binding learned to read a path parameter,
+    # the honest declaration became ``entity:required``.
+    ("entities", "/api/v1/entities/{entity_id}/tax-registrations"): (
+        "entity:required",
+        "authenticated",
+    ),
 }
 
 # There is no access exception: GET⇒read holds for every route.  Invitation

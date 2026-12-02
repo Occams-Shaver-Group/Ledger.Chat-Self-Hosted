@@ -136,17 +136,37 @@ def resolve_entity_id(request: Any, *, required: bool) -> uuid.UUID | None:
     """
     header = (request.headers.get(ENTITY_HEADER) or "").strip()
     query = (request.query_params.get(ENTITY_QUERY_PARAM) or "").strip()
+    # A path parameter named ``entity_id`` is a third signal. Several routes
+    # spell the entity into the URL (``/entities/{entity_id}/tax-registrations``),
+    # and before this they had to stay ``tenant``-scoped -- correct by their own
+    # predicate, but unbound, so ``enforce`` would raise on their queries. The
+    # T8 matrix found that; accepting the path signal is what lets them declare
+    # the truth instead of being exempted.
+    path = str(request.path_params.get(ENTITY_QUERY_PARAM) or "").strip()
 
     from_header = _parse(header, ENTITY_HEADER) if header else None
     from_query = _parse(query, f"{ENTITY_QUERY_PARAM} query parameter") if query else None
+    from_path = _parse(path, f"{ENTITY_QUERY_PARAM} path parameter") if path else None
 
-    if from_header is not None and from_query is not None and from_header != from_query:
+    named = {
+        source: value
+        for source, value in (
+            (ENTITY_HEADER, from_header),
+            ("query", from_query),
+            ("path", from_path),
+        )
+        if value is not None
+    }
+    if len(set(named.values())) > 1:
         raise _invalid(
-            f"{ENTITY_HEADER} and the {ENTITY_QUERY_PARAM} query parameter name "
-            "different entities; send one, or make them agree"
+            "the request names more than one entity ("
+            + ", ".join(sorted(named))
+            + "); they must agree"
         )
 
     entity_id = from_header if from_header is not None else from_query
+    if entity_id is None:
+        entity_id = from_path
 
     if entity_id is None and required:
         raise _invalid(

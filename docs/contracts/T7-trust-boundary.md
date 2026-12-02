@@ -129,7 +129,23 @@ assignment".
 
 **The consequence must be honoured:** `enforce` cannot be armed until every
 tenant-scoped route over an `EntityScoped` model is either resolved or exempted.
-Documents is currently the only one; the T8 matrix is what proves that sentence.
+
+**Correction (T8).** §5 originally said "documents is currently the only one".
+That was wrong, and it was wrong in the way that matters: it was a coverage
+claim with no scan behind it. The T8 matrix found a second surface —
+`GET /entities/{entity_id}/tax-registrations`, which takes the entity in the
+**path**, filtered correctly with its own predicate, and therefore never leaked
+— but bound no scope, so `enforce` would have raised on its query. It is fixed
+by declaration rather than exempted: the binding now accepts a path parameter
+named `entity_id` as a third signal, and the route declares `entity:required`.
+See `T8-adversarial-matrix.md` §4.
+
+The honest residue: **documents is now the only *known* surface, established by
+reading the service**, not by a complete static scan. Static reachability turned
+out to be unreliable in both directions (it misses a model reached through a
+service and over-flags a module that imports a model another route uses), so the
+complete enumeration is a **runtime** measurement — arm `log`, drain
+`violations()` — not a source scan.
 
 ## 6. Deferred: JWT refresh
 
