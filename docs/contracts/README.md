@@ -43,6 +43,16 @@ the code and `README.md` describe what exists now.
 | [F69](F69-advice-harness.md) | Accounting-advice harness: full COA snapshot, long-form answer, policy options |
 | [F70](F70-bug-report-status.md) | Honest bug-report status when GitHub filing fails |
 
+## Non-feature documents
+
+Not every file here specifies a feature. These are design contracts that bind future work
+rather than record shipped work.
+
+| Document | Purpose |
+|---|---|
+| [MIGRATION-CAM.md](MIGRATION-CAM.md) | Accounting data migration: Mode A cutover, the CMIF canonical model, the AI Audit Vault, and the Ledger.Chat Migration Certificate issued through Certified Agentic Migration. Design contract, not implemented. |
+| [cmif-example-contract.yaml](cmif-example-contract.yaml) | One worked migration contract: field dictionary, invariants, clearing rules, umbrella seal. Synthetic but internally consistent. |
+
 ## Gap
 
 **36 contract files exist** (F0–F70 — the notation skips numbers that were merged or dropped; the table above lists every file).
