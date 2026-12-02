@@ -25,6 +25,7 @@ Recorded because they bound the build and are expensive to reverse.
 | D4 | **The £250 service uses the method + CAM and issues the certificate.** | The certificate is the deliverable that justifies the fee, and it must be a different class of proof, not "we ran the same script for you". |
 | D5 | **Accounting-specific model.** The engine stays generic; the contract vocabulary is accounting. | No EBA/loan vocabulary in the product. `npl` naming does not leak into ledger.chat. |
 | D6 | **No Apideck, no Flatfile, no OneSchema.** | File-first import. A unified API is optional convenience at most, never an architecture. |
+| D7 | **Tier B sub-ledgers are v1.** A cutover is one-shot: anything omitted cannot be added later without a second migration, after the source is cancelled. | v1 ships a `scheduled_postings` engine (three of the four collapse into it) plus a dimension on postings. See §4. |
 
 The gap between D3 and D4 is the product ladder and must stay honest:
 
@@ -131,17 +132,47 @@ four sources rather than four times against one.
 | `open_ap_items` | `external_id` | bills, supplier credits, supplier overpayments |
 | `uncleared_bank` | `external_id` | items in transit at cutover, per bank account |
 
-### Tier B — required when the client has them
+### Tier B — mandatory in v1
 
-Detected by the pre-migration health check, not assumed absent.
+**Decision D7 (2026-12-02): Tier B is v1, not an extension.** A cutover is a one-shot event:
+anything omitted cannot be added later without a second migration and a reopening, by which
+time the client has cancelled the source system and the schedule no longer exists anywhere.
+"All one hit" settles it.
 
-| Entity | Why it cannot be reduced to a balance |
-|---|---|
-| `fixed_assets` | cost, acquired date, accumulated depreciation, method and life are needed for month 2 to depreciate correctly |
-| `prepayment_schedules` | deferred income/expense release over remaining months |
-| `loan_schedules` | principal/interest split of future repayments |
-| `stock_valuation` | quantity and unit cost for COGS on next sale |
-| `dimensions` | Xero tracking, QBO class/location, MYOB job, Sage department — **a target schema gap, not only a migration gap** |
+This is a bigger commitment than it looks, because **migrating a sub-ledger requires the
+target to have one.** The app today has no fixed-asset register, no depreciation run, no
+prepayment release, no loan schedule and no inventory model — `depreciation()` and
+`prepayment()` in `constructors/entry_constructors.py` post a *single* journal from supplied
+arguments and generate nothing. Importing a register into a table the product cannot act on
+moves the data and loses the behaviour anyway.
+
+The cheap, faithful answer is that **three of the four are the same object**: a depreciation
+schedule, a prepayment release schedule and a loan amortisation are each a dated series of
+balanced journal legs. One generic `scheduled_postings` model serves all three, and the
+period-close posts from it:
+
+| Entity | v1 mechanism | Product work |
+|---|---|---|
+| `fixed_assets` | register rows **plus** their generated `scheduled_postings` | one model, one period-close hook |
+| `prepayment_schedules` | same model | none extra |
+| `loan_schedules` | same model | none extra |
+| `stock_valuation` | imported snapshot; **COGS on future sales is a named limitation** unless inventory is built | decision required, see below |
+| `dimensions` | nullable dimension on postings + a mapping table | one column, filter, mapping UI |
+
+Two consequences worth stating before anyone estimates it:
+
+1. **Importing the schedule rather than regenerating it is more faithful, not lazier.** The
+   source computed those legs with its own rounding; re-deriving them in ledger.chat
+   guarantees a cent of drift against the source at the first period end. The imported plan
+   is therefore authoritative, reviewable, and curtailable — but the certificate must say
+   *carried from the source, not regenerated*.
+2. **Stock is the one that does not collapse into the pattern.** A valuation is not a
+   schedule. Without an inventory engine the app can hold the opening quantity and unit cost
+   but cannot compute cost of goods sold on the next sale, so the stock control account will
+   drift from the valuation from month one. Either build simple average-cost inventory in v1,
+   or qualify it in the health check ("does the source hold stock on the balance sheet?"),
+   import the snapshot, and disclose that COGS is journaled manually. Drop-shippers and
+   digital-goods sellers never hit this; a stock-holding retailer always does.
 
 Tier B rows are balances *plus their future behaviour*. Importing only the balance is what
 makes a migration look correct at cutover and break in month two.
@@ -209,6 +240,10 @@ requires a remediation decision; `warning` is disclosed in the exception report.
 | Portfolio | `book bank + Σ uncleared = bank statement balance` | critical |
 | Portfolio | `Σ output VAT − Σ input VAT = declared VAT position` | critical |
 | Clearing | Conversion Clearing is `0.00` after commit, or the residual is classified and signed | critical |
+| Schedule | every `scheduled_postings` row is balanced, and each row's date is after the cutover date | critical |
+| Schedule | the schedule is complete: no gap between cutover and the final row, and the final row reaches end of life / maturity | critical |
+| Schedule | the opening balance and the schedule agree: `opening NBV / remaining pre-payment / outstanding principal + Σ remaining legs = the carrying amount imported` | critical |
+| Schedule | the schedule is tied to its parent register row; an orphan leg fails | critical |
 | Metamorphic | partition additivity: per-currency subtotals sum to this entity's total | critical |
 | Metamorphic | determinism: the same bundle reproduces the same Merkle root | critical |
 | Metamorphic | **reversibility: the TB read from the target engine equals the declared TB** | critical |
@@ -233,6 +268,10 @@ One page, signed by the client's accountant and by ledger.chat:
 - every control: declared / derived / target-read, exact figures, pass or fail
 - invariants: run, passed, quarantined (with worklist reference), waived (with sign-off)
 - conversion clearing residual: `0.00`, or a classified residual with a reason
+- **future postings**: which sub-ledger schedules were carried in (counts per kind), and that
+  they are the **source's** schedule, not regenerated by ledger.chat
+- **stock limitation**, only where it applies: opening valuation imported, COGS journaled
+  manually until inventory exists
 - determinism: re-running the import reproduces root `sha256:…`
 - evidence chain root and the re-verification command
 - validity statement: true as at cutover; superseded by the continuity seal at `<date>`
@@ -285,7 +324,7 @@ corrections to the obvious method.
 | 2 | Unapplied credits, prepayments, supplier overpayments | AR/AP variance in month one |
 | 3 | Uncleared bank items at cutover | duplicate expenses on the first feed import |
 | 4 | Cash-basis tax carryover — `tax_code` + `tax_amount` on every open item | the next return is wrong |
-| 5 | **Ongoing-behaviour sub-ledgers** — fixed assets, prepayment/deferred income schedules, loan schedules, stock valuation | balances import fine, then month two breaks |
+| 5 | **Ongoing-behaviour sub-ledgers** — fixed assets, prepayment/deferred income schedules, loan schedules, stock valuation | balances import fine, then month two breaks. **v1 (D7)**: carried as `scheduled_postings`; stock is the exception, see §4 |
 | 6 | **FX on open items** — original transaction rate, not the cutover rate | realised FX on settlement is wrong |
 | 7 | **Dimensions** — tracking categories, classes, locations, jobs, departments | cost-centre clients lose them silently; the target has no such concept |
 | 8 | **Clearing residual must be explained, not tolerated** | an unallocated item hides as "close enough" |
@@ -357,6 +396,8 @@ parallel. Estimates are build-days, not calendar days.
 |---|---|---|
 | A1 | CMIF staging tables + migrations; importer entry point; `migration_mode` control-account bypass | A CMIF bundle lands in staging with no writes to the live ledger |
 | A2 | Atomic commit: opening TB + open items + clearing posted as one batch | Reversibility invariant passes against the app's own TB report |
+| A2b | `scheduled_postings` engine: model, migration, period-close posting run, curtail/amend, register link | A depreciation, a prepayment release and a loan repayment all post from imported schedules with no manual journal |
+| A2c | Dimension on postings + mapping from source tracking/class/job/department | A client with cost centres sees them on the imported history and on new postings |
 | A3 | Cutover self-check (self-serve grade): balances, AR/AP tie, clearing nets to zero, counts | A deliberately broken bundle is refused with a plain-English reason |
 | A4 | AI Audit Vault: structured archive + document vault + the fixed query set | "AWS spend in 2024" answers from `SELECT SUM`, citing transaction ids, with zero model arithmetic |
 | A5 | Migration record + certificate viewer + run bundled `verify.py` | A certificate issued by CAM re-verifies inside the app, offline |
@@ -402,6 +443,8 @@ edge cases are the product.
 | A client cannot or will not produce a GL export, only a TB | Single-source certificate grade, declared on its face; price is unchanged but the claim is narrower |
 | The client keeps posting after "switch-off" | Freeze proof fails, migration is re-run; this is a gate, not a warning |
 | Tier B sub-ledgers absent from the source export | Pre-migration health check enumerates what the source can produce and marks the gap in the report and the certificate |
+| Stock-holding client with no inventory engine | Qualify at the health check; import the valuation snapshot and disclose that COGS is journaled manually. Accepting a stock-holding retailer without this disclosure is not permitted |
+| The carried schedule drifts from what the source would have posted | The schedule is imported, not regenerated, so it cannot drift by construction; the certificate says so. Regeneration is only ever an explicit, signed amendment |
 | CAM synthesis loop unbuilt | v1 contract is agent-synthesised and human-signed, which CAM requires anyway |
 | Certificate overclaimed | Negative scope printed on every certificate; the union of "transferred", "reconciled" and "correct" is never implied |
 | Reserved: two source exports that disagree at the cent | This is the A1 case and the whole reason for three-way reconciliation |

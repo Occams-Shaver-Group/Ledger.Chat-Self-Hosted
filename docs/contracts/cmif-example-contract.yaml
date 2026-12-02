@@ -207,6 +207,27 @@ templates:
       asset_account:    {type: string,  mandatory: true, ref: "coa_accounts.account_code"}
       dep_account:      {type: string,  mandatory: true, ref: "coa_accounts.account_code"}
 
+  scheduled_postings:
+    description: >
+      Future journal legs carried from the source — depreciation, prepayment or
+      deferred-income release, loan amortisation. Imported as data, NOT regenerated:
+      the source computed these legs with its own rounding, and re-deriving them
+      guarantees a cent of drift at the first period end. One schedule row per leg.
+    file: scheduled_postings.csv
+    key: [external_id, sequence]
+    fields:
+      external_id:        {type: string, mandatory: true}
+      parent_kind:        {type: enum,   mandatory: true,
+                           values: [fixed_asset, prepayment, deferred_income, loan]}
+      parent_external_id: {type: string, mandatory: true}
+      sequence:           {type: int,    mandatory: true, min: "1"}
+      posting_date:       {type: date,   mandatory: true}    # must be AFTER cutover
+      debit_account:      {type: string, mandatory: true, ref: "coa_accounts.account_code"}
+      debit_amount:       {type: decimal, mandatory: true, min: "0"}
+      credit_account:     {type: string, mandatory: true, ref: "coa_accounts.account_code"}
+      credit_amount:      {type: decimal, mandatory: true, min: "0"}
+      memo:               {type: string, mandatory: false}
+
 # -----------------------------------------------------------------------------
 # Invariants. Expressions compile through an AST-whitelisted evaluator — no eval,
 # no reachable interpreter. Severity: critical = certification blocker;
@@ -326,6 +347,38 @@ invariants:
       severity: critical
       source: "a residual means an unallocated item or a source error — classify it, do not round it away"
       rule: "balance('9998') == 0 or exists(classification_artifact.signed_by == signatory.accountant)"
+
+  schedule:
+    - id: INV-SCHED-BALANCED
+      template: scheduled_postings
+      severity: critical
+      source: "every future leg is a balanced journal"
+      rule: "debit_amount == credit_amount"
+
+    - id: INV-SCHED-AFTER-CUTOVER
+      template: scheduled_postings
+      severity: critical
+      source: "the schedule is the FUTURE; anything at or before cutover belongs in the opening TB"
+      rule: "posting_date > contract.cutover_date"
+
+    - id: INV-SCHED-PARENT
+      severity: critical
+      source: "no orphan legs"
+      check: "scheduled_postings.parent_external_id resolves within its parent_kind template"
+
+    - id: INV-SCHED-COVERS-LIFE
+      severity: critical
+      source: "the schedule is complete: it reaches end of life, maturity or full release with no gap"
+      rule: "max(posting_date by parent) == parent_end_date and no missing period between cutover and parent_end_date"
+
+    - id: INV-SCHED-TIES-TO-CARRYING-AMOUNT
+      severity: critical
+      source: "the opening balance and the remaining schedule agree"
+      rule: |
+        fixed_asset:   net_book_value == cost - accumulated_dep
+                       and sum(remaining debit legs) == net_book_value - residual_value
+        prepayment:    balance == sum(remaining credit legs)
+        loan:          outstanding_principal == sum(remaining principal components)
 
   metamorphic:
     - id: MR-PARTITION-ADDITIVITY
