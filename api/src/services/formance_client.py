@@ -114,13 +114,42 @@ def _normalise_transaction(tx: dict[str, Any]) -> dict[str, Any]:
                 "asset": asset,
             }
         )
+    txid = tx.get("txid")
+    if txid is None:
+        # v2.3.21 names it ``id``. Recorded from the live server: a create
+        # returns {"data": {"id": 6, ...}} and no ``txid`` field at all.
+        txid = tx.get("id")
     return {
-        "txid": tx.get("txid"),
+        "txid": txid,
         "reference": tx.get("reference"),
         "timestamp": tx.get("timestamp"),
         "metadata": tx.get("metadata") or {},
         "postings": postings,
     }
+
+
+def _created_transaction_id(payload: Any) -> Optional[int]:
+    """Id of the transaction just created, from either observed envelope.
+
+    v2.3.21 answers a **single object** under ``data`` with the id in ``id``:
+
+        {"data": {"id": 6, "postings": [...], ...}}
+
+    Older/other shapes put a **list** under ``data`` and may name the field
+    ``txid``.  Both are accepted rather than assumed: this used to index
+    ``data[0]`` unconditionally, which raised ``KeyError: 0`` *after* the
+    transaction had been committed -- so every retry created another one.
+    """
+    if not isinstance(payload, dict):
+        return None
+    data = payload.get("data")
+    if isinstance(data, dict):
+        txid = data.get("id")
+        return txid if txid is not None else data.get("txid")
+    if isinstance(data, list) and data and isinstance(data[0], dict):
+        txid = data[0].get("id")
+        return txid if txid is not None else data[0].get("txid")
+    return None
 
 
 def _cursor_data(payload: Any) -> tuple[dict[str, Any], list[Any]]:
@@ -181,12 +210,7 @@ class FormanceClient:
             resp.raise_for_status()
             payload = resp.json()
 
-        rows: list[Any] = []
-        if isinstance(payload, dict):
-            rows = payload.get("data") or []
-        txid: Optional[int] = None
-        if rows and isinstance(rows[0], dict):
-            txid = rows[0].get("txid")
+        txid = _created_transaction_id(payload)
         return {"txid": txid}
 
     async def get_transaction(
@@ -287,13 +311,17 @@ class FormanceClient:
         Requests the maximum page size so any realistic chart of accounts
         fits a single page (the default is 15).
         """
-        params: dict[str, Any] = {"pageSize": 1000}
+        params: dict[str, Any] = {"pageSize": 1000, "expand": "volumes"}
         if address:
             params["address"] = address
 
         async with httpx.AsyncClient(timeout=30.0) as client:
+            # ``/balances`` does not exist in v2.3.21 (it answers 404).  Balances
+            # are an expansion of the accounts collection; verified against the
+            # live server, which returns per-account ``volumes`` as
+            # ``{asset: {input, output, balance}}`` in minor units.
             resp = await client.get(
-                f"{self.base_url}/{ledger}/balances",
+                f"{self.base_url}/{ledger}/accounts",
                 params=params,
             )
             resp.raise_for_status()
@@ -304,14 +332,17 @@ class FormanceClient:
         for row in rows:
             if not isinstance(row, dict):
                 continue
-            for addr, assets in row.items():
-                balances: dict[str, str] = {}
-                if isinstance(assets, dict):
-                    for asset, value in assets.items():
-                        balances[str(asset)] = _minor_to_major(value, asset)
-                data.append(
-                    {"address": str(addr), "balances": balances}
-                )
+            addr = row.get("address")
+            if addr is None:
+                continue
+            balances: dict[str, str] = {}
+            volumes = row.get("volumes")
+            if isinstance(volumes, dict):
+                for asset, value in volumes.items():
+                    if isinstance(value, dict):
+                        value = value.get("balance", 0)
+                    balances[str(asset)] = _minor_to_major(value, asset)
+            data.append({"address": str(addr), "balances": balances})
         return {"data": data}
 
     async def health_check(self) -> bool:

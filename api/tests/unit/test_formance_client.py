@@ -300,6 +300,15 @@ async def test_list_transactions_with_cursor(client):
 
 @pytest.mark.asyncio
 async def test_get_balances_normalises(client):
+    """Balances are an EXPANSION of accounts on v2.3.21 (``/balances`` 404s).
+
+    This test used to assert ``GET /main/balances`` with rows shaped
+    ``{address: {asset: amount}}`` -- an endpoint the live server does not have
+    and a shape it does not send. The test agreed with the code because both
+    were written from the same wrong assumption, which is why the 404 survived
+    to production. Rewritten from a payload recorded off the running server;
+    see ``tests/unit/test_formance_client_wire.py``.
+    """
     mock_response = MagicMock()
     mock_response.status_code = 200
     mock_response.json.return_value = {
@@ -307,8 +316,10 @@ async def test_get_balances_normalises(client):
             "pageSize": 15,
             "hasMore": False,
             "data": [
-                {"1000": {"GBP/2": 1000000}},
-                {"3000": {"GBP/2": -1000000}},
+                {"address": "1000", "metadata": {},
+                 "volumes": {"GBP/2": {"input": 0, "output": 0, "balance": 1000000}}},
+                {"address": "3000", "metadata": {},
+                 "volumes": {"GBP/2": {"input": 0, "output": 0, "balance": -1000000}}},
             ],
         }
     }
@@ -327,8 +338,8 @@ async def test_get_balances_normalises(client):
         ]
     }
     mock_client.__aenter__.return_value.get.assert_called_once_with(
-        "http://formance:3068/main/balances",
-        params={"pageSize": 1000},
+        "http://formance:3068/main/accounts",
+        params={"pageSize": 1000, "expand": "volumes"},
     )
 
 
@@ -348,8 +359,8 @@ async def test_get_balances_filtered(client):
         await client.get_balances("main", address="users:001")
 
     mock_client.__aenter__.return_value.get.assert_called_once_with(
-        "http://formance:3068/main/balances",
-        params={"pageSize": 1000, "address": "users:001"},
+        "http://formance:3068/main/accounts",
+        params={"pageSize": 1000, "expand": "volumes", "address": "users:001"},
     )
 
 

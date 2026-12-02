@@ -68,10 +68,10 @@ that resolves can never fail for missing class — a genuinely good foundation.
 | Transaction `reference` | ✅ | `JE-YYYY-NNNN`, `formance_client.py:150` |
 | Transaction `metadata` | ✅ | `transaction_id` + description |
 | Transaction `timestamp` | ✅ | client accepts it |
-| **Multi-asset postings in one transaction** | ❌ | builder stamps one `{currency}/2` on every posting — `transaction_service.py:216` |
+| **Multi-asset postings in one transaction** | ❌ | builder stamps one `{currency}/2` on every posting — `transaction_service.py:216`. **The ledger accepts it (verified live, §7); our builder cannot emit it.** |
 | **Posting-level metadata** | ❌ | nothing sets it |
 | **`revert` endpoint** | ❌ | reversals are new journals (see §4.8) |
-| **Batch/bulk create** | ❌ | one transaction per call |
+| **Batch/bulk create** | ❌ | no endpoint at the expected path (405); one transaction per call |
 | **Dry run** | ❌ | — |
 | **Balance enforcement** | ❌ | every source is `allowing unbounded overdraft` — `formance_client.py:88` |
 | Account metadata, volumes, exporters | partial | F9 report engine reads balances |
@@ -97,7 +97,8 @@ revalued (`fx_revaluation.py` writes a base-currency journal). Consequences:
   is a GBP balance that was *derived* from one.
 - A marketplace that settles in EUR into a GBP bank account cannot be represented
   as one transaction — which is exactly what Formance's multi-asset postings are
-  for. This is a **functionality Formance has and we cannot reach.**
+  for. This is a **functionality Formance has and we cannot reach**, and the live
+  probe (§7) confirms it is reachable: two assets in one transaction return 200.
 - If a rate is later corrected, the historical postings are not re-derivable from
   the ledger; they are what they were.
 
@@ -234,16 +235,82 @@ Ordered so that each step unblocks a class of platforms rather than one platform
 5. **COGS on sale** (F4) — a `sales-invoice-with-cogs` or an inventory move; only
    needed once stock is tracked.
 
-## 7. What I could not verify here
+## 7. Live verification — run against the real ledger, 2026-12-02
 
-- That Formance **v2.3.21** (the pinned image) supports multi-asset postings within
-  one transaction. The API shape says postings each carry `asset`, and Formance
-  documents multi-asset modelling, but the version should be confirmed against the
-  running image before F1 is designed around it.
-- Whether posting-level metadata exists in v2.x. Not asserted anywhere above.
-- Anything requiring a live ledger: F10.
+The open question was whether Formance **v2.3.21** accepts multi-asset postings.
+It does — along with more than expected. Probes ran against
+`ghcr.io/formancehq/ledger` **v2.3.21** on `thebrick` (`127.0.0.1:3068`), inside a
+scratch ledger, so no existing ledger was touched.
 
-## 8. Method
+| Probe | Result | Meaning |
+|---|---|---|
+| Two assets in one transaction (`USD/2` + `GBP/2`) | **200** | multi-asset postings work; **F1 is closable** |
+| `JPY/0 100` | **200** | zero-decimal assets fine; **F2 limit is ours, not the ledger's** |
+| `BTC/8 12345678` | **200** | 8-decimal assets fine |
+| Transaction `metadata` with a nested object | **400** | metadata is `map[string]string` only — flatten or JSON-encode |
+| Source negative without overdraft clause | **400 `INSUFFICIENT_FUND`** | the ledger *would* enforce balances (**F9 confirmed**) |
+| Same with `allowing unbounded overdraft` | **200** | we disable that check on every source, deliberately |
+| `POST /transactions/batch` | **405** | no batch endpoint at that path |
+| `POST /transactions/dry-run` | **405** | no dry-run at that path |
+| `DELETE /{ledger}` | **405** | **a ledger cannot be deleted through the API** |
+| Transaction `revert` | not reached | the probe could not get an id back — see below |
+
+### Three live defects in our client, found by these probes
+
+All three were invisible to the test suite because **every test mocked
+`create_transaction` or faked the ledger**. The tests encoded the same
+assumptions as the code, so they agreed with each other and both were wrong.
+
+1. **`create_transaction` raised after a successful post.** v2.3.21 answers
+   `{"data": {"id": 6, ...}}` — an *object*, id in `id`. The client did
+   `rows[0].get("txid")` on it → `KeyError: 0`. The transaction was already
+   committed, so the caller caught the exception, logged "failed to post", and
+   queued the payload for retry — **and every retry created another
+   transaction**. Reproduced live: `KeyError: 0` at `formance_client.py:188`.
+2. **`get_transaction` lost the id.** `_normalise_transaction` read `txid`; the
+   wire field is `id`, so every transaction came back `txid: null`.
+3. **`get_balances` requested an endpoint that does not exist.**
+   `GET /{ledger}/balances` → **404**. Balances are an expansion of the accounts
+   collection: `GET /{ledger}/accounts?expand=volumes`, rows shaped
+   `{"address": ..., "volumes": {"GBP/2": {"input","output","balance"}}}`. This
+   means the **parity verifier could never have read a live ledger** — its
+   comparison was against an error.
+
+All three are fixed, with a regression file taken from the recorded payloads
+(`api/tests/unit/test_formance_client_wire.py`). Proven live after the fix:
+create → `{"txid": 8}`, get → `txid 8`, balances → `1100 +20.00 / 4000 -20.00`.
+
+### Consequence for the eCommerce plan
+
+The correctors were never the weak link. **The transport under them was.** It is
+worth stating plainly: the mirror had never reliably worked against the pinned
+version, and nothing in the suite could have told us. Before the wrapper is
+built, the mirror needs one end-to-end run against the live ledger with a real
+journal — that is V1/V3's command, and it is now cheap to do.
+
+### Housekeeping
+
+The probes ran inside `probe-cov-1796250407`. It **cannot be removed** — there
+is no delete-ledger endpoint (405), and ledgers share storage rather than each
+owning a schema, so removing it means surgery on shared tables. It is left in
+place deliberately and named here. It contains probe transactions only.
+
+Also noted: the deployment runs `ghcr.io/formancehq/ledger:latest`, whose current
+label happens to be 2.3.21. The label and the tag can diverge on the next pull;
+pin the digest before production.
+
+## 8. What I could not verify here
+
+- **Posting-level metadata**: not probed. Transaction metadata is
+  `map[string]string`; whether postings can carry their own is unconfirmed.
+- **`revert`**: the probe could not retrieve a transaction id (defect 1 above)
+  before running it. Now that ids parse, this is a one-call check — but it is
+  not done, so nothing in this document depends on it.
+- Anything requiring the application to be running: there is no API container
+  on thebrick, only its database. The mirror path is proven at the client layer,
+  not inside a live request.
+
+## 9. Method
 
 Read, in this order: `src/services/transaction_service.py` (posting builder, mirror
 trigger), `src/constructors/{__init__,entry_constructors,facts}.py`,

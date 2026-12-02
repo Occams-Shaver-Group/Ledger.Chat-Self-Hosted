@@ -156,11 +156,27 @@ mistaken for "needs a Postgres".
 | G4 | Every database gets every table, including an empty `tenants` table. | Cosmetic; one chain means one head. | `T6b-tenant-databases.md` §8 |
 | G5 | No slug rename. | Schema is shaped for it; the operation is not implemented. | `T6b-tenant-databases.md` §8 |
 | G6 | `MIGRATION-CAM.md` decisions D1–D8 are committed; no migration has been executed. | Deferred by owner sequencing until the core is stable. | `MIGRATION-CAM.md` |
-| G8 | **The ledger cannot hold two currencies in one transaction**, and amounts are fixed at 2 decimals. | Multi-currency sales are posted at spot in base currency; a marketplace settling EUR into a GBP account cannot be one transaction. Formance supports multi-asset postings; we cannot emit them. | `investigation/FORMANCE-COVERAGE.md` F1/F2 |
+| G8 | **Our builder cannot hold two currencies in one transaction**, and amounts are fixed at 2 decimals. | Multi-currency sales are posted at spot in base currency; a marketplace settling EUR into a GBP account cannot be one transaction. **Verified live 2026-12-02:** the ledger accepts two assets in one transaction (200), `JPY/0` and `BTC/8` too — so the limit is entirely ours. | `investigation/FORMANCE-COVERAGE.md` F1/F2, §7 |
 | G9 | **Greedy Dr↔Cr pairing** in `build_formance_postings`. | Balances are always correct; which credit funded which debit is arbitrary. A marketplace payout mirrors as flows that do not match the payout breakdown. `verify_parity` compares balances, so it cannot detect this. | `investigation/FORMANCE-COVERAGE.md` F3 |
 | G10 | **One full settlement per invoice; credit notes are full-invoice only.** | Partial payments, deposits and partial refunds cannot be recorded. | `investigation/FORMANCE-COVERAGE.md` F5/F6 |
 | G11 | **No COGS/stock relief on sale**; no fee/clearing/refund accounts in any template. | A physical-goods sale leaves inventory untouched; marketplace fees have no conventional home. | `investigation/FORMANCE-COVERAGE.md` F4/F7 |
 | G7 | **No JWT refresh.** `ACCESS_TOKEN_TTL` is 900 s with no refresh token, so users re-enter a password every 15 minutes. | Deliberate: a correct refresh needs rotation + revocation (its own table, migration and revocation story). Sliding renewal of the access token would let a stolen token live forever — worse than nothing. | `T7-trust-boundary.md` §6 |
+
+## Fixed during the Formance investigation (2026-12-02)
+
+Three live defects in `src/services/formance_client.py`, invisible to the suite
+because every test mocked `create_transaction` or faked the ledger. They are
+listed here rather than deleted, for the same reason as the entries above: the
+fact that they were once live is why the regression file exists.
+
+| # | Defect | Fix |
+|---|---|---|
+| C1 | `create_transaction` raised `KeyError: 0` **after** a successful post (v2.3.21 returns `{"data": {"id": …}}`; the client indexed `data[0]` and looked for `txid`). Every retry therefore created another transaction. | `_created_transaction_id` accepts both envelopes and returns `None` rather than raising |
+| C2 | `_normalise_transaction` read `txid`; the wire field is `id`, so every transaction came back `txid: null` | reads `id`, falls back to `txid` |
+| C3 | `get_balances` called `/{ledger}/balances`, which 404s on v2.3.21 — so **parity could never have compared against a live ledger** | reads `/{ledger}/accounts?expand=volumes` and normalises `volumes[asset].balance` |
+
+Regression coverage: `api/tests/unit/test_formance_client_wire.py`, built from
+payloads recorded off the running server.
 
 ## Recording a result
 
