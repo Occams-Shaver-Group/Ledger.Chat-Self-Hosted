@@ -1,0 +1,254 @@
+# Investigation — Formance transaction coverage, before the eCommerce MCP wrapper
+
+**Question asked:** does the API suite drive *every* Formance transaction shape we
+could need, including ones this iteration does not use, so that an MCP wrapper for
+eCommerce platforms can be built on the confident assumption that the correctors
+cover all our needs?
+
+**Verdict:** the pipeline is sound and the 11 existing correctors are well tested,
+but it **cannot currently express half of what an eCommerce integration needs**.
+Three of the gaps are structural — they need a change to the posting builder, not
+a new constructor. Building the MCP wrapper first would mean discovering them one
+platform at a time.
+
+Read this before writing any wrapper code.
+
+---
+
+## 1. What the pipeline actually is
+
+Four stages, and it is worth being precise because the gaps live in different ones:
+
+```
+business event
+  → corrector (src/constructors)      11 catalogue skills → balanced journal legs
+  → journal (TransactionService)      one write path; balanced Dr/Cr, one currency
+  → postings (build_formance_postings) greedy Dr↔Cr pairing → Formance postings
+  → mirror (inline, then outbox)      3 retries, then a durable retry queue
+```
+
+**Crucially, there are two ways in and they do not share a choke point:**
+
+1. the **catalogued correctors** — `skills/catalog/transactions/<id>/SKILL.md`,
+   exactly 11, asserted equal to `CONSTRUCTORS` by
+   `tests/unit/test_constructors.py:1253`;
+2. **any balanced journal** — `TransactionService.create_transaction` accepts
+   whatever `PostingCreate` legs a route or service builds.
+
+So the real invariant is: *anything expressible as a balanced, single-currency,
+two-decimal journal will mirror correctly and be idempotent.* Everything else
+mirrors as something less than what was meant.
+
+## 2. The 11 correctors, and what each posts
+
+| Skill | Legs | Notes |
+|---|---|---|
+| `sales-invoice` | Dr AR (1100) gross · Cr revenue per account · Cr VAT per rate | **No COGS, no stock relief** |
+| `supplier-invoice` | Dr expense/direct cost · Cr AP · Dr input VAT | |
+| `supplier-payment` | Dr AP · Cr bank | |
+| `customer-receipt` | Dr bank · Cr AR | |
+| `bank-transfer` | Dr destination · Cr source | |
+| `card-purchase` | Dr expense + input VAT · Cr bank/card | VAT-inclusive split |
+| `payroll` | wages, employer NI, pension, PAYE/NIC liabilities, net payable | |
+| `depreciation` | Dr depreciation expense · Cr accumulated depreciation (role-resolved) | |
+| `journal-accrual` | Dr · Cr at caller's accounts | the generic escape hatch |
+| `prepayment` | Dr prepayment · Cr bank, then monthly release | |
+| `opening-balances` | multi-line opening equity | |
+
+Account classes are resolved from the book's own COA by canonical class. **All 11
+COA templates expose the same 9 classes** (Asset Bank/CurrentAsset/FixedAsset,
+Liability Current/LongTerm, Equity, Revenue, Expense, DirectCost), so a constructor
+that resolves can never fail for missing class — a genuinely good foundation.
+
+## 3. Formance's surface vs what we use
+
+| Formance capability | Used? | Evidence |
+|---|---|---|
+| Multi-posting transactions | ✅ | one `send` per posting, `formance_client.py:81` |
+| Transaction `reference` | ✅ | `JE-YYYY-NNNN`, `formance_client.py:150` |
+| Transaction `metadata` | ✅ | `transaction_id` + description |
+| Transaction `timestamp` | ✅ | client accepts it |
+| **Multi-asset postings in one transaction** | ❌ | builder stamps one `{currency}/2` on every posting — `transaction_service.py:216` |
+| **Posting-level metadata** | ❌ | nothing sets it |
+| **`revert` endpoint** | ❌ | reversals are new journals (see §4.8) |
+| **Batch/bulk create** | ❌ | one transaction per call |
+| **Dry run** | ❌ | — |
+| **Balance enforcement** | ❌ | every source is `allowing unbounded overdraft` — `formance_client.py:88` |
+| Account metadata, volumes, exporters | partial | F9 report engine reads balances |
+
+Two of these are not really gaps: relying on reversals-as-new-journals is *better*
+for audit than `revert`, and disabling the overdraft check is necessary because
+revenue, liability and equity accounts must be able to go negative. The multi-asset
+one is a real gap.
+
+## 4. Findings, ordered by what they cost the eCommerce build
+
+### F1 — The ledger cannot hold two currencies at once (structural)
+
+`build_formance_postings` takes **one** `currency` and stamps `f"{currency}/2"` on
+every posting (`transaction_service.py:216`). `_pence_to_major` hardcodes scale −2
+(`:166`). The `Transaction` model confirms the design: `exchange_rate_e8` is
+"metadata only … postings are base either way" (`models/transaction.py:105-117`).
+
+So a foreign-currency sale is posted in base currency at the spot rate and later
+revalued (`fx_revaluation.py` writes a base-currency journal). Consequences:
+
+- Formance never sees a currency position. There is no USD balance anywhere; there
+  is a GBP balance that was *derived* from one.
+- A marketplace that settles in EUR into a GBP bank account cannot be represented
+  as one transaction — which is exactly what Formance's multi-asset postings are
+  for. This is a **functionality Formance has and we cannot reach.**
+- If a rate is later corrected, the historical postings are not re-derivable from
+  the ledger; they are what they were.
+
+**Needed:** a posting builder that carries an `asset` per leg, and a journal model
+that permits two assets in one entry (with an explicit conversion leg). This is the
+single largest change and it touches `Transaction`/`Posting`, the mirror, and parity.
+
+### F2 — Amounts are pence; non-2-decimal assets are inexpressible
+
+`_pence_to_major` is `Decimal(pence).scaleb(-2)` (`:166`); the builder appends
+`/2`. The *client* is precision-aware (`_asset_precision`, `_major_to_minor` refuses
+a non-representable major amount, `formance_client.py:47-72`) — so the wire layer is
+ready and the layer above it is not.
+
+Blocks: JPY (0 dp), crypto/points/tokens (8+ dp), unit-based inventory quantities,
+and any marketplace that pays in a non-2dp currency.
+
+### F3 — Greedy pairing destroys the posting-level story (reconciliation risk)
+
+`build_formance_postings` pairs debit legs to credit legs **greedily in posting
+order** (`:205-223`). Every leg is fully consumed, so **per-account balances are
+always correct** — but *which credit funded which debit* is arbitrary whenever a
+transaction has more than one of each.
+
+For a ledger used for balances that is fine. For a marketplace payout it is not.
+A payout is one bank credit against N sale legs, fees, and refunds; the mirrored
+transaction will show N fund flows that do not correspond to the payout breakdown.
+Querying Formance for "what was in this payout" gives an answer that is arithmetically
+right and narratively wrong.
+
+`verify_parity` compares **balances**, not postings (`ledger_parity.py:318`), so
+parity passing does not detect this.
+
+**Needed:** either pair deterministically (one posting per journal leg, using
+placeholder accounts for split legs), or accept that Postgres is the only
+posting-level source of truth and say so in the API the wrapper calls.
+
+### F4 — A sale does not relieve stock or post COGS
+
+`sales_invoice` builds AR, revenue and VAT legs only (`entry_constructors.py:848`).
+Nothing debits Cost of Sales or credits Stock. For a business selling physical
+goods — which is what an eCommerce wrapper connects to — every sale leaves the
+inventory accounts untouched.
+
+`Stock`, `Cost of Sales` and `Freight & Delivery` accounts exist in the templates,
+so the accounts are there; the corrector is not.
+
+### F5 — No partial settlement
+
+`InvoiceSettlement`'s own docstring says it: **"One full settlement per invoice
+(partial allocations are a later iteration)"** (`models/invoice.py:443-445`), and
+`invoice_service.py:2225` refuses a second settlement.
+
+eCommerce reality is partial payments (deposits, part-payments) and **partial
+payouts** (a marketplace paying 92% of the invoice after fees). Neither can be
+recorded as a settlement.
+
+### F6 — No partial credit note / refund
+
+`create_credit_note` sets "the credit note total [to] the negative of the original
+invoice total" (`invoice_service.py:2747`) and marks the invoice cancelled. A
+partial refund — the common case — cannot be expressed; the only available
+operations are "refund everything" or "write a manual journal-accrual".
+
+### F7 — No clearing, fee, commission or refund accounts in any template
+
+The COA is a classical SMB chart. Across all 11 templates there is **no**
+marketplace fee, commission, clearing, suspense, refunds/contra-revenue, gift-card
+or customer-deposit account. `Freight & Delivery` exists (an expense), `Rounding
+Adjustment` exists, exchange gain/loss exists.
+
+Accounts can be created, and `journal-accrual` can post to anything — but "the
+correctors cover it" would be false for fees and payouts until an account
+convention exists (a `clearing` account is the standard answer: payout lands in
+clearing, fees come out, the net transfers to bank).
+
+### F8 — No payout / batch concept
+
+There is no transaction type representing "one payout covering many sales". It can
+be composed as a single journal with many legs — which then runs into F3. This is
+the shape every marketplace integration needs.
+
+### F9 — Formance enforces no balances, so nothing here is validated by the ledger
+
+Every source is `allowing unbounded overdraft` (`formance_client.py:88`). That is
+correct for revenue/liability/equity accounts, but it also means the ledger will
+accept a posting that drives a bank account negative without complaint. Any
+funds-availability rule must live in the application; it cannot be delegated.
+
+### F10 — None of this has been run against a live ledger on this machine
+
+`VERIFICATION-BACKLOG.md` V4 and V10 apply: no Postgres, no Docker, no CI. The
+parity verifier, the outbox replay and the whole mirror path are tested against
+fakes. The 27 standing failures include the orchestrator tests that would exercise
+the sale path end to end.
+
+## 5. What an eCommerce event needs — coverage today
+
+| Event | Covered? | Blocker |
+|---|---|---|
+| Sale, one currency, paid in full | ✅ | |
+| Sale on account + later receipt | ✅ | |
+| Sales tax / VAT per line, multi-rate | ✅ | |
+| Refund, **full** | ✅ | credit note cancels the invoice |
+| **Refund, partial** | ❌ | F6 |
+| **Payment, partial / deposit** | ❌ | F5 |
+| **Marketplace payout, net of fees** | ❌ | F3, F5, F7, F8 |
+| **Marketplace fee / commission** | partial | no account convention (F7); journal-accrual can post it |
+| **Sale in a foreign currency** | partial | posted at spot in base (F1); no position, no FX leg |
+| **Settlement in a second currency** | ❌ | F1 |
+| **COGS / stock relief on sale** | ❌ | F4 |
+| Shipping income | partial | needs a revenue account; `Freight & Delivery` is an expense |
+| Gift card / customer deposit (liability) | partial | accounts creatable, no corrector |
+| Multi-entity / multi-company | ✅ | T6a/T6b work |
+| Idempotent re-delivery | ✅ | outbox `reference` + `transaction_id` metadata |
+
+## 6. The minimum before the wrapper
+
+Ordered so that each step unblocks a class of platforms rather than one platform:
+
+1. **Payout as a first-class journal** (F8 + F3) — a `payout` corrector that takes
+   gross sales, fees, refunds and net, and posts them as *explicit, paired* legs.
+   This is the single highest-value addition and needs no schema change.
+2. **Partial settlement and partial credit** (F5, F6) — schema change on
+   `InvoiceSettlement`/`CreditNote` and their services. Unblocks deposits,
+   part-payments and partial refunds.
+3. **A clearing-account convention** (F7) — a documented role account
+   (`Asset (CurrentAsset)`) plus account names in the templates, so every platform
+   posts fees and payouts the same way.
+4. **Multi-asset postings** (F1, F2) — the structural one: per-leg `asset`, an
+   explicit conversion leg, and a journal that may hold two assets. Do this last,
+   and do it deliberately, because it changes `Transaction`, the mirror and the
+   parity verifier together.
+5. **COGS on sale** (F4) — a `sales-invoice-with-cogs` or an inventory move; only
+   needed once stock is tracked.
+
+## 7. What I could not verify here
+
+- That Formance **v2.3.21** (the pinned image) supports multi-asset postings within
+  one transaction. The API shape says postings each carry `asset`, and Formance
+  documents multi-asset modelling, but the version should be confirmed against the
+  running image before F1 is designed around it.
+- Whether posting-level metadata exists in v2.x. Not asserted anywhere above.
+- Anything requiring a live ledger: F10.
+
+## 8. Method
+
+Read, in this order: `src/services/transaction_service.py` (posting builder, mirror
+trigger), `src/constructors/{__init__,entry_constructors,facts}.py`,
+`src/services/formance_client.py`, `src/models/{transaction,invoice,ledger_outbox}.py`,
+`src/services/{ledger_outbox,ledger_parity,fx_revaluation,invoice_service}.py`,
+`src/coa_templates/*.json`, `src/skills/registry.yaml`, `skills/catalog/transactions/`,
+`tests/unit/test_constructors.py`. Counts and class sets were computed from the
+files, not read off documentation.

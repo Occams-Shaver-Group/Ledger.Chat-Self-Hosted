@@ -156,6 +156,10 @@ mistaken for "needs a Postgres".
 | G4 | Every database gets every table, including an empty `tenants` table. | Cosmetic; one chain means one head. | `T6b-tenant-databases.md` §8 |
 | G5 | No slug rename. | Schema is shaped for it; the operation is not implemented. | `T6b-tenant-databases.md` §8 |
 | G6 | `MIGRATION-CAM.md` decisions D1–D8 are committed; no migration has been executed. | Deferred by owner sequencing until the core is stable. | `MIGRATION-CAM.md` |
+| G8 | **The ledger cannot hold two currencies in one transaction**, and amounts are fixed at 2 decimals. | Multi-currency sales are posted at spot in base currency; a marketplace settling EUR into a GBP account cannot be one transaction. Formance supports multi-asset postings; we cannot emit them. | `investigation/FORMANCE-COVERAGE.md` F1/F2 |
+| G9 | **Greedy Dr↔Cr pairing** in `build_formance_postings`. | Balances are always correct; which credit funded which debit is arbitrary. A marketplace payout mirrors as flows that do not match the payout breakdown. `verify_parity` compares balances, so it cannot detect this. | `investigation/FORMANCE-COVERAGE.md` F3 |
+| G10 | **One full settlement per invoice; credit notes are full-invoice only.** | Partial payments, deposits and partial refunds cannot be recorded. | `investigation/FORMANCE-COVERAGE.md` F5/F6 |
+| G11 | **No COGS/stock relief on sale**; no fee/clearing/refund accounts in any template. | A physical-goods sale leaves inventory untouched; marketplace fees have no conventional home. | `investigation/FORMANCE-COVERAGE.md` F4/F7 |
 | G7 | **No JWT refresh.** `ACCESS_TOKEN_TTL` is 900 s with no refresh token, so users re-enter a password every 15 minutes. | Deliberate: a correct refresh needs rotation + revocation (its own table, migration and revocation story). Sliding renewal of the access token would let a stolen token live forever — worse than nothing. | `T7-trust-boundary.md` §6 |
 
 ## Recording a result
