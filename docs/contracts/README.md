@@ -60,6 +60,7 @@ rather than record shipped work.
 | [T4-permissions.md](T4-permissions.md) | Slice T4, delivered: permissions enforced from each route's own declaration. A `viewer` can no longer post, reverse or file VAT. |
 | [T5a-attribution.md](T5a-attribution.md) | Slice T5a, delivered: every new transaction, posting, invoice and credit note records who created it. Migration 055. |
 | [T5b-invites.md](T5b-invites.md) | Slice T5b, delivered: an owner can invite a bookkeeper without sharing a password. Hashed, single-use, expiring tokens. Migration 056. |
+| [T6-tenant-context.md](T6-tenant-context.md) | Slice T6a, delivered: the request decides the entity scope, and `ENTITY_SCOPE_MODE` defaults to `log` — entity scoping starts filtering for any request that names an entity. T6b (tenant resolver, DB-per-tenant, Alembic fan-out) is not started. |
 
 ## Gap
 

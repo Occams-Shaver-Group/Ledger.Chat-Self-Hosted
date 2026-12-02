@@ -95,10 +95,11 @@ Tests 3 and 4 are the ones that matter; the rest is hygiene around them.
 
 ## 6. Acceptance (binary)
 
-- Zero unclassified routes; public set is 9, enumerated rather than size-capped.
-- Every entity-scoped model in the mixin. Today 10 of ~15; `bank_rule`, `document`,
-  `reconciliation`, `recurring`, `vat` are missing, and `approval`, `report`, `chat_memory`
-  need an explicit decision.
+- Zero unclassified routes; the public set is 10, enumerated rather than size-capped
+  (9 until T5b added `POST /auth/invites/accept`).
+- Every entity-scoped model in the mixin. **Satisfied by T3 + T3b** (15 tables, then the
+  6 ledger tables T3's module scan missed). `approval`, `report` and `chat_memory` still
+  need the explicit decision §5 records.
 - Adversarial matrix green.
 - The suite runs in the normal `pytest` invocation, not a special target.
 
@@ -121,8 +122,9 @@ Tests 3 and 4 are the ones that matter; the rest is hygiene around them.
 | T4 | Permissions enforced from each route's declaration | **Delivered.** `viewer` cannot post; matrix covers all 27 declared modules |
 | T5a | `created_by` on transactions, postings, invoices, credit_notes + actor stamping | **Delivered.** `log` is the default because schedulers and importers have no user |
 | T5b | Invitations: hashed single-use expiring tokens, accept flow | **Delivered.** An owner adds a bookkeeper without sharing a password. Roles are tenant-wide; per-company roles are a deferred refinement, named in the contract |
-| T6 | Tenant resolver, DB-per-tenant provisioning, Alembic fan-out, **arm `ENTITY_SCOPE_MODE`** | A tenant can be provisioned and dropped; entity scoping starts filtering |
-| T7 | Trust boundary: entities list scoping, documents, CORS, login throttle, JWT refresh | Companion proofs above |
+| T6a | Entity context: the request resolves the entity, `PermissionRoute` binds it from the declaration, **`ENTITY_SCOPE_MODE` defaults to `log`** | **Delivered.** Entity scoping starts filtering for any request that names an entity; unscoped statements are recorded, not refused. `enforce` remains an operator step |
+| T6b | Tenant resolver, DB-per-tenant provisioning, Alembic fan-out | A tenant can be provisioned and dropped; `alembic upgrade head` reaches every tenant database |
+| T7 | Trust boundary: entities list scoping, documents, CORS, login throttle, JWT refresh; the chat socket's unenforced `module`/`access` | Companion proofs above |
 | T8 | Adversarial matrix (tests 3–4) generated from the manifest | Zero leaks |
 
 T1 is read-only; T2 is the point of no return for every later route.

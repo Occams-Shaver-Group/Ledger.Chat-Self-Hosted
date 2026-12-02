@@ -26,6 +26,7 @@ from src.validators.chat import (
     UserMessage,
 )
 from src.tenancy.scope import isolated
+from src.tenancy.context import websocket_entity_scope
 from src.middleware.permissions import PermissionRoute
 
 router = APIRouter(prefix="/api/v1", tags=["Chat"], route_class=PermissionRoute)
@@ -77,6 +78,7 @@ async def _authenticate_websocket(websocket: WebSocket) -> "User | None":
 
 
 @ws_router.websocket("/ws/chat/{session_id}")
+@websocket_entity_scope
 @isolated(auth="public", scope="entity:required", module="chat", access="read")
 async def chat_websocket(websocket: WebSocket, session_id: str) -> None:
     """WebSocket endpoint for multi-turn LLM chat."""

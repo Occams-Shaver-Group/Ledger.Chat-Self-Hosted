@@ -13,18 +13,26 @@ entity predicate on reads and refuses an unpredicated write.
 
 ## The design decision that keeps this slice safe
 
-The hook is **inert unless armed**. Routes do not yet set the scope — they take `entity_id`
-as a parameter — so arming enforcement globally today would break every query in the app.
-This slice therefore builds and proves the mechanism behind a three-position switch:
+> **Superseded in part by T6a (`T6-tenant-context.md`).** T3 shipped the hook
+> **inert**: nothing set `current_entity_scope` and `off` was the default, so
+> the mechanism ran zero times in production for four slices. T6a binds a real
+> entity per request and moved the default to `log`. The mechanism below is
+> unchanged; read "inert unless armed" as "inert until T6a".
+
+The hook is **armed by the request, not by each route**. Routes do not set the
+scope themselves — that would be one more list to keep in sync — so
+`PermissionRoute` appends a binding dependency for every route whose declaration
+is `entity:required` or `entity:optional` (T6a). The switch has three positions:
 
 | `ENTITY_SCOPE_MODE` | Behaviour |
 |---|---|
-| `off` (default) | listener returns immediately; zero behaviour change |
-| `log` | criteria injected; an unscoped query is recorded and allowed |
+| `off` | listener returns immediately; zero behaviour change. Not even `X-Entity-Id` is read. |
+| `log` (default since T6a) | criteria injected; an unscoped query is recorded and allowed |
 | `enforce` | criteria injected; an unscoped read or an unpredicated write raises |
 
-Arming `enforce` is a deployment decision taken when the routes set the scope (T6). T3's job
-is that the switch works, is tested, and cannot silently degrade.
+`enforce` remains an operator decision, taken once `violations()` is empty. It
+is not the default because it turns every unscoped statement into a 500, and a
+nightly scheduler has no request to scope.
 
 ## Boundaries
 
@@ -34,6 +42,7 @@ MUST NOT:
 - change existing column definitions on the ten models that already have `entity_id`
 - touch `chat-ui/`, `gateway/`, `skills/`
 - set `ENTITY_SCOPE_MODE` to anything but `off` in the app, docker-compose or `.env.example`
+  *(a T3 boundary only: T6a moved the default to `log` deliberately — see that contract)*
 
 Permitted writes:
 
@@ -145,7 +154,7 @@ row belongs to would corrupt the books more thoroughly than leaving it visibly u
 
 ## Non-goals
 
-- Arming `enforce` anywhere real (T6).
+- Arming `enforce` anywhere real (T6). *`log` was armed by T6a; `enforce` is still an operator step.*
 - Populating `entity_id` on insert (each model's own service does that, later slices).
 - Fixing `vat_service`'s 9-box query — it becomes correct automatically once the hook is armed,
   which is the point of the design.

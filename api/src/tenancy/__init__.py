@@ -29,6 +29,14 @@ from .attribution import (
 )
 from .attribution import clear_violations as clear_attribution_violations
 from .attribution import violations as attribution_violations
+from .context import (
+    ENTITY_HEADER,
+    ENTITY_QUERY_PARAM,
+    ENTITY_SCOPES,
+    bind_entity_scope,
+    resolve_entity_id,
+    websocket_entity_scope,
+)
 from .inventory import (
     Inventory,
     ModelInfo,
@@ -65,6 +73,9 @@ from .scope_enforcement import (
 __all__ = [
     "ACCESS_VALUES",
     "AUTH_VALUES",
+    "ENTITY_HEADER",
+    "ENTITY_QUERY_PARAM",
+    "ENTITY_SCOPES",
     "SCOPE_VALUES",
     "VALID_ATTRIBUTION_MODES",
     "VALID_SCOPE_MODES",
@@ -88,6 +99,7 @@ __all__ = [
     "as_json",
     "attribution_mode",
     "attribution_violations",
+    "bind_entity_scope",
     "clear",
     "clear_attribution_violations",
     "clear_violations",
@@ -95,8 +107,10 @@ __all__ = [
     "current_entity_scope",
     "entity_scope",
     "isolated",
+    "resolve_entity_id",
     "scan",
     "scope_mode",
     "summarise",
     "violations",
+    "websocket_entity_scope",
 ]

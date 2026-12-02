@@ -34,6 +34,7 @@ from src.tenancy.scope_enforcement import (
     UnscopedQuery,
     clear_violations,
     current_entity_scope,
+    dropped_violations,
     entity_scope,
     scope_mode,
     violations,
@@ -88,8 +89,14 @@ WRITE_OPTIONS = {"synchronize_session": False}
 
 @pytest.fixture(autouse=True)
 def _clean_scope(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Start every test with no mode, no scope and no recorded violations."""
-    monkeypatch.delenv("ENTITY_SCOPE_MODE", raising=False)
+    """Start every test with ``off``, no scope and no recorded violations.
+
+    ``off`` used to be the default, so this fixture only deleted the variable.
+    T6 moved the default to ``log``; a test that means "off" must now say so.
+    That is also the clearer intent -- each of these tests is about one mode's
+    behaviour, so none of them should inherit a mode.
+    """
+    monkeypatch.setenv("ENTITY_SCOPE_MODE", "off")
     current_entity_scope.set(None)
     clear_violations()
     yield
@@ -393,7 +400,37 @@ def test_scope_mode_is_read_at_call_time(monkeypatch: pytest.MonkeyPatch) -> Non
     monkeypatch.setenv("ENTITY_SCOPE_MODE", "enforce")
     assert scope_mode() == "enforce"
     monkeypatch.delenv("ENTITY_SCOPE_MODE")
-    assert scope_mode() == "off"
+    # T6 moved the default from ``off`` to ``log``: the moment requests bind a
+    # real entity, a default that ignores it discards the only evidence about
+    # which queries are still unscoped.  ``off`` remains available and remains
+    # a total no-op -- it is simply no longer what a deployment gets by saying
+    # nothing.
+    assert scope_mode() == "log"
+
+
+def test_log_mode_records_are_capped_and_the_overflow_is_counted(
+    db, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A cap must never hide that it capped.
+
+    ``log`` is a deployment mode as of T6, so the evidence bucket runs in a
+    long-lived process.  Unbounded, it would append one row per unscoped
+    statement forever, each holding its SQL text -- an unbounded in-process
+    buffer is how a diagnostic becomes an outage.  The list stops at the cap;
+    ``dropped_violations`` reports the rest.
+    """
+    engine, _, _ = db
+    monkeypatch.setenv("ENTITY_SCOPE_MODE", "log")
+    monkeypatch.setattr(
+        "src.tenancy.scope_enforcement.MAX_RECORDED_VIOLATIONS", 2
+    )
+
+    with Session(engine) as session:
+        for _ in range(5):
+            session.execute(select(Widget)).scalars().all()
+
+    assert len(violations()) == 2
+    assert dropped_violations() == 3
 
 
 def test_scope_mode_rejects_an_unknown_value(monkeypatch: pytest.MonkeyPatch) -> None:

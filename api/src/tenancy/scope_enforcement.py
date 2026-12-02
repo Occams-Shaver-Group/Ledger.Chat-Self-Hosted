@@ -10,22 +10,31 @@ Three pieces that make an unscoped entity query *inexpressible* once armed:
 * a ``do_orm_execute`` listener that injects ``with_loader_criteria`` on reads
   and ORM-enabled writes.
 
-INERT BY DEFAULT
-----------------
-Installing the listener changes nothing until ``ENTITY_SCOPE_MODE`` is set.
-The listener asks :func:`scope_mode` on *every* execute and returns
-immediately in ``off``, so a session behaves exactly as it did before T3.
-Nothing in the application sets this variable; arming it is T6, when the
-routes start binding a real entity to the request.  T3's job is that the
-switch works, is tested, and cannot silently degrade.
+LOG BY DEFAULT (CHANGED BY T6)
+------------------------------
+T3 shipped this inert: the listener returned immediately unless somebody set
+``ENTITY_SCOPE_MODE``, and nothing in the application set it.  T6 changed the
+default to ``log``, because T6 is what started binding a real entity to each
+request.  The moment a scope *can* be set, a mode that ignores it throws away
+the only evidence about which queries are still unscoped.
+
+``log`` is the safe middle.  It records and allows, so a background job with
+no request -- a scheduler, an importer -- keeps working instead of raising on
+its first read; a route that binds a scope is filtered; and a route that binds
+none appears in :func:`violations` with its SQL.  ``enforce`` is the operator
+step that follows, and it is deliberately *not* the default: it turns every
+unscoped statement into a 500, and for a nightly scheduler that is an outage.
+
+The listener still asks :func:`scope_mode` on *every* execute, so the mode is
+never cached and one process can be switched without a restart.
 
 THE THREE MODES
 ---------------
 ======================================  ======================================
 ``ENTITY_SCOPE_MODE`` (read at call time)
 ======================================  ======================================
-``off`` (default)                       listener returns; zero behaviour change
-``log``                                 criteria injected when a scope is set;
+``off``                                 listener returns; zero behaviour change
+``log`` (default)                       criteria injected when a scope is set;
                                         a statement that cannot be scoped is
                                         recorded in :func:`violations` and
                                         allowed
@@ -97,7 +106,7 @@ ScopeMode = Literal["off", "log", "enforce"]
 #: The values ``ENTITY_SCOPE_MODE`` may take.  Anything else is an error.
 VALID_SCOPE_MODES: frozenset[str] = frozenset({"off", "log", "enforce"})
 
-_DEFAULT_SCOPE_MODE = "off"
+_DEFAULT_SCOPE_MODE = "log"
 _ENV_VAR = "ENTITY_SCOPE_MODE"
 _ENTITY_ID = "entity_id"
 
@@ -183,15 +192,37 @@ class ScopeViolation:
 #: framework; a test that wants isolation calls :func:`clear_violations`.
 _VIOLATIONS: list[ScopeViolation] = []
 
+#: How many violations are kept.  ``log`` used to be a test-only mode, where an
+#: unbounded list is harmless; T6 makes it a deployment mode, and there an
+#: unscoped read on a busy route appends a row *per statement, forever*, each
+#: holding the full SQL text.  That is the shape of every unbounded in-process
+#: buffer that has ever become an outage.  The cap keeps the useful head
+#: (oldest first is the first code path an operator fixes) and
+#: :func:`dropped_violations` keeps the magnitude honest.
+MAX_RECORDED_VIOLATIONS = 1000
+
+_DROPPED_VIOLATIONS = 0
+
 
 def violations() -> tuple[ScopeViolation, ...]:
     """Return the violations recorded so far (copy, oldest first)."""
     return tuple(_VIOLATIONS)
 
 
+def dropped_violations() -> int:
+    """Return how many violations were dropped after the cap was reached.
+
+    Non-zero means "there is more than the list shows", which is the one thing
+    a cap must never hide.
+    """
+    return _DROPPED_VIOLATIONS
+
+
 def clear_violations() -> None:
     """Forget every recorded violation.  Tests call this before asserting."""
+    global _DROPPED_VIOLATIONS
     _VIOLATIONS.clear()
+    _DROPPED_VIOLATIONS = 0
 
 
 #: Short alias for the pair above; the contract names the pair "violations/clear".
@@ -267,6 +298,10 @@ def _scope_criteria(entities: Sequence[Any], scope: uuid.UUID) -> tuple[Any, ...
 
 
 def _record(kind: Literal["read", "write"], reason: str, statement: Any) -> None:
+    global _DROPPED_VIOLATIONS
+    if len(_VIOLATIONS) >= MAX_RECORDED_VIOLATIONS:
+        _DROPPED_VIOLATIONS += 1
+        return
     _VIOLATIONS.append(
         ScopeViolation(
             mode="log",
@@ -347,6 +382,7 @@ def _enforce_write(
 
 
 __all__ = [
+    "MAX_RECORDED_VIOLATIONS",
     "VALID_SCOPE_MODES",
     "EntityScoped",
     "ScopeMode",
@@ -355,6 +391,7 @@ __all__ = [
     "clear",
     "clear_violations",
     "current_entity_scope",
+    "dropped_violations",
     "entity_scope",
     "scope_mode",
     "violations",

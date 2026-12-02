@@ -64,6 +64,7 @@ from src.middleware.auth import (
 )
 from src.models.user import User
 from src.tenancy.attribution import actor_scope
+from src.tenancy.context import ENTITY_SCOPES, bind_entity_scope
 
 PermissionMode = Literal["off", "log", "enforce"]
 
@@ -200,6 +201,20 @@ class PermissionRoute(APIRoute):
                 # user is never resolved, so there is no actor to install --
                 # and ``off`` keeps its documented "append nothing" meaning.
                 added.append(Depends(request_actor))
+
+        if (
+            isolation is not None
+            and isolation.auth == "authenticated"
+            and isolation.scope in ENTITY_SCOPES
+        ):
+            # T6: the entity the request acts for, bound for T3's listener.
+            # Added unconditionally -- that is, not behind PERMISSION_MODE --
+            # because it has its own switch (ENTITY_SCOPE_MODE) and must stay
+            # independent of whether permissions are being recorded, enforced
+            # or bypassed.  The dependency itself returns immediately in
+            # ``off``, so today's behaviour is unchanged until that switch is
+            # moved, and a test can move it without rebuilding the route table.
+            added.append(Depends(bind_entity_scope(isolation.scope)))
 
         if added:
             dependencies = list(kwargs.get("dependencies") or [])
