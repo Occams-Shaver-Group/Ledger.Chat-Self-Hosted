@@ -62,6 +62,7 @@ rather than record shipped work.
 | [T5b-invites.md](T5b-invites.md) | Slice T5b, delivered: an owner can invite a bookkeeper without sharing a password. Hashed, single-use, expiring tokens. Migration 056. |
 | [T6-tenant-context.md](T6-tenant-context.md) | Slice T6a, delivered: the request decides the entity scope, and `ENTITY_SCOPE_MODE` defaults to `log` — entity scoping starts filtering for any request that names an entity. |
 | [T6b-tenant-databases.md](T6b-tenant-databases.md) | Slice T6b, delivered in mechanism: tenant registry, host→database resolver, provision/deprovision CLI, Alembic drift fan-out. `CREATE DATABASE` is **not executed** here — no Postgres on the build machine; §7 records the gap. |
+| [T7-trust-boundary.md](T7-trust-boundary.md) | Slice T7, delivered: login throttling on two keys, CORS wildcard no longer carries credentials, and the chat socket's declared permission is enforced. JWT refresh deferred with a reason (G7); socket attribution still open (G2); `enforce` shown to be blocked by the documents surface (§5). |
 
 **Cross-slice:** [../VERIFICATION-BACKLOG.md](../VERIFICATION-BACKLOG.md) — the
 register of claims that are asserted but not yet executed on this machine

@@ -38,6 +38,7 @@ from src.validators.invite import (
 )
 from src.tenancy.scope import isolated
 from src.middleware.permissions import PermissionRoute
+from src.middleware.throttle import login_throttle, throttle_keys_for
 
 router = APIRouter(prefix="/api/v1/auth", tags=["Authentication"], route_class=PermissionRoute)
 _bearer_scheme = HTTPBearer(auto_error=False)
@@ -101,14 +102,33 @@ async def register(
 @isolated(auth="public", scope="self", module="auth", access="write")
 async def login(
     data: UserLogin,
+    request: Request,
     db: AsyncSession = Depends(get_db),
 ) -> TokenResponse:
-    """Authenticate with email and password. Returns a JWT access token."""
+    """Authenticate with email and password. Returns a JWT access token.
+
+    Throttled (T7): a wrong password counts against both the (client, email)
+    pair and the client alone, and either being over its limit is a 429.  See
+    ``src/middleware/throttle.py`` for why it is two keys and not one.
+    """
+    keys = throttle_keys_for(request, data.email)
+    decision = login_throttle.check(keys)
+    if not decision.allowed:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail=decision.detail,
+            headers={"Retry-After": str(decision.retry_after)},
+        )
+
     try:
         user = await AuthService.authenticate(db, data.email, data.password)
     except InvalidCredentialsError as exc:
+        # Recorded for an unknown address exactly as for a known one, so the
+        # throttle is not an account-existence oracle.
+        login_throttle.record_failure(keys)
         raise HTTPException(status_code=exc.status_code, detail=exc.message)
 
+    login_throttle.record_success(keys)
     token = create_access_token(user.id, user.role)
     user_response = AuthService._user_to_response(user)
     return TokenResponse(access_token=token, user=user_response)

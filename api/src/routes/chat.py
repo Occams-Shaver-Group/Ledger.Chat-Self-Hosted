@@ -77,6 +77,35 @@ async def _authenticate_websocket(websocket: WebSocket) -> "User | None":
     return None
 
 
+def _websocket_permitted(user: "User") -> bool:
+    """Enforce the socket's declared ``module``/``access`` in-band.
+
+    ``PermissionRoute`` is an ``APIRoute``; a WebSocket route is a different
+    class and receives none of its dependencies, so ``module="chat",
+    access="read"`` was declared in the manifest and checked nowhere.  This is
+    the T4 half of the gap T6a found while binding the entity scope.
+
+    Mirrors ``permission_mode()`` exactly: ``off`` adds nothing, ``log`` records
+    a would-be denial and allows, ``enforce`` refuses.  Refusing closes the
+    socket with 4403 -- a WebSocket has no status code to answer with.
+    """
+    from src.middleware.auth import check_module_permission
+    from src.middleware.permissions import permission_mode, record_would_be_denial
+
+    mode = permission_mode()
+    if mode == "off":
+        return True
+    role = getattr(user, "role", "<unknown>")
+    if check_module_permission(role, "chat", "read"):
+        return True
+    if mode == "log":
+        record_would_be_denial(
+            module="chat", access="read", role=role, path="/api/v1/ws/chat/{session_id}"
+        )
+        return True
+    return False
+
+
 @ws_router.websocket("/ws/chat/{session_id}")
 @websocket_entity_scope
 @isolated(auth="public", scope="entity:required", module="chat", access="read")
@@ -85,6 +114,9 @@ async def chat_websocket(websocket: WebSocket, session_id: str) -> None:
     user = await _authenticate_websocket(websocket)
     if user is None:
         await websocket.close(code=4401)
+        return
+    if not _websocket_permitted(user):
+        await websocket.close(code=4403)
         return
     await websocket.accept()
     PROCESSING_TIMEOUT = float(os.getenv("WS_PROCESSING_TIMEOUT", "120"))

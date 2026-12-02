@@ -14,6 +14,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from src.config.database import close_db_connection
 from src.middleware.auth import get_current_user
 from src.middleware.permissions import PermissionRoute
+from src.middleware.cors import cors_settings
 from src.middleware.sandbox import SandboxGuardMiddleware
 from src.routes.approvals import router as approvals_router
 from src.routes.approvals import settings_router as approval_settings_router
@@ -116,10 +117,15 @@ app = FastAPI(
 app.router.route_class = PermissionRoute
 
 # ---- CORS ------------------------------------------------------------------
+# T7: ``*`` and credentials together is not "open" -- Starlette echoes the
+# caller's own Origin so a wildcard can carry credentials. The pairing is now
+# decided by ``CORS_ORIGINS``: unset means wildcard WITHOUT credentials, an
+# explicit list means those origins WITH them. See ``src/middleware/cors.py``.
+_cors = cors_settings()
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
+    allow_origins=_cors.allow_origins,
+    allow_credentials=_cors.allow_credentials,
     allow_methods=["*"],
     allow_headers=["*"],
 )

@@ -142,6 +142,21 @@ async def request_actor(
         yield current_user
 
 
+def record_would_be_denial(
+    *, module: str, access: str, role: str, path: str
+) -> None:
+    """Record one would-be denial in ``log`` mode.
+
+    Public because the chat WebSocket has to use it: that route is a different
+    route class, so ``PermissionRoute`` never runs for it and the recording
+    dependency cannot be attached.  One recorder, one bucket -- a second list
+    for the socket would be a second description of the same fact.
+    """
+    _WOULD_BE_DENIALS.append(
+        WouldBeDenial(module=module, access=access, role=role, path=path)
+    )
+
+
 def _recording_module_access(module: str, access: str, path: str) -> Callable[..., Any]:
     """Dependency that records a would-be denial and allows the request."""
 
@@ -150,9 +165,7 @@ def _recording_module_access(module: str, access: str, path: str) -> Callable[..
     ) -> User:
         role = getattr(current_user, "role", "<unknown>")
         if not check_module_permission(role, module, access):
-            _WOULD_BE_DENIALS.append(
-                WouldBeDenial(module=module, access=access, role=role, path=path)
-            )
+            record_would_be_denial(module=module, access=access, role=role, path=path)
         return current_user
 
     return module_recorder
@@ -233,6 +246,7 @@ __all__ = [
     "clear_would_be_denials",
     "denials",
     "permission_mode",
+    "record_would_be_denial",
     "request_actor",
     "would_be_denials",
 ]

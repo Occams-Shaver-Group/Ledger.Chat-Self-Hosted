@@ -78,6 +78,7 @@ Status values: `open` (never run), `blocked` (cannot run here), `partial`
 | **Status** | `partial` |
 | **What was run** | Unit tests set `enforce` and assert the 400 on a missing entity and the `UnscopedQuery` on an unscoped read/write. Proven at unit level. |
 | **What remains unproven** | That a **real deployment** can run `enforce` without 500s — i.e. that `violations()` drains to empty under real traffic first. Arming it without that evidence is the step that would break the scheduler. |
+| **Now known to be blocked** | T7 found the concrete reason `violations()` cannot drain yet: `Document` is `EntityScoped` but its six routes declare `scope="tenant"`, and `list_documents` issues `select(Document)` with no entity predicate — so `enforce` would 500 every document route. Documents staying tenant-wide is a decision (`T7-trust-boundary.md` §5), so `enforce` is blocked until each such surface is resolved or exempted. |
 | **To prove it** | Run with `ENTITY_SCOPE_MODE=log` under real traffic, drain `violations()`, then flip to `enforce` and watch for `UnscopedQuery`. |
 | **Blocks** | The stronger form of the isolation claim ("queries cannot span companies" as an enforced property rather than a recorded one). |
 
@@ -139,11 +140,12 @@ mistaken for "needs a Postgres".
 | # | Gap | Consequence | Where it is named |
 |---|---|---|---|
 | G1 | **Background jobs do not iterate tenants.** The scheduler, report runner and outbox replay call `get_db` with no request. | In a hosted deployment they run against the **control database**. Anyone enabling scheduled work hosted gets wrong results, and possibly writes into the control plane. | `T6b-tenant-databases.md` §8 |
-| G2 | The chat WebSocket enforces no `module`/`access` permission and installs no attribution actor. | A declared route on which the declaration is not enforced. | `T6-tenant-context.md` §5 |
+| G2 | The chat WebSocket installs no attribution actor. *(Its `module`/`access` **is** now enforced — T7 closed that half.)* | Rows the chat path creates get `created_by = NULL`; `ATTRIBUTION_MODE=log` records a violation each time. Fails into the log, not into corruption. | `T7-trust-boundary.md` §4 |
 | G3 | Roles are tenant-wide; no per-company membership. | Entity scope is a **correctness** boundary, not authorisation: a tenant user may name any of its entities. | `T5b-invites.md`, `T6-tenant-context.md` §5 |
 | G4 | Every database gets every table, including an empty `tenants` table. | Cosmetic; one chain means one head. | `T6b-tenant-databases.md` §8 |
 | G5 | No slug rename. | Schema is shaped for it; the operation is not implemented. | `T6b-tenant-databases.md` §8 |
 | G6 | `MIGRATION-CAM.md` decisions D1–D8 are committed; no migration has been executed. | Deferred by owner sequencing until the core is stable. | `MIGRATION-CAM.md` |
+| G7 | **No JWT refresh.** `ACCESS_TOKEN_TTL` is 900 s with no refresh token, so users re-enter a password every 15 minutes. | Deliberate: a correct refresh needs rotation + revocation (its own table, migration and revocation story). Sliding renewal of the access token would let a stolen token live forever — worse than nothing. | `T7-trust-boundary.md` §6 |
 
 ## Recording a result
 
