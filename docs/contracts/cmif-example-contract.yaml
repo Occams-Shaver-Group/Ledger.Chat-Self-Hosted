@@ -1,0 +1,366 @@
+# =============================================================================
+# EXAMPLE MIGRATION CONTRACT — ledger.chat Clean-Cut migration
+# =============================================================================
+# This file is the frozen oracle for one legal entity's cutover. An LLM (or an
+# agent with a human) PROPOSES it; the client's accountant and ledger.chat SIGN
+# it. Everything downstream is deterministic: the compiler turns it into
+# streaming validators, Merkle commitments and a hash-chained evidence log.
+#
+# Numbers below are synthetic and internally consistent on purpose — an example
+# that does not reconcile is worse than no example.
+#
+# Vocabulary is accounting-specific. The engine is generic; `templates` names
+# are CMIF entities (see docs/contracts/MIGRATION-CAM.md §4).
+# =============================================================================
+
+contract:
+  id: CUTOVER-ACME-2027-04-01
+  version: 1.0.0
+  jurisdiction: GB
+  canonical_model: CMIF-1
+  cutover_date: "2027-04-01"          # opening position is the close of 2027-03-31
+  functional_currency: GBP
+  tolerance: "0.00"                   # accounting is exact to the penny
+  grade: certified                    # certified | single_source (see §3 A1)
+
+# -----------------------------------------------------------------------------
+# Anchor: what was extracted, and proof the source stopped moving.
+# A missing or failing freeze proof blocks certification outright.
+# -----------------------------------------------------------------------------
+anchor:
+  source_system: xero
+  primary_source: general_ledger_export     # NOT the trial balance report
+  export_method: ui_csv_export              # ui_csv_export | api | client_supplied
+  freeze_proof:
+    first_extract:  {at: "2027-03-31T17:05:00Z", sha256: "9f2c…", row_counts: {gl: 18422, invoices: 63, bills: 41}}
+    second_extract: {at: "2027-04-01T08:40:00Z", sha256: "9f2c…", row_counts: {gl: 18422, invoices: 63, bills: 41}}
+    identical: true
+
+# -----------------------------------------------------------------------------
+# Declared controls — taken from the client's own reports.
+# These are what the client is prepared to be bound by.
+# -----------------------------------------------------------------------------
+declared_controls:
+  trial_balance:
+    total_debits:  "386220.09"
+    total_credits: "386220.09"
+    by_account:
+      "1000": "88110.09"      # Bank — debit
+      "1100": "243110.00"     # AR control — debit
+      "1200": "15000.00"      # Stock — debit
+      "1500": "40000.00"      # Fixed asset cost — debit
+      "1510": "-12000.00"     # Accumulated depreciation — credit
+      "2000": "-98123.55"     # AP control — credit
+      "2200": "-3922.58"      # VAT liability — credit
+      "3000": "-150000.00"    # Share capital — credit
+      "3100": "-122173.96"    # Retained earnings — credit
+  ar_control: "243110.00"
+  ap_control: "98123.55"
+  vat_output: "12033.00"
+  vat_input: "8110.42"
+  bank_statement_balance: "91110.09"
+  counts:
+    contacts: 412
+    open_ar_items: 4
+    open_ap_items: 2
+    uncleared_bank_items: 1
+
+# -----------------------------------------------------------------------------
+# Derived controls — computed from the GL export, not typed in by anyone.
+# The compiler requires derived == declared before it will look at rows.
+# -----------------------------------------------------------------------------
+derived_controls:
+  trial_balance: {total_debits: "386220.09", total_credits: "386220.09"}
+  ar_control: "243110.00"
+  ap_control: "98123.55"
+
+# -----------------------------------------------------------------------------
+# Templates: the field dictionary. This block IS the schema map.
+# Annotations available to the auto-check compiler:
+#   type, mandatory, enum values, min/max, ref, key,
+#   order_after (temporal ordering), max_cutoff (must not post-date cutover)
+# -----------------------------------------------------------------------------
+templates:
+
+  coa_accounts:
+    description: Chart of accounts, mapped to the ledger.chat COA template
+    file: coa_accounts.csv
+    key: [account_code]
+    fields:
+      account_code:   {type: string,  mandatory: true}
+      name:           {type: string,  mandatory: true}
+      type:           {type: enum,    mandatory: true,
+                       values: [Asset, Liability, Equity, Revenue, Expense]}
+      subtype:        {type: string,  mandatory: false}
+      normal_balance: {type: enum,    mandatory: true, values: [debit, credit]}
+      tax_system:     {type: enum,    mandatory: true, values: [vat, sales_tax, none]}
+      is_control:     {type: boolean, mandatory: true}
+
+  tax_codes:
+    description: Tax rates as the source understood them
+    file: tax_codes.csv
+    key: [jurisdiction, code]
+    fields:
+      jurisdiction: {type: string, mandatory: true}
+      code:         {type: string, mandatory: true}
+      label:        {type: string, mandatory: true}          # percentage or 'exempt'
+      rate_pct:     {type: decimal, mandatory: true, min: "0"}
+      basis:        {type: enum, mandatory: true, values: [inclusive, exclusive]}
+      direction:    {type: enum, mandatory: true, values: [sales, purchase, both]}
+
+  contacts:
+    description: Customers and suppliers with source identifiers preserved
+    file: contacts.csv
+    key: [external_id]
+    fields:
+      external_id: {type: string,  mandatory: true}
+      name:        {type: string,  mandatory: true}
+      roles:       {type: list,    mandatory: true, values: [customer, supplier]}
+      email:       {type: email,   mandatory: false}
+      country:     {type: string,  mandatory: false}
+      vat_number:  {type: string,  mandatory: false}
+      currency:    {type: currency, mandatory: true}
+
+  opening_tb_lines:
+    description: Trial balance at cutover, AR and AP legs routed to clearing
+    file: opening_tb_lines.csv
+    key: [account_code]
+    fields:
+      account_code: {type: string,  mandatory: true, ref: "coa_accounts.account_code"}
+      debit:        {type: decimal, mandatory: false, min: "0"}
+      credit:       {type: decimal, mandatory: false, min: "0"}
+      currency:     {type: currency, mandatory: true}
+      base_amount:  {type: decimal, mandatory: true}
+
+  open_ar_items:
+    description: Open sales invoices, credit notes, prepayments and overpayments
+    file: open_ar_items.csv
+    key: [external_id]
+    fields:
+      external_id:      {type: string,  mandatory: true}
+      contact_external_id: {type: string, mandatory: true, ref: "contacts.external_id"}
+      doc_type:         {type: enum,    mandatory: true,
+                         values: [invoice, credit_note, prepayment, overpayment]}
+      doc_number:       {type: string,  mandatory: true}
+      doc_date:         {type: date,    mandatory: true, max_cutoff: true}
+      due_date:         {type: date,    mandatory: true, order_after: doc_date}
+      currency:         {type: currency, mandatory: true}
+      fx_rate:          {type: decimal, mandatory: true, min: "0"}
+      gross_amount:     {type: decimal, mandatory: true}
+      tax_code:         {type: string,  mandatory: true, ref: "tax_codes.code"}
+      tax_amount:       {type: decimal, mandatory: true, min: "0"}
+      net_amount:       {type: decimal, mandatory: true}
+      amount_paid:      {type: decimal, mandatory: true, min: "0"}
+      amount_credited:  {type: decimal, mandatory: true, min: "0"}
+      amount_due:       {type: decimal, mandatory: true}
+      base_amount_due:  {type: decimal, mandatory: true}
+      clearing_account: {type: string,  mandatory: true, must_equal: "9998"}
+
+  open_ap_items:
+    description: Open purchase bills, supplier credits and supplier overpayments
+    file: open_ap_items.csv
+    key: [external_id]
+    fields:
+      external_id:      {type: string,  mandatory: true}
+      contact_external_id: {type: string, mandatory: true, ref: "contacts.external_id"}
+      doc_type:         {type: enum,    mandatory: true,
+                         values: [bill, credit_note, overpayment]}
+      doc_number:       {type: string,  mandatory: false}     # non-unique at sources
+      doc_date:         {type: date,    mandatory: true, max_cutoff: true}
+      due_date:         {type: date,    mandatory: true, order_after: doc_date}
+      currency:         {type: currency, mandatory: true}
+      fx_rate:          {type: decimal, mandatory: true, min: "0"}
+      gross_amount:     {type: decimal, mandatory: true}
+      tax_code:         {type: string,  mandatory: true, ref: "tax_codes.code"}
+      tax_amount:       {type: decimal, mandatory: true, min: "0"}
+      amount_due:       {type: decimal, mandatory: true}
+      base_amount_due:  {type: decimal, mandatory: true}
+      clearing_account: {type: string,  mandatory: true, must_equal: "9998"}
+
+  uncleared_bank:
+    description: Items in transit at cutover, so the first feed import matches instead of duplicating
+    file: uncleared_bank.csv
+    key: [external_id]
+    fields:
+      external_id:      {type: string,  mandatory: true}
+      bank_account_external_id: {type: string, mandatory: true}
+      txn_date:         {type: date,    mandatory: true, max_cutoff: true}
+      direction:        {type: enum,    mandatory: true, values: [receipt, payment]}
+      amount:           {type: decimal, mandatory: true, min: "0"}
+      currency:         {type: currency, mandatory: true}
+      counterparty:     {type: string,  mandatory: false}
+      memo:             {type: string,  mandatory: false}
+
+  fixed_assets:
+    description: Register, so month 2 depreciates correctly instead of freezing the NBV
+    file: fixed_assets.csv
+    key: [external_id]
+    fields:
+      external_id:      {type: string,  mandatory: true}
+      description:      {type: string,  mandatory: true}
+      cost:             {type: decimal, mandatory: true, min: "0"}
+      acquired_date:    {type: date,    mandatory: true, max_cutoff: true}
+      accumulated_dep:  {type: decimal, mandatory: true, min: "0"}
+      method:           {type: enum,    mandatory: true, values: [straight_line, reducing_balance]}
+      useful_life_months: {type: int,   mandatory: true, min: "1"}
+      residual_value:   {type: decimal, mandatory: true, min: "0"}
+      asset_account:    {type: string,  mandatory: true, ref: "coa_accounts.account_code"}
+      dep_account:      {type: string,  mandatory: true, ref: "coa_accounts.account_code"}
+
+# -----------------------------------------------------------------------------
+# Invariants. Expressions compile through an AST-whitelisted evaluator — no eval,
+# no reachable interpreter. Severity: critical = certification blocker;
+# major = quarantine + remediation decision; warning = disclosed only.
+# -----------------------------------------------------------------------------
+invariants:
+
+  row_level:
+    - id: INV-AR-AMOUNT-DUE
+      template: open_ar_items
+      severity: critical
+      source: "amount due is gross less paid less credited, to the penny"
+      rule: "abs(amount_due - (gross_amount - amount_paid - amount_credited)) <= tol"
+
+    - id: INV-AR-TAX-INCLUSIVE
+      template: open_ar_items
+      severity: critical
+      source: "tax embedded in an inclusive gross must equal the tax code's rate"
+      rule: "implies(tax_basis('inclusive'), abs(tax_amount - round_half_up(gross_amount * rate / (1 + rate), 2)) <= tol)"
+
+    - id: INV-AR-FX-BASE
+      template: open_ar_items
+      severity: critical
+      source: "base amount uses the ORIGINAL transaction rate, not the cutover rate"
+      rule: "abs(base_amount_due - round_half_up(amount_due * fx_rate, 2)) <= tol"
+
+    - id: INV-AR-OPEN-HAS-BALANCE
+      template: open_ar_items
+      severity: critical
+      source: "an item imported as open must have something outstanding"
+      rule: "amount_due > 0"
+
+    - id: INV-AP-AMOUNT-DUE
+      template: open_ap_items
+      severity: critical
+      rule: "amount_due > 0 and abs(base_amount_due - round_half_up(amount_due * fx_rate, 2)) <= tol"
+
+    # Type, format, mandatory-populated, enum membership, ISO 4217 currency,
+    # decimal ranges, date format, order_after and max_cutoff checks are
+    # auto-generated from the field dictionary. No rule text needed.
+
+  referential:
+    - id: INV-REF-AR-CONTACT
+      severity: critical
+      from: "open_ar_items.contact_external_id"
+      to:   "contacts.external_id"
+
+    - id: INV-REF-AP-CONTACT
+      severity: critical
+      from: "open_ap_items.contact_external_id"
+      to:   "contacts.external_id"
+
+    - id: INV-REF-TB-ACCOUNT
+      severity: critical
+      from: "opening_tb_lines.account_code"
+      to:   "coa_accounts.account_code"
+
+    - id: INV-REF-AR-CLEARING
+      severity: critical
+      source: "every open item posts its counter-leg to Conversion Clearing, never to revenue or expense"
+      check: "open_ar_items.clearing_account == '9998' and open_ap_items.clearing_account == '9998'"
+
+  uniqueness:
+    - id: INV-UNIQ-EXTERNAL-ID
+      severity: critical
+      source: "a source document is imported once, whatever the retry count"
+      check: "(source_system, external_id) unique across every template"
+
+    - id: INV-UNIQ-COA-CODE
+      template: coa_accounts
+      severity: critical
+
+    - id: INV-UNIQ-CONTACT-NAME
+      severity: warning
+      source: "normalised name+email collisions are surfaced, not auto-merged"
+      fields: [name, email]
+
+  portfolio:
+    - id: INV-PORT-TB-BALANCED
+      severity: critical
+      rule: "abs(sum(declared.trial_balance.total_debits) - sum(declared.trial_balance.total_credits)) <= tol"
+
+    - id: INV-PORT-TB-PER-ACCOUNT
+      severity: critical
+      source: "every account reconciles to the client's own TB, to the penny"
+      check: "sum_by_account(opening_tb_lines) == declared_controls.trial_balance.by_account"
+
+    - id: INV-PORT-AR-CONTROL
+      severity: critical
+      source: "open AR plus customer credits equals the AR control balance"
+      check: "sum(open_ar_items.amount_due where doc_type in [invoice, prepayment, overpayment]) + sum(open_ar_items.amount_due where doc_type == credit_note) == declared_controls.ar_control"
+
+    - id: INV-PORT-AP-CONTROL
+      severity: critical
+      check: "open bill balances less supplier credits == declared_controls.ap_control"
+
+    - id: INV-PORT-BANK
+      severity: critical
+      source: "book balance plus items in transit equals the statement balance"
+      check: "coa_accounts['1000'].balance + sum(uncleared_bank.signed_amount) == declared_controls.bank_statement_balance"
+
+    - id: INV-PORT-VAT
+      severity: critical
+      check: "sum(vat_output) - sum(vat_input) == abs(declared_controls.trial_balance.by_account['2200'])"
+
+    - id: INV-PORT-COUNTS
+      severity: major
+      check: "row_count per template == declared_controls.counts[templates]"
+
+  clearing:
+    - id: INV-CLEARING-NETS-TO-ZERO
+      severity: critical
+      source: "the double-count guard: clearing is zero only if open items equal the TB's AR/AP legs"
+      rule: "abs(balance('9998') after commit) <= tol"
+
+    - id: INV-CLEARING-NO-RESIDUAL-WITHOUT-SIGNATURE
+      severity: critical
+      source: "a residual means an unallocated item or a source error — classify it, do not round it away"
+      rule: "balance('9998') == 0 or exists(classification_artifact.signed_by == signatory.accountant)"
+
+  metamorphic:
+    - id: MR-PARTITION-ADDITIVITY
+      severity: critical
+      source: "validate(A union B) is equivalent to validate(A) plus validate(B); per-currency subtotals sum to the portfolio"
+      rule: "sum(subtotal(currency)) == total"
+
+    - id: MR-DETERMINISM
+      severity: critical
+      source: "re-running the import over the same bundle reproduces the same Merkle root"
+      rule: "merkle_root(run_n) == merkle_root(run_1)"
+
+    - id: MR-REVERSIBILITY
+      severity: critical
+      source: "the gate reads the TARGET engine's own trial balance, not the import payload"
+      rule: "target_report.trial_balance() == declared_controls.trial_balance.by_account"
+
+# -----------------------------------------------------------------------------
+# Signatories. The contract is frozen from the moment both signatures exist;
+# any later change requires a new contract version and a new certificate.
+# -----------------------------------------------------------------------------
+signatories:
+  client_accountant: {name: "", signed_at: null, method: ""}
+  ledger_chat:       {name: "", signed_at: null, method: ""}
+
+# -----------------------------------------------------------------------------
+# Umbrella seal — present when this entity is part of a group migration.
+# One signature covers the manifest; a partial seal fails.
+# -----------------------------------------------------------------------------
+umbrella:
+  seal_id: SEAL-GROUP-ACME-2027-04-01
+  entities:
+    - {contract_id: CUTOVER-ACME-2027-04-01, currency: GBP, certificate_sha256: null}
+    - {contract_id: CUTOVER-ACME-US-2027-04-01, currency: USD, certificate_sha256: null}
+  additivity:
+    rule: "sum(entity trial_balance by mapped account) == group_consolidated.trial_balance.by_account"
+  intercompany:
+    rule: "sum(intercompany receivables) + sum(intercompany payables) == 0"
