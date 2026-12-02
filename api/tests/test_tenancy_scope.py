@@ -584,14 +584,15 @@ def test_migration_053_declares_the_head_and_the_tables() -> None:
     assert "(SELECT count(*) FROM entities) = 1" in source
 
 
-def test_migration_056_is_the_head() -> None:
-    """056 (T5b) revises 055, and no migration revises 056, so it is the head.
+def test_migration_057_is_the_head() -> None:
+    """057 (T6b) revises 056, and no migration revises 057, so it is the head.
 
     (A source-only "set difference" head check is unreliable here: migration
     014 spells its revision ``014_contacts_other_type``.  The authoritative
     ``alembic heads`` check is the offline compile test in
-    ``test_tenancy_attribution.py``; this one guards the link in the chain
-    that T5a moved and T5b's invitations table extended.)
+    ``test_tenancy_attribution.py``; this one guards the link in the chain that
+    T5a, T5b and T6b moved -- each time a new slice extends the head, the last
+    link must move with it.)
     """
     revisions: set[str] = set()
     parents: set[str] = set()
@@ -606,10 +607,11 @@ def test_migration_056_is_the_head() -> None:
             parents.add(down_revision)
         elif isinstance(down_revision, (tuple, list)):
             parents.update(down_revision)
-    assert {"052", "053", "054", "055", "056"} <= revisions
+    assert {"052", "053", "054", "055", "056", "057"} <= revisions
     assert "054" in parents  # 055 revises it
     assert "055" in parents  # 056 revises it
-    assert "056" not in parents
+    assert "056" in parents  # 057 revises it
+    assert "057" not in parents
 
 
 def test_migration_053_compiles_offline() -> None:

@@ -745,10 +745,13 @@ def test_real_t3b_models_have_entity_id(real: Inventory) -> None:
 
 
 def test_real_tree_entity_id_totals_and_remaining_unscoped_set(real: Inventory) -> None:
-    """32 models carry ``entity_id``; exactly seven legitimately do not.
+    """32 models carry ``entity_id``; exactly eight legitimately do not.
 
     ``user_invites`` (T5b) joins the unscoped set by design: an invitation is
     tenant-wide, not for one company, because ``T-D1`` is database-per-customer.
+    ``tenants`` (T6b) is the strongest case of all: it is the control-plane
+    registry that maps a customer to a database, so it cannot belong to one
+    company inside a database it exists to find.
     """
     with_column = [model for model in real.models if model.has_entity_id]
     without = [model for model in real.models if not model.has_entity_id]
@@ -759,6 +762,7 @@ def test_real_tree_entity_id_totals_and_remaining_unscoped_set(real: Inventory) 
         "entities",
         "sandbox_redemptions",
         "tax_jurisdictions",
+        "tenants",
         "user_invites",
         "users",
     ]

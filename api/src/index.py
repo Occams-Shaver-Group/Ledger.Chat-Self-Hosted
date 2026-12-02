@@ -12,16 +12,18 @@ from fastapi import Depends, FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from src.config.database import close_db_connection
+from src.middleware.auth import get_current_user
+from src.middleware.permissions import PermissionRoute
+from src.middleware.sandbox import SandboxGuardMiddleware
 from src.routes.approvals import router as approvals_router
 from src.routes.approvals import settings_router as approval_settings_router
-from src.middleware.auth import get_current_user
-from src.middleware.sandbox import SandboxGuardMiddleware
 from src.routes.auth import router as auth_router
 from src.routes.bank import router as bank_router
 from src.routes.bank_rules import router as bank_rules_router
 from src.routes.bills import router as bills_router
 from src.routes.bug_reports import router as bug_reports_router
-from src.routes.chat import router as chat_router, ws_router as chat_ws_router
+from src.routes.chat import router as chat_router
+from src.routes.chat import ws_router as chat_ws_router
 from src.routes.coa import router as coa_router
 from src.routes.contacts import router as contacts_router
 from src.routes.documents import router as documents_router
@@ -31,8 +33,8 @@ from src.routes.formance_reports import router as formance_reports_router
 from src.routes.fx import router as fx_router
 from src.routes.invoices import router as invoices_router
 from src.routes.ledger_outbox import router as ledger_outbox_router
-from src.routes.open_banking import router as open_banking_router
 from src.routes.mtd import router as mtd_router
+from src.routes.open_banking import router as open_banking_router
 from src.routes.orchestrator import router as orchestrator_router
 from src.routes.reconciliation import router as reconciliation_router
 from src.routes.recurring import router as recurring_router
@@ -42,18 +44,21 @@ from src.routes.tax import router as tax_return_router
 from src.routes.tools import router as tools_router
 from src.routes.transactions import router as transactions_router
 from src.routes.vat import router as vat_router
-from src.services.ledger_outbox import LedgerOutboxService
-from src.services import llm_vault
-from src.services.egress_policy import validate_llm_endpoint
-from src.services.llm_config import get_api_url
-from src.services.tax_jurisdiction_seed import seed_tax_jurisdictions_safely
 from src.scheduler.service import (
     run_forever as run_scheduled_reports,
+)
+from src.scheduler.service import (
     scheduler_enabled,
     scheduler_interval,
 )
+from src.services import llm_vault
+from src.services.egress_policy import validate_llm_endpoint
+from src.services.ledger_outbox import LedgerOutboxService
+from src.services.llm_config import get_api_url
+from src.services.tax_jurisdiction_seed import seed_tax_jurisdictions_safely
 from src.tenancy.scope import isolated
-from src.middleware.permissions import PermissionRoute
+from src.tenancy.tenant_db import dispose_tenant_engines
+from src.tenancy.tenant_resolution import TenantResolutionMiddleware
 
 logger = logging.getLogger(__name__)
 
@@ -93,6 +98,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         scheduler_task.cancel()
         with suppress(asyncio.CancelledError):
             await scheduler_task
+    await dispose_tenant_engines()
     await close_db_connection()
 
 
@@ -123,6 +129,12 @@ app.add_middleware(
 # before. Starlette wraps the last-added middleware outermost; the guard only
 # answers before routing, never touches a request it does not refuse.
 app.add_middleware(SandboxGuardMiddleware)
+
+# T6b — tenant resolution. Inert unless TENANT_BASE_DOMAIN is set: with no base
+# domain every host is "not a tenant host", nothing is bound, and get_db serves
+# the default database exactly as before. Added last, so it is the outermost
+# middleware: the tenant must be bound before anything else that could query.
+app.add_middleware(TenantResolutionMiddleware)
 
 # ---- Routers ---------------------------------------------------------------
 # Every business router requires an authenticated user. The auth router

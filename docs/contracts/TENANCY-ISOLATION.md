@@ -123,7 +123,7 @@ Tests 3 and 4 are the ones that matter; the rest is hygiene around them.
 | T5a | `created_by` on transactions, postings, invoices, credit_notes + actor stamping | **Delivered.** `log` is the default because schedulers and importers have no user |
 | T5b | Invitations: hashed single-use expiring tokens, accept flow | **Delivered.** An owner adds a bookkeeper without sharing a password. Roles are tenant-wide; per-company roles are a deferred refinement, named in the contract |
 | T6a | Entity context: the request resolves the entity, `PermissionRoute` binds it from the declaration, **`ENTITY_SCOPE_MODE` defaults to `log`** | **Delivered.** Entity scoping starts filtering for any request that names an entity; unscoped statements are recorded, not refused. `enforce` remains an operator step |
-| T6b | Tenant resolver, DB-per-tenant provisioning, Alembic fan-out | A tenant can be provisioned and dropped; `alembic upgrade head` reaches every tenant database |
+| T6b | Tenant resolver, DB-per-tenant provisioning, Alembic fan-out | **Delivered in mechanism, not in execution.** Registry, `Host`→database resolution (unspoofable, fail-closed, apex refused), provision/deprovision CLI, drift fan-out all tested. **`CREATE DATABASE` never ran here** — no Postgres on the build machine; `T6b-tenant-databases.md` §7 names the gap. Background jobs still do not iterate tenants (§8) |
 | T7 | Trust boundary: entities list scoping, documents, CORS, login throttle, JWT refresh; the chat socket's unenforced `module`/`access` | Companion proofs above |
 | T8 | Adversarial matrix (tests 3–4) generated from the manifest | Zero leaks |
 

@@ -50,8 +50,18 @@ class Base(DeclarativeBase):
 
 
 async def get_db() -> AsyncGenerator[AsyncSession, None]:
-    """FastAPI dependency that provides a database session per request."""
-    async with get_session_factory()() as session:
+    """FastAPI dependency that provides a database session per request.
+
+    Which database is decided by
+    :func:`src.tenancy.tenant_db.resolved_session_factory`: the tenant bound to
+    the request when one is (hosted), otherwise the default ``DATABASE_URL``
+    (self-hosted, background jobs, ``/health``).  The import is local because
+    the tenancy module imports this one; see ``tenant_db``.
+    """
+    from src.tenancy.tenant_db import resolved_session_factory
+
+    factory = await resolved_session_factory()
+    async with factory() as session:
         try:
             yield session
         finally:

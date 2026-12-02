@@ -17,10 +17,20 @@ from src.models.user import User  # noqa: F401 — ensure models are loaded
 # Alembic Config object
 config = context.config
 
-# Override sqlalchemy.url from environment or alembic.ini
+# Where to migrate, in precedence order:
+#
+# 1. ``config.attributes["database_url"]`` -- how the T6b fan-out points one
+#    run at a specific tenant without touching process environment (mutating
+#    ``DATABASE_URL`` to migrate a tenant would also redirect any request
+#    served by the same process during the migration).
+# 2. ``ALEMBIC_DATABASE_URL`` -- for a shell one-off.
+# 3. ``DATABASE_URL`` -- the control database, the pre-T6b behaviour.
+# 4. the local development default.
 config.set_main_option(
     "sqlalchemy.url",
-    os.getenv(
+    config.attributes.get("database_url")
+    or os.getenv("ALEMBIC_DATABASE_URL")
+    or os.getenv(
         "DATABASE_URL",
         "postgresql+asyncpg://accounting:accounting@localhost:5432/accounting",
     ),
