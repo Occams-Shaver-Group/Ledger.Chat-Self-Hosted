@@ -269,16 +269,28 @@ assumptions as the code, so they agreed with each other and both were wrong.
    transaction**. Reproduced live: `KeyError: 0` at `formance_client.py:188`.
 2. **`get_transaction` lost the id.** `_normalise_transaction` read `txid`; the
    wire field is `id`, so every transaction came back `txid: null`.
-3. **`get_balances` requested an endpoint that does not exist.**
+3. **`create_ledger` could never create a ledger.** It posted to
+   `{base_url}/v2/{ledger}` while every other method built
+   `{base_url}/{ledger}/…` — so whichever way a deployment configured the base
+   URL, half the client was wrong. With `/v2` in the config it requested
+   `/v2/v2/{ledger}`, got a 404, and the broad `except` logged it as "Formance
+   may be started later". Found by `scripts/verify_live_mirror.py`, the first
+   check that ever pointed this client at a real server. Fixed by normalising
+   the prefix once in `__init__`, so both spellings of the configuration work.
+
+4. **`get_balances` requested an endpoint that does not exist.**
    `GET /{ledger}/balances` → **404**. Balances are an expansion of the accounts
    collection: `GET /{ledger}/accounts?expand=volumes`, rows shaped
    `{"address": ..., "volumes": {"GBP/2": {"input","output","balance"}}}`. This
    means the **parity verifier could never have read a live ledger** — its
    comparison was against an error.
 
-All three are fixed, with a regression file taken from the recorded payloads
-(`api/tests/unit/test_formance_client_wire.py`). Proven live after the fix:
-create → `{"txid": 8}`, get → `txid 8`, balances → `1100 +20.00 / 4000 -20.00`.
+All four are fixed, with a regression file taken from the recorded payloads
+(`api/tests/unit/test_formance_client_wire.py`) and a repeatable live check
+(`api/scripts/verify_live_mirror.py`). Proven live after the fix: create →
+`{"txid": 8}`, get → `txid 8`, balances → `1100 +20.00 / 4000 -20.00`, and the
+whole pipeline end to end — `verify_live_mirror.py` reports
+`PASS postings and balances round-tripped` against v2.3.21.
 
 ### Consequence for the eCommerce plan
 

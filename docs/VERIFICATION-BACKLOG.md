@@ -173,6 +173,7 @@ fact that they were once live is why the regression file exists.
 |---|---|---|
 | C1 | `create_transaction` raised `KeyError: 0` **after** a successful post (v2.3.21 returns `{"data": {"id": …}}`; the client indexed `data[0]` and looked for `txid`). Every retry therefore created another transaction. | `_created_transaction_id` accepts both envelopes and returns `None` rather than raising |
 | C2 | `_normalise_transaction` read `txid`; the wire field is `id`, so every transaction came back `txid: null` | reads `id`, falls back to `txid` |
+| C4 | `create_ledger` posted to `{base}/v2/{ledger}` while every other method used `{base}/{ledger}` — one of the two was always wrong, and the 404 was swallowed as "Formance unreachable" | base URL normalised once in `__init__`; a non-duplicate 400 is now reported, not swallowed |
 | C3 | `get_balances` called `/{ledger}/balances`, which 404s on v2.3.21 — so **parity could never have compared against a live ledger** | reads `/{ledger}/accounts?expand=volumes` and normalises `volumes[asset].balance` |
 
 Regression coverage: `api/tests/unit/test_formance_client_wire.py`, built from

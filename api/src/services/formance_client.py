@@ -41,7 +41,7 @@ FORNANCE_URL = os.getenv("FORNANCE_LEDGER_URL", DEFAULT_FORNANCE_URL)
 # created), 400 LEDGER_ALREADY_EXISTS / 409 = duplicate — all idempotent
 # successes for our purposes.
 _CREATE_LEDGER_OK = (200, 201, 204)
-_CREATE_LEDGER_DUPLICATE = (400, 409)
+_CREATE_LEDGER_DUPLICATE = (400, 409)  # legacy; see create_ledger
 
 
 def _asset_precision(asset: Any) -> int:
@@ -162,19 +162,42 @@ def _cursor_data(payload: Any) -> tuple[dict[str, Any], list[Any]]:
     return {}, payload.get("data") or []
 
 
+def _normalise_base_url(url: str) -> str:
+    """Return ``url`` with its ``/v2`` prefix exactly once.
+
+    ONE CONTRACT, ENFORCED HERE.  This client used to disagree with itself:
+    transactions, reads and balances built ``{base}/{ledger}/...`` and therefore
+    needed ``/v2`` in the base URL, while ``create_ledger`` appended ``/v2``
+    itself.  So whichever way a deployment configured it, half the client was
+    broken -- create a ledger (no prefix in config) and every transaction 404s,
+    or post transactions (prefix in config) and ``create_ledger`` silently
+    returns False.  Found by ``scripts/verify_live_mirror.py``, which is the
+    only test that ever pointed this client at a real server.
+
+    Normalising once means both spellings of the configuration work and every
+    method below can assume the prefix is present.
+    """
+    clean = url.rstrip("/")
+    return clean if clean.endswith("/v2") else f"{clean}/v2"
+
+
 class FormanceClient:
-    """Async HTTP client for Formance Ledger v2."""
+    """Async HTTP client for Formance Ledger v2.
+
+    ``base_url`` may be given with or without the ``/v2`` prefix; it is
+    normalised once (see :func:`_normalise_base_url`).
+    """
 
     def __init__(self, base_url: Optional[str] = None):
         # Resolve the environment HERE, not at import: the module-level
         # constant froze whatever the first environment said, which made a
         # "default URL" test read the ambient deployment and fail on the
         # host that exports FORNANCE_LEDGER_URL.
-        self.base_url = (
+        self.base_url = _normalise_base_url(
             base_url
             or os.getenv("FORNANCE_LEDGER_URL")
             or DEFAULT_FORNANCE_URL
-        ).rstrip("/")
+        )
 
     async def create_transaction(
         self,
@@ -365,16 +388,32 @@ class FormanceClient:
         """
         try:
             async with httpx.AsyncClient(timeout=10.0) as client:
-                resp = await client.post(f"{self.base_url}/v2/{ledger}")
-            if resp.status_code in _CREATE_LEDGER_DUPLICATE:
+                # ``base_url`` already carries the ``/v2`` prefix (every other
+                # method on this client depends on that). Adding it again here
+                # produced ``/v2/v2/{ledger}`` -> 404 -> swallowed as "Formance
+                # may be started later", so this never created a ledger and
+                # never said so. Found by scripts/verify_live_mirror.py.
+                resp = await client.post(f"{self.base_url}/{ledger}")  # base already carries /v2
+            if resp.status_code in (200, 201, 204):
+                return True
+            if resp.status_code == 409 or (
+                resp.status_code == 400 and "ALREADY_EXISTS" in resp.text
+            ):
                 logger.warning(
                     "Formance ledger '%s' already exists (%d) — continuing",
                     ledger,
                     resp.status_code,
                 )
                 return True
-            resp.raise_for_status()
-            return True
+            # Any other 400 is a VALIDATION failure, not a duplicate: say so
+            # rather than reporting a ledger that was never created.
+            logger.warning(
+                "Formance refused ledger '%s' (%d): %s",
+                ledger,
+                resp.status_code,
+                resp.text[:200],
+            )
+            return False
         except Exception as exc:
             logger.warning(
                 "Failed to create Formance ledger '%s': %s — continuing "

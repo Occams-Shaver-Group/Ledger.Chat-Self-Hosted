@@ -104,7 +104,7 @@ async def test_create_transaction_sends_numscript(client, sample_postings):
 
     assert result["txid"] == 42
     call_args = _post_call(mock_client)
-    assert call_args[0][0] == "http://formance:3068/main/transactions"
+    assert call_args[0][0] == "http://formance:3068/v2/main/transactions"
     body = call_args[1]["json"]
     assert set(body) == {"script", "reference", "timestamp", "metadata"}
     assert body["reference"] == "JE-2026-0001"
@@ -195,7 +195,7 @@ async def test_get_transaction_normalises(client):
     assert result["txid"] == 42
     assert result["postings"][0]["amount"] == "10000.00"
     mock_client.__aenter__.return_value.get.assert_called_once_with(
-        "http://formance:3068/main/transactions/42"
+        "http://formance:3068/v2/main/transactions/42"
     )
 
 
@@ -264,7 +264,7 @@ async def test_list_transactions_normalises_envelope(client):
     assert data[0]["metadata"] == {"transaction_id": "t1"}
     assert data[1]["metadata"] == {}
     mock_client.__aenter__.return_value.get.assert_called_once_with(
-        "http://formance:3068/main/transactions",
+        "http://formance:3068/v2/main/transactions",
         params={"pageSize": 10},
     )
 
@@ -288,7 +288,7 @@ async def test_list_transactions_with_cursor(client):
     assert result["cursor"]["hasMore"] is True
     assert result["cursor"]["next"] == "cursor456"
     mock_client.__aenter__.return_value.get.assert_called_once_with(
-        "http://formance:3068/main/transactions",
+        "http://formance:3068/v2/main/transactions",
         params={"cursor": "cursor123"},
     )
 
@@ -338,7 +338,7 @@ async def test_get_balances_normalises(client):
         ]
     }
     mock_client.__aenter__.return_value.get.assert_called_once_with(
-        "http://formance:3068/main/accounts",
+        "http://formance:3068/v2/main/accounts",
         params={"pageSize": 1000, "expand": "volumes"},
     )
 
@@ -359,7 +359,7 @@ async def test_get_balances_filtered(client):
         await client.get_balances("main", address="users:001")
 
     mock_client.__aenter__.return_value.get.assert_called_once_with(
-        "http://formance:3068/main/accounts",
+        "http://formance:3068/v2/main/accounts",
         params={"pageSize": 1000, "expand": "volumes", "address": "users:001"},
     )
 
@@ -395,6 +395,7 @@ async def test_create_ledger_duplicate_400_tolerated(client):
         "errorCode": "LEDGER_ALREADY_EXISTS",
         "errorMessage": "ledger already exists",
     }
+    mock_response.text = '{"errorCode":"LEDGER_ALREADY_EXISTS"}'
     mock_response.raise_for_status = MagicMock()
 
     mock_client = AsyncMock()
@@ -433,7 +434,7 @@ async def test_health_check_healthy(client):
 
     assert result is True
     mock_client.__aenter__.return_value.get.assert_called_once_with(
-        "http://formance:3068/_info"
+        "http://formance:3068/v2/_info"
     )
 
 
@@ -475,15 +476,24 @@ def test_default_base_url(monkeypatch: pytest.MonkeyPatch):
     the ambient value (it failed on thebrick for exactly that reason).
     """
     monkeypatch.delenv("FORNANCE_LEDGER_URL", raising=False)
+    monkeypatch.delenv("FORMANCE_LEDGER_URL", raising=False)
     client = FormanceClient()
-    assert client.base_url == "http://localhost:3068"
+    assert client.base_url == "http://localhost:3068/v2"
 
 
 def test_custom_base_url():
+    """A base URL without ``/v2`` gains it once; see _normalise_base_url."""
     client = FormanceClient(base_url="http://custom:9999")
-    assert client.base_url == "http://custom:9999"
+    assert client.base_url == "http://custom:9999/v2"
+
+
+def test_custom_base_url_with_prefix_is_left_alone():
+    client = FormanceClient(base_url="http://custom:9999/v2")
+    assert client.base_url == "http://custom:9999/v2"
+    assert client.base_url.count("/v2") == 1
 
 
 def test_base_url_trailing_slash():
-    client = FormanceClient(base_url="http://formance:3068/")
-    assert client.base_url == "http://formance:3068"
+    client = FormanceClient(base_url="http://formance:3068/v2/")
+    assert client.base_url == "http://formance:3068/v2"
+    assert client.base_url.count("/v2") == 1
