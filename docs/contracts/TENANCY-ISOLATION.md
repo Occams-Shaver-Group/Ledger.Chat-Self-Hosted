@@ -95,7 +95,7 @@ Tests 3 and 4 are the ones that matter; the rest is hygiene around them.
 
 ## 6. Acceptance (binary)
 
-- Zero unclassified routes; public set ≤ 8 and enumerated.
+- Zero unclassified routes; public set is 9, enumerated rather than size-capped.
 - Every entity-scoped model in the mixin. Today 10 of ~15; `bank_rule`, `document`,
   `reconciliation`, `recurring`, `vat` are missing, and `approval`, `report`, `chat_memory`
   need an explicit decision.

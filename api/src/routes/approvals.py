@@ -28,6 +28,7 @@ from src.validators.approval import (
     ApprovalSettingsResponse,
     ApprovalSettingsUpdate,
 )
+from src.tenancy.scope import isolated
 
 router = APIRouter(prefix="/api/v1/approvals", tags=["Approvals"])
 
@@ -52,6 +53,7 @@ settings_router = APIRouter(
         422: {"description": "Validation error"},
     },
 )
+@isolated(auth="authenticated", scope="entity:required", module="approvals", access="write")
 async def create_approval(
     data: ApprovalCreate,
     current_user: User = Depends(get_current_user),
@@ -78,6 +80,7 @@ async def create_approval(
     summary="Get pending approvals awaiting current user",
     status_code=status.HTTP_200_OK,
 )
+@isolated(auth="authenticated", scope="entity:required", module="approvals", access="read")
 async def pending_approvals(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
@@ -97,6 +100,7 @@ async def pending_approvals(
     summary="List all approval requests",
     status_code=status.HTTP_200_OK,
 )
+@isolated(auth="authenticated", scope="entity:required", module="approvals", access="read")
 async def list_approvals(
     status_filter: Optional[str] = Query(None, alias="status"),
     limit: int = Query(50, ge=1, le=200),
@@ -125,6 +129,7 @@ async def list_approvals(
     status_code=status.HTTP_200_OK,
     responses={404: {"description": "Approval request not found"}},
 )
+@isolated(auth="authenticated", scope="entity:required", module="approvals", access="read")
 async def get_approval(
     approval_id: uuid.UUID,
     current_user: User = Depends(get_current_user),
@@ -156,6 +161,7 @@ async def get_approval(
         422: {"description": "Request not pending"},
     },
 )
+@isolated(auth="authenticated", scope="entity:required", module="approvals", access="write")
 async def approve_approval(
     approval_id: uuid.UUID,
     action: ApprovalAction = ApprovalAction(),
@@ -200,6 +206,7 @@ async def approve_approval(
         422: {"description": "Request not pending"},
     },
 )
+@isolated(auth="authenticated", scope="entity:required", module="approvals", access="write")
 async def reject_approval(
     approval_id: uuid.UUID,
     action: ApprovalAction = ApprovalAction(),
@@ -271,6 +278,7 @@ async def _settings_response(
     response_model=ApprovalSettingsResponse,
     summary="Read the approval policy (owner/admin)",
 )
+@isolated(auth="authenticated", scope="tenant", module="approval_settings", access="read")
 async def read_approval_settings(
     current_user: User = Depends(require_role("owner", "admin")),
     db: AsyncSession = Depends(get_db),
@@ -284,6 +292,7 @@ async def read_approval_settings(
     response_model=ApprovalSettingsResponse,
     summary="Change the approval policy (owner/admin)",
 )
+@isolated(auth="authenticated", scope="tenant", module="approval_settings", access="write")
 async def update_approval_settings(
     data: ApprovalSettingsUpdate,
     current_user: User = Depends(require_role("owner", "admin")),

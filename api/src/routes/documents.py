@@ -31,6 +31,7 @@ from src.validators.document import (
     DocumentResponse,
     DocumentUploadResponse,
 )
+from src.tenancy.scope import isolated
 
 router = APIRouter(prefix="/api/v1/documents", tags=["Document OCR"])
 
@@ -49,6 +50,7 @@ router = APIRouter(prefix="/api/v1/documents", tags=["Document OCR"])
         422: {"description": "Unsupported content type"},
     },
 )
+@isolated(auth="authenticated", scope="tenant", module="documents", access="write")
 async def upload_document(
     file: UploadFile = File(..., description="Receipt or invoice document (JPEG, PNG, PDF)"),
     db: AsyncSession = Depends(get_db),
@@ -94,6 +96,7 @@ async def upload_document(
     summary="List documents",
     status_code=status.HTTP_200_OK,
 )
+@isolated(auth="authenticated", scope="tenant", module="documents", access="read")
 async def list_documents(
     status_filter: Optional[str] = Query(
         None,
@@ -126,6 +129,7 @@ async def list_documents(
     status_code=status.HTTP_200_OK,
     responses={404: {"description": "Document not found"}},
 )
+@isolated(auth="authenticated", scope="tenant", module="documents", access="read")
 async def get_document(
     document_id: uuid.UUID,
     db: AsyncSession = Depends(get_db),
@@ -154,6 +158,7 @@ async def get_document(
         410: {"description": "Stored content unavailable (legacy upload)"},
     },
 )
+@isolated(auth="authenticated", scope="tenant", module="documents", access="read")
 async def download_document(
     document_id: uuid.UUID,
     db: AsyncSession = Depends(get_db),
@@ -204,6 +209,7 @@ async def download_document(
         404: {"description": "Document not found"},
     },
 )
+@isolated(auth="authenticated", scope="tenant", module="documents", access="write")
 async def extract_document(
     document_id: uuid.UUID,
     db: AsyncSession = Depends(get_db),
@@ -236,6 +242,7 @@ async def extract_document(
         409: {"description": "Extraction already reviewed"},
     },
 )
+@isolated(auth="authenticated", scope="tenant", module="documents", access="write")
 async def confirm_extraction(
     document_id: uuid.UUID,
     data: ConfirmExtractionRequest,

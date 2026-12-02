@@ -73,6 +73,7 @@ from src.services.transaction_service import (
     TransactionService,
     UnbalancedTransactionError,
 )
+from src.tenancy.scope import isolated
 
 logger = logging.getLogger(__name__)
 
@@ -234,6 +235,7 @@ def _preview_content(result: OrchestrateResult) -> dict[str, Any]:
         422: {"description": "Structured orchestrator error: {type, message}"},
     },
 )
+@isolated(auth="authenticated", scope="entity:required", module="orchestrator", access="write")
 async def message(
     data: MessageRequest,
     current_user: User = Depends(get_current_user),
@@ -528,6 +530,7 @@ async def _audit_document_response(
         422: {"description": "Structured extraction/orchestrator error: {type, message}"},
     },
 )
+@isolated(auth="authenticated", scope="entity:required", module="orchestrator", access="write")
 async def document(
     file: UploadFile = File(
         ..., description="Invoice/bill/payroll document (PDF, JPG, JPEG or PNG)"
@@ -723,6 +726,7 @@ async def document(
         422: {"description": "Transaction not in draft, or unbalanced"},
     },
 )
+@isolated(auth="authenticated", scope="entity:required", module="orchestrator", access="write")
 async def approve(
     data: TransactionRef,
     entity_id: Optional[uuid.UUID] = Query(
@@ -798,6 +802,7 @@ async def approve(
         422: {"description": "Transaction not in draft"},
     },
 )
+@isolated(auth="authenticated", scope="entity:required", module="orchestrator", access="write")
 async def reject(
     data: TransactionRef,
     entity_id: Optional[uuid.UUID] = Query(
@@ -855,6 +860,7 @@ async def reject(
     status_code=200,
     responses={409: {"description": "Ambiguous entity scope: {type: ambiguous_entity}"}},
 )
+@isolated(auth="authenticated", scope="entity:required", module="orchestrator", access="read")
 async def pending(
     entity_id: Optional[uuid.UUID] = Query(
         None, description="Entity scope (required when several are active)"
@@ -897,6 +903,7 @@ async def pending(
     "/sessions/{session_id}",
     summary="Read a chat session and verify its hash chain",
 )
+@isolated(auth="authenticated", scope="entity:required", module="orchestrator", access="read")
 async def session_history(
     session_id: str,
     current_user: User = Depends(get_current_user),

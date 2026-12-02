@@ -19,6 +19,7 @@ from src.validators.ledger_outbox import (
     LedgerOutboxListResponse,
     LedgerOutboxReplayResponse,
 )
+from src.tenancy.scope import isolated
 
 router = APIRouter(prefix="/api/v1/ledger-outbox", tags=["Ledger Outbox"])
 
@@ -29,6 +30,7 @@ router = APIRouter(prefix="/api/v1/ledger-outbox", tags=["Ledger Outbox"])
     summary="List mirror requests awaiting delivery",
     status_code=status.HTTP_200_OK,
 )
+@isolated(auth="authenticated", scope="entity:required", module="ledger_outbox", access="read")
 async def list_outbox(
     status_filter: Optional[str] = Query(
         None,
@@ -55,6 +57,7 @@ async def list_outbox(
     summary="Retry every due mirror now",
     status_code=status.HTTP_200_OK,
 )
+@isolated(auth="authenticated", scope="entity:required", module="ledger_outbox", access="write")
 async def replay_outbox(
     limit: int = Query(50, ge=1, le=500),
     db: AsyncSession = Depends(get_db),

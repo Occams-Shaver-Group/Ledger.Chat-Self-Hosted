@@ -25,6 +25,7 @@ from src.config.database import get_db
 from src.middleware.auth import get_current_user
 from src.models.user import User
 from src.services.tool_executor import ToolExecutor
+from src.tenancy.scope import isolated
 
 router = APIRouter(prefix="/api/v1/tools", tags=["Tools"])
 
@@ -43,6 +44,7 @@ class ToolExecuteRequest(BaseModel):
         404: {"description": "No such tool"},
     },
 )
+@isolated(auth="authenticated", scope="entity:optional", module="tools", access="write")
 async def execute_tool(
     data: ToolExecuteRequest,
     db: AsyncSession = Depends(get_db),

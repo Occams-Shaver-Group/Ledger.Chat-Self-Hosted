@@ -24,6 +24,7 @@ from src.validators.account import (
     AccountUpdate,
     VatRateUpdate,
 )
+from src.tenancy.scope import isolated
 
 router = APIRouter(prefix="/api/v1/coa", tags=["Chart of Accounts"])
 
@@ -37,6 +38,7 @@ router = APIRouter(prefix="/api/v1/coa", tags=["Chart of Accounts"])
     summary="List all accounts",
     status_code=status.HTTP_200_OK,
 )
+@isolated(auth="authenticated", scope="entity:required", module="coa", access="read")
 async def list_accounts(
     include_inactive: bool = False,
     entity_id: Optional[uuid.UUID] = None,
@@ -63,6 +65,7 @@ async def list_accounts(
     status_code=status.HTTP_200_OK,
     responses={404: {"description": "Account not found"}},
 )
+@isolated(auth="authenticated", scope="entity:required", module="coa", access="read")
 async def get_account(
     account_id: uuid.UUID,
     db: AsyncSession = Depends(get_db),
@@ -84,6 +87,7 @@ async def get_account(
     status_code=status.HTTP_201_CREATED,
     responses={409: {"description": "Account code already exists"}, 422: {"description": "Validation error"}},
 )
+@isolated(auth="authenticated", scope="entity:required", module="coa", access="write")
 async def create_account(
     data: AccountCreate,
     entity_id: Optional[uuid.UUID] = None,
@@ -112,6 +116,7 @@ async def create_account(
     status_code=status.HTTP_200_OK,
     responses={404: {"description": "Account not found"}, 422: {"description": "Validation error"}},
 )
+@isolated(auth="authenticated", scope="entity:required", module="coa", access="write")
 async def update_account(
     account_id: uuid.UUID,
     data: AccountUpdate,
@@ -139,6 +144,7 @@ async def update_account(
         409: {"description": "Account has transactions and cannot be deleted"},
     },
 )
+@isolated(auth="authenticated", scope="entity:required", module="coa", access="write")
 async def soft_delete_account(
     account_id: uuid.UUID,
     db: AsyncSession = Depends(get_db),
@@ -166,6 +172,7 @@ async def soft_delete_account(
     status_code=status.HTTP_200_OK,
     responses={404: {"description": "Account not found"}, 422: {"description": "Invalid VAT rate"}},
 )
+@isolated(auth="authenticated", scope="entity:required", module="coa", access="write")
 async def set_vat_rate(
     account_id: uuid.UUID,
     data: VatRateUpdate,
@@ -188,6 +195,7 @@ async def set_vat_rate(
     status_code=status.HTTP_200_OK,
     responses={404: {"description": "Template not found"}},
 )
+@isolated(auth="authenticated", scope="entity:required", module="coa", access="write")
 async def load_template(
     template_name: str,
     db: AsyncSession = Depends(get_db),

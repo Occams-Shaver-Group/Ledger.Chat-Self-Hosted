@@ -27,6 +27,7 @@ from src.validators.bank_rule import (
     BankRuleResponse,
     BankRuleUpdate,
 )
+from src.tenancy.scope import isolated
 
 router = APIRouter(prefix="/api/v1/bank/rules", tags=["Bank Rules Engine"])
 
@@ -42,6 +43,7 @@ router = APIRouter(prefix="/api/v1/bank/rules", tags=["Bank Rules Engine"])
     summary="Create a new bank rule",
     status_code=status.HTTP_201_CREATED,
 )
+@isolated(auth="authenticated", scope="entity:required", module="bank_rules", access="write")
 async def create_rule(
     data: BankRuleCreate,
     db: AsyncSession = Depends(get_db),
@@ -61,6 +63,7 @@ async def create_rule(
     summary="List bank rules",
     status_code=status.HTTP_200_OK,
 )
+@isolated(auth="authenticated", scope="entity:required", module="bank_rules", access="read")
 async def list_rules(
     include_inactive: bool = Query(
         False,
@@ -84,6 +87,7 @@ async def list_rules(
     status_code=status.HTTP_200_OK,
     responses={404: {"description": "Bank rule not found"}},
 )
+@isolated(auth="authenticated", scope="entity:required", module="bank_rules", access="write")
 async def update_rule(
     rule_id: uuid.UUID,
     data: BankRuleUpdate,
@@ -107,6 +111,7 @@ async def update_rule(
     status_code=status.HTTP_204_NO_CONTENT,
     responses={404: {"description": "Bank rule not found"}},
 )
+@isolated(auth="authenticated", scope="entity:required", module="bank_rules", access="write")
 async def delete_rule(
     rule_id: uuid.UUID,
     db: AsyncSession = Depends(get_db),
@@ -138,6 +143,7 @@ class ApplyRulesRequest(BaseModel):
     summary="Apply rules to all pending transactions",
     status_code=status.HTTP_200_OK,
 )
+@isolated(auth="authenticated", scope="entity:required", module="bank_rules", access="write")
 async def apply_rules_to_pending(
     data: ApplyRulesRequest,
     db: AsyncSession = Depends(get_db),
@@ -158,6 +164,7 @@ async def apply_rules_to_pending(
     status_code=status.HTTP_200_OK,
     responses={404: {"description": "Bank transaction not found"}},
 )
+@isolated(auth="authenticated", scope="entity:required", module="bank_rules", access="write")
 async def apply_rules_to_transaction(
     transaction_id: uuid.UUID,
     db: AsyncSession = Depends(get_db),
@@ -186,6 +193,7 @@ async def apply_rules_to_transaction(
     summary="Load pre-built default rules",
     status_code=status.HTTP_200_OK,
 )
+@isolated(auth="authenticated", scope="entity:required", module="bank_rules", access="write")
 async def load_default_rules(
     db: AsyncSession = Depends(get_db),
 ) -> BankRuleLoadDefaultsResponse:

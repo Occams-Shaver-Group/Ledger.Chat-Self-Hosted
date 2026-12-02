@@ -26,6 +26,7 @@ from src.validators.report import (
     ScheduledReportListResponse,
     ScheduledReportResponse,
 )
+from src.tenancy.scope import isolated
 
 router = APIRouter(prefix="/api/v1/reports", tags=["Reports"])
 
@@ -41,6 +42,7 @@ router = APIRouter(prefix="/api/v1/reports", tags=["Reports"])
     summary="List available report templates",
     status_code=status.HTTP_200_OK,
 )
+@isolated(auth="authenticated", scope="entity:required", module="reports", access="read")
 async def list_templates(
     category: Optional[str] = Query(
         None,
@@ -72,6 +74,7 @@ async def list_templates(
     status_code=status.HTTP_200_OK,
     responses={404: {"description": "Template not found"}},
 )
+@isolated(auth="authenticated", scope="entity:required", module="reports", access="read")
 async def get_template(
     template_id: uuid.UUID,
     db: AsyncSession = Depends(get_db),
@@ -101,6 +104,7 @@ async def get_template(
         422: {"description": "Invalid parameters"},
     },
 )
+@isolated(auth="authenticated", scope="entity:required", module="reports", access="write")
 async def run_report(
     data: ReportRunRequest,
     db: AsyncSession = Depends(get_db),
@@ -160,6 +164,7 @@ async def run_report(
     summary="List scheduled reports",
     status_code=status.HTTP_200_OK,
 )
+@isolated(auth="authenticated", scope="entity:required", module="reports", access="read")
 async def list_schedules(
     is_active: Optional[bool] = Query(
         None,
@@ -191,6 +196,7 @@ async def list_schedules(
     status_code=status.HTTP_201_CREATED,
     responses={422: {"description": "Invalid parameters or template not found"}},
 )
+@isolated(auth="authenticated", scope="entity:required", module="reports", access="write")
 async def create_schedule(
     data: ScheduleReportCreate,
     db: AsyncSession = Depends(get_db),
@@ -220,6 +226,7 @@ async def create_schedule(
     status_code=status.HTTP_200_OK,
     responses={404: {"description": "Schedule not found"}},
 )
+@isolated(auth="authenticated", scope="entity:required", module="reports", access="read")
 async def get_schedule(
     schedule_id: uuid.UUID,
     db: AsyncSession = Depends(get_db),
@@ -248,6 +255,7 @@ async def get_schedule(
         422: {"description": "Schedule is inactive"},
     },
 )
+@isolated(auth="authenticated", scope="entity:required", module="reports", access="write")
 async def run_schedule(
     schedule_id: uuid.UUID,
     db: AsyncSession = Depends(get_db),
@@ -283,6 +291,7 @@ async def run_schedule(
     status_code=status.HTTP_204_NO_CONTENT,
     responses={404: {"description": "Schedule not found"}},
 )
+@isolated(auth="authenticated", scope="entity:required", module="reports", access="write")
 async def delete_schedule(
     schedule_id: uuid.UUID,
     db: AsyncSession = Depends(get_db),

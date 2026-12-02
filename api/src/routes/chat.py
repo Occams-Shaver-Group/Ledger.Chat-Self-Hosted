@@ -25,6 +25,7 @@ from src.validators.chat import (
     ToolResult,
     UserMessage,
 )
+from src.tenancy.scope import isolated
 
 router = APIRouter(prefix="/api/v1", tags=["Chat"])
 # The socket cannot use the HTTP dependency: ``HTTPBearer`` needs a Request,
@@ -75,6 +76,7 @@ async def _authenticate_websocket(websocket: WebSocket) -> "User | None":
 
 
 @ws_router.websocket("/ws/chat/{session_id}")
+@isolated(auth="public", scope="entity:required", module="chat", access="read")
 async def chat_websocket(websocket: WebSocket, session_id: str) -> None:
     """WebSocket endpoint for multi-turn LLM chat."""
     user = await _authenticate_websocket(websocket)
@@ -219,6 +221,7 @@ class SkillListResponse(BaseModel):
     response_model=SkillListResponse,
     summary="List all registered skills",
 )
+@isolated(auth="authenticated", scope="entity:required", module="chat", access="read")
 async def list_skills(category: Optional[str] = None) -> SkillListResponse:
     """Return all skills, optionally filtered by category."""
     skills = _registry.list_skills(category)
@@ -232,6 +235,7 @@ async def list_skills(category: Optional[str] = None) -> SkillListResponse:
     "/skills/{skill_id}",
     summary="Get skill detail",
 )
+@isolated(auth="authenticated", scope="entity:required", module="chat", access="read")
 async def get_skill(skill_id: str) -> dict[str, Any]:
     """Return a single skill definition by ID."""
     skill = _registry.get_skill(skill_id)
@@ -261,6 +265,7 @@ class ChatMessageResponse(BaseModel):
     response_model=ChatMessageResponse,
     summary="Process a chat message via REST (fallback for WS-unavailable clients)",
 )
+@isolated(auth="authenticated", scope="entity:required", module="chat", access="write")
 async def chat_message(
     body: ChatMessageRequest,
     current_user: User = Depends(get_current_user),
@@ -300,6 +305,7 @@ class ReloadResponse(BaseModel):
     response_model=ReloadResponse,
     summary="Reload skill registry from YAML",
 )
+@isolated(auth="authenticated", scope="entity:required", module="chat", access="write")
 async def reload_skills() -> ReloadResponse:
     """Force a reload of the skill registry from the YAML file on disk."""
     skills = _registry.reload()
@@ -335,12 +341,14 @@ def _masked_config() -> dict[str, Any]:
 
 
 @router.get("/chat/llm-config")
+@isolated(auth="authenticated", scope="entity:required", module="chat", access="read")
 async def get_llm_config() -> dict[str, Any]:
     """Current LLM configuration (key masked)."""
     return _masked_config()
 
 
 @router.post("/chat/llm-config")
+@isolated(auth="authenticated", scope="entity:required", module="chat", access="write")
 async def update_llm_config(body: LLMConfigUpdate) -> dict[str, Any]:
     """Update the runtime LLM configuration; takes effect immediately."""
     llm_cfg.update_config(

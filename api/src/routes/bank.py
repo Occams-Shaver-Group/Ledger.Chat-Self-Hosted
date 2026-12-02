@@ -32,6 +32,7 @@ from src.validators.bank import (
     BankTransactionResponse,
     CategorizeTransaction,
 )
+from src.tenancy.scope import isolated
 
 router = APIRouter(prefix="/api/v1/bank", tags=["Bank Statement Import"])
 
@@ -47,6 +48,7 @@ router = APIRouter(prefix="/api/v1/bank", tags=["Bank Statement Import"])
     summary="Create a new bank account",
     status_code=status.HTTP_201_CREATED,
 )
+@isolated(auth="authenticated", scope="entity:required", module="bank", access="write")
 async def create_account(
     data: BankAccountCreate,
     db: AsyncSession = Depends(get_db),
@@ -66,6 +68,7 @@ async def create_account(
     summary="List bank accounts",
     status_code=status.HTTP_200_OK,
 )
+@isolated(auth="authenticated", scope="entity:required", module="bank", access="read")
 async def list_accounts(
     include_inactive: bool = Query(
         False,
@@ -89,6 +92,7 @@ async def list_accounts(
     status_code=status.HTTP_200_OK,
     responses={404: {"description": "Bank account not found"}},
 )
+@isolated(auth="authenticated", scope="entity:required", module="bank", access="read")
 async def get_account(
     account_id: uuid.UUID,
     db: AsyncSession = Depends(get_db),
@@ -118,6 +122,7 @@ async def get_account(
         422: {"description": "CSV parsing error"},
     },
 )
+@isolated(auth="authenticated", scope="entity:required", module="bank", access="write")
 async def import_csv(
     file: UploadFile = File(..., description="CSV statement file"),
     account_id: uuid.UUID = Query(..., description="Bank account UUID"),
@@ -161,6 +166,7 @@ async def import_csv(
         422: {"description": "OFX parsing error"},
     },
 )
+@isolated(auth="authenticated", scope="entity:required", module="bank", access="write")
 async def import_ofx(
     file: UploadFile = File(..., description="OFX statement file"),
     account_id: uuid.UUID = Query(..., description="Bank account UUID"),
@@ -194,6 +200,7 @@ async def import_ofx(
     summary="List bank transactions",
     status_code=status.HTTP_200_OK,
 )
+@isolated(auth="authenticated", scope="entity:required", module="bank", access="read")
 async def list_transactions(
     account_id: uuid.UUID = Query(..., description="Bank account UUID"),
     status_filter: Optional[str] = Query(
@@ -238,6 +245,7 @@ async def list_transactions(
     status_code=status.HTTP_200_OK,
     responses={404: {"description": "Bank transaction not found"}},
 )
+@isolated(auth="authenticated", scope="entity:required", module="bank", access="write")
 async def categorize_transaction(
     transaction_id: uuid.UUID,
     data: CategorizeTransaction,

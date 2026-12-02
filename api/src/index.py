@@ -52,6 +52,7 @@ from src.scheduler.service import (
     scheduler_enabled,
     scheduler_interval,
 )
+from src.tenancy.scope import isolated
 
 logger = logging.getLogger(__name__)
 
@@ -166,6 +167,7 @@ app.include_router(vat_router, dependencies=_AUTH)
 
 # ---- Health Check ----------------------------------------------------------
 @app.get("/health", tags=["Health"])
+@isolated(auth="public", scope="none", module="health", access="read")
 async def health_check() -> dict[str, str]:
     """Return health status of the API."""
     return {"status": "ok"}

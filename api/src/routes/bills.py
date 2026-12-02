@@ -18,6 +18,7 @@ from src.services.bill_settlement import (
     BillSettlementService,
 )
 from src.validators.transaction import BillSettle, BillSettlementResponse
+from src.tenancy.scope import isolated
 
 router = APIRouter(prefix="/api/v1/bills", tags=["Bills"])
 
@@ -45,6 +46,7 @@ def _bill_error(exc: BillSettlementError) -> HTTPException:
         422: {"description": "Not a bill, not foreign, or a COA account is missing"},
     },
 )
+@isolated(auth="authenticated", scope="entity:required", module="bills", access="write")
 async def settle_bill(
     bill_id: uuid.UUID,
     data: BillSettle,
@@ -63,6 +65,7 @@ async def settle_bill(
     summary="Read the stored bill settlement and realised difference",
     responses={404: {"description": "The bill has no settlement"}},
 )
+@isolated(auth="authenticated", scope="entity:required", module="bills", access="read")
 async def get_settlement(
     bill_id: uuid.UUID,
     db: AsyncSession = Depends(get_db),

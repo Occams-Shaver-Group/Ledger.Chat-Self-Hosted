@@ -28,6 +28,7 @@ from src.validators.vat import (
     VatReturnCalculationResponse,
     VatReturnResponse,
 )
+from src.tenancy.scope import isolated
 
 router = APIRouter(prefix="/api/v1/vat", tags=["VAT"])
 
@@ -46,6 +47,7 @@ router = APIRouter(prefix="/api/v1/vat", tags=["VAT"])
         422: {"description": "Validation error or missing flat_rate_percentage"},
     },
 )
+@isolated(auth="authenticated", scope="entity:required", module="vat", access="write")
 async def create_period(
     data: VatPeriodCreate,
     db: AsyncSession = Depends(get_db),
@@ -71,6 +73,7 @@ async def create_period(
     summary="List VAT periods",
     status_code=status.HTTP_200_OK,
 )
+@isolated(auth="authenticated", scope="entity:required", module="vat", access="read")
 async def list_periods(
     status_filter: Optional[str] = Query(
         None, alias="status", description="Filter by status (open|closed)"
@@ -109,6 +112,7 @@ async def list_periods(
         422: {"description": "Period is already closed"},
     },
 )
+@isolated(auth="authenticated", scope="entity:required", module="vat", access="write")
 async def calculate_return(
     period_id: uuid.UUID,
     db: AsyncSession = Depends(get_db),
@@ -152,6 +156,7 @@ async def calculate_return(
     status_code=status.HTTP_200_OK,
     responses={404: {"description": "Return not found"}},
 )
+@isolated(auth="authenticated", scope="entity:required", module="vat", access="read")
 async def get_return(
     return_id: uuid.UUID,
     db: AsyncSession = Depends(get_db),
@@ -178,6 +183,7 @@ async def get_return(
     status_code=status.HTTP_200_OK,
     responses={404: {"description": "Return not found"}},
 )
+@isolated(auth="authenticated", scope="entity:required", module="vat", access="read")
 async def get_audit_trail(
     return_id: uuid.UUID,
     db: AsyncSession = Depends(get_db),
@@ -209,6 +215,7 @@ async def get_audit_trail(
         422: {"description": "Invalid box number"},
     },
 )
+@isolated(auth="authenticated", scope="entity:required", module="vat", access="write")
 async def add_adjustment(
     return_id: uuid.UUID,
     data: VatAdjustmentCreate,

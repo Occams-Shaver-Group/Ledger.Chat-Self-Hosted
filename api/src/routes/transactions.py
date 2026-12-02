@@ -36,6 +36,7 @@ from src.validators.transaction import (
     TransactionListResponse,
     TransactionResponse,
 )
+from src.tenancy.scope import isolated
 
 # The transaction endpoints own the /api/v1/transactions prefix; the
 # F37 account drill-down lives under /api/v1/accounts.  The exported
@@ -61,6 +62,7 @@ accounts_router = APIRouter(prefix="/api/v1/accounts", tags=["Accounts"])
         404: {"description": "Referenced account not found"},
     },
 )
+@isolated(auth="authenticated", scope="entity:required", module="transactions", access="write")
 async def create_transaction(
     data: TransactionCreate,
     entity_id: Optional[uuid.UUID] = Query(
@@ -101,6 +103,7 @@ async def create_transaction(
         422: {"description": "Transaction not in Draft or unbalanced"},
     },
 )
+@isolated(auth="authenticated", scope="entity:required", module="transactions", access="write")
 async def post_transaction(
     transaction_id: uuid.UUID,
     entity_id: Optional[uuid.UUID] = Query(
@@ -172,6 +175,7 @@ async def post_transaction(
     summary="List transactions with optional filters",
     status_code=status.HTTP_200_OK,
 )
+@isolated(auth="authenticated", scope="entity:required", module="transactions", access="read")
 async def list_transactions(
     status_filter: Optional[str] = Query(None, alias="status"),
     date_from: Optional[date] = None,
@@ -211,6 +215,7 @@ async def list_transactions(
     status_code=status.HTTP_200_OK,
     responses={404: {"description": "Transaction not found"}},
 )
+@isolated(auth="authenticated", scope="entity:required", module="transactions", access="read")
 async def get_transaction(
     transaction_id: uuid.UUID,
     db: AsyncSession = Depends(get_db),
@@ -236,6 +241,7 @@ async def get_transaction(
         422: {"description": "Transaction not in Posted status"},
     },
 )
+@isolated(auth="authenticated", scope="entity:required", module="transactions", access="write")
 async def reverse_transaction(
     transaction_id: uuid.UUID,
     entity_id: Optional[uuid.UUID] = Query(
@@ -267,6 +273,7 @@ async def reverse_transaction(
     status_code=status.HTTP_200_OK,
     responses={404: {"description": "Transaction not found"}},
 )
+@isolated(auth="authenticated", scope="entity:required", module="transactions", access="read")
 async def get_audit_trail(
     transaction_id: uuid.UUID,
     db: AsyncSession = Depends(get_db),
@@ -319,6 +326,7 @@ async def get_audit_trail(
     status_code=status.HTTP_200_OK,
     responses={404: {"description": "Unknown or inactive account code"}},
 )
+@isolated(auth="authenticated", scope="entity:required", module="transactions", access="read")
 async def list_account_transactions(
     code: str,
     entity_id: Optional[uuid.UUID] = None,
@@ -419,6 +427,7 @@ class CounterpartyUpdate(BaseModel):
         422: {"description": "No counterparty given"},
     },
 )
+@isolated(auth="authenticated", scope="entity:required", module="transactions", access="write")
 async def set_counterparty(
     transaction_id: uuid.UUID,
     data: CounterpartyUpdate,

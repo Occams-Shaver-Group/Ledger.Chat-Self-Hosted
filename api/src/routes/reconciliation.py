@@ -26,6 +26,7 @@ from src.validators.reconciliation import (
     ReconciliationSessionResponse,
     StartReconciliation,
 )
+from src.tenancy.scope import isolated
 
 router = APIRouter(prefix="/api/v1/reconciliation", tags=["Reconciliation"])
 
@@ -45,6 +46,7 @@ router = APIRouter(prefix="/api/v1/reconciliation", tags=["Reconciliation"])
         422: {"description": "Validation error"},
     },
 )
+@isolated(auth="authenticated", scope="entity:required", module="reconciliation", access="write")
 async def start_session(
     data: StartReconciliation,
     db: AsyncSession = Depends(get_db),
@@ -73,6 +75,7 @@ async def start_session(
         422: {"description": "Session closed or bank transaction already reconciled"},
     },
 )
+@isolated(auth="authenticated", scope="entity:required", module="reconciliation", access="write")
 async def match_one_to_one(
     session_id: uuid.UUID,
     data: MatchRequest,
@@ -124,6 +127,7 @@ async def match_one_to_one(
         422: {"description": "Session closed or bank transaction already reconciled"},
     },
 )
+@isolated(auth="authenticated", scope="entity:required", module="reconciliation", access="write")
 async def match_one_to_many(
     session_id: uuid.UUID,
     data: MatchRequest,
@@ -169,6 +173,7 @@ async def match_one_to_many(
         422: {"description": "Session closed or validation error"},
     },
 )
+@isolated(auth="authenticated", scope="entity:required", module="reconciliation", access="write")
 async def create_and_match(
     session_id: uuid.UUID,
     data: CreateAndMatchRequest,
@@ -204,6 +209,7 @@ async def create_and_match(
     status_code=status.HTTP_200_OK,
     responses={404: {"description": "Session not found"}},
 )
+@isolated(auth="authenticated", scope="entity:required", module="reconciliation", access="read")
 async def get_session_status(
     session_id: uuid.UUID,
     db: AsyncSession = Depends(get_db),
@@ -230,6 +236,7 @@ async def get_session_status(
         422: {"description": "Session already closed"},
     },
 )
+@isolated(auth="authenticated", scope="entity:required", module="reconciliation", access="write")
 async def close_session(
     session_id: uuid.UUID,
     db: AsyncSession = Depends(get_db),
@@ -255,6 +262,7 @@ async def close_session(
     status_code=status.HTTP_200_OK,
     responses={404: {"description": "Session not found"}},
 )
+@isolated(auth="authenticated", scope="entity:required", module="reconciliation", access="read")
 async def get_report(
     session_id: uuid.UUID,
     db: AsyncSession = Depends(get_db),

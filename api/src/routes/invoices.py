@@ -48,6 +48,7 @@ from src.validators.invoice import (
     InvoiceSettlementResponse,
     InvoiceUpdate,
 )
+from src.tenancy.scope import isolated
 
 router = APIRouter(prefix="/api/v1/invoices", tags=["Invoices"])
 
@@ -93,6 +94,7 @@ def _invoice_error(exc: InvoiceServiceError) -> HTTPException:
         422: {"description": "Validation error"},
     },
 )
+@isolated(auth="authenticated", scope="entity:required", module="invoices", access="write")
 async def create_invoice(
     data: InvoiceCreate,
     db: AsyncSession = Depends(get_db),
@@ -126,6 +128,7 @@ async def create_invoice(
         422: {"description": "Invoice cannot be sent"},
     },
 )
+@isolated(auth="authenticated", scope="entity:required", module="invoices", access="write")
 async def send_invoice(
     invoice_id: uuid.UUID,
     db: AsyncSession = Depends(get_db),
@@ -161,6 +164,7 @@ async def send_invoice(
         422: {"description": "Chart of accounts incomplete"},
     },
 )
+@isolated(auth="authenticated", scope="entity:required", module="invoices", access="read")
 async def preview_invoice(
     invoice_id: uuid.UUID,
     current_user: User = Depends(get_current_user),
@@ -196,6 +200,7 @@ async def preview_invoice(
         422: {"description": "Invoice cannot be approved"},
     },
 )
+@isolated(auth="authenticated", scope="entity:required", module="invoices", access="write")
 async def approve_invoice(
     invoice_id: uuid.UUID,
     current_user: User = Depends(get_current_user),
@@ -233,6 +238,7 @@ async def approve_invoice(
         422: {"description": "Invoice is posted or not a draft"},
     },
 )
+@isolated(auth="authenticated", scope="entity:required", module="invoices", access="write")
 async def reject_invoice(
     invoice_id: uuid.UUID,
     current_user: User = Depends(get_current_user),
@@ -265,6 +271,7 @@ async def reject_invoice(
     summary="List invoices with optional filters",
     status_code=status.HTTP_200_OK,
 )
+@isolated(auth="authenticated", scope="entity:required", module="invoices", access="read")
 async def list_invoices(
     status_filter: Optional[str] = Query(
         None,
@@ -320,6 +327,7 @@ async def list_invoices(
     summary="Check and mark overdue invoices",
     status_code=status.HTTP_200_OK,
 )
+@isolated(auth="authenticated", scope="entity:required", module="invoices", access="read")
 async def check_overdue(
     db: AsyncSession = Depends(get_db),
 ) -> list[InvoiceResponse]:
@@ -342,6 +350,7 @@ async def check_overdue(
     status_code=status.HTTP_200_OK,
     responses={404: {"description": "Invoice not found"}},
 )
+@isolated(auth="authenticated", scope="entity:required", module="invoices", access="read")
 async def get_invoice(
     invoice_id: uuid.UUID,
     db: AsyncSession = Depends(get_db),
@@ -371,6 +380,7 @@ async def get_invoice(
         422: {"description": "Invoice is not an unposted draft, or bad dates"},
     },
 )
+@isolated(auth="authenticated", scope="entity:required", module="invoices", access="write")
 async def update_invoice(
     invoice_id: uuid.UUID,
     data: InvoiceUpdate,
@@ -414,6 +424,7 @@ async def update_invoice(
         422: {"description": "Invalid status transition"},
     },
 )
+@isolated(auth="authenticated", scope="entity:required", module="invoices", access="write")
 async def mark_as_viewed(
     invoice_id: uuid.UUID,
     db: AsyncSession = Depends(get_db),
@@ -442,6 +453,7 @@ async def mark_as_viewed(
         422: {"description": "Invalid status transition"},
     },
 )
+@isolated(auth="authenticated", scope="entity:required", module="invoices", access="write")
 async def mark_as_paid(
     invoice_id: uuid.UUID,
     db: AsyncSession = Depends(get_db),
@@ -468,6 +480,7 @@ async def mark_as_paid(
         )},
     },
 )
+@isolated(auth="authenticated", scope="entity:required", module="invoices", access="write")
 async def settle_invoice(
     invoice_id: uuid.UUID,
     data: InvoiceSettle,
@@ -487,6 +500,7 @@ async def settle_invoice(
     summary="Read the stored settlement and realised difference",
     responses={404: {"description": "Invoice has no settlement"}},
 )
+@isolated(auth="authenticated", scope="entity:required", module="invoices", access="read")
 async def get_settlement(
     invoice_id: uuid.UUID,
     db: AsyncSession = Depends(get_db),
@@ -514,6 +528,7 @@ async def get_settlement(
         422: {"description": "Cannot cancel non-draft invoice"},
     },
 )
+@isolated(auth="authenticated", scope="entity:required", module="invoices", access="write")
 async def cancel_invoice(
     invoice_id: uuid.UUID,
     db: AsyncSession = Depends(get_db),
@@ -549,6 +564,7 @@ async def cancel_invoice(
         422: {"description": "Invoice cannot be credited"},
     },
 )
+@isolated(auth="authenticated", scope="entity:required", module="invoices", access="write")
 async def create_credit_note(
     invoice_id: uuid.UUID,
     reason: Optional[str] = Query(
@@ -597,6 +613,7 @@ async def create_credit_note(
         422: {"description": "Seller identity incomplete"},
     },
 )
+@isolated(auth="authenticated", scope="entity:required", module="invoices", access="read")
 async def generate_pdf(
     invoice_id: uuid.UUID,
     db: AsyncSession = Depends(get_db),
@@ -670,6 +687,7 @@ def _einvoice_error(exc: EInvoiceError) -> HTTPException:
         422: {"description": "The invoice is not a valid EN 16931 document"},
     },
 )
+@isolated(auth="authenticated", scope="entity:required", module="invoices", access="read")
 async def generate_e_invoice(
     invoice_id: uuid.UUID,
     format: str = Query("ubl", pattern="^(ubl|cii)$", description="Syntax"),
@@ -764,6 +782,7 @@ async def generate_e_invoice(
         422: {"description": "The invoice or its source PDF cannot be used"},
     },
 )
+@isolated(auth="authenticated", scope="entity:required", module="invoices", access="read")
 async def generate_factur_x(
     invoice_id: uuid.UUID,
     dry_run: bool = Query(
@@ -854,6 +873,7 @@ def _import_error(exc: EInvoiceImportError) -> HTTPException:
         422: {"description": "The document is unsupported, unsafe, or does not add up"},
     },
 )
+@isolated(auth="authenticated", scope="entity:required", module="invoices", access="write")
 async def import_e_invoice(
     file: UploadFile = File(..., description="The supplier's XML (UBL or CII)"),
     expense_account_code: str = Form(

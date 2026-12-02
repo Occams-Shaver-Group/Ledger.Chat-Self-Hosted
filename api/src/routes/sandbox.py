@@ -30,6 +30,7 @@ from src.services import sandbox_service
 from src.services.sandbox_service import SandboxError
 from src.validators.auth import UserResponse
 from src.validators.sandbox import SandboxLinkRequest, SandboxRedeemResponse
+from src.tenancy.scope import isolated
 
 async def require_sandbox_mode() -> None:
     """A normal install must not acknowledge the route, even for a bad body."""
@@ -57,6 +58,7 @@ router = APIRouter(
         503: {"description": "Sandbox is not configured"},
     },
 )
+@isolated(auth="public", scope="tenant", module="sandbox", access="write")
 async def redeem_sandbox_link(
     data: SandboxLinkRequest,
     request: Request,

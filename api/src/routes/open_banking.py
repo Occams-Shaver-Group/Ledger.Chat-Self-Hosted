@@ -33,6 +33,7 @@ from src.validators.open_banking import (
     SyncAllResponse,
     SyncResponse,
 )
+from src.tenancy.scope import isolated
 
 router = APIRouter(prefix="/api/v1/bank/feeds", tags=["Open Banking Feeds"])
 
@@ -48,6 +49,7 @@ router = APIRouter(prefix="/api/v1/bank/feeds", tags=["Open Banking Feeds"])
     summary="List available Open Banking providers",
     status_code=status.HTTP_200_OK,
 )
+@isolated(auth="authenticated", scope="entity:required", module="bank", access="read")
 async def list_providers() -> list[ProviderResponse]:
     """Return all available Open Banking providers (TrueLayer, Plaid, etc)."""
     return OpenBankingService.list_providers()
@@ -68,6 +70,7 @@ async def list_providers() -> list[ProviderResponse]:
         409: {"description": "Account already connected"},
     },
 )
+@isolated(auth="authenticated", scope="entity:required", module="bank", access="write")
 async def connect_account(
     data: ConnectAccountRequest = Body(...),
     db: AsyncSession = Depends(get_db),
@@ -104,6 +107,7 @@ async def connect_account(
     status_code=status.HTTP_200_OK,
     responses={404: {"description": "Account not connected"}},
 )
+@isolated(auth="authenticated", scope="entity:required", module="bank", access="read")
 async def get_connection_status(
     account_id: uuid.UUID,
     db: AsyncSession = Depends(get_db),
@@ -130,6 +134,7 @@ async def get_connection_status(
         400: {"description": "Connection error"},
     },
 )
+@isolated(auth="authenticated", scope="entity:required", module="bank", access="write")
 async def sync_account(
     account_id: uuid.UUID,
     from_date: Optional[date] = Query(
@@ -177,6 +182,7 @@ async def sync_account(
     summary="Sync all connected bank accounts",
     status_code=status.HTTP_200_OK,
 )
+@isolated(auth="authenticated", scope="entity:required", module="bank", access="write")
 async def sync_all_accounts(
     db: AsyncSession = Depends(get_db),
 ) -> SyncAllResponse:
@@ -199,6 +205,7 @@ async def sync_all_accounts(
     status_code=status.HTTP_200_OK,
     responses={404: {"description": "Account not connected"}},
 )
+@isolated(auth="authenticated", scope="entity:required", module="bank", access="write")
 async def disconnect_account(
     account_id: uuid.UUID,
     db: AsyncSession = Depends(get_db),

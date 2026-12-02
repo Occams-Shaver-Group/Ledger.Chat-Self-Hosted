@@ -54,6 +54,7 @@ rather than record shipped work.
 | [cmif-example-contract.yaml](cmif-example-contract.yaml) | One worked migration contract: field dictionary, invariants, clearing rules, umbrella seal. Synthetic but internally consistent. |
 | [TENANCY-ISOLATION.md](TENANCY-ISOLATION.md) | The cloud launch gate: database-per-customer, deny-by-default route declarations, automatic entity scoping, the eight generated isolation tests. T1 is built; T2–T8 are not. |
 | [T1-isolation-audit.md](T1-isolation-audit.md) | Slice T1, delivered: a read-only AST inventory of every route, router dependency and model entity column. Audit mode only — it reports, it does not enforce. |
+| [T2-route-declarations.md](T2-route-declarations.md) | Slice T2, delivered: every route declares its isolation contract, recorded in a committed golden manifest. Records intent; enforcement is T3/T4. |
 
 ## Gap
 

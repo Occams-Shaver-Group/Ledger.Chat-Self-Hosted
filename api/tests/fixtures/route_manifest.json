@@ -1,0 +1,1562 @@
+[
+  {
+    "access": "read",
+    "auth": "public",
+    "function": "health_check",
+    "method": "GET",
+    "module": "src/index.py",
+    "path": "/health",
+    "perm_module": "health",
+    "scope": "none"
+  },
+  {
+    "access": "write",
+    "auth": "authenticated",
+    "function": "create_approval",
+    "method": "POST",
+    "module": "src/routes/approvals.py",
+    "path": "/api/v1/approvals/",
+    "perm_module": "approvals",
+    "scope": "entity:required"
+  },
+  {
+    "access": "read",
+    "auth": "authenticated",
+    "function": "pending_approvals",
+    "method": "GET",
+    "module": "src/routes/approvals.py",
+    "path": "/api/v1/approvals/pending",
+    "perm_module": "approvals",
+    "scope": "entity:required"
+  },
+  {
+    "access": "read",
+    "auth": "authenticated",
+    "function": "list_approvals",
+    "method": "GET",
+    "module": "src/routes/approvals.py",
+    "path": "/api/v1/approvals/",
+    "perm_module": "approvals",
+    "scope": "entity:required"
+  },
+  {
+    "access": "read",
+    "auth": "authenticated",
+    "function": "get_approval",
+    "method": "GET",
+    "module": "src/routes/approvals.py",
+    "path": "/api/v1/approvals/{approval_id}",
+    "perm_module": "approvals",
+    "scope": "entity:required"
+  },
+  {
+    "access": "write",
+    "auth": "authenticated",
+    "function": "approve_approval",
+    "method": "POST",
+    "module": "src/routes/approvals.py",
+    "path": "/api/v1/approvals/{approval_id}/approve",
+    "perm_module": "approvals",
+    "scope": "entity:required"
+  },
+  {
+    "access": "write",
+    "auth": "authenticated",
+    "function": "reject_approval",
+    "method": "POST",
+    "module": "src/routes/approvals.py",
+    "path": "/api/v1/approvals/{approval_id}/reject",
+    "perm_module": "approvals",
+    "scope": "entity:required"
+  },
+  {
+    "access": "read",
+    "auth": "authenticated",
+    "function": "read_approval_settings",
+    "method": "GET",
+    "module": "src/routes/approvals.py",
+    "path": "/api/v1/approval-settings/",
+    "perm_module": "approval_settings",
+    "scope": "tenant"
+  },
+  {
+    "access": "write",
+    "auth": "authenticated",
+    "function": "update_approval_settings",
+    "method": "PUT",
+    "module": "src/routes/approvals.py",
+    "path": "/api/v1/approval-settings/",
+    "perm_module": "approval_settings",
+    "scope": "tenant"
+  },
+  {
+    "access": "write",
+    "auth": "public",
+    "function": "register",
+    "method": "POST",
+    "module": "src/routes/auth.py",
+    "path": "/api/v1/auth/register",
+    "perm_module": "auth",
+    "scope": "self"
+  },
+  {
+    "access": "write",
+    "auth": "public",
+    "function": "login",
+    "method": "POST",
+    "module": "src/routes/auth.py",
+    "path": "/api/v1/auth/login",
+    "perm_module": "auth",
+    "scope": "self"
+  },
+  {
+    "access": "read",
+    "auth": "authenticated",
+    "function": "get_me",
+    "method": "GET",
+    "module": "src/routes/auth.py",
+    "path": "/api/v1/auth/me",
+    "perm_module": "auth",
+    "scope": "self"
+  },
+  {
+    "access": "read",
+    "auth": "authenticated",
+    "function": "list_users",
+    "method": "GET",
+    "module": "src/routes/auth.py",
+    "path": "/api/v1/auth/users",
+    "perm_module": "auth",
+    "scope": "self"
+  },
+  {
+    "access": "read",
+    "auth": "authenticated",
+    "function": "get_user",
+    "method": "GET",
+    "module": "src/routes/auth.py",
+    "path": "/api/v1/auth/users/{user_id}",
+    "perm_module": "auth",
+    "scope": "self"
+  },
+  {
+    "access": "write",
+    "auth": "authenticated",
+    "function": "update_user",
+    "method": "PATCH",
+    "module": "src/routes/auth.py",
+    "path": "/api/v1/auth/users/{user_id}",
+    "perm_module": "auth",
+    "scope": "self"
+  },
+  {
+    "access": "write",
+    "auth": "authenticated",
+    "function": "deactivate_user",
+    "method": "DELETE",
+    "module": "src/routes/auth.py",
+    "path": "/api/v1/auth/users/{user_id}",
+    "perm_module": "auth",
+    "scope": "self"
+  },
+  {
+    "access": "write",
+    "auth": "authenticated",
+    "function": "create_account",
+    "method": "POST",
+    "module": "src/routes/bank.py",
+    "path": "/api/v1/bank/accounts",
+    "perm_module": "bank",
+    "scope": "entity:required"
+  },
+  {
+    "access": "read",
+    "auth": "authenticated",
+    "function": "list_accounts",
+    "method": "GET",
+    "module": "src/routes/bank.py",
+    "path": "/api/v1/bank/accounts",
+    "perm_module": "bank",
+    "scope": "entity:required"
+  },
+  {
+    "access": "read",
+    "auth": "authenticated",
+    "function": "get_account",
+    "method": "GET",
+    "module": "src/routes/bank.py",
+    "path": "/api/v1/bank/accounts/{account_id}",
+    "perm_module": "bank",
+    "scope": "entity:required"
+  },
+  {
+    "access": "write",
+    "auth": "authenticated",
+    "function": "import_csv",
+    "method": "POST",
+    "module": "src/routes/bank.py",
+    "path": "/api/v1/bank/import/csv",
+    "perm_module": "bank",
+    "scope": "entity:required"
+  },
+  {
+    "access": "write",
+    "auth": "authenticated",
+    "function": "import_ofx",
+    "method": "POST",
+    "module": "src/routes/bank.py",
+    "path": "/api/v1/bank/import/ofx",
+    "perm_module": "bank",
+    "scope": "entity:required"
+  },
+  {
+    "access": "read",
+    "auth": "authenticated",
+    "function": "list_transactions",
+    "method": "GET",
+    "module": "src/routes/bank.py",
+    "path": "/api/v1/bank/transactions",
+    "perm_module": "bank",
+    "scope": "entity:required"
+  },
+  {
+    "access": "write",
+    "auth": "authenticated",
+    "function": "categorize_transaction",
+    "method": "PATCH",
+    "module": "src/routes/bank.py",
+    "path": "/api/v1/bank/transactions/{transaction_id}/categorize",
+    "perm_module": "bank",
+    "scope": "entity:required"
+  },
+  {
+    "access": "write",
+    "auth": "authenticated",
+    "function": "create_rule",
+    "method": "POST",
+    "module": "src/routes/bank_rules.py",
+    "path": "/api/v1/bank/rules/",
+    "perm_module": "bank_rules",
+    "scope": "entity:required"
+  },
+  {
+    "access": "read",
+    "auth": "authenticated",
+    "function": "list_rules",
+    "method": "GET",
+    "module": "src/routes/bank_rules.py",
+    "path": "/api/v1/bank/rules/",
+    "perm_module": "bank_rules",
+    "scope": "entity:required"
+  },
+  {
+    "access": "write",
+    "auth": "authenticated",
+    "function": "update_rule",
+    "method": "PATCH",
+    "module": "src/routes/bank_rules.py",
+    "path": "/api/v1/bank/rules/{rule_id}",
+    "perm_module": "bank_rules",
+    "scope": "entity:required"
+  },
+  {
+    "access": "write",
+    "auth": "authenticated",
+    "function": "delete_rule",
+    "method": "DELETE",
+    "module": "src/routes/bank_rules.py",
+    "path": "/api/v1/bank/rules/{rule_id}",
+    "perm_module": "bank_rules",
+    "scope": "entity:required"
+  },
+  {
+    "access": "write",
+    "auth": "authenticated",
+    "function": "apply_rules_to_pending",
+    "method": "POST",
+    "module": "src/routes/bank_rules.py",
+    "path": "/api/v1/bank/rules/apply",
+    "perm_module": "bank_rules",
+    "scope": "entity:required"
+  },
+  {
+    "access": "write",
+    "auth": "authenticated",
+    "function": "apply_rules_to_transaction",
+    "method": "POST",
+    "module": "src/routes/bank_rules.py",
+    "path": "/api/v1/bank/rules/apply/{transaction_id}",
+    "perm_module": "bank_rules",
+    "scope": "entity:required"
+  },
+  {
+    "access": "write",
+    "auth": "authenticated",
+    "function": "load_default_rules",
+    "method": "POST",
+    "module": "src/routes/bank_rules.py",
+    "path": "/api/v1/bank/rules/load-defaults",
+    "perm_module": "bank_rules",
+    "scope": "entity:required"
+  },
+  {
+    "access": "write",
+    "auth": "authenticated",
+    "function": "settle_bill",
+    "method": "POST",
+    "module": "src/routes/bills.py",
+    "path": "/api/v1/bills/{bill_id}/settle",
+    "perm_module": "bills",
+    "scope": "entity:required"
+  },
+  {
+    "access": "read",
+    "auth": "authenticated",
+    "function": "get_settlement",
+    "method": "GET",
+    "module": "src/routes/bills.py",
+    "path": "/api/v1/bills/{bill_id}/settlement",
+    "perm_module": "bills",
+    "scope": "entity:required"
+  },
+  {
+    "access": "write",
+    "auth": "public",
+    "function": "create_bug_report",
+    "method": "POST",
+    "module": "src/routes/bug_reports.py",
+    "path": "/api/v1/bug-reports",
+    "perm_module": "bug_reports",
+    "scope": "tenant"
+  },
+  {
+    "access": "read",
+    "auth": "public",
+    "function": "get_bug_report",
+    "method": "GET",
+    "module": "src/routes/bug_reports.py",
+    "path": "/api/v1/bug-reports/{report_id}",
+    "perm_module": "bug_reports",
+    "scope": "tenant"
+  },
+  {
+    "access": "read",
+    "auth": "public",
+    "function": "get_bug_report_screenshot",
+    "method": "GET",
+    "module": "src/routes/bug_reports.py",
+    "path": "/api/v1/bug-reports/{report_id}/screenshot",
+    "perm_module": "bug_reports",
+    "scope": "tenant"
+  },
+  {
+    "access": "read",
+    "auth": "public",
+    "function": "chat_websocket",
+    "method": "WS",
+    "module": "src/routes/chat.py",
+    "path": "/api/v1/ws/chat/{session_id}",
+    "perm_module": "chat",
+    "scope": "entity:required"
+  },
+  {
+    "access": "read",
+    "auth": "authenticated",
+    "function": "list_skills",
+    "method": "GET",
+    "module": "src/routes/chat.py",
+    "path": "/api/v1/skills",
+    "perm_module": "chat",
+    "scope": "entity:required"
+  },
+  {
+    "access": "read",
+    "auth": "authenticated",
+    "function": "get_skill",
+    "method": "GET",
+    "module": "src/routes/chat.py",
+    "path": "/api/v1/skills/{skill_id}",
+    "perm_module": "chat",
+    "scope": "entity:required"
+  },
+  {
+    "access": "write",
+    "auth": "authenticated",
+    "function": "chat_message",
+    "method": "POST",
+    "module": "src/routes/chat.py",
+    "path": "/api/v1/chat/message",
+    "perm_module": "chat",
+    "scope": "entity:required"
+  },
+  {
+    "access": "write",
+    "auth": "authenticated",
+    "function": "reload_skills",
+    "method": "POST",
+    "module": "src/routes/chat.py",
+    "path": "/api/v1/skills/reload",
+    "perm_module": "chat",
+    "scope": "entity:required"
+  },
+  {
+    "access": "read",
+    "auth": "authenticated",
+    "function": "get_llm_config",
+    "method": "GET",
+    "module": "src/routes/chat.py",
+    "path": "/api/v1/chat/llm-config",
+    "perm_module": "chat",
+    "scope": "entity:required"
+  },
+  {
+    "access": "write",
+    "auth": "authenticated",
+    "function": "update_llm_config",
+    "method": "POST",
+    "module": "src/routes/chat.py",
+    "path": "/api/v1/chat/llm-config",
+    "perm_module": "chat",
+    "scope": "entity:required"
+  },
+  {
+    "access": "read",
+    "auth": "authenticated",
+    "function": "list_accounts",
+    "method": "GET",
+    "module": "src/routes/coa.py",
+    "path": "/api/v1/coa/",
+    "perm_module": "coa",
+    "scope": "entity:required"
+  },
+  {
+    "access": "read",
+    "auth": "authenticated",
+    "function": "get_account",
+    "method": "GET",
+    "module": "src/routes/coa.py",
+    "path": "/api/v1/coa/{account_id}",
+    "perm_module": "coa",
+    "scope": "entity:required"
+  },
+  {
+    "access": "write",
+    "auth": "authenticated",
+    "function": "create_account",
+    "method": "POST",
+    "module": "src/routes/coa.py",
+    "path": "/api/v1/coa/",
+    "perm_module": "coa",
+    "scope": "entity:required"
+  },
+  {
+    "access": "write",
+    "auth": "authenticated",
+    "function": "update_account",
+    "method": "PATCH",
+    "module": "src/routes/coa.py",
+    "path": "/api/v1/coa/{account_id}",
+    "perm_module": "coa",
+    "scope": "entity:required"
+  },
+  {
+    "access": "write",
+    "auth": "authenticated",
+    "function": "soft_delete_account",
+    "method": "DELETE",
+    "module": "src/routes/coa.py",
+    "path": "/api/v1/coa/{account_id}",
+    "perm_module": "coa",
+    "scope": "entity:required"
+  },
+  {
+    "access": "write",
+    "auth": "authenticated",
+    "function": "set_vat_rate",
+    "method": "PUT",
+    "module": "src/routes/coa.py",
+    "path": "/api/v1/coa/{account_id}/vat-rate",
+    "perm_module": "coa",
+    "scope": "entity:required"
+  },
+  {
+    "access": "write",
+    "auth": "authenticated",
+    "function": "load_template",
+    "method": "POST",
+    "module": "src/routes/coa.py",
+    "path": "/api/v1/coa/templates/{template_name}/load",
+    "perm_module": "coa",
+    "scope": "entity:required"
+  },
+  {
+    "access": "write",
+    "auth": "authenticated",
+    "function": "create_contact",
+    "method": "POST",
+    "module": "src/routes/contacts.py",
+    "path": "/api/v1/contacts/",
+    "perm_module": "contacts",
+    "scope": "entity:required"
+  },
+  {
+    "access": "read",
+    "auth": "authenticated",
+    "function": "list_contacts",
+    "method": "GET",
+    "module": "src/routes/contacts.py",
+    "path": "/api/v1/contacts/",
+    "perm_module": "contacts",
+    "scope": "entity:required"
+  },
+  {
+    "access": "read",
+    "auth": "authenticated",
+    "function": "get_contact",
+    "method": "GET",
+    "module": "src/routes/contacts.py",
+    "path": "/api/v1/contacts/{contact_id}",
+    "perm_module": "contacts",
+    "scope": "entity:required"
+  },
+  {
+    "access": "write",
+    "auth": "authenticated",
+    "function": "update_contact",
+    "method": "PATCH",
+    "module": "src/routes/contacts.py",
+    "path": "/api/v1/contacts/{contact_id}",
+    "perm_module": "contacts",
+    "scope": "entity:required"
+  },
+  {
+    "access": "write",
+    "auth": "authenticated",
+    "function": "archive_contact",
+    "method": "POST",
+    "module": "src/routes/contacts.py",
+    "path": "/api/v1/contacts/{contact_id}/archive",
+    "perm_module": "contacts",
+    "scope": "entity:required"
+  },
+  {
+    "access": "write",
+    "auth": "authenticated",
+    "function": "merge_contacts",
+    "method": "POST",
+    "module": "src/routes/contacts.py",
+    "path": "/api/v1/contacts/{contact_id}/merge",
+    "perm_module": "contacts",
+    "scope": "entity:required"
+  },
+  {
+    "access": "write",
+    "auth": "authenticated",
+    "function": "find_or_create_contact",
+    "method": "POST",
+    "module": "src/routes/contacts.py",
+    "path": "/api/v1/contacts/find-or-create",
+    "perm_module": "contacts",
+    "scope": "entity:required"
+  },
+  {
+    "access": "write",
+    "auth": "authenticated",
+    "function": "upload_document",
+    "method": "POST",
+    "module": "src/routes/documents.py",
+    "path": "/api/v1/documents/upload",
+    "perm_module": "documents",
+    "scope": "tenant"
+  },
+  {
+    "access": "read",
+    "auth": "authenticated",
+    "function": "list_documents",
+    "method": "GET",
+    "module": "src/routes/documents.py",
+    "path": "/api/v1/documents/",
+    "perm_module": "documents",
+    "scope": "tenant"
+  },
+  {
+    "access": "read",
+    "auth": "authenticated",
+    "function": "get_document",
+    "method": "GET",
+    "module": "src/routes/documents.py",
+    "path": "/api/v1/documents/{document_id}",
+    "perm_module": "documents",
+    "scope": "tenant"
+  },
+  {
+    "access": "read",
+    "auth": "authenticated",
+    "function": "download_document",
+    "method": "GET",
+    "module": "src/routes/documents.py",
+    "path": "/api/v1/documents/{document_id}/download",
+    "perm_module": "documents",
+    "scope": "tenant"
+  },
+  {
+    "access": "write",
+    "auth": "authenticated",
+    "function": "extract_document",
+    "method": "POST",
+    "module": "src/routes/documents.py",
+    "path": "/api/v1/documents/{document_id}/extract",
+    "perm_module": "documents",
+    "scope": "tenant"
+  },
+  {
+    "access": "write",
+    "auth": "authenticated",
+    "function": "confirm_extraction",
+    "method": "POST",
+    "module": "src/routes/documents.py",
+    "path": "/api/v1/documents/{document_id}/confirm",
+    "perm_module": "documents",
+    "scope": "tenant"
+  },
+  {
+    "access": "write",
+    "auth": "authenticated",
+    "function": "create_entity",
+    "method": "POST",
+    "module": "src/routes/entities.py",
+    "path": "/api/v1/entities/",
+    "perm_module": "entities",
+    "scope": "tenant"
+  },
+  {
+    "access": "read",
+    "auth": "authenticated",
+    "function": "list_entities",
+    "method": "GET",
+    "module": "src/routes/entities.py",
+    "path": "/api/v1/entities/",
+    "perm_module": "entities",
+    "scope": "tenant"
+  },
+  {
+    "access": "read",
+    "auth": "public",
+    "function": "setup_options_route",
+    "method": "GET",
+    "module": "src/routes/entities.py",
+    "path": "/api/v1/entities/setup-options",
+    "perm_module": "entities",
+    "scope": "tenant"
+  },
+  {
+    "access": "read",
+    "auth": "authenticated",
+    "function": "get_entity_route",
+    "method": "GET",
+    "module": "src/routes/entities.py",
+    "path": "/api/v1/entities/{entity_id}",
+    "perm_module": "entities",
+    "scope": "tenant"
+  },
+  {
+    "access": "read",
+    "auth": "authenticated",
+    "function": "entity_tax_registrations_route",
+    "method": "GET",
+    "module": "src/routes/entities.py",
+    "path": "/api/v1/entities/{entity_id}/tax-registrations",
+    "perm_module": "entities",
+    "scope": "tenant"
+  },
+  {
+    "access": "write",
+    "auth": "authenticated",
+    "function": "update_entity_route",
+    "method": "PATCH",
+    "module": "src/routes/entities.py",
+    "path": "/api/v1/entities/{entity_id}",
+    "perm_module": "entities",
+    "scope": "tenant"
+  },
+  {
+    "access": "write",
+    "auth": "authenticated",
+    "function": "delete_entity_route",
+    "method": "DELETE",
+    "module": "src/routes/entities.py",
+    "path": "/api/v1/entities/{entity_id}",
+    "perm_module": "entities",
+    "scope": "tenant"
+  },
+  {
+    "access": "write",
+    "auth": "authenticated",
+    "function": "setup_entity_route",
+    "method": "POST",
+    "module": "src/routes/entities.py",
+    "path": "/api/v1/entities/{entity_id}/setup",
+    "perm_module": "entities",
+    "scope": "tenant"
+  },
+  {
+    "access": "read",
+    "auth": "authenticated",
+    "function": "entity_status_route",
+    "method": "GET",
+    "module": "src/routes/entities.py",
+    "path": "/api/v1/entities/{entity_id}/status",
+    "perm_module": "entities",
+    "scope": "tenant"
+  },
+  {
+    "access": "read",
+    "auth": "authenticated",
+    "function": "formance_report",
+    "method": "GET",
+    "module": "src/routes/formance_reports.py",
+    "path": "/api/v1/reports/formance/{report_type}",
+    "perm_module": "formance_reports",
+    "scope": "entity:required"
+  },
+  {
+    "access": "write",
+    "auth": "authenticated",
+    "function": "create_revaluation",
+    "method": "POST",
+    "module": "src/routes/fx.py",
+    "path": "/api/v1/fx/revaluations",
+    "perm_module": "fx",
+    "scope": "entity:required"
+  },
+  {
+    "access": "read",
+    "auth": "authenticated",
+    "function": "list_revaluations",
+    "method": "GET",
+    "module": "src/routes/fx.py",
+    "path": "/api/v1/fx/revaluations",
+    "perm_module": "fx",
+    "scope": "entity:required"
+  },
+  {
+    "access": "write",
+    "auth": "authenticated",
+    "function": "create_bill_revaluation",
+    "method": "POST",
+    "module": "src/routes/fx.py",
+    "path": "/api/v1/fx/bill-revaluations",
+    "perm_module": "fx",
+    "scope": "entity:required"
+  },
+  {
+    "access": "read",
+    "auth": "authenticated",
+    "function": "list_bill_revaluations",
+    "method": "GET",
+    "module": "src/routes/fx.py",
+    "path": "/api/v1/fx/bill-revaluations",
+    "perm_module": "fx",
+    "scope": "entity:required"
+  },
+  {
+    "access": "write",
+    "auth": "authenticated",
+    "function": "create_invoice",
+    "method": "POST",
+    "module": "src/routes/invoices.py",
+    "path": "/api/v1/invoices/",
+    "perm_module": "invoices",
+    "scope": "entity:required"
+  },
+  {
+    "access": "write",
+    "auth": "authenticated",
+    "function": "send_invoice",
+    "method": "POST",
+    "module": "src/routes/invoices.py",
+    "path": "/api/v1/invoices/{invoice_id}/send",
+    "perm_module": "invoices",
+    "scope": "entity:required"
+  },
+  {
+    "access": "read",
+    "auth": "authenticated",
+    "function": "preview_invoice",
+    "method": "GET",
+    "module": "src/routes/invoices.py",
+    "path": "/api/v1/invoices/{invoice_id}/preview",
+    "perm_module": "invoices",
+    "scope": "entity:required"
+  },
+  {
+    "access": "write",
+    "auth": "authenticated",
+    "function": "approve_invoice",
+    "method": "POST",
+    "module": "src/routes/invoices.py",
+    "path": "/api/v1/invoices/{invoice_id}/approve",
+    "perm_module": "invoices",
+    "scope": "entity:required"
+  },
+  {
+    "access": "write",
+    "auth": "authenticated",
+    "function": "reject_invoice",
+    "method": "POST",
+    "module": "src/routes/invoices.py",
+    "path": "/api/v1/invoices/{invoice_id}/reject",
+    "perm_module": "invoices",
+    "scope": "entity:required"
+  },
+  {
+    "access": "read",
+    "auth": "authenticated",
+    "function": "list_invoices",
+    "method": "GET",
+    "module": "src/routes/invoices.py",
+    "path": "/api/v1/invoices/",
+    "perm_module": "invoices",
+    "scope": "entity:required"
+  },
+  {
+    "access": "read",
+    "auth": "authenticated",
+    "function": "check_overdue",
+    "method": "GET",
+    "module": "src/routes/invoices.py",
+    "path": "/api/v1/invoices/overdue",
+    "perm_module": "invoices",
+    "scope": "entity:required"
+  },
+  {
+    "access": "read",
+    "auth": "authenticated",
+    "function": "get_invoice",
+    "method": "GET",
+    "module": "src/routes/invoices.py",
+    "path": "/api/v1/invoices/{invoice_id}",
+    "perm_module": "invoices",
+    "scope": "entity:required"
+  },
+  {
+    "access": "write",
+    "auth": "authenticated",
+    "function": "update_invoice",
+    "method": "PATCH",
+    "module": "src/routes/invoices.py",
+    "path": "/api/v1/invoices/{invoice_id}",
+    "perm_module": "invoices",
+    "scope": "entity:required"
+  },
+  {
+    "access": "write",
+    "auth": "authenticated",
+    "function": "mark_as_viewed",
+    "method": "PATCH",
+    "module": "src/routes/invoices.py",
+    "path": "/api/v1/invoices/{invoice_id}/viewed",
+    "perm_module": "invoices",
+    "scope": "entity:required"
+  },
+  {
+    "access": "write",
+    "auth": "authenticated",
+    "function": "mark_as_paid",
+    "method": "POST",
+    "module": "src/routes/invoices.py",
+    "path": "/api/v1/invoices/{invoice_id}/mark-paid",
+    "perm_module": "invoices",
+    "scope": "entity:required"
+  },
+  {
+    "access": "write",
+    "auth": "authenticated",
+    "function": "settle_invoice",
+    "method": "POST",
+    "module": "src/routes/invoices.py",
+    "path": "/api/v1/invoices/{invoice_id}/settle",
+    "perm_module": "invoices",
+    "scope": "entity:required"
+  },
+  {
+    "access": "read",
+    "auth": "authenticated",
+    "function": "get_settlement",
+    "method": "GET",
+    "module": "src/routes/invoices.py",
+    "path": "/api/v1/invoices/{invoice_id}/settlement",
+    "perm_module": "invoices",
+    "scope": "entity:required"
+  },
+  {
+    "access": "write",
+    "auth": "authenticated",
+    "function": "cancel_invoice",
+    "method": "POST",
+    "module": "src/routes/invoices.py",
+    "path": "/api/v1/invoices/{invoice_id}/cancel",
+    "perm_module": "invoices",
+    "scope": "entity:required"
+  },
+  {
+    "access": "write",
+    "auth": "authenticated",
+    "function": "create_credit_note",
+    "method": "POST",
+    "module": "src/routes/invoices.py",
+    "path": "/api/v1/invoices/{invoice_id}/credit-note",
+    "perm_module": "invoices",
+    "scope": "entity:required"
+  },
+  {
+    "access": "read",
+    "auth": "authenticated",
+    "function": "generate_pdf",
+    "method": "GET",
+    "module": "src/routes/invoices.py",
+    "path": "/api/v1/invoices/{invoice_id}/pdf",
+    "perm_module": "invoices",
+    "scope": "entity:required"
+  },
+  {
+    "access": "read",
+    "auth": "authenticated",
+    "function": "generate_e_invoice",
+    "method": "GET",
+    "module": "src/routes/invoices.py",
+    "path": "/api/v1/invoices/{invoice_id}/e-invoice",
+    "perm_module": "invoices",
+    "scope": "entity:required"
+  },
+  {
+    "access": "read",
+    "auth": "authenticated",
+    "function": "generate_factur_x",
+    "method": "GET",
+    "module": "src/routes/invoices.py",
+    "path": "/api/v1/invoices/{invoice_id}/factur-x",
+    "perm_module": "invoices",
+    "scope": "entity:required"
+  },
+  {
+    "access": "write",
+    "auth": "authenticated",
+    "function": "import_e_invoice",
+    "method": "POST",
+    "module": "src/routes/invoices.py",
+    "path": "/api/v1/invoices/import-e-invoice",
+    "perm_module": "invoices",
+    "scope": "entity:required"
+  },
+  {
+    "access": "read",
+    "auth": "authenticated",
+    "function": "list_outbox",
+    "method": "GET",
+    "module": "src/routes/ledger_outbox.py",
+    "path": "/api/v1/ledger-outbox",
+    "perm_module": "ledger_outbox",
+    "scope": "entity:required"
+  },
+  {
+    "access": "write",
+    "auth": "authenticated",
+    "function": "replay_outbox",
+    "method": "POST",
+    "module": "src/routes/ledger_outbox.py",
+    "path": "/api/v1/ledger-outbox/replay",
+    "perm_module": "ledger_outbox",
+    "scope": "entity:required"
+  },
+  {
+    "access": "write",
+    "auth": "authenticated",
+    "function": "submit_vat_return",
+    "method": "POST",
+    "module": "src/routes/mtd.py",
+    "path": "/api/v1/mtd/submit/{vat_return_id}",
+    "perm_module": "mtd",
+    "scope": "entity:required"
+  },
+  {
+    "access": "read",
+    "auth": "authenticated",
+    "function": "get_obligations",
+    "method": "GET",
+    "module": "src/routes/mtd.py",
+    "path": "/api/v1/mtd/obligations",
+    "perm_module": "mtd",
+    "scope": "entity:required"
+  },
+  {
+    "access": "read",
+    "auth": "authenticated",
+    "function": "get_submission_status",
+    "method": "GET",
+    "module": "src/routes/mtd.py",
+    "path": "/api/v1/mtd/submissions/{submission_id}",
+    "perm_module": "mtd",
+    "scope": "entity:required"
+  },
+  {
+    "access": "read",
+    "auth": "authenticated",
+    "function": "test_connection",
+    "method": "GET",
+    "module": "src/routes/mtd.py",
+    "path": "/api/v1/mtd/test-connection",
+    "perm_module": "mtd",
+    "scope": "entity:required"
+  },
+  {
+    "access": "read",
+    "auth": "authenticated",
+    "function": "list_providers",
+    "method": "GET",
+    "module": "src/routes/open_banking.py",
+    "path": "/api/v1/bank/feeds/providers",
+    "perm_module": "bank",
+    "scope": "entity:required"
+  },
+  {
+    "access": "write",
+    "auth": "authenticated",
+    "function": "connect_account",
+    "method": "POST",
+    "module": "src/routes/open_banking.py",
+    "path": "/api/v1/bank/feeds/connect",
+    "perm_module": "bank",
+    "scope": "entity:required"
+  },
+  {
+    "access": "read",
+    "auth": "authenticated",
+    "function": "get_connection_status",
+    "method": "GET",
+    "module": "src/routes/open_banking.py",
+    "path": "/api/v1/bank/feeds/{account_id}/status",
+    "perm_module": "bank",
+    "scope": "entity:required"
+  },
+  {
+    "access": "write",
+    "auth": "authenticated",
+    "function": "sync_account",
+    "method": "POST",
+    "module": "src/routes/open_banking.py",
+    "path": "/api/v1/bank/feeds/{account_id}/sync",
+    "perm_module": "bank",
+    "scope": "entity:required"
+  },
+  {
+    "access": "write",
+    "auth": "authenticated",
+    "function": "sync_all_accounts",
+    "method": "POST",
+    "module": "src/routes/open_banking.py",
+    "path": "/api/v1/bank/feeds/sync-all",
+    "perm_module": "bank",
+    "scope": "entity:required"
+  },
+  {
+    "access": "write",
+    "auth": "authenticated",
+    "function": "disconnect_account",
+    "method": "POST",
+    "module": "src/routes/open_banking.py",
+    "path": "/api/v1/bank/feeds/{account_id}/disconnect",
+    "perm_module": "bank",
+    "scope": "entity:required"
+  },
+  {
+    "access": "write",
+    "auth": "authenticated",
+    "function": "message",
+    "method": "POST",
+    "module": "src/routes/orchestrator.py",
+    "path": "/api/v1/orchestrator/message",
+    "perm_module": "orchestrator",
+    "scope": "entity:required"
+  },
+  {
+    "access": "write",
+    "auth": "authenticated",
+    "function": "document",
+    "method": "POST",
+    "module": "src/routes/orchestrator.py",
+    "path": "/api/v1/orchestrator/document",
+    "perm_module": "orchestrator",
+    "scope": "entity:required"
+  },
+  {
+    "access": "write",
+    "auth": "authenticated",
+    "function": "approve",
+    "method": "POST",
+    "module": "src/routes/orchestrator.py",
+    "path": "/api/v1/orchestrator/approve",
+    "perm_module": "orchestrator",
+    "scope": "entity:required"
+  },
+  {
+    "access": "write",
+    "auth": "authenticated",
+    "function": "reject",
+    "method": "POST",
+    "module": "src/routes/orchestrator.py",
+    "path": "/api/v1/orchestrator/reject",
+    "perm_module": "orchestrator",
+    "scope": "entity:required"
+  },
+  {
+    "access": "read",
+    "auth": "authenticated",
+    "function": "pending",
+    "method": "GET",
+    "module": "src/routes/orchestrator.py",
+    "path": "/api/v1/orchestrator/pending",
+    "perm_module": "orchestrator",
+    "scope": "entity:required"
+  },
+  {
+    "access": "read",
+    "auth": "authenticated",
+    "function": "session_history",
+    "method": "GET",
+    "module": "src/routes/orchestrator.py",
+    "path": "/api/v1/orchestrator/sessions/{session_id}",
+    "perm_module": "orchestrator",
+    "scope": "entity:required"
+  },
+  {
+    "access": "write",
+    "auth": "authenticated",
+    "function": "start_session",
+    "method": "POST",
+    "module": "src/routes/reconciliation.py",
+    "path": "/api/v1/reconciliation/start",
+    "perm_module": "reconciliation",
+    "scope": "entity:required"
+  },
+  {
+    "access": "write",
+    "auth": "authenticated",
+    "function": "match_one_to_one",
+    "method": "POST",
+    "module": "src/routes/reconciliation.py",
+    "path": "/api/v1/reconciliation/{session_id}/match",
+    "perm_module": "reconciliation",
+    "scope": "entity:required"
+  },
+  {
+    "access": "write",
+    "auth": "authenticated",
+    "function": "match_one_to_many",
+    "method": "POST",
+    "module": "src/routes/reconciliation.py",
+    "path": "/api/v1/reconciliation/{session_id}/match-many",
+    "perm_module": "reconciliation",
+    "scope": "entity:required"
+  },
+  {
+    "access": "write",
+    "auth": "authenticated",
+    "function": "create_and_match",
+    "method": "POST",
+    "module": "src/routes/reconciliation.py",
+    "path": "/api/v1/reconciliation/{session_id}/create-and-match",
+    "perm_module": "reconciliation",
+    "scope": "entity:required"
+  },
+  {
+    "access": "read",
+    "auth": "authenticated",
+    "function": "get_session_status",
+    "method": "GET",
+    "module": "src/routes/reconciliation.py",
+    "path": "/api/v1/reconciliation/{session_id}/status",
+    "perm_module": "reconciliation",
+    "scope": "entity:required"
+  },
+  {
+    "access": "write",
+    "auth": "authenticated",
+    "function": "close_session",
+    "method": "POST",
+    "module": "src/routes/reconciliation.py",
+    "path": "/api/v1/reconciliation/{session_id}/close",
+    "perm_module": "reconciliation",
+    "scope": "entity:required"
+  },
+  {
+    "access": "read",
+    "auth": "authenticated",
+    "function": "get_report",
+    "method": "GET",
+    "module": "src/routes/reconciliation.py",
+    "path": "/api/v1/reconciliation/{session_id}/report",
+    "perm_module": "reconciliation",
+    "scope": "entity:required"
+  },
+  {
+    "access": "write",
+    "auth": "authenticated",
+    "function": "create_template",
+    "method": "POST",
+    "module": "src/routes/recurring.py",
+    "path": "/api/v1/recurring/templates",
+    "perm_module": "recurring",
+    "scope": "entity:required"
+  },
+  {
+    "access": "read",
+    "auth": "authenticated",
+    "function": "list_templates",
+    "method": "GET",
+    "module": "src/routes/recurring.py",
+    "path": "/api/v1/recurring/templates",
+    "perm_module": "recurring",
+    "scope": "entity:required"
+  },
+  {
+    "access": "read",
+    "auth": "authenticated",
+    "function": "get_template",
+    "method": "GET",
+    "module": "src/routes/recurring.py",
+    "path": "/api/v1/recurring/templates/{template_id}",
+    "perm_module": "recurring",
+    "scope": "entity:required"
+  },
+  {
+    "access": "write",
+    "auth": "authenticated",
+    "function": "update_template",
+    "method": "PATCH",
+    "module": "src/routes/recurring.py",
+    "path": "/api/v1/recurring/templates/{template_id}",
+    "perm_module": "recurring",
+    "scope": "entity:required"
+  },
+  {
+    "access": "write",
+    "auth": "authenticated",
+    "function": "delete_template",
+    "method": "DELETE",
+    "module": "src/routes/recurring.py",
+    "path": "/api/v1/recurring/templates/{template_id}",
+    "perm_module": "recurring",
+    "scope": "entity:required"
+  },
+  {
+    "access": "write",
+    "auth": "authenticated",
+    "function": "skip_next",
+    "method": "POST",
+    "module": "src/routes/recurring.py",
+    "path": "/api/v1/recurring/templates/{template_id}/skip",
+    "perm_module": "recurring",
+    "scope": "entity:required"
+  },
+  {
+    "access": "write",
+    "auth": "authenticated",
+    "function": "pause_template",
+    "method": "POST",
+    "module": "src/routes/recurring.py",
+    "path": "/api/v1/recurring/templates/{template_id}/pause",
+    "perm_module": "recurring",
+    "scope": "entity:required"
+  },
+  {
+    "access": "write",
+    "auth": "authenticated",
+    "function": "resume_template",
+    "method": "POST",
+    "module": "src/routes/recurring.py",
+    "path": "/api/v1/recurring/templates/{template_id}/resume",
+    "perm_module": "recurring",
+    "scope": "entity:required"
+  },
+  {
+    "access": "write",
+    "auth": "authenticated",
+    "function": "process_due",
+    "method": "POST",
+    "module": "src/routes/recurring.py",
+    "path": "/api/v1/recurring/process",
+    "perm_module": "recurring",
+    "scope": "entity:required"
+  },
+  {
+    "access": "read",
+    "auth": "authenticated",
+    "function": "list_templates",
+    "method": "GET",
+    "module": "src/routes/reports.py",
+    "path": "/api/v1/reports/templates",
+    "perm_module": "reports",
+    "scope": "entity:required"
+  },
+  {
+    "access": "read",
+    "auth": "authenticated",
+    "function": "get_template",
+    "method": "GET",
+    "module": "src/routes/reports.py",
+    "path": "/api/v1/reports/templates/{template_id}",
+    "perm_module": "reports",
+    "scope": "entity:required"
+  },
+  {
+    "access": "write",
+    "auth": "authenticated",
+    "function": "run_report",
+    "method": "POST",
+    "module": "src/routes/reports.py",
+    "path": "/api/v1/reports/run",
+    "perm_module": "reports",
+    "scope": "entity:required"
+  },
+  {
+    "access": "read",
+    "auth": "authenticated",
+    "function": "list_schedules",
+    "method": "GET",
+    "module": "src/routes/reports.py",
+    "path": "/api/v1/reports/schedules",
+    "perm_module": "reports",
+    "scope": "entity:required"
+  },
+  {
+    "access": "write",
+    "auth": "authenticated",
+    "function": "create_schedule",
+    "method": "POST",
+    "module": "src/routes/reports.py",
+    "path": "/api/v1/reports/schedules",
+    "perm_module": "reports",
+    "scope": "entity:required"
+  },
+  {
+    "access": "read",
+    "auth": "authenticated",
+    "function": "get_schedule",
+    "method": "GET",
+    "module": "src/routes/reports.py",
+    "path": "/api/v1/reports/schedules/{schedule_id}",
+    "perm_module": "reports",
+    "scope": "entity:required"
+  },
+  {
+    "access": "write",
+    "auth": "authenticated",
+    "function": "run_schedule",
+    "method": "POST",
+    "module": "src/routes/reports.py",
+    "path": "/api/v1/reports/schedules/{schedule_id}/run",
+    "perm_module": "reports",
+    "scope": "entity:required"
+  },
+  {
+    "access": "write",
+    "auth": "authenticated",
+    "function": "delete_schedule",
+    "method": "DELETE",
+    "module": "src/routes/reports.py",
+    "path": "/api/v1/reports/schedules/{schedule_id}",
+    "perm_module": "reports",
+    "scope": "entity:required"
+  },
+  {
+    "access": "write",
+    "auth": "public",
+    "function": "redeem_sandbox_link",
+    "method": "POST",
+    "module": "src/routes/sandbox.py",
+    "path": "/api/v1/sandbox/redeem",
+    "perm_module": "sandbox",
+    "scope": "tenant"
+  },
+  {
+    "access": "read",
+    "auth": "authenticated",
+    "function": "sales_tax_return_route",
+    "method": "GET",
+    "module": "src/routes/tax.py",
+    "path": "/api/v1/tax/sales-tax-return",
+    "perm_module": "tax",
+    "scope": "entity:required"
+  },
+  {
+    "access": "write",
+    "auth": "authenticated",
+    "function": "sales_tax_remit_route",
+    "method": "POST",
+    "module": "src/routes/tax.py",
+    "path": "/api/v1/tax/sales-tax-return/remit",
+    "perm_module": "tax",
+    "scope": "entity:required"
+  },
+  {
+    "access": "read",
+    "auth": "authenticated",
+    "function": "vat_summary_route",
+    "method": "GET",
+    "module": "src/routes/tax.py",
+    "path": "/api/v1/tax/vat-summary",
+    "perm_module": "tax",
+    "scope": "entity:required"
+  },
+  {
+    "access": "write",
+    "auth": "authenticated",
+    "function": "execute_tool",
+    "method": "POST",
+    "module": "src/routes/tools.py",
+    "path": "/api/v1/tools/execute",
+    "perm_module": "tools",
+    "scope": "entity:optional"
+  },
+  {
+    "access": "write",
+    "auth": "authenticated",
+    "function": "create_transaction",
+    "method": "POST",
+    "module": "src/routes/transactions.py",
+    "path": "/api/v1/transactions/",
+    "perm_module": "transactions",
+    "scope": "entity:required"
+  },
+  {
+    "access": "write",
+    "auth": "authenticated",
+    "function": "post_transaction",
+    "method": "POST",
+    "module": "src/routes/transactions.py",
+    "path": "/api/v1/transactions/{transaction_id}/post",
+    "perm_module": "transactions",
+    "scope": "entity:required"
+  },
+  {
+    "access": "read",
+    "auth": "authenticated",
+    "function": "list_transactions",
+    "method": "GET",
+    "module": "src/routes/transactions.py",
+    "path": "/api/v1/transactions/",
+    "perm_module": "transactions",
+    "scope": "entity:required"
+  },
+  {
+    "access": "read",
+    "auth": "authenticated",
+    "function": "get_transaction",
+    "method": "GET",
+    "module": "src/routes/transactions.py",
+    "path": "/api/v1/transactions/{transaction_id}",
+    "perm_module": "transactions",
+    "scope": "entity:required"
+  },
+  {
+    "access": "write",
+    "auth": "authenticated",
+    "function": "reverse_transaction",
+    "method": "POST",
+    "module": "src/routes/transactions.py",
+    "path": "/api/v1/transactions/{transaction_id}/reverse",
+    "perm_module": "transactions",
+    "scope": "entity:required"
+  },
+  {
+    "access": "read",
+    "auth": "authenticated",
+    "function": "get_audit_trail",
+    "method": "GET",
+    "module": "src/routes/transactions.py",
+    "path": "/api/v1/transactions/{transaction_id}/audit",
+    "perm_module": "transactions",
+    "scope": "entity:required"
+  },
+  {
+    "access": "read",
+    "auth": "authenticated",
+    "function": "list_account_transactions",
+    "method": "GET",
+    "module": "src/routes/transactions.py",
+    "path": "/api/v1/accounts/{code}/transactions",
+    "perm_module": "transactions",
+    "scope": "entity:required"
+  },
+  {
+    "access": "write",
+    "auth": "authenticated",
+    "function": "set_counterparty",
+    "method": "PATCH",
+    "module": "src/routes/transactions.py",
+    "path": "/api/v1/transactions/{transaction_id}/counterparty",
+    "perm_module": "transactions",
+    "scope": "entity:required"
+  },
+  {
+    "access": "write",
+    "auth": "authenticated",
+    "function": "create_period",
+    "method": "POST",
+    "module": "src/routes/vat.py",
+    "path": "/api/v1/vat/periods",
+    "perm_module": "vat",
+    "scope": "entity:required"
+  },
+  {
+    "access": "read",
+    "auth": "authenticated",
+    "function": "list_periods",
+    "method": "GET",
+    "module": "src/routes/vat.py",
+    "path": "/api/v1/vat/periods",
+    "perm_module": "vat",
+    "scope": "entity:required"
+  },
+  {
+    "access": "write",
+    "auth": "authenticated",
+    "function": "calculate_return",
+    "method": "POST",
+    "module": "src/routes/vat.py",
+    "path": "/api/v1/vat/periods/{period_id}/calculate",
+    "perm_module": "vat",
+    "scope": "entity:required"
+  },
+  {
+    "access": "read",
+    "auth": "authenticated",
+    "function": "get_return",
+    "method": "GET",
+    "module": "src/routes/vat.py",
+    "path": "/api/v1/vat/returns/{return_id}",
+    "perm_module": "vat",
+    "scope": "entity:required"
+  },
+  {
+    "access": "read",
+    "auth": "authenticated",
+    "function": "get_audit_trail",
+    "method": "GET",
+    "module": "src/routes/vat.py",
+    "path": "/api/v1/vat/returns/{return_id}/audit",
+    "perm_module": "vat",
+    "scope": "entity:required"
+  },
+  {
+    "access": "write",
+    "auth": "authenticated",
+    "function": "add_adjustment",
+    "method": "POST",
+    "module": "src/routes/vat.py",
+    "path": "/api/v1/vat/returns/{return_id}/adjustment",
+    "perm_module": "vat",
+    "scope": "entity:required"
+  }
+]

@@ -29,6 +29,7 @@ from src.validators.fx_revaluation import (
     FxRevaluationResult,
     FxRevaluationRow,
 )
+from src.tenancy.scope import isolated
 
 router = APIRouter(prefix="/api/v1/fx", tags=["FX"])
 
@@ -54,6 +55,7 @@ def _error(exc: Exception) -> HTTPException:
         422: {"description": "A rate or COA account is unusable"},
     },
 )
+@isolated(auth="authenticated", scope="entity:required", module="fx", access="write")
 async def create_revaluation(
     data: FxRevaluationRequest,
     db: AsyncSession = Depends(get_db),
@@ -94,6 +96,7 @@ async def create_revaluation(
     response_model=list[FxRevaluationRow],
     summary="List stored revaluations for a period end",
 )
+@isolated(auth="authenticated", scope="entity:required", module="fx", access="read")
 async def list_revaluations(
     period_end: date,
     entity_id: Optional[uuid.UUID] = None,
@@ -137,6 +140,7 @@ async def list_revaluations(
         422: {"description": "A rate or COA account is unusable"},
     },
 )
+@isolated(auth="authenticated", scope="entity:required", module="fx", access="write")
 async def create_bill_revaluation(
     data: BillFxRevaluationRequest,
     db: AsyncSession = Depends(get_db),
@@ -177,6 +181,7 @@ async def create_bill_revaluation(
     response_model=list[BillFxRevaluationRow],
     summary="List stored bill revaluations for a period end",
 )
+@isolated(auth="authenticated", scope="entity:required", module="fx", access="read")
 async def list_bill_revaluations(
     period_end: date,
     entity_id: Optional[uuid.UUID] = None,

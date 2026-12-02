@@ -49,6 +49,7 @@ from src.services.formance_reports import (
     verify_against_postgres,
 )
 from src.services.transaction_service import TransactionService
+from src.tenancy.scope import isolated
 
 logger = logging.getLogger(__name__)
 
@@ -315,6 +316,7 @@ async def _run_coa_report(
         },
     },
 )
+@isolated(auth="authenticated", scope="entity:required", module="formance_reports", access="read")
 async def formance_report(
     report_type: str,
     period_start: Optional[date] = Query(

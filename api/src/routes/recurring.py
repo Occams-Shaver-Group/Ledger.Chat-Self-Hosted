@@ -22,6 +22,7 @@ from src.validators.recurring import (
     RecurringTemplateListResponse,
     RecurringTemplateResponse,
 )
+from src.tenancy.scope import isolated
 
 router = APIRouter(prefix="/api/v1/recurring", tags=["Recurring"])
 
@@ -41,6 +42,7 @@ router = APIRouter(prefix="/api/v1/recurring", tags=["Recurring"])
         422: {"description": "Validation error"},
     },
 )
+@isolated(auth="authenticated", scope="entity:required", module="recurring", access="write")
 async def create_template(
     data: RecurringTemplateCreate,
     db: AsyncSession = Depends(get_db),
@@ -66,6 +68,7 @@ async def create_template(
     summary="List recurring templates",
     status_code=status.HTTP_200_OK,
 )
+@isolated(auth="authenticated", scope="entity:required", module="recurring", access="read")
 async def list_templates(
     template_type: Optional[str] = Query(
         None,
@@ -103,6 +106,7 @@ async def list_templates(
     status_code=status.HTTP_200_OK,
     responses={404: {"description": "Template not found"}},
 )
+@isolated(auth="authenticated", scope="entity:required", module="recurring", access="read")
 async def get_template(
     template_id: uuid.UUID,
     db: AsyncSession = Depends(get_db),
@@ -132,6 +136,7 @@ async def get_template(
         422: {"description": "Validation error"},
     },
 )
+@isolated(auth="authenticated", scope="entity:required", module="recurring", access="write")
 async def update_template(
     template_id: uuid.UUID,
     data: RecurringTemplateCreate,
@@ -155,6 +160,7 @@ async def update_template(
     status_code=status.HTTP_204_NO_CONTENT,
     responses={404: {"description": "Template not found"}},
 )
+@isolated(auth="authenticated", scope="entity:required", module="recurring", access="write")
 async def delete_template(
     template_id: uuid.UUID,
     db: AsyncSession = Depends(get_db),
@@ -181,6 +187,7 @@ async def delete_template(
         422: {"description": "Template is not active"},
     },
 )
+@isolated(auth="authenticated", scope="entity:required", module="recurring", access="write")
 async def skip_next(
     template_id: uuid.UUID,
     db: AsyncSession = Depends(get_db),
@@ -206,6 +213,7 @@ async def skip_next(
     status_code=status.HTTP_200_OK,
     responses={404: {"description": "Template not found"}},
 )
+@isolated(auth="authenticated", scope="entity:required", module="recurring", access="write")
 async def pause_template(
     template_id: uuid.UUID,
     db: AsyncSession = Depends(get_db),
@@ -229,6 +237,7 @@ async def pause_template(
     status_code=status.HTTP_200_OK,
     responses={404: {"description": "Template not found"}},
 )
+@isolated(auth="authenticated", scope="entity:required", module="recurring", access="write")
 async def resume_template(
     template_id: uuid.UUID,
     db: AsyncSession = Depends(get_db),
@@ -254,6 +263,7 @@ async def resume_template(
     summary="Process all due recurring templates",
     status_code=status.HTTP_200_OK,
 )
+@isolated(auth="authenticated", scope="entity:required", module="recurring", access="write")
 async def process_due(
     db: AsyncSession = Depends(get_db),
 ) -> RecurringProcessResponse:

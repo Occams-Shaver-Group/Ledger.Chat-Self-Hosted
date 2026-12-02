@@ -25,6 +25,7 @@ from src.validators.contact import (
     ContactResponse,
     ContactUpdate,
 )
+from src.tenancy.scope import isolated
 
 router = APIRouter(prefix="/api/v1/contacts", tags=["Contacts"])
 
@@ -40,6 +41,7 @@ router = APIRouter(prefix="/api/v1/contacts", tags=["Contacts"])
     status_code=status.HTTP_201_CREATED,
     responses={409: {"description": "Duplicate contact detected"}},
 )
+@isolated(auth="authenticated", scope="entity:required", module="contacts", access="write")
 async def create_contact(
     data: ContactCreate,
     db: AsyncSession = Depends(get_db),
@@ -62,6 +64,7 @@ async def create_contact(
     summary="List contacts with optional filters",
     status_code=status.HTTP_200_OK,
 )
+@isolated(auth="authenticated", scope="entity:required", module="contacts", access="read")
 async def list_contacts(
     type: Optional[str] = Query(
         None,
@@ -112,6 +115,7 @@ async def list_contacts(
     status_code=status.HTTP_200_OK,
     responses={404: {"description": "Contact not found"}},
 )
+@isolated(auth="authenticated", scope="entity:required", module="contacts", access="read")
 async def get_contact(
     contact_id: uuid.UUID,
     entity_id: Optional[uuid.UUID] = Query(
@@ -145,6 +149,7 @@ async def get_contact(
         409: {"description": "Duplicate contact detected"},
     },
 )
+@isolated(auth="authenticated", scope="entity:required", module="contacts", access="write")
 async def update_contact(
     contact_id: uuid.UUID,
     data: ContactUpdate,
@@ -173,6 +178,7 @@ async def update_contact(
     status_code=status.HTTP_200_OK,
     responses={404: {"description": "Contact not found"}},
 )
+@isolated(auth="authenticated", scope="entity:required", module="contacts", access="write")
 async def archive_contact(
     contact_id: uuid.UUID,
     entity_id: Optional[uuid.UUID] = Query(
@@ -204,6 +210,7 @@ async def archive_contact(
         422: {"description": "Self-merge, cross-type merge or archived contact"},
     },
 )
+@isolated(auth="authenticated", scope="entity:required", module="contacts", access="write")
 async def merge_contacts(
     contact_id: uuid.UUID,
     data: ContactMergeRequest,
@@ -237,6 +244,7 @@ async def merge_contacts(
     summary="Find or create a contact",
     responses={200: {"description": "Contact found"}, 201: {"description": "Contact created"}},
 )
+@isolated(auth="authenticated", scope="entity:required", module="contacts", access="write")
 async def find_or_create_contact(
     response: Response,
     name: str = Query(..., description="Contact name to find or create"),

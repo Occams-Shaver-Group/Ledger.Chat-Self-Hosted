@@ -39,8 +39,16 @@ INTERPRETIVE NOTES
 * ``auth_required`` on a route or router means "the include path carries router-level
   ``dependencies``", NOT "the endpoint authenticates": ``bug_reports_router`` and
   ``chat_ws_router`` authenticate inside the route and are reported ``False``.
+* The ``isolated(...)`` keywords are read only as literal strings; an absent keyword is
+  ``None``, never the decorator's default.  ``perm_module`` is the permission-matrix name and
+  ``module`` remains the source file, so the two cannot be confused.
 * ``websocket`` / ``websocket_route`` decorators are inventoried as routes with
   ``method == "WS"``, so a runtime cross-check against ``app.routes`` sees them.
+* ``decl_order_ok`` is judged from the AST, whose decorator list is source order (top to
+  bottom): ``isolated`` must come after every route/websocket decorator and immediately
+  above the ``def``.  A declaration placed above ``@router.get`` lands on an object FastAPI
+  never registers, so an out-of-order route is reported as broken even though its keywords
+  parse.
 """
 
 from __future__ import annotations
@@ -79,6 +87,18 @@ class RouteInfo:
     ``dependencies`` only: ``False`` means "no router-level dependencies", NOT
     "unauthenticated" -- ``bug_reports_router`` and ``chat_ws_router`` authenticate inside the
     route and are still reported ``False``.
+
+    ``module`` is the source file that declares the route.  The permission-matrix name the
+    ``isolated`` decorator records is ``perm_module`` -- a separate field because the two
+    names have nothing to do with each other.  ``declared_scope`` (aliased read-only as
+    ``scope``) is the decorator's ``scope`` keyword; ``auth`` and ``access`` are its other
+    two.  All four declaration fields are ``None`` when the route is undeclared or the
+    decorator omits the keyword: this scanner reports what is written, never a default.
+
+    ``decl_order_ok`` is the decorator-order verdict.  ``isolated`` must sit *below* every
+    route decorator (the one whose call FastAPI registers) and immediately above the ``def``:
+    anywhere else the metadata lands on a function FastAPI never sees.  ``None`` when the
+    function carries no ``isolated`` decorator.
     """
 
     module: str
@@ -90,6 +110,15 @@ class RouteInfo:
     auth_required: bool | None
     has_isolation_decl: bool
     declared_scope: str | None
+    auth: str | None = None
+    perm_module: str | None = None
+    access: str | None = None
+    decl_order_ok: bool | None = None
+
+    @property
+    def scope(self) -> str | None:
+        """The ``isolated`` decorator's ``scope`` keyword (alias of ``declared_scope``)."""
+        return self.declared_scope
 
 
 @dataclass(frozen=True)
@@ -220,21 +249,62 @@ def _route_decorator(decorator: ast.expr) -> tuple[str, str, str] | None:
     return method, path, ast.unparse(func.value)
 
 
-def _isolation_declaration(decorators: Sequence[ast.expr]) -> tuple[bool, str | None]:
-    """Return ``(declared, scope)`` for an ``isolated`` decorator in ``decorators``."""
+def _is_isolation_decorator(decorator: ast.expr) -> bool:
+    """Return whether ``decorator`` names the ``isolated`` decorator."""
+    target: ast.expr = decorator.func if isinstance(decorator, ast.Call) else decorator
+    if isinstance(target, ast.Name):
+        name = target.id
+    elif isinstance(target, ast.Attribute):
+        name = target.attr
+    else:
+        return False
+    return name == _ISOLATION_DECORATOR
+
+
+def _declaration_order_ok(decorators: Sequence[ast.expr]) -> bool | None:
+    """Return whether ``isolated`` is below every route decorator and next to the ``def``.
+
+    ``decorator_list`` is in source order, top to bottom, and the ``def`` sits directly below
+    the last entry, so "adjacent to the def" means the ``isolated`` decorator is last.
+    ``None`` when there is no ``isolated`` decorator to judge.
+    """
+    isolated_index: int | None = None
+    route_indexes: list[int] = []
+    for index, decorator in enumerate(decorators):
+        if _is_isolation_decorator(decorator):
+            if isolated_index is None:
+                isolated_index = index
+        elif _route_decorator(decorator) is not None:
+            route_indexes.append(index)
+    if isolated_index is None:
+        return None
+    return isolated_index == len(decorators) - 1 and all(
+        isolated_index > route_index for route_index in route_indexes
+    )
+
+
+def _isolation_declaration(
+    decorators: Sequence[ast.expr],
+) -> tuple[bool, str | None, str | None, str | None, str | None]:
+    """Return ``(declared, scope, auth, perm_module, access)`` for an ``isolated`` decorator.
+
+    Only literal keyword values are read; an absent keyword is reported ``None`` rather than
+    guessed from the decorator's signature default.  The first ``isolated`` decorator wins,
+    matching the single-declaration-per-route rule the manifest enforces.
+    """
     for decorator in decorators:
-        target: ast.expr = decorator.func if isinstance(decorator, ast.Call) else decorator
-        if isinstance(target, ast.Name):
-            name = target.id
-        elif isinstance(target, ast.Attribute):
-            name = target.attr
-        else:
+        if not _is_isolation_decorator(decorator):
             continue
-        if name != _ISOLATION_DECORATOR:
-            continue
-        scope = _string_keyword(decorator, "scope") if isinstance(decorator, ast.Call) else None
-        return True, scope
-    return False, None
+        if not isinstance(decorator, ast.Call):
+            return True, None, None, None, None
+        return (
+            True,
+            _string_keyword(decorator, "scope"),
+            _string_keyword(decorator, "auth"),
+            _string_keyword(decorator, "module"),
+            _string_keyword(decorator, "access"),
+        )
+    return False, None, None, None, None
 
 
 def _has_base(node: ast.ClassDef) -> bool:
@@ -445,7 +515,12 @@ def scan(app_dir: Path) -> Inventory:
     declarations: dict[str, list[_RouterDecl]] = {}
     edges: dict[tuple[str, str], list[tuple[tuple[str, str], bool]]] = {}
     app_includes: list[_Include] = []
-    raw_routes: list[tuple[str, str, str, str, int, str, bool, str | None]] = []
+    raw_routes: list[
+        tuple[
+            str, str, str, str, int, str, bool, str | None, str | None, str | None,
+            str | None, bool | None,
+        ]
+    ] = []
     models: list[ModelInfo] = []
 
     for module, tree in modules:
@@ -462,7 +537,10 @@ def scan(app_dir: Path) -> Inventory:
         for node in ast.walk(tree):
             if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 continue
-            has_isolation, scope = _isolation_declaration(node.decorator_list)
+            has_isolation, scope, auth, perm_module, access = _isolation_declaration(
+                node.decorator_list
+            )
+            decl_order_ok = _declaration_order_ok(node.decorator_list)
             for decorator in node.decorator_list:
                 route = _route_decorator(decorator)
                 if route is None:
@@ -478,6 +556,10 @@ def scan(app_dir: Path) -> Inventory:
                         router_var,
                         has_isolation,
                         scope,
+                        auth,
+                        perm_module,
+                        access,
+                        decl_order_ok,
                     )
                 )
 
@@ -518,7 +600,20 @@ def scan(app_dir: Path) -> Inventory:
     )
 
     routes: list[RouteInfo] = []
-    for module, function, method, path, line, router_var, has_isolation, scope in raw_routes:
+    for (
+        module,
+        function,
+        method,
+        path,
+        line,
+        router_var,
+        has_isolation,
+        decl_scope,
+        decl_auth,
+        perm_module,
+        decl_access,
+        decl_order_ok,
+    ) in raw_routes:
         key = (module, router_var)
         routes.append(
             RouteInfo(
@@ -530,7 +625,11 @@ def scan(app_dir: Path) -> Inventory:
                 router_var=router_var,
                 auth_required=auth.get(key),
                 has_isolation_decl=has_isolation,
-                declared_scope=scope,
+                declared_scope=decl_scope,
+                auth=decl_auth,
+                perm_module=perm_module,
+                access=decl_access,
+                decl_order_ok=decl_order_ok,
             )
         )
 
@@ -597,9 +696,16 @@ def summarise(inv: Inventory) -> str:
             auth_tag = "deps"
         else:
             auth_tag = "no-deps"
+        if route.has_isolation_decl:
+            isolation_tag = (
+                f"iso={route.auth}/{route.declared_scope}/"
+                f"{route.perm_module}/{route.access}"
+            )
+        else:
+            isolation_tag = "iso=UNDECLARED"
         lines.append(
             f"  {route.method:<7} {route.path or '(no path)'}  "
-            f"{route.module}:{route.line} {route.function} [{auth_tag}]"
+            f"{route.module}:{route.line} {route.function} [{auth_tag}] {isolation_tag}"
         )
 
     lines.append("")
@@ -653,7 +759,12 @@ def as_json(inv: Inventory) -> dict[str, object]:
             "router_var": route.router_var,
             "auth_required": route.auth_required,
             "has_isolation_decl": route.has_isolation_decl,
-            "declared_scope": route.declared_scope,
+            "scope": route.declared_scope,
+            "declared_scope": route.declared_scope,  # compatibility alias; prefer "scope"
+            "auth": route.auth,
+            "perm_module": route.perm_module,
+            "access": route.access,
+            "decl_order_ok": route.decl_order_ok,
         }
         for route in inv.routes
     ]

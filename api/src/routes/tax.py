@@ -42,6 +42,7 @@ from src.validators.tax_return import (
     SalesTaxReturnResponse,
     VatSummaryResponse,
 )
+from src.tenancy.scope import isolated
 
 router = APIRouter(prefix="/api/v1/tax", tags=["Tax returns"])
 
@@ -87,6 +88,7 @@ async def _resolve_entity(
         422: {"description": "Missing or reversed period"},
     },
 )
+@isolated(auth="authenticated", scope="entity:required", module="tax", access="read")
 async def sales_tax_return_route(
     period_start: date = Query(..., description="First day of the period (inclusive)"),
     period_end: date = Query(..., description="Last day of the period (inclusive)"),
@@ -129,6 +131,7 @@ async def sales_tax_return_route(
         422: {"description": "Reversed period, nothing to remit, or a bad bank account"},
     },
 )
+@isolated(auth="authenticated", scope="entity:required", module="tax", access="write")
 async def sales_tax_remit_route(
     data: SalesTaxRemitRequest,
     entity_id: Optional[uuid.UUID] = Query(
@@ -171,6 +174,7 @@ async def sales_tax_remit_route(
         422: {"description": "Missing or reversed period, or an unreadable rate"},
     },
 )
+@isolated(auth="authenticated", scope="entity:required", module="tax", access="read")
 async def vat_summary_route(
     period_start: date = Query(..., description="First day of the period (inclusive)"),
     period_end: date = Query(..., description="Last day of the period (inclusive)"),

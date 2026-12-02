@@ -24,6 +24,7 @@ from src.validators.mtd import (
     SubmitResponse,
     HmrcConnectionResponse,
 )
+from src.tenancy.scope import isolated
 
 router = APIRouter(prefix="/api/v1/mtd", tags=["MTD - HMRC"])
 
@@ -91,6 +92,7 @@ async def _require_gb_entity(db: AsyncSession) -> None:
         502: {"description": "HMRC submission or authentication failure"},
     },
 )
+@isolated(auth="authenticated", scope="entity:required", module="mtd", access="write")
 async def submit_vat_return(
     vat_return_id: uuid.UUID,
     db: AsyncSession = Depends(get_db),
@@ -140,6 +142,7 @@ async def submit_vat_return(
         502: {"description": "HMRC API unreachable"},
     },
 )
+@isolated(auth="authenticated", scope="entity:required", module="mtd", access="read")
 async def get_obligations(
     db: AsyncSession = Depends(get_db),
 ) -> ObligationResponse:
@@ -172,6 +175,7 @@ async def get_obligations(
         409: {"description": "The active entity is not a UK one"},
     },
 )
+@isolated(auth="authenticated", scope="entity:required", module="mtd", access="read")
 async def get_submission_status(
     submission_id: str,
     db: AsyncSession = Depends(get_db),
@@ -206,6 +210,7 @@ async def get_submission_status(
         409: {"description": "The active entity is not a UK one"},
     },
 )
+@isolated(auth="authenticated", scope="entity:required", module="mtd", access="read")
 async def test_connection(
     db: AsyncSession = Depends(get_db),
 ) -> HmrcConnectionResponse:

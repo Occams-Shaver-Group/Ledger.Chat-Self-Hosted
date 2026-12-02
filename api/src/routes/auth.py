@@ -28,6 +28,7 @@ from src.validators.auth import (
     UserUpdate,
     MessageResponse,
 )
+from src.tenancy.scope import isolated
 
 router = APIRouter(prefix="/api/v1/auth", tags=["Authentication"])
 _bearer_scheme = HTTPBearer(auto_error=False)
@@ -44,6 +45,7 @@ _bearer_scheme = HTTPBearer(auto_error=False)
     status_code=status.HTTP_201_CREATED,
     responses={409: {"description": "Email already registered"}, 403: {"description": "Forbidden"}},
 )
+@isolated(auth="public", scope="self", module="auth", access="write")
 async def register(
     data: UserCreate,
     current_user: Optional[User] = Depends(get_optional_user),
@@ -87,6 +89,7 @@ async def register(
     status_code=status.HTTP_200_OK,
     responses={401: {"description": "Invalid credentials"}},
 )
+@isolated(auth="public", scope="self", module="auth", access="write")
 async def login(
     data: UserLogin,
     db: AsyncSession = Depends(get_db),
@@ -112,6 +115,7 @@ async def login(
     summary="Get current user",
     status_code=status.HTTP_200_OK,
 )
+@isolated(auth="authenticated", scope="self", module="auth", access="read")
 async def get_me(
     current_user: User = Depends(get_current_user),
 ) -> UserResponse:
@@ -129,6 +133,7 @@ async def get_me(
     summary="List all users",
     status_code=status.HTTP_200_OK,
 )
+@isolated(auth="authenticated", scope="self", module="auth", access="read")
 async def list_users(
     include_inactive: bool = False,
     current_user: User = Depends(require_role("owner", "admin")),
@@ -150,6 +155,7 @@ async def list_users(
     status_code=status.HTTP_200_OK,
     responses={404: {"description": "User not found"}},
 )
+@isolated(auth="authenticated", scope="self", module="auth", access="read")
 async def get_user(
     user_id: uuid.UUID,
     current_user: User = Depends(require_role("owner", "admin")),
@@ -173,6 +179,7 @@ async def get_user(
     status_code=status.HTTP_200_OK,
     responses={404: {"description": "User not found"}, 403: {"description": "Forbidden"}},
 )
+@isolated(auth="authenticated", scope="self", module="auth", access="write")
 async def update_user(
     user_id: uuid.UUID,
     data: UserUpdate,
@@ -197,6 +204,7 @@ async def update_user(
     status_code=status.HTTP_200_OK,
     responses={404: {"description": "User not found"}, 403: {"description": "Forbidden"}},
 )
+@isolated(auth="authenticated", scope="self", module="auth", access="write")
 async def deactivate_user(
     user_id: uuid.UUID,
     current_user: User = Depends(require_role("owner")),

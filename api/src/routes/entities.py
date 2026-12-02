@@ -46,6 +46,7 @@ from src.validators.entity import (
     SetupRequest,
     SetupResult,
 )
+from src.tenancy.scope import isolated
 
 router = APIRouter(prefix="/api/v1/entities", tags=["Entities"])
 #: The only genuinely public route in this module. It lives on its own router
@@ -117,6 +118,7 @@ async def _run_setup(
         422: {"description": "COA template unavailable, or an unknown tax registration"},
     },
 )
+@isolated(auth="authenticated", scope="tenant", module="entities", access="write")
 async def create_entity(
     data: EntityCreateWithSetup,
     # F2 — creating a company is administration, not bookkeeping. Every mode
@@ -230,6 +232,7 @@ async def create_entity(
     summary="List all entities",
     status_code=status.HTTP_200_OK,
 )
+@isolated(auth="authenticated", scope="tenant", module="entities", access="read")
 async def list_entities(
     include_inactive: bool = Query(
         False, description="Include inactive entities in the listing"
@@ -255,6 +258,7 @@ async def list_entities(
     summary="Jurisdictions, legal types and tax registrations for Add Company",
     status_code=status.HTTP_200_OK,
 )
+@isolated(auth="public", scope="tenant", module="entities", access="read")
 async def setup_options_route(db: AsyncSession = Depends(get_db)) -> list[dict]:
     """The profile table plus the seeded state rates for a ``states`` system.
 
@@ -308,6 +312,7 @@ async def setup_options_route(db: AsyncSession = Depends(get_db)) -> list[dict]:
     status_code=status.HTTP_200_OK,
     responses={404: {"description": "Entity not found"}},
 )
+@isolated(auth="authenticated", scope="tenant", module="entities", access="read")
 async def get_entity_route(
     entity_id: uuid.UUID,
     current_user: User = Depends(get_current_user),
@@ -330,6 +335,7 @@ async def get_entity_route(
     status_code=status.HTTP_200_OK,
     responses={404: {"description": "Entity not found"}},
 )
+@isolated(auth="authenticated", scope="tenant", module="entities", access="read")
 async def entity_tax_registrations_route(
     entity_id: uuid.UUID,
     current_user: User = Depends(get_current_user),
@@ -387,6 +393,7 @@ async def entity_tax_registrations_route(
         403: {"description": "Insufficient role"},
     },
 )
+@isolated(auth="authenticated", scope="tenant", module="entities", access="write")
 async def update_entity_route(
     entity_id: uuid.UUID,
     data: EntityUpdate,
@@ -421,6 +428,7 @@ async def update_entity_route(
         403: {"description": "Insufficient role"},
     },
 )
+@isolated(auth="authenticated", scope="tenant", module="entities", access="write")
 async def delete_entity_route(
     entity_id: uuid.UUID,
     current_user: User = Depends(require_role("owner", "admin")),
@@ -455,6 +463,7 @@ async def delete_entity_route(
         403: {"description": "Insufficient role"},
     },
 )
+@isolated(auth="authenticated", scope="tenant", module="entities", access="write")
 async def setup_entity_route(
     entity_id: uuid.UUID,
     data: SetupRequest,
@@ -499,6 +508,7 @@ async def setup_entity_route(
     status_code=status.HTTP_200_OK,
     responses={404: {"description": "Entity not found"}},
 )
+@isolated(auth="authenticated", scope="tenant", module="entities", access="read")
 async def entity_status_route(
     entity_id: uuid.UUID,
     current_user: User = Depends(get_current_user),

@@ -29,6 +29,7 @@ from src.validators.bug_report import (
     BugReportDetail,
     BugReportResponse,
 )
+from src.tenancy.scope import isolated
 
 router = APIRouter(prefix="/api/v1/bug-reports", tags=["Bug reports"])
 
@@ -49,6 +50,7 @@ _MESSAGES = {
         503: {"description": "The report could not be stored"},
     },
 )
+@isolated(auth="public", scope="tenant", module="bug_reports", access="write")
 async def create_bug_report(
     data: BugReportCreate,
     db: AsyncSession = Depends(get_db),
@@ -119,6 +121,7 @@ async def _readable_report(
         404: {"description": "No such report"},
     },
 )
+@isolated(auth="public", scope="tenant", module="bug_reports", access="read")
 async def get_bug_report(
     report_id: uuid.UUID,
     db: AsyncSession = Depends(get_db),
@@ -153,6 +156,7 @@ async def get_bug_report(
         404: {"description": "No such report, or no screenshot was captured"},
     },
 )
+@isolated(auth="public", scope="tenant", module="bug_reports", access="read")
 async def get_bug_report_screenshot(
     report_id: uuid.UUID,
     db: AsyncSession = Depends(get_db),
