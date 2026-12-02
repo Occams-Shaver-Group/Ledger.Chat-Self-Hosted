@@ -32,8 +32,9 @@ from src.validators.document import (
     DocumentUploadResponse,
 )
 from src.tenancy.scope import isolated
+from src.middleware.permissions import PermissionRoute
 
-router = APIRouter(prefix="/api/v1/documents", tags=["Document OCR"])
+router = APIRouter(prefix="/api/v1/documents", tags=["Document OCR"], route_class=PermissionRoute)
 
 
 # ---------------------------------------------------------------------------

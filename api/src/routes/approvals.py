@@ -29,13 +29,15 @@ from src.validators.approval import (
     ApprovalSettingsUpdate,
 )
 from src.tenancy.scope import isolated
+from src.middleware.permissions import PermissionRoute
 
-router = APIRouter(prefix="/api/v1/approvals", tags=["Approvals"])
+router = APIRouter(prefix="/api/v1/approvals", tags=["Approvals"], route_class=PermissionRoute)
 
 # A separate router, not a path under /approvals: `GET /{approval_id}` is
 # declared first and would take `/settings` as a (failing) UUID.
 settings_router = APIRouter(
-    prefix="/api/v1/approval-settings", tags=["Approvals"]
+    prefix="/api/v1/approval-settings", tags=["Approvals"],
+    route_class=PermissionRoute,
 )
 
 

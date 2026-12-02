@@ -25,8 +25,9 @@ from src.validators.mtd import (
     HmrcConnectionResponse,
 )
 from src.tenancy.scope import isolated
+from src.middleware.permissions import PermissionRoute
 
-router = APIRouter(prefix="/api/v1/mtd", tags=["MTD - HMRC"])
+router = APIRouter(prefix="/api/v1/mtd", tags=["MTD - HMRC"], route_class=PermissionRoute)
 
 logger = logging.getLogger(__name__)
 

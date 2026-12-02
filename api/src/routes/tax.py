@@ -43,8 +43,9 @@ from src.validators.tax_return import (
     VatSummaryResponse,
 )
 from src.tenancy.scope import isolated
+from src.middleware.permissions import PermissionRoute
 
-router = APIRouter(prefix="/api/v1/tax", tags=["Tax returns"])
+router = APIRouter(prefix="/api/v1/tax", tags=["Tax returns"], route_class=PermissionRoute)
 
 
 async def _resolve_entity(

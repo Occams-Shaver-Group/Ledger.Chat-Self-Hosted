@@ -20,8 +20,9 @@ from src.validators.ledger_outbox import (
     LedgerOutboxReplayResponse,
 )
 from src.tenancy.scope import isolated
+from src.middleware.permissions import PermissionRoute
 
-router = APIRouter(prefix="/api/v1/ledger-outbox", tags=["Ledger Outbox"])
+router = APIRouter(prefix="/api/v1/ledger-outbox", tags=["Ledger Outbox"], route_class=PermissionRoute)
 
 
 @router.get(

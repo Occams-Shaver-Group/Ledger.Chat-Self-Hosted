@@ -29,8 +29,9 @@ from src.validators.vat import (
     VatReturnResponse,
 )
 from src.tenancy.scope import isolated
+from src.middleware.permissions import PermissionRoute
 
-router = APIRouter(prefix="/api/v1/vat", tags=["VAT"])
+router = APIRouter(prefix="/api/v1/vat", tags=["VAT"], route_class=PermissionRoute)
 
 
 # ---------------------------------------------------------------------------

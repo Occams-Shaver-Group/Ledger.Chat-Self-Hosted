@@ -59,7 +59,52 @@ MODULE_PERMISSIONS: dict[str, dict[str, str]] = {
     "vat":                {"read": "viewer",     "write": "accountant"},
     "reports":            {"read": "viewer",     "write": "viewer"},      # all can read
     "admin":              {"read": "admin",      "write": "admin"},
+    # T4 — the 19 modules T2 declared which the matrix above did not cover.
+    # They mirror the closest existing row; see docs/contracts/T4-permissions.md.
+    "bills":              {"read": "bookkeeper", "write": "bookkeeper"},
+    "bank_rules":         {"read": "viewer",     "write": "bookkeeper"},
+    "documents":          {"read": "viewer",     "write": "bookkeeper"},
+    "chat":               {"read": "viewer",     "write": "bookkeeper"},
+    "orchestrator":       {"read": "viewer",     "write": "bookkeeper"},
+    "tools":              {"read": "viewer",     "write": "accountant"},
+    "tax":                {"read": "viewer",     "write": "accountant"},
+    "mtd":                {"read": "viewer",     "write": "accountant"},
+    "fx":                 {"read": "viewer",     "write": "accountant"},
+    "recurring":          {"read": "viewer",     "write": "accountant"},
+    "formance_reports":   {"read": "viewer",     "write": "viewer"},
+    "approvals":          {"read": "viewer",     "write": "accountant"},
+    "approval_settings":  {"read": "viewer",     "write": "admin"},
+    "entities":           {"read": "viewer",     "write": "admin"},
+    "ledger_outbox":      {"read": "admin",      "write": "admin"},
+    # Self-service read (/auth/me) must be open to every authenticated role;
+    # the administrative routes (/auth/users*) carry their own require_role
+    # guards (owner/admin, owner for delete), so read=viewer exposes nothing.
+    "auth":               {"read": "viewer",     "write": "admin"},
+    "bug_reports":        {"read": "viewer",     "write": "viewer"},
+    "sandbox":            {"read": "viewer",     "write": "viewer"},
+    "health":             {"read": "viewer",     "write": "viewer"},
 }
+
+
+def strict_module_permission(module: str) -> dict[str, str]:
+    """Return the matrix row for ``module``, or raise ``LookupError`` naming it.
+
+    This is the *enforcement-path* lookup.  ``PermissionRoute`` calls it while
+    the route object is being constructed, so a module the matrix forgot fails
+    the import with the module's name in the message.  That is the difference
+    between "the matrix forgot your module" (our bug, visible at build time)
+    and "you lack permission" (a 403 the user is blamed for).
+
+    ``check_module_permission`` deliberately keeps its historical
+    False-on-unknown behaviour for callers that ask a yes/no question.
+    """
+    try:
+        return MODULE_PERMISSIONS[module]
+    except KeyError:
+        raise LookupError(
+            f"permission matrix has no row for module {module!r}; "
+            "add it to MODULE_PERMISSIONS in src/middleware/auth.py"
+        ) from None
 
 
 def check_module_permission(user_role: str, module: str, action: str) -> bool:

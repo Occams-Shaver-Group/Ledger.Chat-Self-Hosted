@@ -30,8 +30,9 @@ from src.validators.fx_revaluation import (
     FxRevaluationRow,
 )
 from src.tenancy.scope import isolated
+from src.middleware.permissions import PermissionRoute
 
-router = APIRouter(prefix="/api/v1/fx", tags=["FX"])
+router = APIRouter(prefix="/api/v1/fx", tags=["FX"], route_class=PermissionRoute)
 
 
 def _error(exc: Exception) -> HTTPException:

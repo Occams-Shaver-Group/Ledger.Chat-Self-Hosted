@@ -217,7 +217,13 @@ async def test_login_invalid_credentials(client: TestClient) -> None:
 
 @pytest.mark.asyncio
 async def test_get_me_success(client: TestClient) -> None:
-    """Should return current user info."""
+    """Should return current user info.
+
+    T4: ``/auth/me`` is the self-service route on the ``auth`` module, so the
+    ``auth`` row's read level is viewer.  A viewer must get their own profile --
+    the chat UI depends on it -- while /auth/users stays behind its own
+    ``require_role(owner, admin)`` guard.
+    """
     mock_user = make_user_response(email="me@example.com", role="viewer")
 
     from src.middleware.auth import get_current_user

@@ -53,6 +53,7 @@ from src.scheduler.service import (
     scheduler_interval,
 )
 from src.tenancy.scope import isolated
+from src.middleware.permissions import PermissionRoute
 
 logger = logging.getLogger(__name__)
 
@@ -100,7 +101,13 @@ app = FastAPI(
     description="Headless LLM-Native Small Business Accounting System",
     version="0.1.0",
     lifespan=lifespan,
+    route_class=PermissionRoute,
 )
+# This FastAPI (0.143) has no ``route_class`` constructor parameter — an unknown
+# keyword lands in ``**extra`` and is ignored — so set it on the app's router,
+# which is what ``@app.get`` reads when it builds a route.  Without this,
+# ``/health`` would stay a plain APIRoute and the declaration above would lie.
+app.router.route_class = PermissionRoute
 
 # ---- CORS ------------------------------------------------------------------
 app.add_middleware(

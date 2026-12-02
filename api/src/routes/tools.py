@@ -26,8 +26,9 @@ from src.middleware.auth import get_current_user
 from src.models.user import User
 from src.services.tool_executor import ToolExecutor
 from src.tenancy.scope import isolated
+from src.middleware.permissions import PermissionRoute
 
-router = APIRouter(prefix="/api/v1/tools", tags=["Tools"])
+router = APIRouter(prefix="/api/v1/tools", tags=["Tools"], route_class=PermissionRoute)
 
 
 class ToolExecuteRequest(BaseModel):

@@ -19,8 +19,9 @@ from src.services.bill_settlement import (
 )
 from src.validators.transaction import BillSettle, BillSettlementResponse
 from src.tenancy.scope import isolated
+from src.middleware.permissions import PermissionRoute
 
-router = APIRouter(prefix="/api/v1/bills", tags=["Bills"])
+router = APIRouter(prefix="/api/v1/bills", tags=["Bills"], route_class=PermissionRoute)
 
 
 def _bill_error(exc: BillSettlementError) -> HTTPException:

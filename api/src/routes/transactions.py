@@ -37,14 +37,15 @@ from src.validators.transaction import (
     TransactionResponse,
 )
 from src.tenancy.scope import isolated
+from src.middleware.permissions import PermissionRoute
 
 # The transaction endpoints own the /api/v1/transactions prefix; the
 # F37 account drill-down lives under /api/v1/accounts.  The exported
 # ``router`` (registered once in src/index.py) is the composite of the
 # two — FastAPI applies a router prefix to included routes, so the
 # composite itself carries no prefix.
-transactions_router = APIRouter(prefix="/api/v1/transactions", tags=["Transactions"])
-accounts_router = APIRouter(prefix="/api/v1/accounts", tags=["Accounts"])
+transactions_router = APIRouter(prefix="/api/v1/transactions", tags=["Transactions"], route_class=PermissionRoute)
+accounts_router = APIRouter(prefix="/api/v1/accounts", tags=["Accounts"], route_class=PermissionRoute)
 
 
 # ---------------------------------------------------------------------------
@@ -370,7 +371,7 @@ async def list_account_transactions(
 # The exported router is the composite registered in src/index.py: the
 # transaction endpoints under /api/v1/transactions and the F37 account
 # drill-down under /api/v1/accounts.
-router = APIRouter()
+router = APIRouter(route_class=PermissionRoute)
 router.include_router(transactions_router)
 router.include_router(accounts_router)
 

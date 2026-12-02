@@ -34,8 +34,9 @@ from src.validators.open_banking import (
     SyncResponse,
 )
 from src.tenancy.scope import isolated
+from src.middleware.permissions import PermissionRoute
 
-router = APIRouter(prefix="/api/v1/bank/feeds", tags=["Open Banking Feeds"])
+router = APIRouter(prefix="/api/v1/bank/feeds", tags=["Open Banking Feeds"], route_class=PermissionRoute)
 
 
 # ---------------------------------------------------------------------------

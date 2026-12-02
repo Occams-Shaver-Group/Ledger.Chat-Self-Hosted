@@ -33,8 +33,9 @@ from src.validators.bank import (
     CategorizeTransaction,
 )
 from src.tenancy.scope import isolated
+from src.middleware.permissions import PermissionRoute
 
-router = APIRouter(prefix="/api/v1/bank", tags=["Bank Statement Import"])
+router = APIRouter(prefix="/api/v1/bank", tags=["Bank Statement Import"], route_class=PermissionRoute)
 
 
 # ---------------------------------------------------------------------------

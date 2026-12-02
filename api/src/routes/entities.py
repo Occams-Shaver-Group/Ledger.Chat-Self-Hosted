@@ -47,14 +47,15 @@ from src.validators.entity import (
     SetupResult,
 )
 from src.tenancy.scope import isolated
+from src.middleware.permissions import PermissionRoute
 
-router = APIRouter(prefix="/api/v1/entities", tags=["Entities"])
+router = APIRouter(prefix="/api/v1/entities", tags=["Entities"], route_class=PermissionRoute)
 #: The only genuinely public route in this module. It lives on its own router
 #: so the module can stay behind the router-level auth guard: GET / was never
 #: actually public (the guard 401'd it), and F23's docstring notwithstanding,
 #: making it public would hand seller identity — address, email, phone, VAT
 #: number (F52) — to an unauthenticated caller on a publicly reachable host.
-public_router = APIRouter(prefix="/api/v1/entities", tags=["Entities"])
+public_router = APIRouter(prefix="/api/v1/entities", tags=["Entities"], route_class=PermissionRoute)
 
 
 async def _run_setup(

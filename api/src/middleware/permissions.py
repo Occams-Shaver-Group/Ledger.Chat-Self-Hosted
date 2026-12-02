@@ -1,0 +1,186 @@
+"""T4 permission enforcement, derived from each route's own declaration.
+
+ENFORCEMENT IS DERIVED FROM THE DECLARATION
+-------------------------------------------
+:class:`PermissionRoute` reads ``endpoint.__isolation__`` -- the :class:`Isolation`
+value T2's ``@isolated`` decorator attached -- and appends the matching
+``require_module_access(module, access)`` dependency.  There is no second list of
+routes to keep in sync: a route cannot be guarded by one list and described by
+another, because the description *is* what guards it.
+
+AN UNKNOWN MODULE FAILS AT IMPORT, NOT AT REQUEST TIME
+------------------------------------------------------
+If an ``authenticated`` route declares a ``module`` the matrix does not contain,
+``strict_module_permission`` raises ``LookupError`` naming the module while the
+route object is being constructed -- i.e. during import.  The alternative,
+``check_module_permission``'s historical False-on-unknown, would deny *everyone*
+(owner included) with a 403 indistinguishable from "you lack permission".  The
+matrix forgetting a module is our bug and must be loud at build time.
+
+MODES
+-----
+``PERMISSION_MODE`` is read from the environment *at call time* (never cached):
+
+* ``enforce`` (default) -- append the denying dependency.
+* ``log``               -- append a recording dependency; the request is allowed
+                           and a :class:`WouldBeDenial` is kept in
+                           :func:`would_be_denials` for a test or an operator.
+* ``off``               -- append nothing.
+
+An unknown value raises ``ValueError`` naming it, exactly as ``ENTITY_SCOPE_MODE``
+does in :mod:`src.tenancy.scope_enforcement`.
+
+Public routes (``auth == "public"``) and routes with no declaration at all --
+FastAPI's own ``/docs`` and ``/openapi.json`` among them -- get no dependency.
+"""
+
+from __future__ import annotations
+
+import os
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import Any, Literal, cast
+
+from fastapi import Depends
+from fastapi.routing import APIRoute
+
+from src.middleware.auth import (
+    check_module_permission,
+    get_current_user,
+    require_module_access,
+    strict_module_permission,
+)
+from src.models.user import User
+
+PermissionMode = Literal["off", "log", "enforce"]
+
+#: The values ``PERMISSION_MODE`` may take.  Anything else is an error.
+VALID_PERMISSION_MODES: frozenset[str] = frozenset({"off", "log", "enforce"})
+
+_DEFAULT_PERMISSION_MODE = "enforce"
+_ENV_VAR = "PERMISSION_MODE"
+
+
+def permission_mode() -> PermissionMode:
+    """Return ``off`` / ``log`` / ``enforce`` from the environment, at call time.
+
+    Deliberately uncached: a test or an operator can switch modes in one process,
+    and every route construction re-reads the variable.  An unknown value raises
+    ``ValueError`` naming it -- never a silent fall back to enforcing (or not).
+    """
+    value = os.environ.get(_ENV_VAR, _DEFAULT_PERMISSION_MODE)
+    if value not in VALID_PERMISSION_MODES:
+        raise ValueError(
+            f"{_ENV_VAR}={value!r} is not a valid permission mode; "
+            f"expected one of {sorted(VALID_PERMISSION_MODES)}"
+        )
+    return cast(PermissionMode, value)
+
+
+@dataclass(frozen=True)
+class WouldBeDenial:
+    """One request ``log`` mode let through although the matrix would deny it.
+
+    Kept so a test -- or an operator deciding whether to arm enforcement -- can
+    see *which* role was refused *what* on *which* route, instead of guessing
+    from a log line that only says "403".
+    """
+
+    module: str
+    access: str
+    role: str
+    path: str
+
+
+#: Process-local evidence bucket for log mode.  A plain list, mirroring
+#: ``scope_enforcement.violations``: something a test can read and clear, not an
+#: observer framework.
+_WOULD_BE_DENIALS: list[WouldBeDenial] = []
+
+
+def would_be_denials() -> tuple[WouldBeDenial, ...]:
+    """Return the denials recorded so far (copy, oldest first)."""
+    return tuple(_WOULD_BE_DENIALS)
+
+
+def clear_would_be_denials() -> None:
+    """Forget every recorded would-be denial.  Tests call this before asserting."""
+    _WOULD_BE_DENIALS.clear()
+
+
+#: Short aliases, matching the ``violations``/``clear`` pair in T3.
+denials = would_be_denials
+clear = clear_would_be_denials
+
+
+def _recording_module_access(module: str, access: str, path: str) -> Callable[..., Any]:
+    """Dependency that records a would-be denial and allows the request."""
+
+    async def module_recorder(
+        current_user: User = Depends(get_current_user),
+    ) -> User:
+        role = getattr(current_user, "role", "<unknown>")
+        if not check_module_permission(role, module, access):
+            _WOULD_BE_DENIALS.append(
+                WouldBeDenial(module=module, access=access, role=role, path=path)
+            )
+        return current_user
+
+    return module_recorder
+
+
+class PermissionRoute(APIRoute):
+    """An APIRoute that enforces the endpoint's own isolation declaration.
+
+    Reads ``endpoint.__isolation__``.  If ``auth == "authenticated"``, appends
+    ``Depends(require_module_access(perm_module, access))``.  If the declared
+    ``perm_module`` is absent from ``MODULE_PERMISSIONS``, raises at construction
+    (import time), never at request time.
+
+    A route with no declaration behaves exactly like a normal ``APIRoute`` -- that
+    is what keeps FastAPI's own ``/docs``, ``/openapi.json`` and ``/redoc`` working.
+    """
+
+    def __init__(self, path: str, endpoint: Callable[..., Any], **kwargs: Any) -> None:
+        isolation = getattr(endpoint, "__isolation__", None)
+        added: list[Any] = []
+
+        if isolation is not None and isolation.auth == "authenticated":
+            # Strict, and unconditionally so: even in ``off`` mode a typo in a
+            # declaration must fail the import rather than wait for enforcement
+            # to be switched on.  Raises ``LookupError`` naming the module.
+            row = strict_module_permission(isolation.module)
+            if isolation.access not in row:
+                raise LookupError(
+                    f"permission matrix row for module {isolation.module!r} has no "
+                    f"{isolation.access!r} action; declare it in MODULE_PERMISSIONS"
+                )
+
+            mode = permission_mode()
+            if mode == "enforce":
+                added.append(Depends(require_module_access(isolation.module, isolation.access)))
+            elif mode == "log":
+                added.append(
+                    Depends(_recording_module_access(isolation.module, isolation.access, path))
+                )
+            # ``off`` adds nothing at all.
+
+        if added:
+            dependencies = list(kwargs.get("dependencies") or [])
+            dependencies.extend(added)
+            kwargs["dependencies"] = dependencies
+
+        super().__init__(path, endpoint, **kwargs)
+
+
+__all__ = [
+    "PermissionMode",
+    "PermissionRoute",
+    "VALID_PERMISSION_MODES",
+    "WouldBeDenial",
+    "clear",
+    "clear_would_be_denials",
+    "denials",
+    "permission_mode",
+    "would_be_denials",
+]

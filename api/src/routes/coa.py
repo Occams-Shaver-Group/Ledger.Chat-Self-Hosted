@@ -25,8 +25,9 @@ from src.validators.account import (
     VatRateUpdate,
 )
 from src.tenancy.scope import isolated
+from src.middleware.permissions import PermissionRoute
 
-router = APIRouter(prefix="/api/v1/coa", tags=["Chart of Accounts"])
+router = APIRouter(prefix="/api/v1/coa", tags=["Chart of Accounts"], route_class=PermissionRoute)
 
 
 # ---------------------------------------------------------------------------

@@ -27,8 +27,9 @@ from src.validators.reconciliation import (
     StartReconciliation,
 )
 from src.tenancy.scope import isolated
+from src.middleware.permissions import PermissionRoute
 
-router = APIRouter(prefix="/api/v1/reconciliation", tags=["Reconciliation"])
+router = APIRouter(prefix="/api/v1/reconciliation", tags=["Reconciliation"], route_class=PermissionRoute)
 
 
 # ---------------------------------------------------------------------------

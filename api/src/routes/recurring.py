@@ -23,8 +23,9 @@ from src.validators.recurring import (
     RecurringTemplateResponse,
 )
 from src.tenancy.scope import isolated
+from src.middleware.permissions import PermissionRoute
 
-router = APIRouter(prefix="/api/v1/recurring", tags=["Recurring"])
+router = APIRouter(prefix="/api/v1/recurring", tags=["Recurring"], route_class=PermissionRoute)
 
 
 # ---------------------------------------------------------------------------

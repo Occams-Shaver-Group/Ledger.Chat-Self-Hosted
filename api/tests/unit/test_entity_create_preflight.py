@@ -129,7 +129,9 @@ def test_an_accountant_cannot_create_a_company(client: TestClient) -> None:
         resp = _post(client, US_BODY)
 
     assert resp.status_code == 403
-    assert "owner" in resp.json()["detail"]
+    # T4's module gate answers before the route's own require_role("owner"),
+    # which stays in place: the detail now names the module, not the role.
+    assert "entities" in resp.json()["detail"]
     assert mock_create.await_count == 0
 
 

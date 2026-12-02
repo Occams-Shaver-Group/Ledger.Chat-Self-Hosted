@@ -22,7 +22,7 @@ PAYLOAD = b"%PDF-1.7\nhybrid\n"
 def _client() -> AsyncClient:
     app.dependency_overrides[get_db] = lambda: SimpleNamespace()
     app.dependency_overrides[get_current_user] = lambda: SimpleNamespace(
-        id=uuid.uuid4()
+        id=uuid.uuid4(), role="owner"
     )
     return AsyncClient(transport=ASGITransport(app=app), base_url="http://test")
 

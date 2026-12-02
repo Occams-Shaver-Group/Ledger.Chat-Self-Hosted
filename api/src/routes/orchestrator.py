@@ -74,10 +74,11 @@ from src.services.transaction_service import (
     UnbalancedTransactionError,
 )
 from src.tenancy.scope import isolated
+from src.middleware.permissions import PermissionRoute
 
 logger = logging.getLogger(__name__)
 
-router = APIRouter(prefix="/api/v1/orchestrator", tags=["Orchestrator"])
+router = APIRouter(prefix="/api/v1/orchestrator", tags=["Orchestrator"], route_class=PermissionRoute)
 
 
 # ---------------------------------------------------------------------------

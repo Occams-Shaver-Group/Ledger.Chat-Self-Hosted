@@ -27,8 +27,9 @@ from src.validators.report import (
     ScheduledReportResponse,
 )
 from src.tenancy.scope import isolated
+from src.middleware.permissions import PermissionRoute
 
-router = APIRouter(prefix="/api/v1/reports", tags=["Reports"])
+router = APIRouter(prefix="/api/v1/reports", tags=["Reports"], route_class=PermissionRoute)
 
 
 # ---------------------------------------------------------------------------

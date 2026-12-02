@@ -50,10 +50,11 @@ from src.services.formance_reports import (
 )
 from src.services.transaction_service import TransactionService
 from src.tenancy.scope import isolated
+from src.middleware.permissions import PermissionRoute
 
 logger = logging.getLogger(__name__)
 
-router = APIRouter(prefix="/api/v1/reports/formance", tags=["Reports — Formance"])
+router = APIRouter(prefix="/api/v1/reports/formance", tags=["Reports — Formance"], route_class=PermissionRoute)
 
 # Flow reports read period flows; balance reports read balances as at a date.
 FLOW_TYPES = ("pl", "cash-flow", "funds")

@@ -55,6 +55,9 @@ rather than record shipped work.
 | [TENANCY-ISOLATION.md](TENANCY-ISOLATION.md) | The cloud launch gate: database-per-customer, deny-by-default route declarations, automatic entity scoping, the eight generated isolation tests. T1 is built; T2–T8 are not. |
 | [T1-isolation-audit.md](T1-isolation-audit.md) | Slice T1, delivered: a read-only AST inventory of every route, router dependency and model entity column. Audit mode only — it reports, it does not enforce. |
 | [T2-route-declarations.md](T2-route-declarations.md) | Slice T2, delivered: every route declares its isolation contract, recorded in a committed golden manifest. Records intent; enforcement is T3/T4. |
+| [T3-entity-scope.md](T3-entity-scope.md) | Slice T3, delivered: entity scope mechanism — mixin, session hook that injects the entity predicate into reads and writes, migration 053. Inert until T6 arms it. |
+| [T3b-entity-scope-remaining.md](T3b-entity-scope-remaining.md) | Slice T3b, delivered: the six ledger tables T3's module scan missed, including `postings` and `vat_lines`. Migration 054. |
+| [T4-permissions.md](T4-permissions.md) | Slice T4, delivered: permissions enforced from each route's own declaration. A `viewer` can no longer post, reverse or file VAT. |
 
 ## Gap
 

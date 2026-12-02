@@ -71,9 +71,11 @@ async def test_create_approval_success(client: TestClient) -> None:
     from src.middleware.auth import get_current_user, require_role
     from src.models.user import User
 
+    # T4: approvals ``write`` is an accountant action, so the success path must
+    # carry an accountant.  A bookkeeper creating an approval is now a 403.
     mock_user = User(
         id=USER_ID, email="bk@x.com", hashed_password="h",
-        display_name="BK", role="bookkeeper", is_active=True,
+        display_name="BK", role="accountant", is_active=True,
     )
 
     app.dependency_overrides[get_current_user] = lambda: mock_user

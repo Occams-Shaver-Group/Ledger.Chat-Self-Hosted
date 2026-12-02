@@ -29,8 +29,9 @@ from src.validators.auth import (
     MessageResponse,
 )
 from src.tenancy.scope import isolated
+from src.middleware.permissions import PermissionRoute
 
-router = APIRouter(prefix="/api/v1/auth", tags=["Authentication"])
+router = APIRouter(prefix="/api/v1/auth", tags=["Authentication"], route_class=PermissionRoute)
 _bearer_scheme = HTTPBearer(auto_error=False)
 
 

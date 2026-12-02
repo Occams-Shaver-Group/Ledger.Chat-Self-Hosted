@@ -49,8 +49,9 @@ from src.validators.invoice import (
     InvoiceUpdate,
 )
 from src.tenancy.scope import isolated
+from src.middleware.permissions import PermissionRoute
 
-router = APIRouter(prefix="/api/v1/invoices", tags=["Invoices"])
+router = APIRouter(prefix="/api/v1/invoices", tags=["Invoices"], route_class=PermissionRoute)
 
 
 def _invoice_error(exc: InvoiceServiceError) -> HTTPException:

@@ -26,8 +26,9 @@ from src.validators.contact import (
     ContactUpdate,
 )
 from src.tenancy.scope import isolated
+from src.middleware.permissions import PermissionRoute
 
-router = APIRouter(prefix="/api/v1/contacts", tags=["Contacts"])
+router = APIRouter(prefix="/api/v1/contacts", tags=["Contacts"], route_class=PermissionRoute)
 
 
 # ---------------------------------------------------------------------------

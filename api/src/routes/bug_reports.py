@@ -30,8 +30,9 @@ from src.validators.bug_report import (
     BugReportResponse,
 )
 from src.tenancy.scope import isolated
+from src.middleware.permissions import PermissionRoute
 
-router = APIRouter(prefix="/api/v1/bug-reports", tags=["Bug reports"])
+router = APIRouter(prefix="/api/v1/bug-reports", tags=["Bug reports"], route_class=PermissionRoute)
 
 _MESSAGES = {
     "filed": "Thank you — your report was filed and is being investigated.",

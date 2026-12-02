@@ -28,8 +28,9 @@ from src.validators.bank_rule import (
     BankRuleUpdate,
 )
 from src.tenancy.scope import isolated
+from src.middleware.permissions import PermissionRoute
 
-router = APIRouter(prefix="/api/v1/bank/rules", tags=["Bank Rules Engine"])
+router = APIRouter(prefix="/api/v1/bank/rules", tags=["Bank Rules Engine"], route_class=PermissionRoute)
 
 
 # ---------------------------------------------------------------------------

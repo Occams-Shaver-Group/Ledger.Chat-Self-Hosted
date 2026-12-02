@@ -31,6 +31,7 @@ from src.services.sandbox_service import SandboxError
 from src.validators.auth import UserResponse
 from src.validators.sandbox import SandboxLinkRequest, SandboxRedeemResponse
 from src.tenancy.scope import isolated
+from src.middleware.permissions import PermissionRoute
 
 async def require_sandbox_mode() -> None:
     """A normal install must not acknowledge the route, even for a bad body."""
@@ -42,6 +43,7 @@ router = APIRouter(
     prefix="/api/v1/sandbox",
     tags=["Sandbox"],
     dependencies=[Depends(require_sandbox_mode)],
+    route_class=PermissionRoute,
 )
 
 

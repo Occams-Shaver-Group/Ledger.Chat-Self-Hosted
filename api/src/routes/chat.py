@@ -26,13 +26,14 @@ from src.validators.chat import (
     UserMessage,
 )
 from src.tenancy.scope import isolated
+from src.middleware.permissions import PermissionRoute
 
-router = APIRouter(prefix="/api/v1", tags=["Chat"])
+router = APIRouter(prefix="/api/v1", tags=["Chat"], route_class=PermissionRoute)
 # The socket cannot use the HTTP dependency: ``HTTPBearer`` needs a Request,
 # and a websocket scope has none — the app-level ``Depends(get_current_user)``
 # turns the handshake into a 500. It authenticates itself in
 # ``_authenticate_websocket`` and is mounted without that dependency.
-ws_router = APIRouter(prefix="/api/v1", tags=["Chat"])
+ws_router = APIRouter(prefix="/api/v1", tags=["Chat"], route_class=PermissionRoute)
 
 _chat_service = ChatService()
 _registry = SkillRegistry()
