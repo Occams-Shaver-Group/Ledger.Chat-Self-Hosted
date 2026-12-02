@@ -27,11 +27,12 @@ from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
 from src.config.database import Base
+from src.tenancy.scope_enforcement import EntityScoped
 
 VALID_OUTBOX_STATUSES = ("pending", "sent", "failed")
 
 
-class LedgerOutbox(Base):
+class LedgerOutbox(EntityScoped, Base):
     """A Formance ``create_transaction`` request awaiting (re)delivery."""
 
     __tablename__ = "ledger_outbox"

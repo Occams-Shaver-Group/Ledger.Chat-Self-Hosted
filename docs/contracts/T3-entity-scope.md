@@ -149,3 +149,6 @@ row belongs to would corrupt the books more thoroughly than leaving it visibly u
 - Populating `entity_id` on insert (each model's own service does that, later slices).
 - Fixing `vat_service`'s 9-box query — it becomes correct automatically once the hook is armed,
   which is the point of the design.
+
+Delivered in T3b: migration `054` adds `entity_id` to the six remaining ledger tables —
+`bank_transactions`, `credit_notes`, `invoice_lines`, `ledger_outbox`, `postings`, `vat_lines`.

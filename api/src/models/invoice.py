@@ -27,6 +27,7 @@ from sqlalchemy.orm import Mapped, column_property, mapped_column, relationship
 from src.config.database import Base
 from src.models.document import Document
 from src.models.transaction import Transaction
+from src.tenancy.scope_enforcement import EntityScoped
 
 VALID_INVOICE_STATUSES = ("draft", "sent", "viewed", "paid", "overdue", "cancelled")
 
@@ -251,7 +252,7 @@ Invoice.transaction_status = column_property(
 )
 
 
-class InvoiceLine(Base):
+class InvoiceLine(EntityScoped, Base):
     """Line item on an invoice."""
 
     __tablename__ = "invoice_lines"
@@ -367,7 +368,7 @@ class InvoiceLine(Base):
         )
 
 
-class CreditNote(Base):
+class CreditNote(EntityScoped, Base):
     """Credit note offsetting an invoice (negative total)."""
 
     __tablename__ = "credit_notes"

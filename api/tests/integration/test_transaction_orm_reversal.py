@@ -75,6 +75,7 @@ _SQLITE_SCHEMA = [
     """,
     """
     CREATE TABLE IF NOT EXISTS postings (
+        entity_id CHAR(36),
         id CHAR(36) PRIMARY KEY NOT NULL DEFAULT (gen_random_uuid()),
         transaction_id CHAR(36) NOT NULL REFERENCES transactions(id) ON DELETE CASCADE,
         account_id CHAR(36) NOT NULL REFERENCES accounts(id) ON DELETE RESTRICT,
@@ -86,6 +87,7 @@ _SQLITE_SCHEMA = [
     """,
     """
     CREATE TABLE IF NOT EXISTS vat_lines (
+        entity_id CHAR(36),
         id CHAR(36) PRIMARY KEY NOT NULL DEFAULT (gen_random_uuid()),
         posting_id CHAR(36) NOT NULL REFERENCES postings(id) ON DELETE CASCADE,
         vat_rate VARCHAR(10) NOT NULL,

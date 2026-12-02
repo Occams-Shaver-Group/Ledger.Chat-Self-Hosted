@@ -23,6 +23,7 @@ from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from src.config.database import Base
+from src.tenancy.scope_enforcement import EntityScoped
 
 VALID_STATUSES = ("draft", "posted", "reversed")
 VALID_VAT_RATES = ("20%", "5%", "0%", "exempt")
@@ -182,7 +183,7 @@ class Transaction(Base):
         )
 
 
-class Posting(Base):
+class Posting(EntityScoped, Base):
     """A single leg of a double-entry transaction.
 
     Each posting must have exactly one of debit_amount or credit_amount > 0.
@@ -267,7 +268,7 @@ class Posting(Base):
         )
 
 
-class VATLine(Base):
+class VATLine(EntityScoped, Base):
     """VAT breakdown for a single posting line.
 
     Captures the VAT rate, gross/net/VAT amounts, and direction (input/output).

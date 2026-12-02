@@ -661,6 +661,7 @@ _SQLITE_LEDGER_SCHEMA = [
     """,
     """
     CREATE TABLE IF NOT EXISTS postings (
+        entity_id CHAR(36),
         id CHAR(36) PRIMARY KEY NOT NULL,
         transaction_id CHAR(36) NOT NULL,
         account_id CHAR(36) NOT NULL,

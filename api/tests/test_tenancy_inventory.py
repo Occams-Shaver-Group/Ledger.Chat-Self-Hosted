@@ -728,6 +728,37 @@ def test_real_approval_settings_has_no_entity_id(real: Inventory) -> None:
     assert models[0].entity_id_nullable is None
 
 
+def test_real_t3b_models_have_entity_id(real: Inventory) -> None:
+    """The six T3b tables report the column, including through the inherited mixin."""
+    by_table = {model.table: model for model in real.models}
+    assert all(
+        by_table[table].has_entity_id is True
+        for table in (
+            "bank_transactions",
+            "credit_notes",
+            "invoice_lines",
+            "ledger_outbox",
+            "postings",
+            "vat_lines",
+        )
+    )
+
+
+def test_real_tree_entity_id_totals_and_remaining_unscoped_set(real: Inventory) -> None:
+    """32 models carry ``entity_id``; exactly six legitimately do not."""
+    with_column = [model for model in real.models if model.has_entity_id]
+    without = [model for model in real.models if not model.has_entity_id]
+    assert len(with_column) == 32
+    assert sorted(model.table for model in without) == [
+        "approval_settings",
+        "bug_reports",
+        "entities",
+        "sandbox_redemptions",
+        "tax_jurisdictions",
+        "users",
+    ]
+
+
 def test_real_summarise_is_deterministic(real: Inventory) -> None:
     assert summarise(real) == summarise(scan(API_DIR))
 

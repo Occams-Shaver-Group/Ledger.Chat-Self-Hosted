@@ -23,6 +23,7 @@ from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from src.config.database import Base
+from src.tenancy.scope_enforcement import EntityScoped
 
 # Ensure referenced models are registered with Base for relationship resolution
 import src.models.contact as _contact_mod  # noqa: F401
@@ -125,7 +126,7 @@ class BankAccount(Base):
         return f"<BankAccount(id={self.id}, name={self.name!r})>"
 
 
-class BankTransaction(Base):
+class BankTransaction(EntityScoped, Base):
     """A single bank transaction imported from CSV or OFX statement.
 
     Amount is signed: positive = credit (money in), negative = debit (money out).

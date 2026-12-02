@@ -81,6 +81,7 @@ _SQLITE_SCHEMA = [
     """,
     """
     CREATE TABLE IF NOT EXISTS postings (
+        entity_id CHAR(36),
         id CHAR(36) PRIMARY KEY NOT NULL,
         transaction_id CHAR(36) NOT NULL,
         account_id CHAR(36) NOT NULL,
@@ -92,6 +93,7 @@ _SQLITE_SCHEMA = [
     """,
     """
     CREATE TABLE IF NOT EXISTS vat_lines (
+        entity_id CHAR(36),
         id CHAR(36) PRIMARY KEY NOT NULL,
         posting_id CHAR(36) NOT NULL,
         vat_rate VARCHAR(10) NOT NULL,
@@ -161,12 +163,14 @@ _SQLITE_SCHEMA = [
     """,
     """
     CREATE TABLE IF NOT EXISTS credit_notes (
+        entity_id CHAR(36),
         id CHAR(36) PRIMARY KEY NOT NULL,
         contact_id CHAR(36) NOT NULL
     )
     """,
     """
     CREATE TABLE IF NOT EXISTS bank_transactions (
+        entity_id CHAR(36),
         id CHAR(36) PRIMARY KEY NOT NULL,
         contact_id CHAR(36)
     )

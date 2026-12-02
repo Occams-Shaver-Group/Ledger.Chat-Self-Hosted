@@ -41,6 +41,7 @@ from src.tenancy.scope_enforcement import (
 
 API_DIR = Path(__file__).resolve().parents[1]
 MIGRATION = API_DIR / "alembic" / "versions" / "053_entity_scope_columns.py"
+MIGRATION_054 = API_DIR / "alembic" / "versions" / "054_entity_scope_remaining.py"
 VERSIONS_DIR = API_DIR / "alembic" / "versions"
 
 
@@ -424,8 +425,8 @@ def test_entity_scope_restores_after_an_exception() -> None:
 # Criterion 2 -- the real models, statically
 # ---------------------------------------------------------------------------
 
-#: The fifteen classes the contract says gain the mixin, and their tables.
-MIXIN_CLASSES: dict[str, str] = {
+#: The fifteen classes the T3 contract names.
+T3_MIXIN_CLASSES: dict[str, str] = {
     "BankRule": "bank_rules",
     "Document": "documents",
     "ReconciliationSession": "reconciliation_sessions",
@@ -443,9 +444,34 @@ MIXIN_CLASSES: dict[str, str] = {
     "ChatMemoryTurn": "chat_memory_turns",
 }
 
+#: T3b (054) -- the six T3's module-level audit missed.
+T3B_MIXIN_CLASSES: dict[str, str] = {
+    "BankTransaction": "bank_transactions",
+    "CreditNote": "credit_notes",
+    "InvoiceLine": "invoice_lines",
+    "LedgerOutbox": "ledger_outbox",
+    "Posting": "postings",
+    "VATLine": "vat_lines",
+}
+
+#: Every class carrying the mixin: 15 + 6 = 21.
+MIXIN_CLASSES: dict[str, str] = {**T3_MIXIN_CLASSES, **T3B_MIXIN_CLASSES}
+
+#: The six that legitimately stay unscoped, and why, restated so a future
+#: "fix" has to argue with the contract instead of a comment.
+REMAINING_UNSCOPED: dict[str, str] = {
+    "ApprovalSettings": "approval_settings",
+    "BugReport": "bug_reports",
+    "Entity": "entities",
+    "SandboxRedemption": "sandbox_redemptions",
+    "TaxJurisdiction": "tax_jurisdictions",
+    "User": "users",
+}
+
 
 def _real_models() -> dict[str, type]:
     import src.models  # noqa: F401 -- importing the package registers every model
+    import src.models.ledger_outbox  # noqa: F401 -- not re-exported by src.models
     from src.config.database import Base
 
     return {mapper.class_.__name__: mapper.class_ for mapper in Base.registry.mappers}
@@ -468,6 +494,7 @@ def test_every_listed_model_has_entity_id() -> None:
 def test_mixin_is_on_exactly_the_listed_models() -> None:
     models = _real_models()
     scoped = {name for name, cls in models.items() if issubclass(cls, EntityScoped)}
+    assert len(MIXIN_CLASSES) == 21  # 15 from T3 + 6 from T3b
     assert scoped == set(MIXIN_CLASSES)
 
 
@@ -511,7 +538,7 @@ def test_migration_053_declares_the_head_and_the_tables() -> None:
 
     assert constants["revision"] == "053"
     assert constants["down_revision"] == "052"
-    assert tuple(constants["TABLES"]) == tuple(MIXIN_CLASSES.values())
+    assert tuple(constants["TABLES"]) == tuple(T3_MIXIN_CLASSES.values())
 
     assert "ADD COLUMN entity_id UUID" in source
     assert "fk_{table}_entity_id_entities" in source
@@ -520,8 +547,8 @@ def test_migration_053_declares_the_head_and_the_tables() -> None:
     assert "(SELECT count(*) FROM entities) = 1" in source
 
 
-def test_migration_053_is_a_head() -> None:
-    """053 revises 052 and no migration revises 053, so it is a head.
+def test_migration_054_is_the_head() -> None:
+    """054 revises 053 and no migration revises 054, so it is the head.
 
     (A source-only "set difference" head check is unreliable here: migration
     014 spells its revision ``014_contacts_other_type``.  The authoritative
@@ -540,8 +567,8 @@ def test_migration_053_is_a_head() -> None:
             parents.add(down_revision)
         elif isinstance(down_revision, (tuple, list)):
             parents.update(down_revision)
-    assert {"052", "053"} <= revisions
-    assert "053" not in parents
+    assert {"052", "053", "054"} <= revisions
+    assert "054" not in parents
 
 
 def test_migration_053_compiles_offline() -> None:
@@ -562,3 +589,46 @@ def test_migration_053_compiles_offline() -> None:
     assert result.returncode == 0, result.stderr
     assert result.stdout.count("ADD COLUMN entity_id") == 15
     assert "approval_settings" not in result.stdout
+
+
+# ---------------------------------------------------------------------------
+# T3b -- migration 054 and the six ledger tables
+# ---------------------------------------------------------------------------
+
+
+def test_migration_054_names_exactly_the_six_remaining_tables() -> None:
+    source = MIGRATION_054.read_text(encoding="utf-8")
+    constants = _module_constants(MIGRATION_054)
+
+    assert constants["revision"] == "054"
+    assert constants["down_revision"] == "053"
+    tables = tuple(constants["TABLES"])
+    assert tables == tuple(T3B_MIXIN_CLASSES.values())
+    assert len(tables) == 6
+
+    # The six that legitimately stay unscoped are never named as tables.
+    for excluded in REMAINING_UNSCOPED.values():
+        assert excluded not in tables, excluded
+
+    assert "ADD COLUMN entity_id UUID" in source
+    assert "fk_{table}_entity_id_entities" in source
+    assert "CREATE INDEX ix_{table}_entity_id" in source
+    assert "(SELECT count(*) FROM entities) = 1" in source
+
+
+def test_migration_054_compiles_offline_for_the_053_054_range() -> None:
+    """The 053 -> 054 step renders exactly 6 ADD COLUMN statements, no database."""
+    result = subprocess.run(
+        [sys.executable, "-m", "alembic", "upgrade", "053:054", "--sql"],
+        cwd=API_DIR,
+        capture_output=True,
+        text=True,
+        timeout=180,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.count("ADD COLUMN entity_id") == 6
+    for excluded in REMAINING_UNSCOPED.values():
+        if excluded == "entities":
+            continue  # the FK target is named in every ADD CONSTRAINT
+        assert f"ALTER TABLE {excluded}" not in result.stdout, excluded
