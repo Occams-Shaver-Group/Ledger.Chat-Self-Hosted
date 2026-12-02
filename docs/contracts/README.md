@@ -63,6 +63,11 @@ rather than record shipped work.
 | [T6-tenant-context.md](T6-tenant-context.md) | Slice T6a, delivered: the request decides the entity scope, and `ENTITY_SCOPE_MODE` defaults to `log` — entity scoping starts filtering for any request that names an entity. |
 | [T6b-tenant-databases.md](T6b-tenant-databases.md) | Slice T6b, delivered in mechanism: tenant registry, host→database resolver, provision/deprovision CLI, Alembic drift fan-out. `CREATE DATABASE` is **not executed** here — no Postgres on the build machine; §7 records the gap. |
 
+**Cross-slice:** [../VERIFICATION-BACKLOG.md](../VERIFICATION-BACKLOG.md) — the
+register of claims that are asserted but not yet executed on this machine
+(mostly blocked on the absence of a Postgres), plus the known gaps that are
+deliberately not built. Read it before treating a green suite as proof.
+
 ## Gap
 
 **36 contract files exist** (F0–F70 — the notation skips numbers that were merged or dropped; the table above lists every file).

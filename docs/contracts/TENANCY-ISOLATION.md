@@ -107,10 +107,14 @@ Tests 3 and 4 are the ones that matter; the rest is hygiene around them.
 
 - **LLM context bleed** — `chat_memory` is keyed by user+session, not entity.
 - **Formance cross-reads** — queries key on `ledger_name`; the selector must derive from the
-  resolved entity, never from input.
-- **Export and backup paths** — these bypass the ORM by design.
+  resolved entity, never from input. *(Tracked as V7 in `../VERIFICATION-BACKLOG.md`.)*
+- **Export and backup paths** — these bypass the ORM by design. *(V8.)*
 - **Declared cross-entity reports** — a report that legitimately sums across entities is
   indistinguishable from a leak by shape; the exemption list is the review artefact.
+
+Anything in this section that is claimed but not executed belongs in
+[`../VERIFICATION-BACKLOG.md`](../VERIFICATION-BACKLOG.md), not here. That file
+is the single register of "asserted, not yet proven" across every slice.
 
 ## 8. Build sequence
 
