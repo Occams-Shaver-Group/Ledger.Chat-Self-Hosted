@@ -19,6 +19,7 @@ from src.services.auth_service import (
     UserNotFoundError,
 )
 from src.services.auth_service import create_access_token
+from src.services.invite_service import InviteError, InviteService
 from src.validators.auth import (
     TokenResponse,
     UserCreate,
@@ -27,6 +28,13 @@ from src.validators.auth import (
     UserResponse,
     UserUpdate,
     MessageResponse,
+)
+from src.validators.invite import (
+    InviteAccept,
+    InviteCreate,
+    InviteCreatedResponse,
+    InviteListResponse,
+    InviteResponse,
 )
 from src.tenancy.scope import isolated
 from src.middleware.permissions import PermissionRoute
@@ -216,3 +224,136 @@ async def deactivate_user(
         return await AuthService.deactivate_user(db, user_id)
     except UserNotFoundError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message)
+
+
+# ---------------------------------------------------------------------------
+# POST /invites — Create an invitation (Admin/Owner only)
+# ---------------------------------------------------------------------------
+
+@router.post(
+    "/invites",
+    response_model=InviteCreatedResponse,
+    summary="Create an invitation",
+    status_code=status.HTTP_201_CREATED,
+    responses={
+        403: {"description": "Forbidden (role escalation guard)"},
+        409: {"description": "Email already registered"},
+    },
+)
+@isolated(auth="authenticated", scope="self", module="admin", access="write")
+async def create_invite(
+    data: InviteCreate,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> InviteCreatedResponse:
+    """Create an invite and return the raw token — exactly once.
+
+    The response body contains a bearer credential that creates an account.
+    It must not be logged.  The token is not stored; only its SHA-256 is.
+
+    An inviter may grant only a role strictly below their own: an ``admin``
+    cannot create an ``admin`` or ``owner`` invite, an ``owner`` can create an
+    ``admin`` invite but not another ``owner``.  A caller below ``admin`` is
+    refused by this route's ``admin`` write declaration before the handler runs.
+    """
+    try:
+        invite, raw_token = await InviteService.create_invite(
+            db, current_user, data.email, data.role
+        )
+    except InviteError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message)
+    return InviteCreatedResponse(
+        invite=InviteResponse.model_validate(invite),
+        token=raw_token,
+    )
+
+
+# ---------------------------------------------------------------------------
+# GET /invites — List pending invitations (Admin/Owner only)
+# ---------------------------------------------------------------------------
+
+@router.get(
+    "/invites",
+    response_model=InviteListResponse,
+    summary="List pending invitations",
+    status_code=status.HTTP_200_OK,
+)
+@isolated(auth="authenticated", scope="self", module="admin", access="read")
+async def list_invites(
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> InviteListResponse:
+    """List pending invites. Requires Admin or Owner.
+
+    Declared under the ``admin`` module, whose read level is ``admin``, so the
+    normal GET⇒read rule gates this route: ``/auth`` keeps read=viewer for
+    self-service ``/auth/me`` without carving out an exception here.  Neither a
+    raw token nor ``token_sha256`` can appear in the response —
+    ``InviteResponse`` has no field for either.
+    """
+    invites = [
+        InviteResponse.model_validate(invite)
+        for invite in await InviteService.list_invites(db)
+    ]
+    return InviteListResponse(invites=invites, total=len(invites))
+
+
+# ---------------------------------------------------------------------------
+# DELETE /invites/{invite_id} — Revoke an invitation (Admin/Owner only)
+# ---------------------------------------------------------------------------
+
+@router.delete(
+    "/invites/{invite_id}",
+    response_model=InviteResponse,
+    summary="Revoke an invitation",
+    status_code=status.HTTP_200_OK,
+    responses={
+        404: {"description": "Invite not found"},
+        409: {"description": "Invite already accepted"},
+    },
+)
+@isolated(auth="authenticated", scope="self", module="admin", access="write")
+async def revoke_invite(
+    invite_id: uuid.UUID,
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> InviteResponse:
+    """Revoke a pending invite. Requires Admin or Owner."""
+    try:
+        invite = await InviteService.revoke_invite(db, invite_id)
+    except InviteError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message)
+    return InviteResponse.model_validate(invite)
+
+
+# ---------------------------------------------------------------------------
+# POST /invites/accept — Redeem an invitation (public)
+# ---------------------------------------------------------------------------
+
+@router.post(
+    "/invites/accept",
+    response_model=UserResponse,
+    summary="Accept an invitation",
+    status_code=status.HTTP_201_CREATED,
+    responses={400: {"description": "Invitation invalid or expired"}},
+)
+@isolated(auth="public", scope="self", module="auth", access="write")
+async def accept_invite(
+    data: InviteAccept,
+    db: AsyncSession = Depends(get_db),
+) -> UserResponse:
+    """Create the invited account from a token, password and display name.
+
+    Public by design: the invitee has no account yet, so there is nothing to
+    authenticate with.  Unknown, malformed, expired, revoked and
+    already-accepted tokens all return the same 400 body, so this endpoint is
+    not an oracle.  No rate limit is applied — a 256-bit random token cannot be
+    guessed, and a throttle would only create a denial-of-service lever.
+    """
+    try:
+        user = await InviteService.accept_invite(
+            db, data.token, data.password, data.display_name
+        )
+    except InviteError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message)
+    return AuthService._user_to_response(user)

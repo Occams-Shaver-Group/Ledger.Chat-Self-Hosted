@@ -5,7 +5,7 @@ real source tree.  Nothing here imports the FastAPI app: the inventory and the g
 both pure ``ast`` over source files, so this runs without a database, credentials or a
 migrated schema.
 
-The route count is always computed from the tree.  It is never hardcoded: a hardcoded 156
+The route count is always computed from the tree.  It is never hardcoded: a hardcoded count
 would turn "a route was added" into a test failure about the number rather than the missing
 declaration, and would have to be edited precisely when the manifest should be reviewed.
 """
@@ -29,12 +29,13 @@ SCRIPT = API_DIR / "scripts" / "isolation_manifest.py"
 # The blessed public set.  This list is deliberately hardcoded: a route becoming public, or a
 # public route disappearing, must be a reviewed edit to this file -- never a silent
 # consequence of a decorator change.  Expected shape per the contract: health, auth login,
-# auth register, entities setup-options, sandbox redeem, the bug-report routes, and the chat
-# websocket.
+# auth register, the invite accept route (T5b), entities setup-options, sandbox redeem, the
+# bug-report routes, and the chat websocket.
 BLESSED_PUBLIC: list[tuple[str, str]] = [
     ("GET", "/health"),
     ("POST", "/api/v1/auth/login"),
     ("POST", "/api/v1/auth/register"),
+    ("POST", "/api/v1/auth/invites/accept"),
     ("GET", "/api/v1/entities/setup-options"),
     ("POST", "/api/v1/sandbox/redeem"),
     ("POST", "/api/v1/bug-reports"),
@@ -68,6 +69,7 @@ _READ_METHODS = frozenset({"GET", "HEAD", "WS"})
 # ---------------------------------------------------------------------------
 
 TAXONOMY: dict[str, tuple[str, str]] = {
+    "admin": ("self", "authenticated"),
     "approval_settings": ("tenant", "authenticated"),
     "approvals": ("entity:required", "authenticated"),
     "auth": ("self", "authenticated"),
@@ -97,15 +99,21 @@ TAXONOMY: dict[str, tuple[str, str]] = {
     "vat": ("entity:required", "authenticated"),
 }
 
-# The rows the contract names separately: auth register/login are public, entities
+# The rows the contract names separately: auth register/login/accept are public, entities
 # setup-options is public, and the chat websocket is public.  Keyed by (perm_module, path)
 # so an unrelated route cannot inherit the exception.
 TAXONOMY_OVERRIDES: dict[tuple[str, str], tuple[str, str]] = {
     ("auth", "/api/v1/auth/register"): ("self", "public"),
     ("auth", "/api/v1/auth/login"): ("self", "public"),
+    ("auth", "/api/v1/auth/invites/accept"): ("self", "public"),
     ("entities", "/api/v1/entities/setup-options"): ("tenant", "public"),
     ("chat", "/api/v1/ws/chat/{session_id}"): ("entity:required", "public"),
 }
+
+# There is no access exception: GET⇒read holds for every route.  Invitation
+# administration is declared under the ``admin`` module (read=admin), so the
+# listing is admin-gated by the ordinary matrix rule rather than by a GET
+# route that claims to be a write.
 
 
 # ---------------------------------------------------------------------------
@@ -229,7 +237,7 @@ def test_inventory_exposes_the_declaration_fields_via_as_json(inventory) -> None
 
 
 def test_every_real_route_declares_in_order(inventory) -> None:
-    # All 156 routes: ``@isolated`` must sit below the route decorator and next to the def.
+    # Every route: ``@isolated`` must sit below the route decorator and next to the def.
     assert inventory.routes
     out_of_order = [route for route in inventory.routes if route.decl_order_ok is not True]
     assert out_of_order == [], out_of_order

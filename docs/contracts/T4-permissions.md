@@ -83,13 +83,11 @@ Existing rows unchanged. New rows marked ★.
 | ★ sandbox | viewer | viewer | sandbox link redemption |
 | ★ health | viewer | viewer | unauthenticated in practice |
 
-**28 rows, 27 declared.** The 9 existing rows + 19 new rows total **28** keys. Every row
-except `admin` is declared by at least one route. `admin` is a **reserved** row: no route
-declares it; it exists for explicit admin-level checks (`check_module_permission(...,
-"admin", ...)` / a future `require_module_access(..., "admin", ...)`) and the F27 admin
-surface, which lives outside `api/src`. The set-equality test pins the exception to
-exactly `{"admin"}` in both directions, so any *other* extra row — a forgotten rename —
-still fails.
+**28 rows, all declared.** The 9 existing rows + 19 new rows total **28** keys. Every row is
+declared by at least one route: `admin` — once reserved for explicit admin-level checks and the
+F27 admin surface — is now declared by the T5b invitation-administration routes
+(`/auth/invites`). The set-equality test pins both directions exactly, so any extra row — a
+forgotten rename — or a missing row fails.
 
 ## Interfaces
 
@@ -117,9 +115,8 @@ Public routes (`auth == "public"`) are skipped without touching the database.
 
 ## Success criteria
 
-1. `MODULE_PERMISSIONS` has **28** rows: the **27** `perm_module` values present in the
-   manifest, plus the reserved `admin` row. A test asserts set equality in both directions
-   with the exception pinned to exactly `{"admin"}`; any other extra row or a missing row
+1. `MODULE_PERMISSIONS` has **28** rows, exactly the **28** `perm_module` values present in
+   the manifest. A test asserts set equality in both directions; any extra or missing row
    fails.
 2. Constructing a `PermissionRoute` whose declaration names an unknown module raises, and the
    message names the module. A test proves it.
@@ -129,8 +126,7 @@ Public routes (`auth == "public"`) are skipped without touching the database.
    write role is above viewer, and **200** on the reports read (viewer can read).
 5. A `bookkeeper` gets 403 on `transactions` write (accountant) and 200 on `bank` write.
 6. An `accountant` gets 403 on `ledger_outbox` and `entities` writes, and on `admin` writes
-   through the reserved `admin` row (no route declares it; it exists for explicit
-   admin-level checks); an `owner` gets through.
+   (the `admin` row is now declared by the T5b invite routes); an `owner` gets through.
 7. `PERMISSION_MODE=log` records the denial and returns 200; `off` neither records nor denies.
 8. Public routes work with no token at all.
 9. `tests/` — no new failures beyond ones the change deliberately causes, each updated to assert

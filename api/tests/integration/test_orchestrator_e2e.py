@@ -247,6 +247,24 @@ _SQLITE_SCHEMA = [
         updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
     )
     """,
+    # ``Base.metadata.create_all`` aborts on the ``users`` table's
+    # PostgreSQL-only CHECK (``= ANY(ARRAY[...])``), so this fallback list has
+    # to carry every table the orchestration path reads.  ``tax_jurisdictions``
+    # was missing: the run only passed while table ordering happened to create
+    # it before the abort, and T5b's ``user_invites`` foreign key to ``users``
+    # moved ``users`` earlier.
+    """
+    CREATE TABLE IF NOT EXISTS tax_jurisdictions (
+        id CHAR(36) PRIMARY KEY NOT NULL DEFAULT (gen_random_uuid()),
+        country CHAR(2) NOT NULL,
+        state VARCHAR(8),
+        locality VARCHAR(64),
+        label VARCHAR(120) NOT NULL,
+        rate_bp INTEGER NOT NULL,
+        recoverable BOOLEAN NOT NULL DEFAULT 0,
+        created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+    )
+    """,
 ]
 
 COA_SEED = [

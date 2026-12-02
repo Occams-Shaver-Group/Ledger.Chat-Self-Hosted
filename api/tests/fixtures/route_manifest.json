@@ -162,6 +162,46 @@
   {
     "access": "write",
     "auth": "authenticated",
+    "function": "create_invite",
+    "method": "POST",
+    "module": "src/routes/auth.py",
+    "path": "/api/v1/auth/invites",
+    "perm_module": "admin",
+    "scope": "self"
+  },
+  {
+    "access": "read",
+    "auth": "authenticated",
+    "function": "list_invites",
+    "method": "GET",
+    "module": "src/routes/auth.py",
+    "path": "/api/v1/auth/invites",
+    "perm_module": "admin",
+    "scope": "self"
+  },
+  {
+    "access": "write",
+    "auth": "authenticated",
+    "function": "revoke_invite",
+    "method": "DELETE",
+    "module": "src/routes/auth.py",
+    "path": "/api/v1/auth/invites/{invite_id}",
+    "perm_module": "admin",
+    "scope": "self"
+  },
+  {
+    "access": "write",
+    "auth": "public",
+    "function": "accept_invite",
+    "method": "POST",
+    "module": "src/routes/auth.py",
+    "path": "/api/v1/auth/invites/accept",
+    "perm_module": "auth",
+    "scope": "self"
+  },
+  {
+    "access": "write",
+    "auth": "authenticated",
     "function": "create_account",
     "method": "POST",
     "module": "src/routes/bank.py",

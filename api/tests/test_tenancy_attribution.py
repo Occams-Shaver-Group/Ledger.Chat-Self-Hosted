@@ -518,9 +518,16 @@ def test_criterion_1_migration_names_exactly_the_four_tables() -> None:
     assert "UPDATE " not in source
 
 
-def test_criterion_1_no_other_migration_revises_055() -> None:
-    revisions: set[str] = {"055"}
-    parents: set[str] = set()
+def test_criterion_1_only_056_revises_055() -> None:
+    """T5a's migration is followed by exactly one child, T5b's 056.
+
+    When T5a landed nothing revised 055, so it was the head.  T5b's
+    ``056_user_invites`` now sits directly on it.  The invariant worth keeping
+    is that 055 does not branch: a second child would fork the chain and make
+    ``alembic upgrade head`` ambiguous.
+    """
+    revisions: set[str] = set()
+    children: dict[str, set[str]] = {}
     for path in sorted(VERSIONS_DIR.glob("*.py")):
         constants = _module_constants(path)
         revision = constants.get("revision")
@@ -529,10 +536,14 @@ def test_criterion_1_no_other_migration_revises_055() -> None:
         revisions.add(revision)
         down_revision = constants.get("down_revision")
         if isinstance(down_revision, str):
-            parents.add(down_revision)
+            parents: list[str] = [down_revision]
         elif isinstance(down_revision, (tuple, list)):
-            parents.update(down_revision)
-    assert "055" not in parents
+            parents = list(down_revision)
+        else:
+            parents = []
+        for parent in parents:
+            children.setdefault(parent, set()).add(revision)
+    assert children.get("055") == {"056"}, children.get("055")
     assert "054" in revisions
 
 

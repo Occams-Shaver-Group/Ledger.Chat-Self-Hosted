@@ -88,7 +88,7 @@ contract for the 44 tools, not the installer.
 
 | Service | Container port | Host default | Notes |
 |---|---|---|---|
-| `accounting-api` | 8000 | `${API_PORT:-8000}` | FastAPI, 155 operations |
+| `accounting-api` | 8000 | `${API_PORT:-8000}` | FastAPI, 159 operations |
 | `mcp-gateway` | 3200 | `${MCP_PORT:-3200}` | SSE transport, 44 mapped tools |
 | `chat-ui` | 3000 | `${UI_PORT:-3002}` | only with `--profile ui` |
 | `postgres` | 5432 | 5432 | app database |
@@ -364,7 +364,7 @@ report attaches. The table is live-migrated on boot.
 
 ## API surface
 
-**155 operations over 128 paths** (26 route modules, 28 tags including
+**159 operations over 131 paths** (26 route modules, 28 tags including
 Health), described by the live OpenAPI schema at
 `/docs` and `/openapi.json`. Groups: auth, entities, coa, contacts,
 transactions, orchestrator, chat, invoices, bank, bank rules, reconciliation,

@@ -38,8 +38,8 @@ from src.tenancy.scope import isolated
 API_DIR = Path(__file__).resolve().parents[1]
 MANIFEST_PATH = API_DIR / "tests" / "fixtures" / "route_manifest.json"
 
-#: Modules exercised by the role matrix.  ``admin`` is the legacy matrix row no
-#: route declares yet; criterion 6 names it explicitly, so it is probed too.
+#: Modules exercised by the role matrix.  ``admin`` is now a declared module
+#: too (invitation administration), and criterion 6 names it explicitly.
 MATRIX_MODULES = (
     "transactions",
     "reports",
@@ -117,16 +117,14 @@ def test_matrix_covers_every_declared_perm_module() -> None:
     declared = {entry["perm_module"] for entry in manifest}
     matrix = set(MODULE_PERMISSIONS)
 
-    assert len(declared) == 27, sorted(declared - matrix)
+    assert len(declared) == 28, sorted(declared - matrix)
     assert not declared - matrix, "module declared by a route but missing from MODULE_PERMISSIONS"
 
-    # Both directions, with the one documented legacy exception: ``admin`` is a
-    # matrix row no route declares (F27 admin UI lives outside api/src).  It must
-    # stay -- criterion 6 requires admin write to be admin-level, and
-    # ``check_module_permission("admin", "admin", "write")`` is an existing
-    # contract.  Any OTHER extra row is a forgotten rename and fails here.
+    # Both directions now agree exactly: every matrix row is declared by at
+    # least one route, ``admin`` included.  Any extra row is a forgotten rename
+    # and fails here.
     extra = matrix - declared
-    assert extra == {"admin"}, f"matrix rows no declared route covers: {sorted(extra)}"
+    assert extra == set(), f"matrix rows no declared route covers: {sorted(extra)}"
 
     for module, row in MODULE_PERMISSIONS.items():
         assert set(row) == {"read", "write"}, module
@@ -237,6 +235,8 @@ ROLE_CASES: list[tuple[str, str, str, int]] = [
     ("bank", "write", "bookkeeper", 200),          # criterion 5: bookkeeper may write bank
     ("admin", "write", "accountant", 403),         # criterion 6
     ("admin", "write", "owner", 200),
+    ("admin", "read", "viewer", 403),              # invite listing: admin module, read
+    ("admin", "read", "admin", 200),
     ("ledger_outbox", "write", "accountant", 403),
     ("ledger_outbox", "write", "owner", 200),
     ("entities", "write", "accountant", 403),

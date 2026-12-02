@@ -16,6 +16,7 @@ from src.models.invoice import (
     InvoiceSettlement,
 )
 from src.models.fx_revaluation import FxRevaluation
+from src.models.invite import UserInvite
 from src.models.reconciliation import ReconciliationMatch, ReconciliationSession
 from src.models.report import ReportTemplate, ScheduledReport
 from src.models.sandbox_redemption import SandboxRedemption
@@ -56,6 +57,7 @@ __all__ = [
     "TaxJurisdiction",
     "Transaction",
     "User",
+    "UserInvite",
     "VatAdjustment",
     "VATLine",
     "VatPeriod",

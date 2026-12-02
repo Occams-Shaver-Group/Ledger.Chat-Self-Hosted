@@ -120,7 +120,7 @@ Tests 3 and 4 are the ones that matter; the rest is hygiene around them.
 | T3 | `EntityScoped` mixin + session hook + the columns | **Delivered** (T3: 15 tables, migration 053; T3b: the 6 ledger tables T3's module scan missed, migration 054) |
 | T4 | Permissions enforced from each route's declaration | **Delivered.** `viewer` cannot post; matrix covers all 27 declared modules |
 | T5a | `created_by` on transactions, postings, invoices, credit_notes + actor stamping | **Delivered.** `log` is the default because schedulers and importers have no user |
-| T5b | Membership and invite flow | An owner can add a bookkeeper without sharing a password |
+| T5b | Invitations: hashed single-use expiring tokens, accept flow | **Delivered.** An owner adds a bookkeeper without sharing a password. Roles are tenant-wide; per-company roles are a deferred refinement, named in the contract |
 | T6 | Tenant resolver, DB-per-tenant provisioning, Alembic fan-out, **arm `ENTITY_SCOPE_MODE`** | A tenant can be provisioned and dropped; entity scoping starts filtering |
 | T7 | Trust boundary: entities list scoping, documents, CORS, login throttle, JWT refresh | Companion proofs above |
 | T8 | Adversarial matrix (tests 3–4) generated from the manifest | Zero leaks |
