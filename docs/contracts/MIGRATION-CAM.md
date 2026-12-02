@@ -209,7 +209,7 @@ requires a remediation decision; `warning` is disclosed in the exception report.
 | Portfolio | `book bank + Σ uncleared = bank statement balance` | critical |
 | Portfolio | `Σ output VAT − Σ input VAT = declared VAT position` | critical |
 | Clearing | Conversion Clearing is `0.00` after commit, or the residual is classified and signed | critical |
-| Metamorphic | partition additivity: per-currency subtotals sum to the portfolio total | critical |
+| Metamorphic | partition additivity: per-currency subtotals sum to this entity's total | critical |
 | Metamorphic | determinism: the same bundle reproduces the same Merkle root | critical |
 | Metamorphic | **reversibility: the TB read from the target engine equals the declared TB** | critical |
 
@@ -241,17 +241,28 @@ One page, signed by the client's accountant and by ledger.chat:
 
 ### Umbrella seal
 
-A 5-company hosted client is one engagement and five certificates.
+A 5-company hosted client is one engagement and five certificates. The seal is a **scope and
+integrity wrapper over the batch**, not an accounting statement and not a consolidation.
 
-- a manifest listing each entity's certificate hash, cutover date and currency
-- assertion that **every** entity in scope sealed (a partial seal fails)
-- **additivity**: Σ entity TB = group consolidated TB per mapped account, and declared
-  intercompany balances net to zero across the group
-- one signature and one hash over the manifest
+- a manifest of what the engagement included: each entity's contract id, name, jurisdiction,
+  currency and cutover date, and each certificate's hash
+- **completeness**: every entity declared in scope has exactly one certificate, and no
+  certificate exists for an entity that is not in scope
+- **integrity**: one hash over the manifest; altering any listed certificate breaks it
+- informational roll-up only — entities certified, entities outstanding, rows imported per
+  template. **No cross-entity balance totals.**
+- one signature covering the batch
 
-The umbrella seal is what a buyer hands their auditor. It is also the only place a
-cross-entity error can be caught, because each entity certificate is, correctly,
-blind to the others.
+**Explicitly out of scope: consolidation.** No chart-of-accounts harmonisation across
+entities, no group trial balance, no intercompany elimination. Consolidation is its own
+discipline with its own standards, and a migration tool asserting a consolidated position
+would be making a claim it cannot support. There is also a mechanical reason: entities can
+report in different currencies, so a cross-entity balance sum is dimensionally meaningless
+before anyone has chosen a translation policy.
+
+The seal answers one question: *what was in this migration, and can each part be proven?*
+It does not answer *what is the group's financial position*, and it must say so.
+
 
 ### Portability
 

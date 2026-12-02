@@ -330,7 +330,7 @@ invariants:
   metamorphic:
     - id: MR-PARTITION-ADDITIVITY
       severity: critical
-      source: "validate(A union B) is equivalent to validate(A) plus validate(B); per-currency subtotals sum to the portfolio"
+      source: "validate(A union B) is equivalent to validate(A) plus validate(B); per-currency subtotals sum to this entity's total"
       rule: "sum(subtotal(currency)) == total"
 
     - id: MR-DETERMINISM
@@ -352,15 +352,40 @@ signatories:
   ledger_chat:       {name: "", signed_at: null, method: ""}
 
 # -----------------------------------------------------------------------------
-# Umbrella seal — present when this entity is part of a group migration.
-# One signature covers the manifest; a partial seal fails.
+# Umbrella seal — a SCOPE AND INTEGRITY WRAPPER over the batch, not a
+# consolidation. It asserts which entities the engagement included and that
+# each one carries exactly one certificate. It carries NO cross-entity balance
+# totals: entities may report in different currencies, so a cross-entity sum is
+# dimensionally meaningless before a translation policy exists, and group
+# consolidation is a separate discipline with its own standards.
 # -----------------------------------------------------------------------------
 umbrella:
-  seal_id: SEAL-GROUP-ACME-2027-04-01
+  seal_id: SEAL-BATCH-ACME-2027-04
+  purpose: batch scope and certificate integrity; explicitly not a consolidation
+  engagement: "Acme group migration, April 2027"
   entities:
-    - {contract_id: CUTOVER-ACME-2027-04-01, currency: GBP, certificate_sha256: null}
-    - {contract_id: CUTOVER-ACME-US-2027-04-01, currency: USD, certificate_sha256: null}
-  additivity:
-    rule: "sum(entity trial_balance by mapped account) == group_consolidated.trial_balance.by_account"
-  intercompany:
-    rule: "sum(intercompany receivables) + sum(intercompany payables) == 0"
+    - contract_id: CUTOVER-ACME-2027-04-01
+      entity: "Acme Ltd"
+      jurisdiction: GB
+      currency: GBP
+      cutover_date: "2027-04-01"
+      certificate_sha256: null
+    - contract_id: CUTOVER-ACME-US-2027-04-01
+      entity: "Acme Inc"
+      jurisdiction: US
+      currency: USD
+      cutover_date: "2027-04-01"
+      certificate_sha256: null
+  completeness:
+    rule: "every entity declared in scope has exactly one certificate, and no certificate exists for an entity not in scope"
+  rollup:                     # counts only — never balances
+    entities_in_scope: 2
+    entities_certified: 2
+    entities_outstanding: 0
+    rows_imported: {coa_accounts: null, contacts: null, opening_tb_lines: null}
+  declared_out_of_scope:
+    - consolidation
+    - group trial balance
+    - intercompany elimination
+    - cross-entity balance totals
+  signed_by: null
