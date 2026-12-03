@@ -334,6 +334,16 @@ def clear_overrides() -> None:
     app.dependency_overrides.clear()
 
 
+@pytest.fixture(autouse=True)
+def _single_asset_discovery(monkeypatch) -> None:
+    """P12 discovery is out of scope for the ledger-wiring tests."""
+    from src.routes import formance_reports as frr
+
+    monkeypatch.setattr(
+        frr, "discover_assets", AsyncMock(return_value=["GBP/2"])
+    )
+
+
 def test_report_route_passes_entity_ledger_to_engine(report_client: TestClient) -> None:
     with (
         patch(

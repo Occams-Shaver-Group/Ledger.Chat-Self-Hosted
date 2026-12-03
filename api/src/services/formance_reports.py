@@ -12,11 +12,12 @@ Data sources (exact F8/F2 conventions):
   address balance equals debits − credits in integer pence (F9's ×100
   convention), keyed PER ASSET.  Credit-nature accounts therefore carry
   NEGATIVE Formance balances and the recipes negate them for presentation
-  (BS liabilities/equity positive; TB two-column by sign).  A code holding
-  a nonzero balance in two assets has no single figure: the engine refuses
-  it (``ReportEngineError`` naming the code and assets) rather than net
-  pence against cents.  Single-asset codes — every existing book — report
-  exactly as before.
+  (BS liabilities/equity positive; TB two-column by sign).  Balances stay
+  keyed PER ``(code, asset)``: a report is produced for ONE asset at a
+  time (P12), so no figure ever adds pence to cents.  A caller that needs
+  one figure from a code holding two assets is refused by name
+  (``ReportEngineError``) rather than given a silent sum.  Single-asset
+  books — every existing book — report exactly as before.
 - Flow-based reports (P&L, CF, funds) read ``formance_client.list_transactions``
   following the cursor (page_size 500, same pagination as the F2 parity
   verifier), keep only transactions whose ``metadata.transaction_id`` belongs
@@ -91,6 +92,8 @@ __all__ = [
     "LINE_ITEM_CODES",
     "LINE_ITEM_CLASSES",
     "build_code_class_map",
+    "discover_assets",
+    "fold_single_asset",
     "generate_pl",
     "generate_bs",
     "generate_tb",
@@ -376,15 +379,15 @@ async def _load_scope_ids(db: AsyncSession) -> set[str]:
 # ---------------------------------------------------------------------------
 
 
-async def _period_flows(
+async def _period_flows_by_asset(
     ledger: str,
     scope_ids: set[str],
     period_start: Optional[date],
     period_end: Optional[date],
     *,
     transactions: Optional[list[dict[str, Any]]] = None,
-) -> tuple[dict[str, int], dict[str, int]]:
-    """Per-code (debit, credit) flows in pence (F9's ×100) for the period.
+) -> tuple[dict[tuple[str, str], int], dict[tuple[str, str], int]]:
+    """Per-``(code, asset)`` (debit, credit) flows in pence for the period.
 
     Scope: ``metadata.transaction_id`` in the Postgres posted/reversed set.
     Period: Python-side filter on the mirror ``timestamp`` (a missing or
@@ -393,12 +396,9 @@ async def _period_flows(
     ``transactions`` lets a caller that already fetched the ledger hand the
     rows in instead of paying for a second full scan.
 
-    Flows accumulate PER ``(code, asset)`` and fold per code only at the
-    end.  A code flowing nonzero amounts in more than one asset has no
-    single figure — a P&L line cannot be pence plus cents — so it is
-    refused by name (``ReportEngineError``).  A single-asset book folds to
-    exactly the values this function has always returned, byte-identical.
-    A posting with no asset is the legacy two-decimal mirror row (``GBP/2``).
+    Flows accumulate PER ``(code, asset)`` and are never netted across
+    assets here.  A posting with no asset is the legacy two-decimal mirror
+    row (``GBP/2``).
     """
     debit_by_asset: dict[tuple[str, str], int] = defaultdict(int)
     credit_by_asset: dict[tuple[str, str], int] = defaultdict(int)
@@ -437,14 +437,42 @@ async def _period_flows(
                 credit_by_asset[(source, asset)] += amount
             if destination:
                 debit_by_asset[(destination, asset)] += amount
-    _refuse_multi_asset(debit_by_asset, credit_by_asset)
-    debit: dict[str, int] = {}
-    for (code, _asset), amount in debit_by_asset.items():
-        debit[code] = debit.get(code, 0) + amount
-    credit: dict[str, int] = {}
-    for (code, _asset), amount in credit_by_asset.items():
-        credit[code] = credit.get(code, 0) + amount
-    return debit, credit
+    return dict(debit_by_asset), dict(credit_by_asset)
+
+
+async def _period_flows(
+    ledger: str,
+    scope_ids: set[str],
+    period_start: Optional[date],
+    period_end: Optional[date],
+    *,
+    asset: Optional[str] = None,
+    transactions: Optional[list[dict[str, Any]]] = None,
+) -> tuple[dict[str, int], dict[str, int]]:
+    """Per-code (debit, credit) flows in pence, folded to ONE asset.
+
+    ``asset`` selects that asset before the fold, so a multi-asset book is
+    reported one asset at a time.  ``asset=None`` folds only a book where
+    each code flowed in one asset; a code flowing nonzero amounts in more
+    than one is refused by name (``ReportEngineError``) rather than summing
+    pence and cents.  A single-asset book folds to exactly the values this
+    function has always returned, byte-identical.
+    """
+    debit_by_asset, credit_by_asset = await _period_flows_by_asset(
+        ledger,
+        scope_ids,
+        period_start,
+        period_end,
+        transactions=transactions,
+    )
+    if asset is None:
+        # Refuse ONCE across both maps so the message names every code
+        # involved, exactly as the pre-P12 engine did.
+        _refuse_multi_asset(debit_by_asset, credit_by_asset)
+    return (
+        fold_single_asset(debit_by_asset, asset),
+        fold_single_asset(credit_by_asset, asset),
+    )
 
 
 def _check_flow_codes(
@@ -533,14 +561,40 @@ def _refuse_multi_asset(*maps: dict[tuple[str, str], int]) -> None:
         )
 
 
+def fold_single_asset(
+    per_asset: dict[tuple[str, str], int],
+    asset: Optional[str] = None,
+) -> dict[str, int]:
+    """Fold per-``(code, asset)`` amounts to per-code for ONE asset.
+
+    With ``asset`` set, only that asset's rows are returned, so every
+    figure a caller builds stays inside one unit.  With ``asset=None`` the
+    fold is valid only while each code holds at most one asset — the
+    existing named :class:`ReportEngineError` refuses a code holding two,
+    rather than inventing a pence-plus-cents total.  A single-asset book
+    folds to exactly the values the engine always returned, byte-identical.
+    """
+    if asset is not None:
+        return {
+            code: minor
+            for (code, row_asset), minor in per_asset.items()
+            if row_asset == asset
+        }
+    _refuse_multi_asset(per_asset)
+    folded: dict[str, int] = {}
+    for (code, _row_asset), minor in per_asset.items():
+        folded[code] = folded.get(code, 0) + minor
+    return folded
+
+
 async def _ledger_balances(
     ledger: str,
     class_map: dict[str, str],
     as_at: Optional[date] = None,
     *,
     transactions: Optional[list[dict[str, Any]]] = None,
-) -> dict[str, int]:
-    """Per-code Formance balances in pence (debits − credits), classified.
+) -> dict[tuple[str, str], int]:
+    """Formance balances in pence (debits − credits), PER ``(code, asset)``.
 
     With ``as_at`` set the result is the balance AS AT that date (Finding
     25), not today's: the current balance read minus every posting dated
@@ -548,19 +602,15 @@ async def _ledger_balances(
     balance read. ``transactions`` lets a caller that already fetched the
     ledger hand the rows in instead of paying for a second full scan.
 
-    Balances are read and adjusted PER ``(code, asset)`` and never netted
-    across assets: if any code carries a nonzero balance (or a nonzero
-    post-cutoff flow) in more than one asset, there is no honest single
-    figure for it and the report is refused with
-    :class:`ReportEngineError` naming the code and the assets.  A code that
-    holds one asset — every existing book — folds to exactly the pence
-    figure this function has always returned, byte-identical: the same
-    tolerant parse, the same values, the same report output.
+    Nothing is summed across assets here: a code may hold GBP and USD, and
+    each ``(code, asset)`` keeps its own minor units.  Callers that need
+    one figure call :func:`fold_single_asset` with the asset they are
+    reporting (or without one when the book is single-asset, which keeps
+    the historical byte-identical output).
     """
     per_asset = dict(
         _parse_balances_by_asset(await formance_client.get_balances(ledger))
     )
-    flows: dict[tuple[str, str], int] = {}
     if as_at is not None:
         cutoff = datetime.combine(
             as_at, time(23, 59, 59, 999999), tzinfo=timezone.utc
@@ -574,16 +624,57 @@ async def _ledger_balances(
         for (code, asset), delta in flows.items():
             key = (code, asset)
             per_asset[key] = per_asset.get(key, 0) - delta
-    _refuse_multi_asset(per_asset, flows)
-    balances: dict[str, int] = {}
-    for (code, _asset), minor in per_asset.items():
-        balances[code] = balances.get(code, 0) + minor
-    unknown = sorted(set(balances) - set(class_map))
+    unknown = sorted({code for (code, _asset) in per_asset} - set(class_map))
     if unknown:
         raise ReportEngineError(
             "unknown account codes in Formance balances: " + ", ".join(unknown)
         )
-    return balances
+    return per_asset
+
+
+async def discover_assets(
+    db: AsyncSession,
+    ledger: str = DEFAULT_LEDGER,
+    *,
+    as_at: Optional[date] = None,
+    period_start: Optional[date] = None,
+    period_end: Optional[date] = None,
+) -> list[str]:
+    """Sorted assets PRESENT in the book for a report (P12).
+
+    A flow report (``period_start``/``period_end`` given) counts an asset
+    when an in-scope posting in the window moves it; a balance report
+    counts an asset whose as-at balance is nonzero.  Zero everywhere means
+    an empty book — no asset — which the route presents as one empty
+    statement.  Discovery is what lets a multi-asset book be reported one
+    self-consistent statement per asset instead of refusing outright.
+    """
+    amounts: dict[tuple[str, str], int]
+    if period_start is not None or period_end is not None:
+        scope_ids = await _load_scope_ids(db)
+        debit, credit = await _period_flows_by_asset(
+            ledger, scope_ids, period_start, period_end
+        )
+        amounts = dict(debit)
+        for key, minor in credit.items():
+            amounts[key] = amounts.get(key, 0) + minor
+    else:
+        per_asset = dict(
+            _parse_balances_by_asset(await formance_client.get_balances(ledger))
+        )
+        if as_at is not None:
+            cutoff = datetime.combine(
+                as_at, time(23, 59, 59, 999999), tzinfo=timezone.utc
+            )
+            flows = _post_cutoff_flows(
+                await _list_all_transactions(ledger), cutoff
+            )
+            for key, delta in flows.items():
+                per_asset[key] = per_asset.get(key, 0) - delta
+        amounts = per_asset
+    return sorted(
+        {asset for (_code, asset), minor in amounts.items() if minor != 0}
+    )
 
 
 async def _pl_net_flows(
@@ -593,6 +684,7 @@ async def _pl_net_flows(
     period_start: Optional[date],
     period_end: Optional[date],
     *,
+    asset: Optional[str] = None,
     transactions: Optional[list[dict[str, Any]]] = None,
 ) -> tuple[
     dict[str, int], dict[str, int], dict[str, str], dict[str, str]
@@ -602,8 +694,9 @@ async def _pl_net_flows(
     Shared by ``generate_pl`` and ``generate_bs`` (Contract F24) so the
     balance-sheet current-profit line is computed from the EXACT same
     data as the P&L report: the entity-scoped COA classification, the
-    posted/reversed scope, the period window, and the unknown-code check.
-    Returns ``(debit, credit, class_map, name_map)``.
+    posted/reversed scope, the period window, the asset filter (P12) and
+    the unknown-code check.  Returns ``(debit, credit, class_map,
+    name_map)``.
     """
     class_map, name_map = await _load_coa(db, entity_id=entity_id)
     scope_ids = await _load_scope_ids(db)
@@ -612,6 +705,7 @@ async def _pl_net_flows(
         scope_ids,
         period_start,
         period_end,
+        asset=asset,
         transactions=transactions,
     )
     _check_flow_codes(debit, credit, class_map)
@@ -830,6 +924,7 @@ async def generate_pl(
     period_start: Optional[date] = None,
     period_end: Optional[date] = None,
     entity_id: Optional[uuid.UUID] = None,
+    asset: Optional[str] = None,
 ) -> dict[str, Any]:
     """F8 income statement from Formance period flows (never balances).
 
@@ -838,9 +933,14 @@ async def generate_pl(
     direct costs, overheads, staff costs, depreciation, interest, tax)
     and raises :class:`ReportEngineError` when a section silently drops
     a line item — a broken P&L is never returned.
+
+    P12: with ``asset`` set, every flow is filtered to that asset BEFORE
+    any subtotal or profit is computed, so the statement is internally
+    consistent in one unit.  ``asset=None`` keeps the single-asset book's
+    output byte-identical and refuses a code flowing in two assets.
     """
     debit, credit, class_map, name_map = await _pl_net_flows(
-        db, ledger, entity_id, period_start, period_end
+        db, ledger, entity_id, period_start, period_end, asset=asset
     )
     body = _pl_from_flows(debit, credit, class_map, name_map)
     _check_pl_guard(debit, credit, class_map, body)
@@ -863,6 +963,7 @@ async def generate_bs(
     as_at: Optional[date] = None,
     entity_id: Optional[uuid.UUID] = None,
     period_start: Optional[date] = None,
+    asset: Optional[str] = None,
 ) -> dict[str, Any]:
     """F8 balance sheet from Formance balances (never period flows).
 
@@ -892,6 +993,11 @@ async def generate_bs(
     absorbs P&L postings that predate the fiscal window while the balance
     side still reads all-time Formance balances. ``period_start=None``
     keeps the legacy inception semantics (no prior line).
+
+    P12: with ``asset`` set, the balance snapshot and BOTH profit flow
+    windows are filtered to that asset before any section total or
+    identity check — pence are never added to cents. ``asset=None`` keeps
+    a single-asset book byte-identical.
     """
     as_at = as_at or date.today()
     # One full ledger scan serves the P&L flow windows AND the as-at
@@ -901,7 +1007,13 @@ async def generate_bs(
     # F24: the current-profit line reuses the P&L flow machinery — the
     # entity-scoped COA/class maps come from the same shared read.
     debit, credit, class_map, name_map = await _pl_net_flows(
-        db, ledger, entity_id, period_start, as_at, transactions=transactions
+        db,
+        ledger,
+        entity_id,
+        period_start,
+        as_at,
+        asset=asset,
+        transactions=transactions,
     )
     current_profit_pence = _pl_from_flows(debit, credit, class_map, name_map)[
         "profit"
@@ -919,12 +1031,16 @@ async def generate_bs(
                     entity_id,
                     None,
                     prior_end,
+                    asset=asset,
                     transactions=transactions,
                 )
             )
         )["profit"]
-    balances = await _ledger_balances(
-        ledger, class_map, as_at, transactions=transactions
+    balances = fold_single_asset(
+        await _ledger_balances(
+            ledger, class_map, as_at, transactions=transactions
+        ),
+        asset,
     )
 
     def raw_section(codes: list[str]) -> list[dict[str, Any]]:
@@ -1058,6 +1174,7 @@ async def generate_tb(
     ledger: str = DEFAULT_LEDGER,
     as_at: Optional[date] = None,
     entity_id: Optional[uuid.UUID] = None,
+    asset: Optional[str] = None,
 ) -> dict[str, Any]:
     """F8 trial balance from Formance balances.
 
@@ -1065,11 +1182,15 @@ async def generate_tb(
     credit column (positive). Identity: Σ debits == Σ credits, exact.
     ``as_at`` is honoured (Finding 25): the balances are the snapshot at
     end-of-day ``as_at``, reconstructed from the current balance read
-    minus every posting dated after it.
+    minus every posting dated after it.  P12: ``asset`` reports one
+    asset's balances; ``asset=None`` folds a single-asset book exactly as
+    before and refuses a code holding two.
     """
     as_at = as_at or date.today()
     class_map, name_map = await _load_coa(db, entity_id=entity_id)
-    balances = await _ledger_balances(ledger, class_map, as_at)
+    balances = fold_single_asset(
+        await _ledger_balances(ledger, class_map, as_at), asset
+    )
 
     accounts: list[dict[str, Any]] = []
     total_debits = 0
@@ -1273,7 +1394,7 @@ async def _generate_aging(
     as_at = as_at or date.today()
     code, label = _AGING_DEFS[report_name]
     class_map, name_map = await _load_coa(db, entity_id=entity_id)
-    balances = await _ledger_balances(ledger, class_map)
+    balances = fold_single_asset(await _ledger_balances(ledger, class_map))
     balance = balances.get(code, 0)
 
     legs = await _aging_legs(db, code, entity_id)
@@ -1375,6 +1496,7 @@ async def generate_cash_flow(
     period_start: Optional[date] = None,
     period_end: Optional[date] = None,
     entity_id: Optional[uuid.UUID] = None,
+    asset: Optional[str] = None,
 ) -> dict[str, Any]:
     """F8 indirect cash flow from period flows + current bank balances.
 
@@ -1382,12 +1504,19 @@ async def generate_cash_flow(
     period net bank flow), exact in pence. Raises
     :class:`ReportEngineError` when the identity breaks — e.g. closing
     entries inside the period or tax provisions posted outside 3020.
+
+    P12: with ``asset`` set, both the period flows and the closing bank
+    balances are filtered to that asset before the identity check, so a
+    multi-asset book produces one self-consistent statement per asset.
+    ``asset=None`` keeps a single-asset book byte-identical.
     """
     class_map, name_map = await _load_coa(db, entity_id=entity_id)
     scope_ids = await _load_scope_ids(db)
-    debit, credit = await _period_flows(ledger, scope_ids, period_start, period_end)
+    debit, credit = await _period_flows(
+        ledger, scope_ids, period_start, period_end, asset=asset
+    )
     _check_flow_codes(debit, credit, class_map)
-    balances = await _ledger_balances(ledger, class_map)
+    balances = fold_single_asset(await _ledger_balances(ledger, class_map), asset)
 
     pl = _pl_from_flows(debit, credit, class_map, name_map)
     profit = pl["profit"]
@@ -1549,16 +1678,21 @@ async def generate_funds(
     period_start: Optional[date] = None,
     period_end: Optional[date] = None,
     entity_id: Optional[uuid.UUID] = None,
+    asset: Optional[str] = None,
 ) -> dict[str, Any]:
     """F8 funds statement: long-term sources vs applications + WC movement.
 
     Identities (exact in pence): Σ sources == Σ applications, and the
     working-capital movement == Δ current assets − Δ current liabilities
     (period net flows). A working-capital DECREASE is presented as a source.
+    P12: ``asset`` filters every flow to that asset before the identities;
+    ``asset=None`` keeps a single-asset book byte-identical.
     """
     class_map, name_map = await _load_coa(db, entity_id=entity_id)
     scope_ids = await _load_scope_ids(db)
-    debit, credit = await _period_flows(ledger, scope_ids, period_start, period_end)
+    debit, credit = await _period_flows(
+        ledger, scope_ids, period_start, period_end, asset=asset
+    )
     _check_flow_codes(debit, credit, class_map)
 
     pl = _pl_from_flows(debit, credit, class_map, name_map)

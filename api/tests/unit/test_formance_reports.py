@@ -21,6 +21,7 @@ import copy
 import json
 import re
 import uuid
+from unittest.mock import AsyncMock
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from decimal import Decimal
@@ -2571,8 +2572,10 @@ async def test_ledger_balances_single_asset_is_byte_identical(monkeypatch) -> No
 
     balances = await fr._ledger_balances("main", class_map)
 
-    assert balances == {"1000": 10000, "3000": -10000}
-    assert balances == dict(_parse_balances(raw))
+    assert balances == {("1000", GBP): 10000, ("3000", GBP): -10000}
+    # P12: the fold is still the byte-identical single-asset figure.
+    assert fr.fold_single_asset(balances) == {"1000": 10000, "3000": -10000}
+    assert fr.fold_single_asset(balances) == dict(_parse_balances(raw))
 
 
 async def test_ledger_balances_as_at_single_asset_unchanged(monkeypatch) -> None:
@@ -2611,22 +2614,39 @@ async def test_ledger_balances_as_at_single_asset_unchanged(monkeypatch) -> None
         "main", class_map, as_at=date(2026, 3, 31)
     )
 
-    # The June sale is subtracted from the March snapshot, per code pence —
-    # the same numbers generate_bs/generate_tb have always produced.
-    assert balances == {"1000": 10000, "1100": 0, "3000": -10000, "4000": 0}
+    # The June sale is subtracted from the March snapshot, per (code, asset)
+    # pence — the fold is the same numbers generate_bs/generate_tb always
+    # produced.
+    assert balances == {
+        ("1000", GBP): 10000,
+        ("1100", GBP): 0,
+        ("3000", GBP): -10000,
+        ("4000", GBP): 0,
+    }
+    assert fr.fold_single_asset(balances) == {
+        "1000": 10000,
+        "1100": 0,
+        "3000": -10000,
+        "4000": 0,
+    }
 
 
-async def test_ledger_balances_refuses_a_code_holding_two_assets(
+async def test_ledger_balances_keeps_a_code_holding_two_assets_apart(
     monkeypatch,
 ) -> None:
-    """GBP pence and USD cents for one code: refuse, naming code + assets."""
+    """P12: GBP pence and USD cents stay separate; the fold refuses by name."""
     fake = ScriptedFormance(
         balances={"1000": {GBP: "100.00", "USD/2": "50.00"}}
     )
     monkeypatch.setattr("src.services.formance_reports.formance_client", fake)
 
+    balances = await fr._ledger_balances("main", {"1000": "Asset (Bank)"})
+
+    assert balances == {("1000", GBP): 10000, ("1000", "USD/2"): 5000}
+    assert fr.fold_single_asset(balances, GBP) == {"1000": 10000}
+    assert fr.fold_single_asset(balances, "USD/2") == {"1000": 5000}
     with pytest.raises(ReportEngineError) as excinfo:
-        await fr._ledger_balances("main", {"1000": "Asset (Bank)"})
+        fr.fold_single_asset(balances)
 
     message = str(excinfo.value)
     assert "1000" in message
@@ -2646,7 +2666,8 @@ async def test_ledger_balances_allows_two_assets_on_different_codes(
 
     balances = await fr._ledger_balances("main", class_map)
 
-    assert balances == {"1000": 10000, "1100": 5000}
+    assert balances == {("1000", GBP): 10000, ("1100", "USD/2"): 5000}
+    assert fr.fold_single_asset(balances) == {"1000": 10000, "1100": 5000}
 
 
 def test_post_cutoff_flows_are_keyed_per_code_and_asset() -> None:
@@ -2734,8 +2755,15 @@ async def test_ledger_balances_refuses_multi_asset_as_at_flows(
         "4000": "Revenue (Revenue)",
     }
 
+    balances = await fr._ledger_balances(
+        "main", class_map, as_at=date(2026, 3, 31)
+    )
+
+    # P12: both assets survive the as-at adjustment, still kept apart.
+    assert ("1000", GBP) in balances
+    assert ("1000", "USD/2") in balances
     with pytest.raises(ReportEngineError) as excinfo:
-        await fr._ledger_balances("main", class_map, as_at=date(2026, 3, 31))
+        fr.fold_single_asset(balances)
 
     message = str(excinfo.value)
     assert "1000" in message
@@ -2838,10 +2866,362 @@ async def test_ledger_balances_legacy_plain_amount_shape_unchanged(
     )
     class_map = {"1000": "Asset (Bank)", "3000": "Equity (Equity)"}
 
-    assert await fr._ledger_balances("main", class_map) == {
-        "1000": 100,
-        "3000": -100,
-    }
-    assert await fr._ledger_balances(
+    balances = await fr._ledger_balances("main", class_map)
+    assert balances == {("1000", GBP): 100, ("3000", GBP): -100}
+    assert fr.fold_single_asset(balances) == {"1000": 100, "3000": -100}
+    as_at_balances = await fr._ledger_balances(
         "main", class_map, as_at=date(2026, 3, 31)
-    ) == {"1000": 50, "3000": -50}
+    )
+    assert as_at_balances == {("1000", GBP): 50, ("3000", GBP): -50}
+
+
+
+# ---------------------------------------------------------------------------
+# P12 — per-asset report presentation
+# ---------------------------------------------------------------------------
+
+USD = "USD/2"
+
+# Two assets held on DIFFERENT codes (bank 1000 in GBP, bank 1010 in USD) —
+# the case that silently summed pence and cents before P12. The same revenue
+# and VAT codes carry both assets, so a per-asset statement must separate
+# them too.
+MULTI_ASSET_ENTRIES = [
+    (
+        "gbp-sale",
+        "posted",
+        "2026-02-10T09:00:00+00:00",
+        [
+            {"source": "4000", "destination": "1000", "amount": "100.00", "asset": GBP},
+            {"source": "2210", "destination": "1000", "amount": "20.00", "asset": GBP},
+        ],
+        {},
+    ),
+    (
+        "usd-sale",
+        "posted",
+        "2026-02-11T09:00:00+00:00",
+        [
+            {"source": "4000", "destination": "1010", "amount": "50.00", "asset": USD},
+            {"source": "2210", "destination": "1010", "amount": "10.00", "asset": USD},
+        ],
+        {},
+    ),
+]
+
+MULTI_ASSET_BALANCES = {
+    "1000": {GBP: "120.00"},
+    "1010": {USD: "60.00"},
+    "4000": {GBP: "-100.00", USD: "-50.00"},
+    "2210": {GBP: "-20.00", USD: "-10.00"},
+}
+
+
+async def _multi_asset_world(monkeypatch):
+    return await make_world(
+        monkeypatch,
+        entries=MULTI_ASSET_ENTRIES,
+        balances=MULTI_ASSET_BALANCES,
+    )
+
+
+async def test_discover_assets_finds_assets_on_different_codes(
+    monkeypatch,
+) -> None:
+    """P12: discovery sees both the balance and the flow asset sets."""
+    world = await _multi_asset_world(monkeypatch)
+    try:
+        assert await fr.discover_assets(world.db, "main") == [GBP, USD]
+        assert await fr.discover_assets(
+            world.db,
+            "main",
+            period_start=world.period_start,
+            period_end=world.period_end,
+        ) == [GBP, USD]
+    finally:
+        await world.close()
+
+
+async def test_balance_sheet_per_asset_never_sums_two_assets(
+    monkeypatch,
+) -> None:
+    """The case that used to sum silently: GBP on 1000, USD on 1010."""
+    world = await _multi_asset_world(monkeypatch)
+    try:
+        gbp = await generate_bs(
+            world.db, "main", as_at=date(2026, 12, 31), asset=GBP
+        )
+        usd = await generate_bs(
+            world.db, "main", as_at=date(2026, 12, 31), asset=USD
+        )
+
+        assert gbp["totals"]["assets"] == 12000
+        assert usd["totals"]["assets"] == 6000
+        # The summed total that used to appear (18000) is now nowhere.
+        assert gbp["totals"]["assets"] + usd["totals"]["assets"] == 18000
+        assert gbp["identity_ok"] is True
+        assert usd["identity_ok"] is True
+        assert gbp["totals"]["assets"] != 18000
+        assert usd["totals"]["assets"] != 18000
+
+        with pytest.raises(ReportEngineError):
+            await generate_bs(world.db, "main", as_at=date(2026, 12, 31))
+    finally:
+        await world.close()
+
+
+async def test_pl_per_asset_filters_before_subtotals(monkeypatch) -> None:
+    """P12: each P&L subtotal is computed inside ONE asset."""
+    world = await _multi_asset_world(monkeypatch)
+    try:
+        gbp = await generate_pl(
+            world.db,
+            "main",
+            world.period_start,
+            world.period_end,
+            asset=GBP,
+        )
+        usd = await generate_pl(
+            world.db,
+            "main",
+            world.period_start,
+            world.period_end,
+            asset=USD,
+        )
+
+        assert gbp["totals"]["revenue"] == 10000
+        assert usd["totals"]["revenue"] == 5000
+        assert gbp["profit"] == 10000
+        assert usd["profit"] == 5000
+        assert gbp["profit"] != 15000
+
+        with pytest.raises(ReportEngineError):
+            await generate_pl(
+                world.db, "main", world.period_start, world.period_end
+            )
+    finally:
+        await world.close()
+
+
+async def test_trial_balance_per_asset_balances(monkeypatch) -> None:
+    """P12: the TB identity holds separately in each asset."""
+    world = await _multi_asset_world(monkeypatch)
+    try:
+        gbp = await generate_tb(
+            world.db, "main", as_at=date(2026, 12, 31), asset=GBP
+        )
+        usd = await generate_tb(
+            world.db, "main", as_at=date(2026, 12, 31), asset=USD
+        )
+
+        assert gbp["total_debits"] == gbp["total_credits"] == 12000
+        assert usd["total_debits"] == usd["total_credits"] == 6000
+        assert [a["code"] for a in gbp["accounts"]] == ["1000", "2210", "4000"]
+        assert [a["code"] for a in usd["accounts"]] == ["1010", "2210", "4000"]
+    finally:
+        await world.close()
+
+
+async def test_route_multi_asset_envelope_has_no_summed_total(
+    monkeypatch,
+) -> None:
+    """P12: no asset= on a multi-asset book -> one report per asset."""
+    from src.routes import formance_reports as frr
+
+    world = await _multi_asset_world(monkeypatch)
+    try:
+        monkeypatch.setattr(
+            frr, "_resolve_scope", AsyncMock(return_value=(None, "main"))
+        )
+        monkeypatch.setattr(
+            frr, "verify_against_postgres", AsyncMock(return_value=[])
+        )
+        response = await frr.formance_report(
+            "balance-sheet",
+            period_start=None,
+            period_end=None,
+            as_at=date(2026, 12, 31),
+            entity_id=None,
+            asset=None,
+            db=world.db,
+        )
+        body = json.loads(response.body)
+
+        assert response.status_code == 200
+        assert body["multi_asset"] is True
+        assert body["asset"] is None
+        assert body["assets"] == [GBP, USD]
+        assert set(body["reports"]) == {GBP, USD}
+        assert body["reports"][GBP]["totals"]["assets"] == 12000
+        assert body["reports"][USD]["totals"]["assets"] == 6000
+        assert body["cross_check"]["ok"] is None
+        assert "no asset dimension" in body["cross_check"]["note"]
+    finally:
+        await world.close()
+
+
+async def test_route_asset_selects_one_statement(monkeypatch) -> None:
+    """P12: ?asset=GBP/2 returns the GBP-only statement, identity intact."""
+    from src.routes import formance_reports as frr
+
+    world = await _multi_asset_world(monkeypatch)
+    try:
+        monkeypatch.setattr(
+            frr, "_resolve_scope", AsyncMock(return_value=(None, "main"))
+        )
+        monkeypatch.setattr(
+            frr, "verify_against_postgres", AsyncMock(return_value=[])
+        )
+        response = await frr.formance_report(
+            "balance-sheet",
+            period_start=None,
+            period_end=None,
+            as_at=date(2026, 12, 31),
+            entity_id=None,
+            asset=GBP,
+            db=world.db,
+        )
+        body = json.loads(response.body)
+
+        assert response.status_code == 200
+        assert "multi_asset" not in body
+        assert body["report"]["totals"]["assets"] == 12000
+        assert body["report"]["identity_ok"] is True
+        assert "base-currency Postgres total" in body["cross_check"]["note"]
+    finally:
+        await world.close()
+
+
+async def test_route_unknown_asset_names_present_assets(monkeypatch) -> None:
+    """P12: an absent asset is a 422 naming the valid assets."""
+    from src.routes import formance_reports as frr
+
+    world = await _multi_asset_world(monkeypatch)
+    try:
+        monkeypatch.setattr(
+            frr, "_resolve_scope", AsyncMock(return_value=(None, "main"))
+        )
+        response = await frr.formance_report(
+            "balance-sheet",
+            period_start=None,
+            period_end=None,
+            as_at=date(2026, 12, 31),
+            entity_id=None,
+            asset="JPY/0",
+            db=world.db,
+        )
+        body = json.loads(response.body)
+
+        assert response.status_code == 422
+        assert body["type"] == "invalid_asset"
+        assert GBP in body["message"]
+        assert USD in body["message"]
+    finally:
+        await world.close()
+
+
+async def test_route_malformed_asset_is_422(monkeypatch) -> None:
+    """P12: the asset grammar is enforced at the route."""
+    from src.routes import formance_reports as frr
+
+    world = await _multi_asset_world(monkeypatch)
+    try:
+        response = await frr.formance_report(
+            "balance-sheet",
+            period_start=None,
+            period_end=None,
+            as_at=date(2026, 12, 31),
+            entity_id=None,
+            asset="gbp",
+            db=world.db,
+        )
+        body = json.loads(response.body)
+
+        assert response.status_code == 422
+        assert body["type"] == "invalid_asset"
+        assert "CODE>/<precision" in body["message"]
+    finally:
+        await world.close()
+
+
+async def test_route_single_asset_book_is_unchanged(monkeypatch) -> None:
+    """P12: a single-asset book with no asset keeps the legacy response."""
+    from src.routes import formance_reports as frr
+
+    world = await make_world(
+        monkeypatch,
+        entries=[
+            (
+                "capital",
+                "posted",
+                "2026-01-05T09:00:00+00:00",
+                [
+                    {
+                        "source": "3000",
+                        "destination": "1000",
+                        "amount": "100.00",
+                        "asset": GBP,
+                    }
+                ],
+                {},
+            )
+        ],
+        balances={"1000": {GBP: "100.00"}, "3000": {GBP: "-100.00"}},
+    )
+    try:
+        monkeypatch.setattr(
+            frr, "_resolve_scope", AsyncMock(return_value=(None, "main"))
+        )
+        monkeypatch.setattr(
+            frr, "verify_against_postgres", AsyncMock(return_value=[])
+        )
+        response = await frr.formance_report(
+            "balance-sheet",
+            period_start=None,
+            period_end=None,
+            as_at=date(2026, 12, 31),
+            entity_id=None,
+            asset=None,
+            db=world.db,
+        )
+        body = json.loads(response.body)
+
+        assert response.status_code == 200
+        assert "multi_asset" not in body
+        assert "reports" not in body
+        assert body["report"]["totals"]["assets"] == 10000
+        assert body["report"]["identity_ok"] is True
+    finally:
+        await world.close()
+
+
+async def test_route_coa_refuses_multi_asset_and_names_assets(
+    monkeypatch,
+) -> None:
+    """P12: the CoA report names the assets and tells the caller to pass one."""
+    from src.routes import formance_reports as frr
+
+    world = await _multi_asset_world(monkeypatch)
+    try:
+        monkeypatch.setattr(
+            frr, "_resolve_scope", AsyncMock(return_value=(None, "main"))
+        )
+        monkeypatch.setattr(frr, "formance_client", world.fake)
+        response = await frr.formance_report(
+            "chart-of-accounts",
+            period_start=None,
+            period_end=None,
+            as_at=date(2026, 12, 31),
+            entity_id=None,
+            asset=None,
+            db=world.db,
+        )
+        body = json.loads(response.body)
+
+        assert response.status_code == 422
+        assert body["type"] == "report_engine_error"
+        assert GBP in body["message"]
+        assert USD in body["message"]
+        assert "pass asset=" in body["message"]
+    finally:
+        await world.close()

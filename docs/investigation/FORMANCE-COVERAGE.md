@@ -214,7 +214,7 @@ the sale path end to end.
 | 2. Payout as a first-class journal | **Done.** `payout` corrector + `PayoutFacts` + catalogue skill; 17 tests. A marketplace settlement now posts as one balanced entry: Dr settlement + Dr fees + Dr contra-revenue refunds = Cr revenue + Cr VAT, with `net = gross - fees - refunds` **derived**, never supplied. |
 | 4. Clearing-account convention | **Done, as the existing design's own mechanism**: payout takes `bank_account_code`, so naming a clearing account (e.g. `1210`) models settlement lag without a flag. No template change was needed — every constructor already resolves codes from the caller's COA. Suggesting `1210 Undeposited Funds` in the shipped templates is still worth doing. |
 | 3. Partial settlement + partial credit | **Not started.** Needs schema + service work (`InvoiceSettlement` is one-per-invoice; credit notes are full-invoice). |
-| 5. Multi-asset postings | **Partially done — the ledger can express and compare per-asset money; the journal feature is not started.** Per-leg `asset` exists on `Posting` (`posting_asset`, default `<currency>/2`), `build_formance_postings` pairs and balances WITHIN each asset at that asset's own precision, and `verify_parity` compares balances per `(account, asset)`: an account reused across entries in `GBP/2` and `USD/2` is checked asset-by-asset, and making one asset wrong yields exactly one mismatch naming that asset (locked by tests; the old "parity sums assets" limitation is stale). The report engine reads balances per `(code, asset)` and REFUSES (`ReportEngineError`, naming the code and every asset) rather than netting pence against cents; `_post_cutoff_flows` adjusts the per-asset balance the posting actually moved, and `foreign_addresses` carry an `assets` map (with `value` only for a single-asset address). What is still missing: the conversion (FX) leg, multi-asset journals beyond the one-asset-per-account validation, and per-asset report line items. |
+| 5. Multi-asset postings | **Partially done — the ledger can express and compare per-asset money; the journal feature is not started.** Per-leg `asset` exists on `Posting` (`posting_asset`, default `<currency>/2`), `build_formance_postings` pairs and balances WITHIN each asset at that asset's own precision, and `verify_parity` compares balances per `(account, asset)`: an account reused across entries in `GBP/2` and `USD/2` is checked asset-by-asset, and making one asset wrong yields exactly one mismatch naming that asset (locked by tests; the old "parity sums assets" limitation is stale). The report engine reads balances per `(code, asset)`: each statement is produced for ONE asset (P12, below), and `fold_single_asset` refuses (`ReportEngineError`, naming the code and every asset) when a caller needs one figure from a code holding two rather than netting pence against cents; `_post_cutoff_flows` adjusts the per-asset balance the posting actually moved, and `foreign_addresses` carry an `assets` map (with `value` only for a single-asset address). P12 (2026-12-03) makes every statement per asset (below). What is still missing: the conversion (FX) leg, multi-asset journals beyond the one-asset-per-account validation, and a per-asset view in the Postgres cross-check and the ageing reports (named there). |
 | 6. COGS on sale | **Done for invoice sales.** Migration 060 adds `inventory_items` and `stock_movements`; a draft stores each stocked line's weighted-average cost, approval issues the units in the same transaction as the journal, and the ONE posting builder now adds Dr Cost of Sales / Cr Stock from the stored cost. **Point 7 (migration 061):** a credit note can name the invoice lines and quantities it returns (`credit_note_lines`); the credited revenue/VAT is exactly those lines, the reversed cost is exactly those units' stored cost, and the quantity goes back on the shelf — "what may still come back" is `issued (sale) − returned (sale_return)` per line, not a note marker, so a second partial credit restores the second batch. **Named limitation:** a partial credit WITHOUT line detail does not return quantity (value-only pro-rata); name the invoice line and quantity to return it. **Point 8 (migration 062):** a receipt IS the purchase document for stock — `POST /inventory/items/{id}/receive` moves the units AND posts Dr Inventory (net) + Dr input tax (when a VAT rate is given) / Cr Accounts Payable (a supplier-named credit purchase, contact set) or Cr Bank (a cash purchase), posting the journal in the same transaction as the movement (`stock_movements.transaction_id`, UNIQUE). The first sale of received stock therefore no longer relieves an Inventory account nothing debited: GL 1200 carries the same value the shelf does (7000 == 7000 after receive 10 @ £10 then sell 3). A supplier bill still does not carry stocked lines — supplier invoices are constructor-produced journals with no persisted lines or posting hook — but it no longer needs to: the receipt already posts the AP the supplier-payment path settles. |
 
 ### The payout immediately demonstrated F3 on a real ledger
@@ -263,6 +263,32 @@ posting.
 Any MCP wrapper answering "what was in this payout?" from the ledger can now
 read the truth: one flow per payout leg, all routed through the account the
 money actually passed through.
+
+### P12 is fixed: reports present per asset, never pence plus cents
+
+P10 stopped one CODE holding two assets. It did not stop two assets held on
+DIFFERENT codes: bank 1000 in GBP and bank 1010 in USD were summed into one
+"total assets" figure. P12 closes that:
+
+- `_ledger_balances` returns `(code, asset) -> minor units` and no longer
+  refuses a code holding two assets. `fold_single_asset(balances, asset)`
+  selects one asset, or refuses by name when the caller genuinely needs one
+  figure.
+- `generate_bs`, `generate_pl`, `generate_tb`, `generate_cash_flow` (and
+  `generate_funds`) take `asset` and filter every balance and flow BEFORE any
+  subtotal, identity check or profit computation, so each figure is internally
+  consistent in one unit.
+- `GET /{report_type}` takes `?asset=GBP/2`. With no asset and more than one
+  present, it returns the envelope
+  `{"multi_asset": true, "assets": [...], "reports": {asset: payload}}`; each
+  inner report is identity-checked on its own. A single-asset book is
+  byte-identical to before.
+- An unknown asset is a 422 naming the present assets; the CoA report accepts
+  `asset` and otherwise refuses by name, telling the caller to pass one.
+- The Postgres cross-check and the ageing reports have no per-asset view. The
+  envelope marks `cross_check.ok = null` with that reason rather than diffing
+  one asset against a cross-asset total; the ageing reports keep their existing
+  refusal.
 
 ## 5. What an eCommerce event needs — coverage today
 

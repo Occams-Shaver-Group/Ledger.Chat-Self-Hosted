@@ -151,6 +151,16 @@ def client() -> TestClient:
     """Return a FastAPI TestClient."""
     return TestClient(app)
 
+@pytest.fixture(autouse=True)
+def _single_asset_discovery(monkeypatch) -> None:
+    """P12 discovery is orthogonal to these route-shape tests."""
+    from src.routes import formance_reports as frr
+
+    monkeypatch.setattr(
+        frr, "discover_assets", AsyncMock(return_value=["GBP/2"])
+    )
+
+
 
 # ---------------------------------------------------------------------------
 # Happy paths — report + identities + cross_check shapes

@@ -1,0 +1,1392 @@
+{
+ "bs": {
+  "as_at": "2026-12-31",
+  "identity_ok": true,
+  "report": "balance_sheet",
+  "sections": {
+   "accumulated_depreciation": [
+    {
+     "amount": -50000,
+     "code": "1360",
+     "name": "Account 1360"
+    }
+   ],
+   "bank": [
+    {
+     "amount": 191000,
+     "code": "1000",
+     "name": "Account 1000"
+    },
+    {
+     "amount": 0,
+     "code": "1010",
+     "name": "Account 1010"
+    }
+   ],
+   "current_assets": [
+    {
+     "amount": 120000,
+     "code": "1100",
+     "name": "Account 1100"
+    },
+    {
+     "amount": 4000,
+     "code": "1110",
+     "name": "Account 1110"
+    },
+    {
+     "amount": 0,
+     "code": "1120",
+     "name": "Account 1120"
+    },
+    {
+     "amount": 0,
+     "code": "1130",
+     "name": "Account 1130"
+    },
+    {
+     "amount": 0,
+     "code": "1200",
+     "name": "Account 1200"
+    },
+    {
+     "amount": 0,
+     "code": "1210",
+     "name": "Account 1210"
+    }
+   ],
+   "current_liabilities": [
+    {
+     "amount": 100000,
+     "code": "2000",
+     "name": "Account 2000"
+    },
+    {
+     "amount": 25000,
+     "code": "2010",
+     "name": "Account 2010"
+    },
+    {
+     "amount": 0,
+     "code": "2020",
+     "name": "Account 2020"
+    },
+    {
+     "amount": 0,
+     "code": "2030",
+     "name": "Account 2030"
+    },
+    {
+     "amount": 36100,
+     "code": "2040",
+     "name": "Account 2040"
+    },
+    {
+     "amount": 0,
+     "code": "VAT",
+     "name": "VAT net (2210 - 2220)"
+    }
+   ],
+   "equity": [
+    {
+     "amount": 150000,
+     "code": "3000",
+     "name": "Account 3000"
+    },
+    {
+     "amount": 0,
+     "code": "3010",
+     "name": "Account 3010"
+    },
+    {
+     "amount": 153900,
+     "code": "3020",
+     "name": "Account 3020"
+    },
+    {
+     "amount": 0,
+     "code": "3030",
+     "name": "Account 3030"
+    },
+    {
+     "amount": 0,
+     "code": "profit_for_period",
+     "name": "Profit for the period"
+    }
+   ],
+   "fixed_assets": [
+    {
+     "amount": 0,
+     "code": "1300",
+     "name": "Account 1300"
+    },
+    {
+     "amount": 50000,
+     "code": "1310",
+     "name": "Account 1310"
+    },
+    {
+     "amount": 250000,
+     "code": "1320",
+     "name": "Account 1320"
+    },
+    {
+     "amount": 0,
+     "code": "1330",
+     "name": "Account 1330"
+    },
+    {
+     "amount": 0,
+     "code": "1340",
+     "name": "Account 1340"
+    },
+    {
+     "amount": 0,
+     "code": "1350",
+     "name": "Account 1350"
+    }
+   ],
+   "long_term_liabilities": [
+    {
+     "amount": 100000,
+     "code": "2100",
+     "name": "Account 2100"
+    },
+    {
+     "amount": 0,
+     "code": "2110",
+     "name": "Account 2110"
+    }
+   ]
+  },
+  "totals": {
+   "assets": 565000,
+   "equity": 303900,
+   "liabilities": 261100,
+   "liabilities_and_equity": 565000
+  },
+  "vat_net": 0
+ },
+ "bs_historical": {
+  "as_at": "2026-03-31",
+  "identity_ok": true,
+  "report": "balance_sheet",
+  "sections": {
+   "accumulated_depreciation": [
+    {
+     "amount": -50000,
+     "code": "1360",
+     "name": "Account 1360"
+    }
+   ],
+   "bank": [
+    {
+     "amount": 191000,
+     "code": "1000",
+     "name": "Account 1000"
+    },
+    {
+     "amount": 0,
+     "code": "1010",
+     "name": "Account 1010"
+    }
+   ],
+   "current_assets": [
+    {
+     "amount": 120000,
+     "code": "1100",
+     "name": "Account 1100"
+    },
+    {
+     "amount": 4000,
+     "code": "1110",
+     "name": "Account 1110"
+    },
+    {
+     "amount": 0,
+     "code": "1120",
+     "name": "Account 1120"
+    },
+    {
+     "amount": 0,
+     "code": "1130",
+     "name": "Account 1130"
+    },
+    {
+     "amount": 0,
+     "code": "1200",
+     "name": "Account 1200"
+    },
+    {
+     "amount": 0,
+     "code": "1210",
+     "name": "Account 1210"
+    }
+   ],
+   "current_liabilities": [
+    {
+     "amount": 100000,
+     "code": "2000",
+     "name": "Account 2000"
+    },
+    {
+     "amount": 25000,
+     "code": "2010",
+     "name": "Account 2010"
+    },
+    {
+     "amount": 0,
+     "code": "2020",
+     "name": "Account 2020"
+    },
+    {
+     "amount": 0,
+     "code": "2030",
+     "name": "Account 2030"
+    },
+    {
+     "amount": 36100,
+     "code": "2040",
+     "name": "Account 2040"
+    },
+    {
+     "amount": 0,
+     "code": "VAT",
+     "name": "VAT net (2210 - 2220)"
+    }
+   ],
+   "equity": [
+    {
+     "amount": 150000,
+     "code": "3000",
+     "name": "Account 3000"
+    },
+    {
+     "amount": 0,
+     "code": "3010",
+     "name": "Account 3010"
+    },
+    {
+     "amount": 153900,
+     "code": "3020",
+     "name": "Account 3020"
+    },
+    {
+     "amount": 0,
+     "code": "3030",
+     "name": "Account 3030"
+    },
+    {
+     "amount": 0,
+     "code": "profit_for_period",
+     "name": "Profit for the period"
+    }
+   ],
+   "fixed_assets": [
+    {
+     "amount": 0,
+     "code": "1300",
+     "name": "Account 1300"
+    },
+    {
+     "amount": 50000,
+     "code": "1310",
+     "name": "Account 1310"
+    },
+    {
+     "amount": 250000,
+     "code": "1320",
+     "name": "Account 1320"
+    },
+    {
+     "amount": 0,
+     "code": "1330",
+     "name": "Account 1330"
+    },
+    {
+     "amount": 0,
+     "code": "1340",
+     "name": "Account 1340"
+    },
+    {
+     "amount": 0,
+     "code": "1350",
+     "name": "Account 1350"
+    }
+   ],
+   "long_term_liabilities": [
+    {
+     "amount": 100000,
+     "code": "2100",
+     "name": "Account 2100"
+    },
+    {
+     "amount": 0,
+     "code": "2110",
+     "name": "Account 2110"
+    }
+   ]
+  },
+  "totals": {
+   "assets": 565000,
+   "equity": 303900,
+   "liabilities": 261100,
+   "liabilities_and_equity": 565000
+  },
+  "vat_net": 0
+ },
+ "bs_period": {
+  "as_at": "2026-12-31",
+  "identity_ok": true,
+  "report": "balance_sheet",
+  "sections": {
+   "accumulated_depreciation": [
+    {
+     "amount": -50000,
+     "code": "1360",
+     "name": "Account 1360"
+    }
+   ],
+   "bank": [
+    {
+     "amount": 191000,
+     "code": "1000",
+     "name": "Account 1000"
+    },
+    {
+     "amount": 0,
+     "code": "1010",
+     "name": "Account 1010"
+    }
+   ],
+   "current_assets": [
+    {
+     "amount": 120000,
+     "code": "1100",
+     "name": "Account 1100"
+    },
+    {
+     "amount": 4000,
+     "code": "1110",
+     "name": "Account 1110"
+    },
+    {
+     "amount": 0,
+     "code": "1120",
+     "name": "Account 1120"
+    },
+    {
+     "amount": 0,
+     "code": "1130",
+     "name": "Account 1130"
+    },
+    {
+     "amount": 0,
+     "code": "1200",
+     "name": "Account 1200"
+    },
+    {
+     "amount": 0,
+     "code": "1210",
+     "name": "Account 1210"
+    }
+   ],
+   "current_liabilities": [
+    {
+     "amount": 100000,
+     "code": "2000",
+     "name": "Account 2000"
+    },
+    {
+     "amount": 25000,
+     "code": "2010",
+     "name": "Account 2010"
+    },
+    {
+     "amount": 0,
+     "code": "2020",
+     "name": "Account 2020"
+    },
+    {
+     "amount": 0,
+     "code": "2030",
+     "name": "Account 2030"
+    },
+    {
+     "amount": 36100,
+     "code": "2040",
+     "name": "Account 2040"
+    },
+    {
+     "amount": 0,
+     "code": "VAT",
+     "name": "VAT net (2210 - 2220)"
+    }
+   ],
+   "equity": [
+    {
+     "amount": 150000,
+     "code": "3000",
+     "name": "Account 3000"
+    },
+    {
+     "amount": 0,
+     "code": "3010",
+     "name": "Account 3010"
+    },
+    {
+     "amount": 153900,
+     "code": "3020",
+     "name": "Account 3020"
+    },
+    {
+     "amount": 0,
+     "code": "3030",
+     "name": "Account 3030"
+    },
+    {
+     "amount": 0,
+     "code": "retained_earnings_brought_forward",
+     "name": "Retained earnings brought forward"
+    },
+    {
+     "amount": 0,
+     "code": "profit_for_period",
+     "name": "Profit for the period"
+    }
+   ],
+   "fixed_assets": [
+    {
+     "amount": 0,
+     "code": "1300",
+     "name": "Account 1300"
+    },
+    {
+     "amount": 50000,
+     "code": "1310",
+     "name": "Account 1310"
+    },
+    {
+     "amount": 250000,
+     "code": "1320",
+     "name": "Account 1320"
+    },
+    {
+     "amount": 0,
+     "code": "1330",
+     "name": "Account 1330"
+    },
+    {
+     "amount": 0,
+     "code": "1340",
+     "name": "Account 1340"
+    },
+    {
+     "amount": 0,
+     "code": "1350",
+     "name": "Account 1350"
+    }
+   ],
+   "long_term_liabilities": [
+    {
+     "amount": 100000,
+     "code": "2100",
+     "name": "Account 2100"
+    },
+    {
+     "amount": 0,
+     "code": "2110",
+     "name": "Account 2110"
+    }
+   ]
+  },
+  "totals": {
+   "assets": 565000,
+   "equity": 303900,
+   "liabilities": 261100,
+   "liabilities_and_equity": 565000
+  },
+  "vat_net": 0
+ },
+ "cash_flow": {
+  "identity_ok": true,
+  "period": {
+   "end": "2026-12-31",
+   "start": "2026-01-01"
+  },
+  "reconciliation": {
+   "bank_closing": 2465000,
+   "bank_opening": 0,
+   "net_change_in_cash": 2465000
+  },
+  "report": "cash_flow",
+  "sections": {
+   "financing": [
+    {
+     "amount": 500000,
+     "code": "2100",
+     "name": "Borrowings (net drawdowns)"
+    },
+    {
+     "amount": 2400000,
+     "code": "3000",
+     "name": "Share capital introduced"
+    },
+    {
+     "amount": 0,
+     "code": "3010+3030",
+     "name": "Dividends / drawings paid"
+    }
+   ],
+   "investing": [
+    {
+     "amount": -400000,
+     "code": "1300-1350",
+     "name": "Fixed asset purchases"
+    }
+   ],
+   "operating": [
+    {
+     "amount": -35000,
+     "code": "PROFIT",
+     "name": "Profit for the period"
+    },
+    {
+     "amount": 10000,
+     "code": "6500",
+     "name": "Add back: Account 6500"
+    },
+    {
+     "amount": -120000,
+     "code": "1100",
+     "name": "Increase in Account 1100 (1100)"
+    },
+    {
+     "amount": 0,
+     "code": "1110",
+     "name": "Increase in Account 1110 (1110)"
+    },
+    {
+     "amount": 0,
+     "code": "1120+1130+1200+1210",
+     "name": "Increase in other current assets"
+    },
+    {
+     "amount": 108000,
+     "code": "2000",
+     "name": "Increase in Account 2000 (2000)"
+    },
+    {
+     "amount": 0,
+     "code": "2010",
+     "name": "Increase in Account 2010 (2010)"
+    },
+    {
+     "amount": 0,
+     "code": "2020",
+     "name": "Increase in Account 2020 (2020)"
+    },
+    {
+     "amount": 0,
+     "code": "2030",
+     "name": "Increase in Account 2030 (2030)"
+    },
+    {
+     "amount": 0,
+     "code": "2040",
+     "name": "Increase in Account 2040 (2040)"
+    },
+    {
+     "amount": 2000,
+     "code": "VAT",
+     "name": "Increase in net VAT liability"
+    }
+   ]
+  },
+  "subtotals": {
+   "financing": 2900000,
+   "investing": -400000,
+   "operating": -35000
+  }
+ },
+ "empty_bs": {
+  "as_at": "2026-12-31",
+  "identity_ok": true,
+  "report": "balance_sheet",
+  "sections": {
+   "accumulated_depreciation": [
+    {
+     "amount": 0,
+     "code": "1360",
+     "name": "Account 1360"
+    }
+   ],
+   "bank": [
+    {
+     "amount": 0,
+     "code": "1000",
+     "name": "Account 1000"
+    },
+    {
+     "amount": 0,
+     "code": "1010",
+     "name": "Account 1010"
+    }
+   ],
+   "current_assets": [
+    {
+     "amount": 0,
+     "code": "1100",
+     "name": "Account 1100"
+    },
+    {
+     "amount": 0,
+     "code": "1110",
+     "name": "Account 1110"
+    },
+    {
+     "amount": 0,
+     "code": "1120",
+     "name": "Account 1120"
+    },
+    {
+     "amount": 0,
+     "code": "1130",
+     "name": "Account 1130"
+    },
+    {
+     "amount": 0,
+     "code": "1200",
+     "name": "Account 1200"
+    },
+    {
+     "amount": 0,
+     "code": "1210",
+     "name": "Account 1210"
+    }
+   ],
+   "current_liabilities": [
+    {
+     "amount": 0,
+     "code": "2000",
+     "name": "Account 2000"
+    },
+    {
+     "amount": 0,
+     "code": "2010",
+     "name": "Account 2010"
+    },
+    {
+     "amount": 0,
+     "code": "2020",
+     "name": "Account 2020"
+    },
+    {
+     "amount": 0,
+     "code": "2030",
+     "name": "Account 2030"
+    },
+    {
+     "amount": 0,
+     "code": "2040",
+     "name": "Account 2040"
+    },
+    {
+     "amount": 0,
+     "code": "VAT",
+     "name": "VAT net (2210 - 2220)"
+    }
+   ],
+   "equity": [
+    {
+     "amount": 0,
+     "code": "3000",
+     "name": "Account 3000"
+    },
+    {
+     "amount": 0,
+     "code": "3010",
+     "name": "Account 3010"
+    },
+    {
+     "amount": 0,
+     "code": "3020",
+     "name": "Account 3020"
+    },
+    {
+     "amount": 0,
+     "code": "3030",
+     "name": "Account 3030"
+    },
+    {
+     "amount": 0,
+     "code": "profit_for_period",
+     "name": "Profit for the period"
+    }
+   ],
+   "fixed_assets": [
+    {
+     "amount": 0,
+     "code": "1300",
+     "name": "Account 1300"
+    },
+    {
+     "amount": 0,
+     "code": "1310",
+     "name": "Account 1310"
+    },
+    {
+     "amount": 0,
+     "code": "1320",
+     "name": "Account 1320"
+    },
+    {
+     "amount": 0,
+     "code": "1330",
+     "name": "Account 1330"
+    },
+    {
+     "amount": 0,
+     "code": "1340",
+     "name": "Account 1340"
+    },
+    {
+     "amount": 0,
+     "code": "1350",
+     "name": "Account 1350"
+    }
+   ],
+   "long_term_liabilities": [
+    {
+     "amount": 0,
+     "code": "2100",
+     "name": "Account 2100"
+    },
+    {
+     "amount": 0,
+     "code": "2110",
+     "name": "Account 2110"
+    }
+   ]
+  },
+  "totals": {
+   "assets": 0,
+   "equity": 0,
+   "liabilities": 0,
+   "liabilities_and_equity": 0
+  },
+  "vat_net": 0
+ },
+ "empty_pl": {
+  "identity_ok": true,
+  "period": {
+   "end": "2026-12-31",
+   "start": "2026-01-01"
+  },
+  "profit": 0,
+  "report": "profit_and_loss",
+  "sections": {
+   "corporation_tax": [
+    {
+     "amount": 0,
+     "code": "2040",
+     "name": "Account 2040"
+    }
+   ],
+   "depreciation": [
+    {
+     "amount": 0,
+     "code": "6500",
+     "name": "Account 6500"
+    }
+   ],
+   "direct_costs": [
+    {
+     "amount": 0,
+     "code": "5000",
+     "name": "Account 5000"
+    },
+    {
+     "amount": 0,
+     "code": "5010",
+     "name": "Account 5010"
+    },
+    {
+     "amount": 0,
+     "code": "5020",
+     "name": "Account 5020"
+    },
+    {
+     "amount": 0,
+     "code": "5100",
+     "name": "Account 5100"
+    },
+    {
+     "amount": 0,
+     "code": "5110",
+     "name": "Account 5110"
+    }
+   ],
+   "finance_costs": [
+    {
+     "amount": 0,
+     "code": "6410",
+     "name": "Account 6410"
+    }
+   ],
+   "overheads": [
+    {
+     "amount": 0,
+     "code": "6000",
+     "name": "Account 6000"
+    },
+    {
+     "amount": 0,
+     "code": "6010",
+     "name": "Account 6010"
+    },
+    {
+     "amount": 0,
+     "code": "6020",
+     "name": "Account 6020"
+    },
+    {
+     "amount": 0,
+     "code": "6030",
+     "name": "Account 6030"
+    },
+    {
+     "amount": 0,
+     "code": "6040",
+     "name": "Account 6040"
+    },
+    {
+     "amount": 0,
+     "code": "6050",
+     "name": "Account 6050"
+    },
+    {
+     "amount": 0,
+     "code": "6100",
+     "name": "Account 6100"
+    },
+    {
+     "amount": 0,
+     "code": "6110",
+     "name": "Account 6110"
+    },
+    {
+     "amount": 0,
+     "code": "6200",
+     "name": "Account 6200"
+    },
+    {
+     "amount": 0,
+     "code": "6210",
+     "name": "Account 6210"
+    },
+    {
+     "amount": 0,
+     "code": "6220",
+     "name": "Account 6220"
+    },
+    {
+     "amount": 0,
+     "code": "6300",
+     "name": "Account 6300"
+    },
+    {
+     "amount": 0,
+     "code": "6310",
+     "name": "Account 6310"
+    },
+    {
+     "amount": 0,
+     "code": "6400",
+     "name": "Account 6400"
+    },
+    {
+     "amount": 0,
+     "code": "6510",
+     "name": "Account 6510"
+    },
+    {
+     "amount": 0,
+     "code": "6700",
+     "name": "Account 6700"
+    },
+    {
+     "amount": 0,
+     "code": "6990",
+     "name": "Account 6990"
+    }
+   ],
+   "revenue": [
+    {
+     "amount": 0,
+     "code": "4000",
+     "name": "Account 4000"
+    },
+    {
+     "amount": 0,
+     "code": "4010",
+     "name": "Account 4010"
+    },
+    {
+     "amount": 0,
+     "code": "4020",
+     "name": "Account 4020"
+    },
+    {
+     "amount": 0,
+     "code": "4030",
+     "name": "Account 4030"
+    },
+    {
+     "amount": 0,
+     "code": "4050",
+     "name": "Account 4050"
+    },
+    {
+     "amount": 0,
+     "code": "4060",
+     "name": "Account 4060"
+    }
+   ],
+   "staff_costs": [
+    {
+     "amount": 0,
+     "code": "6600",
+     "name": "Account 6600"
+    },
+    {
+     "amount": 0,
+     "code": "6610",
+     "name": "Account 6610"
+    },
+    {
+     "amount": 0,
+     "code": "6620",
+     "name": "Account 6620"
+    },
+    {
+     "amount": 0,
+     "code": "6630",
+     "name": "Account 6630"
+    }
+   ]
+  },
+  "subtotals": {
+   "gross_profit": 0,
+   "operating_profit": 0,
+   "profit_before_tax": 0
+  },
+  "totals": {
+   "corporation_tax": 0,
+   "direct_costs": 0,
+   "expenses": 0,
+   "revenue": 0
+  }
+ },
+ "empty_tb": {
+  "accounts": [],
+  "as_at": "2026-12-31",
+  "identity_ok": true,
+  "report": "trial_balance",
+  "total_credits": 0,
+  "total_debits": 0
+ },
+ "funds": {
+  "applications": [
+   {
+    "amount": 400000,
+    "code": "1300-1350",
+    "name": "Fixed asset purchases"
+   },
+   {
+    "amount": 0,
+    "code": "2100",
+    "name": "Loan repayments"
+   },
+   {
+    "amount": 0,
+    "code": "3010+3030",
+    "name": "Drawings / dividends"
+   },
+   {
+    "amount": 2475000,
+    "code": "WC",
+    "name": "Increase in working capital"
+   }
+  ],
+  "identity_ok": true,
+  "period": {
+   "end": "2026-12-31",
+   "start": "2026-01-01"
+  },
+  "report": "funds",
+  "sources": [
+   {
+    "amount": -35000,
+    "code": "PROFIT",
+    "name": "Profit for the period"
+   },
+   {
+    "amount": 10000,
+    "code": "6500",
+    "name": "Depreciation (non-fund charge)"
+   },
+   {
+    "amount": 500000,
+    "code": "2100",
+    "name": "Long-term borrowings"
+   },
+   {
+    "amount": 2400000,
+    "code": "3000",
+    "name": "Capital introduced"
+   }
+  ],
+  "totals": {
+   "applications": 2875000,
+   "sources": 2875000
+  },
+  "working_capital_split": {
+   "current_assets": 2585000,
+   "current_liabilities": 110000,
+   "net": 2475000
+  }
+ },
+ "pl": {
+  "identity_ok": true,
+  "period": {
+   "end": "2026-12-31",
+   "start": "2026-01-01"
+  },
+  "profit": -35000,
+  "report": "profit_and_loss",
+  "sections": {
+   "corporation_tax": [
+    {
+     "amount": 0,
+     "code": "2040",
+     "name": "Account 2040"
+    }
+   ],
+   "depreciation": [
+    {
+     "amount": 10000,
+     "code": "6500",
+     "name": "Account 6500"
+    }
+   ],
+   "direct_costs": [
+    {
+     "amount": 90000,
+     "code": "5000",
+     "name": "Account 5000"
+    },
+    {
+     "amount": 0,
+     "code": "5010",
+     "name": "Account 5010"
+    },
+    {
+     "amount": 0,
+     "code": "5020",
+     "name": "Account 5020"
+    },
+    {
+     "amount": 0,
+     "code": "5100",
+     "name": "Account 5100"
+    },
+    {
+     "amount": 0,
+     "code": "5110",
+     "name": "Account 5110"
+    }
+   ],
+   "finance_costs": [
+    {
+     "amount": 5000,
+     "code": "6410",
+     "name": "Account 6410"
+    }
+   ],
+   "overheads": [
+    {
+     "amount": 30000,
+     "code": "6000",
+     "name": "Account 6000"
+    },
+    {
+     "amount": 0,
+     "code": "6010",
+     "name": "Account 6010"
+    },
+    {
+     "amount": 0,
+     "code": "6020",
+     "name": "Account 6020"
+    },
+    {
+     "amount": 0,
+     "code": "6030",
+     "name": "Account 6030"
+    },
+    {
+     "amount": 0,
+     "code": "6040",
+     "name": "Account 6040"
+    },
+    {
+     "amount": 0,
+     "code": "6050",
+     "name": "Account 6050"
+    },
+    {
+     "amount": 0,
+     "code": "6100",
+     "name": "Account 6100"
+    },
+    {
+     "amount": 0,
+     "code": "6110",
+     "name": "Account 6110"
+    },
+    {
+     "amount": 0,
+     "code": "6200",
+     "name": "Account 6200"
+    },
+    {
+     "amount": 0,
+     "code": "6210",
+     "name": "Account 6210"
+    },
+    {
+     "amount": 0,
+     "code": "6220",
+     "name": "Account 6220"
+    },
+    {
+     "amount": 0,
+     "code": "6300",
+     "name": "Account 6300"
+    },
+    {
+     "amount": 0,
+     "code": "6310",
+     "name": "Account 6310"
+    },
+    {
+     "amount": 0,
+     "code": "6400",
+     "name": "Account 6400"
+    },
+    {
+     "amount": 0,
+     "code": "6510",
+     "name": "Account 6510"
+    },
+    {
+     "amount": 0,
+     "code": "6700",
+     "name": "Account 6700"
+    },
+    {
+     "amount": 0,
+     "code": "6990",
+     "name": "Account 6990"
+    }
+   ],
+   "revenue": [
+    {
+     "amount": 100000,
+     "code": "4000",
+     "name": "Account 4000"
+    },
+    {
+     "amount": 0,
+     "code": "4010",
+     "name": "Account 4010"
+    },
+    {
+     "amount": 0,
+     "code": "4020",
+     "name": "Account 4020"
+    },
+    {
+     "amount": 0,
+     "code": "4030",
+     "name": "Account 4030"
+    },
+    {
+     "amount": 0,
+     "code": "4050",
+     "name": "Account 4050"
+    },
+    {
+     "amount": 0,
+     "code": "4060",
+     "name": "Account 4060"
+    }
+   ],
+   "staff_costs": [
+    {
+     "amount": 0,
+     "code": "6600",
+     "name": "Account 6600"
+    },
+    {
+     "amount": 0,
+     "code": "6610",
+     "name": "Account 6610"
+    },
+    {
+     "amount": 0,
+     "code": "6620",
+     "name": "Account 6620"
+    },
+    {
+     "amount": 0,
+     "code": "6630",
+     "name": "Account 6630"
+    }
+   ]
+  },
+  "subtotals": {
+   "gross_profit": 10000,
+   "operating_profit": -30000,
+   "profit_before_tax": -35000
+  },
+  "totals": {
+   "corporation_tax": 0,
+   "direct_costs": 90000,
+   "expenses": 45000,
+   "revenue": 100000
+  }
+ },
+ "tb": {
+  "accounts": [
+   {
+    "balance": 191000,
+    "class": "Asset (Bank)",
+    "code": "1000",
+    "credit": 0,
+    "debit": 191000,
+    "name": "Account 1000"
+   },
+   {
+    "balance": 120000,
+    "class": "Asset (CurrentAsset)",
+    "code": "1100",
+    "credit": 0,
+    "debit": 120000,
+    "name": "Account 1100"
+   },
+   {
+    "balance": 4000,
+    "class": "Asset (CurrentAsset)",
+    "code": "1110",
+    "credit": 0,
+    "debit": 4000,
+    "name": "Account 1110"
+   },
+   {
+    "balance": 50000,
+    "class": "Asset (FixedAsset)",
+    "code": "1310",
+    "credit": 0,
+    "debit": 50000,
+    "name": "Account 1310"
+   },
+   {
+    "balance": 250000,
+    "class": "Asset (FixedAsset)",
+    "code": "1320",
+    "credit": 0,
+    "debit": 250000,
+    "name": "Account 1320"
+   },
+   {
+    "balance": -50000,
+    "class": "Asset (FixedAsset)",
+    "code": "1360",
+    "credit": 50000,
+    "debit": 0,
+    "name": "Account 1360"
+   },
+   {
+    "balance": -100000,
+    "class": "Liability (CurrentLiability)",
+    "code": "2000",
+    "credit": 100000,
+    "debit": 0,
+    "name": "Account 2000"
+   },
+   {
+    "balance": -25000,
+    "class": "Liability (CurrentLiability)",
+    "code": "2010",
+    "credit": 25000,
+    "debit": 0,
+    "name": "Account 2010"
+   },
+   {
+    "balance": -36100,
+    "class": "Liability (CurrentLiability)",
+    "code": "2040",
+    "credit": 36100,
+    "debit": 0,
+    "name": "Account 2040"
+   },
+   {
+    "balance": -100000,
+    "class": "Liability (LongTermLiability)",
+    "code": "2100",
+    "credit": 100000,
+    "debit": 0,
+    "name": "Account 2100"
+   },
+   {
+    "balance": -2000,
+    "class": "Liability (CurrentLiability)",
+    "code": "2210",
+    "credit": 2000,
+    "debit": 0,
+    "name": "Account 2210"
+   },
+   {
+    "balance": 2000,
+    "class": "Liability (CurrentLiability)",
+    "code": "2220",
+    "credit": 0,
+    "debit": 2000,
+    "name": "Account 2220"
+   },
+   {
+    "balance": -150000,
+    "class": "Equity (Equity)",
+    "code": "3000",
+    "credit": 150000,
+    "debit": 0,
+    "name": "Account 3000"
+   },
+   {
+    "balance": -153900,
+    "class": "Equity (Equity)",
+    "code": "3020",
+    "credit": 153900,
+    "debit": 0,
+    "name": "Account 3020"
+   }
+  ],
+  "as_at": "2026-12-31",
+  "identity_ok": true,
+  "report": "trial_balance",
+  "total_credits": 617000,
+  "total_debits": 617000
+ }
+}

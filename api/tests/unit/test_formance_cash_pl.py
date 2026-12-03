@@ -77,6 +77,11 @@ def test_a_cash_entitys_formance_pl_is_the_settlement_view() -> None:
             return_value=(ENTITY_ID, "entity-abc123"),
         ),
         patch(
+            "src.routes.formance_reports.discover_assets",
+            new_callable=AsyncMock,
+            return_value=["GBP/2"],
+        ),
+        patch(
             "src.services.report_service.ReportService.run_pl",
             new_callable=AsyncMock,
             return_value=_report("cash"),
@@ -105,6 +110,11 @@ def test_an_accrual_entity_still_goes_through_the_engine() -> None:
             "src.routes.formance_reports._resolve_scope",
             new_callable=AsyncMock,
             return_value=(ENTITY_ID, "entity-abc123"),
+        ),
+        patch(
+            "src.routes.formance_reports.discover_assets",
+            new_callable=AsyncMock,
+            return_value=["GBP/2"],
         ),
         patch(
             "src.routes.formance_reports.generate_pl",

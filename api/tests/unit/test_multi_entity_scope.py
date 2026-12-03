@@ -684,6 +684,16 @@ def _clear_overrides() -> None:
     yield
     app.dependency_overrides.clear()
 
+@pytest.fixture(autouse=True)
+def _single_asset_discovery(monkeypatch) -> None:
+    """P12 discovery is orthogonal to these route-shape tests."""
+    from src.routes import formance_reports as frr
+
+    monkeypatch.setattr(
+        frr, "discover_assets", AsyncMock(return_value=["GBP/2"])
+    )
+
+
 
 def _ambiguous_get_active_entity() -> AsyncMock:
     return AsyncMock(side_effect=AmbiguousEntityError([ENTITY_A, ENTITY_B]))

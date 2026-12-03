@@ -17,8 +17,10 @@ one active entity without an explicit id is a 409
 from __future__ import annotations
 
 import logging
+import re
 import uuid
 from datetime import date
+from decimal import Decimal, InvalidOperation
 from typing import Any, Optional
 
 from fastapi import APIRouter, Depends, Query
@@ -39,6 +41,7 @@ from src.services.entity_service import (
 from src.services.formance_client import formance_client
 from src.services.formance_reports import (
     ReportEngineError,
+    discover_assets,
     generate_ap_aging,
     generate_ar_aging,
     generate_bs,
@@ -51,6 +54,7 @@ from src.services.formance_reports import (
 from src.services.transaction_service import TransactionService
 from src.tenancy.scope import isolated
 from src.middleware.permissions import PermissionRoute
+from src.validators.transaction import ASSET_PATTERN
 
 logger = logging.getLogger(__name__)
 
@@ -79,6 +83,25 @@ COA_CROSS_CHECK_NOTE = (
     "CoA rows are the Postgres source of record; balances are read from "
     "the Formance ledger."
 )
+
+# P12: a multi-asset book is one report per asset. The Postgres engine has
+# no asset dimension, so a cross-check against it would compare one asset
+# with a cross-asset total — a false diff. The envelope says so instead.
+MULTI_ASSET_CROSS_CHECK_NOTE = (
+    "multi-asset report: one statement per asset. The Postgres engine "
+    "aggregates by code with no asset dimension, so no per-asset "
+    "cross-check is computed (a diff against a cross-asset total would be "
+    "false)."
+)
+
+ASSET_SCOPED_CROSS_CHECK_NOTE = (
+    "asset-scoped report: the Postgres engine has no per-asset view, so "
+    "this cross-check compares the base-currency Postgres total."
+)
+
+# Report types that can be presented per asset (P12). Aging stays
+# document-level and refuses an asset scope (see _run_aging_report).
+ASSET_REPORT_TYPES = FLOW_TYPES + BALANCE_TYPES
 
 
 async def _resolve_scope(
@@ -199,11 +222,20 @@ async def _run_aging_report(
     )
 
 
+def _nonzero_balance(raw: Any) -> bool:
+    """True when a Formance balance string is not zero (P12 discovery)."""
+    try:
+        return Decimal(str(raw)) != 0
+    except (InvalidOperation, TypeError, ValueError):
+        return True
+
+
 async def _run_coa_report(
     db: AsyncSession,
     scope_id: Optional[uuid.UUID],
     ledger: str,
     as_at: Optional[date],
+    asset: Optional[str] = None,
 ) -> JSONResponse:
     """Contract F39 — the Chart of Accounts report.
 
@@ -214,6 +246,11 @@ async def _run_coa_report(
     Formance posting).  A Formance read failure degrades to empty balances
     and used=False — the report never crashes because the ledger is down
     (the same no-crash contract as the sibling reports' missing scope).
+
+    P12: ``asset`` returns that asset's balances and makes ``balance`` that
+    asset's figure.  With no asset and more than one asset present, the
+    report refuses by name (the assets it holds) and tells the caller to
+    pass ``asset`` — it never presents one code's pence as cents.
     """
     as_of = as_at or date.today()
 
@@ -237,15 +274,85 @@ async def _run_coa_report(
         balances = item.get("balances")
         if isinstance(balances, dict):
             balance_by_address[address] = {
-                str(asset): str(value) for asset, value in balances.items()
+                str(name): str(value) for name, value in balances.items()
             }
+
+    # P12: one asset at a time. Discovery uses the nonzero balances the
+    # ledger actually holds; an explicit asset must be one of them.
+    present_assets = sorted(
+        {
+            name
+            for address_balances in balance_by_address.values()
+            for name, raw in address_balances.items()
+            if _nonzero_balance(raw)
+        }
+    )
+    if asset is not None and asset not in present_assets:
+        return JSONResponse(
+            status_code=422,
+            content={
+                "type": "invalid_asset",
+                "message": (
+                    f"asset {asset!r} is not present in ledger {ledger!r}; "
+                    "present assets: "
+                    + (", ".join(present_assets) or "none")
+                ),
+            },
+        )
+    if asset is None:
+        offenders = sorted(
+            address
+            for address, address_balances in balance_by_address.items()
+            if sum(
+                1
+                for raw in address_balances.values()
+                if _nonzero_balance(raw)
+            )
+            > 1
+        )
+        if offenders:
+            return JSONResponse(
+                status_code=422,
+                content={
+                    "type": "report_engine_error",
+                    "message": (
+                        "cannot express one figure for a code holding unlike "
+                        "assets: "
+                        + "; ".join(
+                            f"{address} holds "
+                            + ", ".join(sorted(balance_by_address[address]))
+                            for address in offenders
+                        )
+                        + " — pass asset=<CODE>/<precision> (one of "
+                        + (", ".join(present_assets) or "none")
+                        + ")"
+                    ),
+                },
+            )
 
     rows: list[dict[str, Any]] = []
     for account in accounts:
         balances = balance_by_address.get(account.code, {})
-        # The engine's asset convention is "GBP/2" (ledger_parity's
-        # DEFAULT_EXPECTED_ASSET); prefer it, fall back to a plain "GBP".
-        balance = balances.get("GBP/2", balances.get("GBP"))
+        if asset is not None:
+            balances = {
+                name: value
+                for name, value in balances.items()
+                if name == asset
+            }
+            balance = balances.get(asset)
+        else:
+            nonzero = {
+                name: value
+                for name, value in balances.items()
+                if _nonzero_balance(value)
+            }
+            if len(nonzero) == 1:
+                balance = next(iter(nonzero.values()))
+            else:
+                # The engine's asset convention is "GBP/2"
+                # (ledger_parity's DEFAULT_EXPECTED_ASSET); prefer it,
+                # fall back to a plain "GBP".
+                balance = balances.get("GBP/2", balances.get("GBP"))
 
         used = False
         postgres = await TransactionService.list_for_account(
@@ -332,6 +439,10 @@ async def formance_report(
     entity_id: Optional[uuid.UUID] = Query(
         None, description="Entity scope (required when several are active)"
     ),
+    # Plain default (not Query(None)): FastAPI still exposes it as a query
+    # parameter, while a direct call that omits it gets real None instead
+    # of the Query sentinel — the integration tests call this function.
+    asset: Optional[str] = None,
     db: AsyncSession = Depends(get_db),
 ) -> JSONResponse:
     """Run one of the eight Formance reports and cross-check against Postgres.
@@ -346,6 +457,12 @@ async def formance_report(
     profit-for-period line. P&L/BS/TB additionally run
     verify_against_postgres and include the diff list; cash-flow/funds
     have no Postgres equivalent.
+
+    P12: every statement is computed per asset.  A single-asset book with
+    no ``asset`` returns byte-identically; a multi-asset book with no
+    ``asset`` returns an envelope of one report per asset (never a summed
+    figure), and ``asset`` selects one.  An unknown asset is a 422 naming
+    the present assets, not an empty report.
     """
     if report_type not in VALID_REPORT_TYPES:
         return JSONResponse(
@@ -355,6 +472,18 @@ async def formance_report(
                 "message": (
                     f"unknown report type {report_type!r}; valid: "
                     + ", ".join(VALID_REPORT_TYPES)
+                ),
+            },
+        )
+
+    if asset is not None and re.fullmatch(ASSET_PATTERN, asset) is None:
+        return JSONResponse(
+            status_code=422,
+            content={
+                "type": "invalid_asset",
+                "message": (
+                    f"invalid asset {asset!r}; expected '<CODE>/<precision>' "
+                    "(e.g. GBP/2, JPY/0, BTC/8)"
                 ),
             },
         )
@@ -386,13 +515,24 @@ async def formance_report(
     # balance types) and are served by the F9 engine's ledger-derived
     # aging generators; they never reach the engine dispatch below.
     if report_type in AGING_TYPES:
+        if asset is not None:
+            return JSONResponse(
+                status_code=422,
+                content={
+                    "type": "unsupported_asset_scope",
+                    "message": (
+                        "aged receivables/payables are document-level reports "
+                        "and are not per-asset; omit asset"
+                    ),
+                },
+            )
         return await _run_aging_report(db, report_type, scope_id, ledger, as_at)
 
     # Contract F39 — the Chart of Accounts report is served straight from
     # the Postgres COA + the Formance balances; it never reaches the
     # engine dispatch below.
     if report_type in COA_TYPES:
-        return await _run_coa_report(db, scope_id, ledger, as_at)
+        return await _run_coa_report(db, scope_id, ledger, as_at, asset)
 
     if report_type in FLOW_TYPES and (period_start is None or period_end is None):
         period_end = period_end or date.today()
@@ -411,6 +551,45 @@ async def formance_report(
         bs_period_start = await _entity_fiscal_start(
             db, scope_id, as_at or date.today()
         )
+
+    # P12: discover the assets actually present, then either validate the
+    # caller's choice or (no choice, more than one asset) build the
+    # per-asset envelope below. Discovery uses the SAME scope and window
+    # the report will use.
+    report_assets: list[str] = []
+    if report_type in ASSET_REPORT_TYPES:
+        try:
+            report_assets = await discover_assets(
+                db,
+                ledger,
+                as_at=(
+                    as_at or date.today()
+                    if report_type in BALANCE_TYPES
+                    else None
+                ),
+                period_start=(
+                    period_start if report_type in FLOW_TYPES else None
+                ),
+                period_end=period_end if report_type in FLOW_TYPES else None,
+            )
+        except ReportEngineError as exc:
+            return JSONResponse(
+                status_code=422,
+                content={"type": "report_engine_error", "message": str(exc)},
+            )
+
+        if asset is not None and asset not in report_assets:
+            return JSONResponse(
+                status_code=422,
+                content={
+                    "type": "invalid_asset",
+                    "message": (
+                        f"asset {asset!r} is not present in this report's "
+                        "window; present assets: "
+                        + (", ".join(report_assets) or "none")
+                    ),
+                },
+            )
 
     # Contract F64-1: a cash entity's P&L is served by the Postgres settlement
     # view. The Formance engine reads accrual postings only, so there is no
@@ -435,6 +614,23 @@ async def formance_report(
             basis_known = False
             entity = None
         if entity is not None and getattr(entity, "accounting_basis", None) == "cash":
+            # P12: the cash P&L is a Postgres settlement total with no
+            # asset dimension. Serving it for ONE asset, or for a
+            # multi-asset book, would present a cross-asset total as that
+            # asset's — refuse rather than mislabel.
+            if asset is not None or len(report_assets) > 1:
+                return JSONResponse(
+                    status_code=422,
+                    content={
+                        "type": "unsupported_asset_scope",
+                        "message": (
+                            "cash-basis P&L is computed by the Postgres engine, "
+                            "which has no per-asset view; this report cannot be "
+                            "asset-scoped. Present assets: "
+                            + (", ".join(report_assets) or "none")
+                        ),
+                    },
+                )
             request = ReportRunRequest(
                 template_name="profit_and_loss",
                 start_date=period_start,
@@ -494,8 +690,54 @@ async def formance_report(
     else:
         generator, kwargs = generate_tb, {"as_at": as_at or date.today()}
 
+    # P12: a multi-asset book with no explicit asset gets one complete,
+    # independently identity-checked statement per asset — never a total
+    # that adds pence to cents.
+    if asset is None and len(report_assets) > 1:
+        reports: dict[str, Any] = {}
+        identities: dict[str, Any] = {}
+        for report_asset in report_assets:
+            try:
+                inner = await generator(
+                    db,
+                    ledger,
+                    entity_id=scope_id,
+                    asset=report_asset,
+                    **kwargs,
+                )
+            except ReportEngineError as exc:
+                return JSONResponse(
+                    status_code=422,
+                    content={
+                        "type": "report_engine_error",
+                        "message": f"{report_asset}: {exc}",
+                    },
+                )
+            reports[report_asset] = jsonable_encoder(inner)
+            identities[report_asset] = {
+                "identity_ok": bool(inner.get("identity_ok"))
+            }
+        return JSONResponse(
+            status_code=200,
+            content={
+                "report_type": report_type,
+                "asset": None,
+                "multi_asset": True,
+                "assets": report_assets,
+                "reports": reports,
+                "identities": identities,
+                "cross_check": {
+                    "diffs": [],
+                    "ok": None,
+                    "note": MULTI_ASSET_CROSS_CHECK_NOTE,
+                },
+            },
+        )
+
     try:
-        report = await generator(db, ledger, entity_id=scope_id, **kwargs)
+        report = await generator(
+            db, ledger, entity_id=scope_id, asset=asset, **kwargs
+        )
     except ReportEngineError as exc:
         return JSONResponse(
             status_code=422,
@@ -532,6 +774,8 @@ async def formance_report(
                     },
                 )
             cross_check = {"diffs": diffs, "ok": not bool(diffs)}
+            if asset is not None:
+                cross_check["note"] = ASSET_SCOPED_CROSS_CHECK_NOTE
     else:
         cross_check = {
             "diffs": [],
