@@ -87,6 +87,21 @@ class CredentialMetadata:
 
 
 @dataclass(frozen=True)
+class CredentialAuditEntry:
+    """One audit row as a read returns it: field *names*, never values."""
+
+    id: uuid.UUID
+    credential_id: uuid.UUID | None
+    actor_user_id: uuid.UUID | None
+    action: str
+    provider_id: str
+    scope_type: str
+    name: str
+    detail: dict[str, Any]
+    created_at: datetime
+
+
+@dataclass(frozen=True)
 class ResolvedCredential:
     """A decrypted credential handed to code that is entitled to use it."""
 
@@ -597,3 +612,58 @@ async def resolve_credential(
             )
 
     return None
+
+
+async def list_audit_entries(
+    db: AsyncSession,
+    *,
+    scope_type: ScopeType,
+    owner_id: uuid.UUID,
+    limit: int = 50,
+) -> list[CredentialAuditEntry]:
+    """Return one owner's audit trail, newest first.
+
+    The join exists only to prove the credential belongs to ``owner_id``; the
+    select list is the audit table's own columns, so a ciphertext is never
+    loaded into memory on this path.  ``detail`` is returned exactly as stored
+    (field names, provider, scope, name) -- nothing here adds a value.
+    """
+    owner_column = _owner_column(scope_type)
+    stmt = (
+        select(
+            IntegrationCredentialAudit.id,
+            IntegrationCredentialAudit.credential_id,
+            IntegrationCredentialAudit.actor_user_id,
+            IntegrationCredentialAudit.action,
+            IntegrationCredentialAudit.provider_id,
+            IntegrationCredentialAudit.scope_type,
+            IntegrationCredentialAudit.name,
+            IntegrationCredentialAudit.detail,
+            IntegrationCredentialAudit.created_at,
+        )
+        .join(
+            IntegrationCredential,
+            IntegrationCredentialAudit.credential_id == IntegrationCredential.id,
+        )
+        .where(
+            IntegrationCredential.scope_type == scope_type,
+            owner_column == owner_id,
+        )
+        .order_by(IntegrationCredentialAudit.created_at.desc())
+        .limit(limit)
+    )
+    rows = (await db.execute(stmt)).all()
+    return [
+        CredentialAuditEntry(
+            id=row.id,
+            credential_id=row.credential_id,
+            actor_user_id=row.actor_user_id,
+            action=row.action,
+            provider_id=row.provider_id,
+            scope_type=row.scope_type,
+            name=row.name,
+            detail=row.detail,
+            created_at=row.created_at,
+        )
+        for row in rows
+    ]

@@ -117,7 +117,7 @@ def test_matrix_covers_every_declared_perm_module() -> None:
     declared = {entry["perm_module"] for entry in manifest}
     matrix = set(MODULE_PERMISSIONS)
 
-    assert len(declared) == 29, sorted(declared - matrix)
+    assert len(declared) == 30, sorted(declared - matrix)
     assert not declared - matrix, "module declared by a route but missing from MODULE_PERMISSIONS"
 
     # Both directions now agree exactly: every matrix row is declared by at

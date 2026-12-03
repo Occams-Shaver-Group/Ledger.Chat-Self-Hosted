@@ -51,6 +51,10 @@ def has_permission(user_role: str, required_role: str) -> bool:
 # We use the permission mapping from the requirements spec.
 MODULE_PERMISSIONS: dict[str, dict[str, str]] = {
     "coa":                {"read": "viewer",     "write": "accountant"},
+    # CONTRACT-KEYS-2 — the credential vault. Every authenticated role may keep
+    # its own key; the entity routes add require_role("owner","admin") in the
+    # handler and the user routes are self-only in the service.
+    "credentials":        {"read": "viewer",     "write": "viewer"},
     "transactions":       {"read": "viewer",     "write": "accountant"},
     "contacts":           {"read": "viewer",     "write": "accountant"},
     "bank":               {"read": "viewer",     "write": "bookkeeper"},

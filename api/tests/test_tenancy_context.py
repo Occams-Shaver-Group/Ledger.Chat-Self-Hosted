@@ -339,16 +339,18 @@ def test_the_socket_binds_its_own_entity_scope() -> None:
 def test_every_entity_scoped_route_in_the_manifest_is_bound() -> None:
     """A number a reader should be able to check, and to see move.
 
-    139 = the 138 HTTP entity routes plus the chat WebSocket; P9's six
-    document routes are the newest HTTP routes, moved out of ``tenant`` when
-    the owner reversed T7 §5 and made documents attributable (it was 133 after
-    point 6's four inventory routes, 129 after P3's invoice settlements read,
-    and 127 before the T8 matrix moved
-    ``/entities/{entity_id}/tax-registrations`` out of ``tenant`` once the
-    binding learned to read a path parameter).
+    144 = the 143 HTTP entity routes plus the chat WebSocket. The five new
+    credential entity routes (CONTRACT-KEYS-2: ``/admin/credentials/entity``,
+    its ``/{credential_id}`` pair, and ``/admin/credentials/audit/entity``)
+    moved it 139 -> 144; before that, P9's six document routes were the newest
+    HTTP routes, moved out of ``tenant`` when the owner reversed T7 §5 and
+    made documents attributable (it was 133 after point 6's four inventory
+    routes, 129 after P3's invoice settlements read, and 127 before the T8
+    matrix moved ``/entities/{entity_id}/tax-registrations`` out of ``tenant``
+    once the binding learned to read a path parameter).
     """
     scoped = [r for r in _manifest() if r["scope"] in ENTITY_SCOPES]
-    assert len(scoped) == 139, len(scoped)
+    assert len(scoped) == 144, len(scoped)
     assert {r["scope"] for r in scoped} == {"entity:required", "entity:optional"}
 
 

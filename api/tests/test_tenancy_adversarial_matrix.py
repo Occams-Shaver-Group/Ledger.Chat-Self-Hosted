@@ -136,15 +136,18 @@ def _binding_refusal(response: Any) -> bool:
 
 def test_the_matrix_is_generated_and_non_trivial() -> None:
     """A matrix that quietly stopped generating would pass forever."""
-    # 138 entity-scoped HTTP routes + 26 others = the 164 HTTP routes; the
-    # 165th manifest entry is the chat WebSocket, which is exercised by its own
-    # tests because a socket has no HTTP status to assert. Point 6 added the
-    # four inventory routes (three paths) to the entity-scoped set, and P9
-    # moved the six document routes out of ``tenant`` once documents became
-    # attributable (T7 §5, reversed).
-    assert len(ENTITY_ROUTES) == 138, len(ENTITY_ROUTES)
-    assert len(NON_ENTITY_ROUTES) == 26, len(NON_ENTITY_ROUTES)
-    assert len(ENTITY_ROUTES) + len(NON_ENTITY_ROUTES) == 164
+    # 143 entity-scoped HTTP routes + 32 others = the 175 HTTP routes; the
+    # 176th manifest entry is the chat WebSocket, which is exercised by its own
+    # tests because a socket has no HTTP status to assert. CONTRACT-KEYS-2's
+    # five credential entity routes (GET/POST ``/admin/credentials/entity``,
+    # PUT/DELETE ``/admin/credentials/entity/{credential_id}`` and
+    # GET ``/admin/credentials/audit/entity``) are the newest members. Before
+    # them, point 6 added the four inventory routes (three paths) to the
+    # entity-scoped set, and P9 moved the six document routes out of ``tenant``
+    # once documents became attributable (T7 §5, reversed).
+    assert len(ENTITY_ROUTES) == 143, len(ENTITY_ROUTES)
+    assert len(NON_ENTITY_ROUTES) == 32, len(NON_ENTITY_ROUTES)
+    assert len(ENTITY_ROUTES) + len(NON_ENTITY_ROUTES) == 175
 
 
 @pytest.mark.parametrize(

@@ -27,6 +27,7 @@ from src.routes.chat import router as chat_router
 from src.routes.chat import ws_router as chat_ws_router
 from src.routes.coa import router as coa_router
 from src.routes.contacts import router as contacts_router
+from src.routes.credentials import router as credentials_router
 from src.routes.documents import router as documents_router
 from src.routes.entities import public_router as entities_public_router
 from src.routes.entities import router as entities_router
@@ -162,6 +163,10 @@ app.include_router(chat_router, dependencies=_AUTH)
 app.include_router(chat_ws_router)
 app.include_router(coa_router, dependencies=_AUTH)
 app.include_router(contacts_router, dependencies=_AUTH)
+# CONTRACT-KEYS-2 — the admin credential vault. Secrets are write-only: every
+# response is metadata. User routes are self-only; entity routes are
+# owner/admin and bound to the requested entity.
+app.include_router(credentials_router, dependencies=_AUTH)
 app.include_router(documents_router, dependencies=_AUTH)
 # setup-options is the ONE public route in the entities module (D.1: the Add
 # Company form loads it before any other call). It is included FIRST and with

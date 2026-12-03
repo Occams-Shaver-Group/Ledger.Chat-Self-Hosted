@@ -600,6 +600,116 @@
     "scope": "entity:required"
   },
   {
+    "access": "read",
+    "auth": "authenticated",
+    "function": "list_providers",
+    "method": "GET",
+    "module": "src/routes/credentials.py",
+    "path": "/api/v1/admin/credentials/providers",
+    "perm_module": "credentials",
+    "scope": "self"
+  },
+  {
+    "access": "read",
+    "auth": "authenticated",
+    "function": "list_user_credentials",
+    "method": "GET",
+    "module": "src/routes/credentials.py",
+    "path": "/api/v1/admin/credentials/user",
+    "perm_module": "credentials",
+    "scope": "self"
+  },
+  {
+    "access": "write",
+    "auth": "authenticated",
+    "function": "create_user_credential",
+    "method": "POST",
+    "module": "src/routes/credentials.py",
+    "path": "/api/v1/admin/credentials/user",
+    "perm_module": "credentials",
+    "scope": "self"
+  },
+  {
+    "access": "write",
+    "auth": "authenticated",
+    "function": "rotate_user_credential",
+    "method": "PUT",
+    "module": "src/routes/credentials.py",
+    "path": "/api/v1/admin/credentials/user/{credential_id}",
+    "perm_module": "credentials",
+    "scope": "self"
+  },
+  {
+    "access": "write",
+    "auth": "authenticated",
+    "function": "revoke_user_credential",
+    "method": "DELETE",
+    "module": "src/routes/credentials.py",
+    "path": "/api/v1/admin/credentials/user/{credential_id}",
+    "perm_module": "credentials",
+    "scope": "self"
+  },
+  {
+    "access": "read",
+    "auth": "authenticated",
+    "function": "list_entity_credentials",
+    "method": "GET",
+    "module": "src/routes/credentials.py",
+    "path": "/api/v1/admin/credentials/entity",
+    "perm_module": "credentials",
+    "scope": "entity:required"
+  },
+  {
+    "access": "write",
+    "auth": "authenticated",
+    "function": "create_entity_credential",
+    "method": "POST",
+    "module": "src/routes/credentials.py",
+    "path": "/api/v1/admin/credentials/entity",
+    "perm_module": "credentials",
+    "scope": "entity:required"
+  },
+  {
+    "access": "write",
+    "auth": "authenticated",
+    "function": "rotate_entity_credential",
+    "method": "PUT",
+    "module": "src/routes/credentials.py",
+    "path": "/api/v1/admin/credentials/entity/{credential_id}",
+    "perm_module": "credentials",
+    "scope": "entity:required"
+  },
+  {
+    "access": "write",
+    "auth": "authenticated",
+    "function": "revoke_entity_credential",
+    "method": "DELETE",
+    "module": "src/routes/credentials.py",
+    "path": "/api/v1/admin/credentials/entity/{credential_id}",
+    "perm_module": "credentials",
+    "scope": "entity:required"
+  },
+  {
+    "access": "read",
+    "auth": "authenticated",
+    "function": "list_user_audit",
+    "method": "GET",
+    "module": "src/routes/credentials.py",
+    "path": "/api/v1/admin/credentials/audit/user",
+    "perm_module": "credentials",
+    "scope": "self"
+  },
+  {
+    "access": "read",
+    "auth": "authenticated",
+    "function": "list_entity_audit",
+    "method": "GET",
+    "module": "src/routes/credentials.py",
+    "path": "/api/v1/admin/credentials/audit/entity",
+    "perm_module": "credentials",
+    "scope": "entity:required"
+  },
+  {
     "access": "write",
     "auth": "authenticated",
     "function": "upload_document",

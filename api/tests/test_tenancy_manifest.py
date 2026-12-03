@@ -80,6 +80,7 @@ TAXONOMY: dict[str, tuple[str, str]] = {
     "chat": ("entity:required", "authenticated"),
     "coa": ("entity:required", "authenticated"),
     "contacts": ("entity:required", "authenticated"),
+    "credentials": ("self", "authenticated"),
     "documents": ("entity:required", "authenticated"),
     "entities": ("tenant", "authenticated"),
     "formance_reports": ("entity:required", "authenticated"),
@@ -115,6 +116,21 @@ TAXONOMY_OVERRIDES: dict[tuple[str, str], tuple[str, str]] = {
     # raised on its query. Once the binding learned to read a path parameter,
     # the honest declaration became ``entity:required``.
     ("entities", "/api/v1/entities/{entity_id}/tax-registrations"): (
+        "entity:required",
+        "authenticated",
+    ),
+    # CONTRACT-KEYS-2: the credential vault's company-key routes bind an entity
+    # (``X-Entity-Id`` or ``entity_id``) and are owner/admin-only. The catalog,
+    # the user routes and the user audit keep the module's ``self`` row.
+    ("credentials", "/api/v1/admin/credentials/entity"): (
+        "entity:required",
+        "authenticated",
+    ),
+    ("credentials", "/api/v1/admin/credentials/entity/{credential_id}"): (
+        "entity:required",
+        "authenticated",
+    ),
+    ("credentials", "/api/v1/admin/credentials/audit/entity"): (
         "entity:required",
         "authenticated",
     ),
