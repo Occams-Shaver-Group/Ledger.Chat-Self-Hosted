@@ -973,6 +973,112 @@ def _admin_passthrough(resp: httpx.Response) -> JSONResponse:
     return JSONResponse(status_code=resp.status_code, content=payload)
 
 
+# ---------------------------------------------------------------------------
+# Credential vault proxy (Contract KEYS-4) — the nine explicit credential
+# paths and nothing else.  Session-first: _admin_auth_headers() forwards the
+# caller's own token, and the API remains the authority on role, scope and
+# ownership.  A secret is only ever in the request body on its way upstream:
+# nothing here reads, echoes or logs a body.  Writes are refused locally in
+# sandbox mode so the API never sees the attempt; GET may forward and the API
+# still enforces role and entity.
+# ---------------------------------------------------------------------------
+
+CREDENTIAL_API_PREFIX = "/api/v1/admin/credentials"
+
+
+async def _forward_credential(
+    method: str,
+    path: str,
+    *,
+    body: dict | None = None,
+    params: dict | None = None,
+) -> JSONResponse:
+    """Forward one credential request; status and JSON pass through unchanged."""
+    if method != "GET" and _sandbox_mode():
+        return _sandbox_read_only()
+    headers = await _admin_auth_headers()
+    url = f"{API_BASE_URL}{CREDENTIAL_API_PREFIX}{path}"
+    try:
+        client = _get_upstream_client()
+        resp = await client.request(
+            method, url, headers=headers, json=body, params=params
+        )
+    except httpx.HTTPError as exc:
+        return _admin_unreachable(exc)
+    return _admin_passthrough(resp)
+
+
+@app.get("/api/admin/credentials/providers")
+async def credential_providers():
+    """GET -> /providers (the catalog; it holds no values)."""
+    return await _forward_credential("GET", "/providers")
+
+
+@app.get("/api/admin/credentials/user")
+async def list_user_credentials_proxy():
+    """GET -> /user (the caller's own metadata only)."""
+    return await _forward_credential("GET", "/user")
+
+
+@app.post("/api/admin/credentials/user")
+async def create_user_credential_proxy(data: dict):
+    """POST -> /user (body forwarded verbatim, never read or logged here)."""
+    return await _forward_credential("POST", "/user", body=data)
+
+
+@app.put("/api/admin/credentials/user/{credential_id}")
+async def rotate_user_credential_proxy(credential_id: str, data: dict):
+    """PUT -> /user/{credential_id} (full field replacement)."""
+    return await _forward_credential(
+        "PUT", f"/user/{credential_id}", body=data
+    )
+
+
+@app.delete("/api/admin/credentials/user/{credential_id}")
+async def revoke_user_credential_proxy(credential_id: str):
+    """DELETE -> /user/{credential_id} (soft revoke upstream)."""
+    return await _forward_credential("DELETE", f"/user/{credential_id}")
+
+
+@app.get("/api/admin/credentials/entity")
+async def list_entity_credentials_proxy(request: Request):
+    """GET -> /entity (the selected company's metadata; owner/admin)."""
+    return await _forward_credential(
+        "GET", "/entity", params=dict(request.query_params)
+    )
+
+
+@app.post("/api/admin/credentials/entity")
+async def create_entity_credential_proxy(data: dict, request: Request):
+    """POST -> /entity (body + the caller's entity query, untouched)."""
+    return await _forward_credential(
+        "POST", "/entity", body=data, params=dict(request.query_params)
+    )
+
+
+@app.put("/api/admin/credentials/entity/{credential_id}")
+async def rotate_entity_credential_proxy(
+    credential_id: str, data: dict, request: Request
+):
+    """PUT -> /entity/{credential_id} (query + body forwarded)."""
+    return await _forward_credential(
+        "PUT",
+        f"/entity/{credential_id}",
+        body=data,
+        params=dict(request.query_params),
+    )
+
+
+@app.delete("/api/admin/credentials/entity/{credential_id}")
+async def revoke_entity_credential_proxy(
+    credential_id: str, request: Request
+):
+    """DELETE -> /entity/{credential_id} (query forwarded)."""
+    return await _forward_credential(
+        "DELETE", f"/entity/{credential_id}", params=dict(request.query_params)
+    )
+
+
 @app.post("/api/entities")
 async def create_entity(data: dict, request: Request):
     """POST → /api/v1/entities/ (body + admin header; query string forwarded)."""

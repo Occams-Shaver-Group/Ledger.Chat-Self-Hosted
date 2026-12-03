@@ -710,6 +710,49 @@
   .admin-row { display:flex; gap:9px; align-items:flex-end; }
   .admin-row > div { flex:1; min-width:0; }
   .admin-error { color:var(--red); font-size:12px; line-height:1.5; min-height:16px; }
+  /* ── F4 — API keys (admin credential vault) ── */
+  .cred-note { font-size:12px; color:var(--text-dim3); line-height:1.45; margin:4px 0 12px; }
+  .cred-tabs { display:flex; gap:8px; margin-bottom:12px; }
+  .cred-tab {
+    flex:1; background:var(--surface5); color:var(--text3);
+    border:1px solid var(--border5); border-radius:9px; padding:8px 10px;
+    font-size:12.5px; font-weight:600; cursor:pointer; font-family:inherit;
+  }
+  .cred-tab:hover { background:#1f2228; }
+  .cred-tab.active {
+    background:var(--accent-tint2); color:var(--accent);
+    border-color:var(--accent-border2);
+  }
+  .cred-status { font-size:12px; color:var(--green); line-height:1.45; min-height:16px; }
+  .cred-error { font-size:12px; color:var(--red); line-height:1.5; min-height:16px; }
+  .cred-group { margin-top:14px; }
+  .cred-group-title {
+    font-size:10.5px; font-weight:700; color:var(--text-dim3);
+    text-transform:uppercase; letter-spacing:.05em; margin-bottom:6px;
+  }
+  .cred-card {
+    border:1px solid var(--border4); border-radius:var(--radius-lg);
+    background:var(--surface2); padding:10px 12px; margin-bottom:8px;
+  }
+  .cred-card-head { display:flex; align-items:center; justify-content:space-between; gap:10px; }
+  .cred-card-label { font-size:13px; font-weight:600; color:var(--text); }
+  .cred-card-cat { font-size:10px; color:var(--text-dim3); text-transform:uppercase; letter-spacing:.04em; }
+  .cred-empty { font-size:12px; color:var(--text-dim3); line-height:1.45; margin-top:8px; }
+  .cred-row {
+    display:flex; align-items:center; justify-content:space-between; gap:10px;
+    border-top:1px solid var(--border2); padding:9px 0 0; margin-top:9px;
+  }
+  .cred-row-meta { font-size:11.5px; color:var(--text2); line-height:1.5; min-width:0; }
+  .cred-row-name { font-weight:600; color:var(--text); margin-right:6px; }
+  .cred-row-fp {
+    font-family:var(--mono); font-size:10.5px; color:var(--text-dim3);
+    overflow:hidden; text-overflow:ellipsis; white-space:nowrap;
+  }
+  .cred-row-actions { display:flex; gap:6px; flex:none; }
+  .cred-row-actions button { flex:none; padding:5px 9px; font-size:11px; }
+  .cred-add { flex:none; padding:6px 10px; font-size:11.5px; }
+  .cred-field { margin-bottom:10px; }
+  .cred-hint { font-size:10.5px; color:var(--text-dim3); line-height:1.4; margin-top:3px; }
   .detail-row {
     display:flex; justify-content:space-between; gap:12px;
     padding:7px 0; border-bottom:1px solid var(--border2); font-size:12.5px;
@@ -794,6 +837,8 @@
 
     <div style="display:flex;align-items:center;gap:8px;margin-left:4px">
       <button class="topbar-pill" id="add-company-btn" title="Add a company — creates the entity, chart of accounts, bank account and opening balances" style="cursor:pointer;font-family:inherit">+ Add company</button>
+      <button class="topbar-pill" id="credentials-btn" title="API keys"
+              style="cursor:pointer;font-family:inherit" onclick="openCredentials()">🔑 Keys</button>
       <button class="topbar-pill" id="company-admin-btn" title="Company details & users" style="cursor:pointer;font-family:inherit">🏢 Company</button>
       <button class="topbar-pill" id="settings-btn" title="Settings" style="cursor:pointer;font-family:inherit;font-size:14px;padding:7px 10px">⚙</button>
       <button class="topbar-pill bug-btn" id="bug-btn" title="Report a bug — captures the console and a screenshot, then files it"
@@ -1070,6 +1115,52 @@
       <div class="report-crosscheck collapse-target" id="report-crosscheck"></div>
     </div>
 
+  </div>
+</div>
+
+<!-- ═══════════ F4 — API KEYS (credential vault) ═══════════
+     Secrets are write-only: a value exists in a password input only until
+     Save succeeds, then the input is cleared and the row shows fingerprint
+     metadata. The list never receives a value from the API. -->
+<div class="modal-overlay" id="credentials-overlay" onclick="closeCredentials()">
+  <div class="modal-panel" style="width:92%;max-width:560px" onclick="event.stopPropagation()">
+    <div class="modal-header">
+      <h2 style="font-size:18px;color:var(--accent);margin:0">API keys</h2>
+      <button class="modal-close" onclick="closeCredentials()">✕</button>
+    </div>
+    <div class="modal-body">
+      <div class="cred-note">Secrets are write-only. They are never shown again.</div>
+      <div class="cred-tabs">
+        <button class="cred-tab active" type="button" data-credential-scope="user"
+                onclick="setCredentialScope('user')">My keys</button>
+        <button class="cred-tab" type="button" id="credentials-company-tab"
+                data-credential-scope="entity" style="display:none"
+                onclick="setCredentialScope('entity')">Company keys</button>
+      </div>
+      <div class="cred-status" id="credentials-status" role="status"></div>
+      <div class="cred-error" id="credentials-error" role="alert"></div>
+      <div id="credentials-list"></div>
+      <div class="admin-form" id="credential-form" style="display:none">
+        <div class="admin-section-title" id="credential-form-title">Add key</div>
+        <div>
+          <label>Provider</label>
+          <div class="cred-card-label" id="credential-provider"></div>
+        </div>
+        <div>
+          <label for="credential-name">Name</label>
+          <input class="admin-input" id="credential-name" type="text" maxlength="100"
+                 value="default" autocomplete="off" />
+          <div class="cred-hint">A provider may keep several named keys.</div>
+        </div>
+        <div id="credential-fields"></div>
+        <div class="modal-btn-row">
+          <button class="modal-btn-secondary" id="credential-cancel" type="button"
+                  onclick="cancelCredentialForm()">Cancel</button>
+          <button class="modal-btn-primary" id="credential-save" type="button"
+                  onclick="saveCredential()">Save</button>
+        </div>
+      </div>
+    </div>
   </div>
 </div>
 
@@ -2270,7 +2361,7 @@ function applySandboxUi() {
   }
   // Hidden, not disabled: a greyed admin button still advertises an admin
   // surface a visitor cannot have.
-  ['add-company-btn', 'company-admin-btn', 'settings-btn', 'delete-company-btn'].forEach(function (id) {
+  ['add-company-btn', 'company-admin-btn', 'settings-btn', 'delete-company-btn', 'credentials-btn'].forEach(function (id) {
     var el = document.getElementById(id);
     if (el) el.style.display = 'none';
   });
@@ -3900,6 +3991,531 @@ document.getElementById('settings-btn').addEventListener('click', window.openSet
 document.getElementById('modal-overlay').addEventListener('click', function(e) {
   if (e.target === e.currentTarget) window.closeSettings();
 });
+
+// ═══════════════════════════════════════════
+//  API KEYS (CONTRACT KEYS-4)
+//  Secrets are write-only. A submitted value lives only in the form input
+//  until the request leaves; it is then cleared. Nothing here writes a value
+//  to AppState, localStorage or a URL, and the API only ever returns metadata
+//  (provider, name, fingerprint, timestamps). Every piece of server text is
+//  rendered with textContent, never interpolated into HTML.
+// ═══════════════════════════════════════════
+var _credentialState = {
+  scope: 'user',
+  providers: [],
+  credentials: [],
+  canManageCompany: false,
+  editing: null,
+  entityId: null,
+  generation: 0
+};
+var CREDENTIAL_CATEGORY_ORDER = ['llm', 'payments', 'ecommerce'];
+var CREDENTIAL_CATEGORY_LABELS = { llm: 'LLM', payments: 'Payments', ecommerce: 'Commerce' };
+
+function credentialBase(path) {
+  return '/api/admin/credentials' + path;
+}
+
+function credentialScopeQuery() {
+  if (_credentialState.scope !== 'entity') return '';
+  return AppState.entityId
+    ? '?entity_id=' + encodeURIComponent(AppState.entityId)
+    : '';
+}
+
+function credentialEl(tag, className, text) {
+  var el = document.createElement(tag);
+  if (className) el.className = className;
+  if (text != null) el.textContent = String(text);
+  return el;
+}
+
+function credentialSetStatus(text) {
+  var el = document.getElementById('credentials-status');
+  if (el) el.textContent = text || '';
+}
+
+function credentialSetError(text) {
+  var el = document.getElementById('credentials-error');
+  if (el) el.textContent = text || '';
+}
+
+function credentialClearMessages() {
+  credentialSetStatus('');
+  credentialSetError('');
+}
+
+async function credentialReadJson(resp) {
+  try { return await resp.json(); } catch (e) { return null; }
+}
+
+// Typed, human-readable refusals. The status wins for the three states the
+// contract names; otherwise the API's own detail (a typed message and field
+// name, never a value) is shown.
+function credentialErrorText(data, status) {
+  var detail = data && data.detail;
+  var type = (data && data.type) ||
+    (detail && typeof detail === 'object' && !Array.isArray(detail) ? detail.type : '');
+  if (status === 401 || type === 'unauthenticated' || type === 'session_expired') {
+    return 'Session expired — sign in again';
+  }
+  if (status === 403 || type === 'sandbox_read_only' || type === 'forbidden') {
+    return 'You do not have permission';
+  }
+  if (status === 503 || type === 'vault_unavailable') {
+    return 'The credential vault is not configured';
+  }
+  if (Array.isArray(detail) && detail.length) {
+    var parts = [];
+    for (var i = 0; i < detail.length; i++) {
+      var entry = detail[i] || {};
+      var loc = entry.loc || [];
+      var field = loc.length ? String(loc[loc.length - 1]) : '';
+      var msg = entry.msg || 'invalid';
+      parts.push(field ? field + ': ' + msg : msg);
+    }
+    return parts.join('; ');
+  }
+  if (detail && typeof detail === 'object') {
+    if (typeof detail.message === 'string' && detail.message) return detail.message;
+    if (typeof detail.type === 'string' && detail.type) return detail.type;
+  }
+  if (typeof detail === 'string' && detail) return detail;
+  if (data && typeof data.message === 'string' && data.message) return data.message;
+  return 'Request failed (HTTP ' + status + ')';
+}
+
+function resetCredentialForm() {
+  _credentialState.editing = null;
+  var form = document.getElementById('credential-form');
+  if (form) form.style.display = 'none';
+  var fields = document.getElementById('credential-fields');
+  if (fields) {
+    var inputs = fields.querySelectorAll('input');
+    for (var i = 0; i < inputs.length; i++) inputs[i].value = '';
+    fields.textContent = '';
+  }
+  var name = document.getElementById('credential-name');
+  if (name) name.value = 'default';
+  var provider = document.getElementById('credential-provider');
+  if (provider) provider.textContent = '';
+  var title = document.getElementById('credential-form-title');
+  if (title) title.textContent = 'Add key';
+}
+
+function clearCredentialSecretInputs() {
+  var fields = document.getElementById('credential-fields');
+  if (fields) {
+    var inputs = fields.querySelectorAll('input');
+    for (var i = 0; i < inputs.length; i++) inputs[i].value = '';
+  }
+  var name = document.getElementById('credential-name');
+  if (name) name.value = 'default';
+}
+
+window.cancelCredentialForm = function() {
+  resetCredentialForm();
+  credentialSetError('');
+};
+
+function applyCredentialScopeUi() {
+  var tabs = document.querySelectorAll('[data-credential-scope]');
+  for (var i = 0; i < tabs.length; i++) {
+    var tab = tabs[i];
+    var active = tab.getAttribute('data-credential-scope') === _credentialState.scope;
+    tab.classList.toggle('active', active);
+  }
+  var companyTab = document.getElementById('credentials-company-tab');
+  if (companyTab) {
+    companyTab.style.display = _credentialState.canManageCompany ? '' : 'none';
+  }
+}
+
+window.setCredentialScope = async function(scope) {
+  if (scope === 'entity' && !_credentialState.canManageCompany) {
+    credentialSetError('You do not have permission');
+    return;
+  }
+  _credentialState.scope = scope === 'entity' ? 'entity' : 'user';
+  resetCredentialForm();
+  credentialClearMessages();
+  applyCredentialScopeUi();
+  await loadCredentialList();
+};
+
+async function credentialLoadProviders() {
+  var resp = await fetch(credentialBase('/providers'));
+  var data = await credentialReadJson(resp);
+  if (!resp.ok) throw new Error(credentialErrorText(data, resp.status));
+  if (!data || !Array.isArray(data.providers)) {
+    throw new Error('The provider catalog is unavailable');
+  }
+  return data.providers;
+}
+
+async function credentialLoadRole() {
+  try {
+    var resp = await fetch('/api/session');
+    var data = await credentialReadJson(resp);
+    if (!resp.ok) {
+      _credentialState.canManageCompany = false;
+      if (resp.status === 401) {
+        credentialSetError(credentialErrorText(data, 401));
+        return false;
+      }
+      return true;
+    }
+    var user = (data && data.user) || {};
+    var role = String(user.role || '').toLowerCase();
+    _credentialState.canManageCompany = role === 'owner' || role === 'admin';
+    return true;
+  } catch (e) {
+    _credentialState.canManageCompany = false;
+    return true;
+  }
+}
+
+window.openCredentials = async function() {
+  var overlay = document.getElementById('credentials-overlay');
+  if (!overlay) return;
+  overlay.classList.add('open');
+  _credentialState.scope = 'user';
+  _credentialState.providers = [];
+  _credentialState.credentials = [];
+  _credentialState.canManageCompany = false;
+  _credentialState.entityId = null;
+  _credentialState.generation++;
+  resetCredentialForm();
+  credentialClearMessages();
+  applyCredentialScopeUi();
+  var list = document.getElementById('credentials-list');
+  if (list) list.textContent = '';
+  var ok = await credentialLoadRole();
+  applyCredentialScopeUi();
+  if (!ok) return;
+  try {
+    _credentialState.providers = await credentialLoadProviders();
+  } catch (e) {
+    credentialSetError(e && e.message ? e.message : 'Could not load providers');
+    return;
+  }
+  await loadCredentialList();
+};
+
+window.closeCredentials = function() {
+  var overlay = document.getElementById('credentials-overlay');
+  if (overlay) overlay.classList.remove('open');
+  _credentialState.generation++;
+  _credentialState.providers = [];
+  _credentialState.credentials = [];
+  _credentialState.entityId = null;
+  resetCredentialForm();
+  credentialClearMessages();
+  var list = document.getElementById('credentials-list');
+  if (list) list.textContent = '';
+};
+
+function credentialEntityChanged() {
+  if (_credentialState.scope !== 'entity') return false;
+  return String(_credentialState.entityId || '') !== String(AppState.entityId || '');
+}
+
+async function loadCredentialList() {
+  var list = document.getElementById('credentials-list');
+  if (!list) return;
+  var myGen = ++_credentialState.generation;
+  credentialSetError('');
+  credentialSetStatus('');
+  list.textContent = '';
+  if (_credentialState.scope === 'entity' && !AppState.entityId) {
+    _credentialState.entityId = null;
+    list.appendChild(credentialEl('div', 'cred-empty',
+      'Select a company in the top bar first.'));
+    return;
+  }
+  _credentialState.entityId = AppState.entityId;
+  list.appendChild(credentialEl('div', 'cred-empty', 'Loading…'));
+  var path = _credentialState.scope === 'entity' ? '/entity' : '/user';
+  try {
+    var resp = await fetch(credentialBase(path) + credentialScopeQuery());
+    var data = await credentialReadJson(resp);
+    if (myGen !== _credentialState.generation) return;
+    if (!resp.ok) throw new Error(credentialErrorText(data, resp.status));
+    _credentialState.credentials = (data && Array.isArray(data.credentials))
+      ? data.credentials : [];
+    credentialRenderList();
+  } catch (e) {
+    if (myGen !== _credentialState.generation) return;
+    list.textContent = '';
+    credentialSetError(e && e.message ? e.message : 'Could not load keys');
+  }
+}
+
+function credentialRenderList() {
+  var list = document.getElementById('credentials-list');
+  if (!list) return;
+  list.textContent = '';
+  var scope = _credentialState.scope;
+  var available = _credentialState.providers.filter(function(p) {
+    return Array.isArray(p.scopes) && p.scopes.indexOf(scope) >= 0;
+  });
+  if (!available.length) {
+    list.appendChild(credentialEl('div', 'cred-empty',
+      'No providers are available for this scope.'));
+    return;
+  }
+  for (var c = 0; c < CREDENTIAL_CATEGORY_ORDER.length; c++) {
+    var category = CREDENTIAL_CATEGORY_ORDER[c];
+    var inCategory = available.filter(function(p) { return p.category === category; });
+    if (!inCategory.length) continue;
+    var group = credentialEl('div', 'cred-group');
+    group.appendChild(credentialEl('div', 'cred-group-title',
+      CREDENTIAL_CATEGORY_LABELS[category] || category));
+    for (var i = 0; i < inCategory.length; i++) {
+      group.appendChild(credentialProviderCard(inCategory[i]));
+    }
+    list.appendChild(group);
+  }
+}
+
+function credentialProviderCard(provider) {
+  var card = credentialEl('div', 'cred-card');
+  var head = credentialEl('div', 'cred-card-head');
+  var titleWrap = credentialEl('div', '');
+  titleWrap.appendChild(credentialEl('div', 'cred-card-label', provider.label || provider.id));
+  titleWrap.appendChild(credentialEl('div', 'cred-card-cat', provider.category || ''));
+  head.appendChild(titleWrap);
+
+  var addBtn = credentialEl('button', 'modal-btn-primary cred-add', 'Add key');
+  addBtn.type = 'button';
+  addBtn.addEventListener('click', function() {
+    openCredentialForm('create', provider, null);
+  });
+  head.appendChild(addBtn);
+  card.appendChild(head);
+
+  var rows = _credentialState.credentials.filter(function(c) {
+    return c.provider_id === provider.id;
+  });
+  if (!rows.length) {
+    card.appendChild(credentialEl('div', 'cred-empty', 'Not configured'));
+    return card;
+  }
+  for (var i = 0; i < rows.length; i++) {
+    card.appendChild(credentialRow(provider, rows[i]));
+  }
+  return card;
+}
+
+function credentialLocalTime(value) {
+  if (!value) return '';
+  var d = new Date(value);
+  if (isNaN(d.getTime())) return '';
+  return d.toLocaleString();
+}
+
+function credentialRow(provider, credential) {
+  var row = credentialEl('div', 'cred-row');
+  var meta = credentialEl('div', 'cred-row-meta');
+  meta.appendChild(credentialEl('span', 'cred-row-name', credential.name || 'default'));
+  var fingerprint = credential.fingerprint || '';
+  meta.appendChild(credentialEl('div', 'cred-row-fp',
+    'fingerprint ' + fingerprint.slice(0, 8)));
+  var updated = credentialLocalTime(credential.updated_at);
+  meta.appendChild(credentialEl('div', 'cred-row-fp',
+    updated ? 'updated ' + updated : 'updated —'));
+
+  var actions = credentialEl('div', 'cred-row-actions');
+  var rotate = credentialEl('button', 'modal-btn-secondary', 'Rotate');
+  rotate.type = 'button';
+  rotate.addEventListener('click', function() {
+    openCredentialForm('rotate', provider, credential);
+  });
+  actions.appendChild(rotate);
+  var revoke = credentialEl('button', 'modal-btn-danger', 'Revoke');
+  revoke.type = 'button';
+  revoke.addEventListener('click', function() {
+    revokeCredential(provider, credential);
+  });
+  actions.appendChild(revoke);
+
+  row.appendChild(meta);
+  row.appendChild(actions);
+  return row;
+}
+
+function openCredentialForm(mode, provider, credential) {
+  if (_credentialState.scope === 'entity' && !AppState.entityId) {
+    credentialSetError('Select a company in the top bar first.');
+    return;
+  }
+  if (credentialEntityChanged()) {
+    credentialSetError('The selected company changed — reloading keys.');
+    loadCredentialList();
+    return;
+  }
+  _credentialState.editing = {
+    mode: mode,
+    providerId: provider.id,
+    credentialId: credential ? credential.id : null
+  };
+  credentialSetError('');
+  credentialSetStatus('');
+  var title = document.getElementById('credential-form-title');
+  if (title) title.textContent = mode === 'rotate' ? 'Rotate key' : 'Add key';
+  var providerEl = document.getElementById('credential-provider');
+  if (providerEl) providerEl.textContent = provider.label || provider.id || '';
+  var name = document.getElementById('credential-name');
+  if (name) name.value = credential ? (credential.name || 'default') : 'default';
+
+  var fields = document.getElementById('credential-fields');
+  if (fields) {
+    fields.textContent = '';
+    var specs = Array.isArray(provider.fields) ? provider.fields : [];
+    for (var i = 0; i < specs.length; i++) {
+      fields.appendChild(credentialField(specs[i]));
+    }
+  }
+  var form = document.getElementById('credential-form');
+  if (form) form.style.display = 'flex';
+  var focus = document.querySelector('#credential-fields input[type="password"]') ||
+    document.querySelector('#credential-fields input');
+  if (focus) focus.focus();
+}
+
+function credentialField(spec) {
+  var wrap = credentialEl('div', 'cred-field');
+  var label = credentialEl('label', '', spec.label || spec.name);
+  label.setAttribute('for', 'credential-field-' + spec.name);
+  wrap.appendChild(label);
+
+  var input = document.createElement('input');
+  input.className = 'admin-input';
+  input.id = 'credential-field-' + spec.name;
+  input.type = spec.secret ? 'password' : 'text';
+  input.autocomplete = 'off';
+  if (spec.secret) input.spellcheck = false;
+  if (spec.required) input.required = true;
+  input.setAttribute('data-credential-field', spec.name);
+  input.setAttribute('data-required', spec.required ? '1' : '0');
+  wrap.appendChild(input);
+
+  if (spec.help) wrap.appendChild(credentialEl('div', 'cred-hint', spec.help));
+  else if (spec.secret) {
+    wrap.appendChild(credentialEl('div', 'cred-hint',
+      'Stored encrypted; never shown again.'));
+  }
+  return wrap;
+}
+
+window.saveCredential = async function() {
+  var editing = _credentialState.editing;
+  if (!editing) return;
+  if (credentialEntityChanged()) {
+    resetCredentialForm();
+    credentialSetError('The selected company changed — reloading keys.');
+    await loadCredentialList();
+    return;
+  }
+  credentialSetError('');
+  credentialSetStatus('');
+  var nameInput = document.getElementById('credential-name');
+  var name = nameInput && nameInput.value.trim() ? nameInput.value.trim() : 'default';
+  var inputs = document.querySelectorAll('#credential-fields [data-credential-field]');
+  var fields = {};
+  var missing = [];
+  for (var i = 0; i < inputs.length; i++) {
+    var input = inputs[i];
+    var key = input.getAttribute('data-credential-field');
+    if (!input.value) {
+      if (input.getAttribute('data-required') === '1') missing.push(key);
+      continue;
+    }
+    fields[key] = input.value;
+  }
+  if (missing.length) {
+    credentialSetError('This field is required: ' + missing.join(', '));
+    return;
+  }
+
+  var path = _credentialState.scope === 'entity' ? '/entity' : '/user';
+  var url = credentialBase(path) + credentialScopeQuery();
+  var method = 'POST';
+  var payload = { provider_id: editing.providerId, name: name, fields: fields };
+  if (editing.mode === 'rotate') {
+    method = 'PUT';
+    url = credentialBase(path + '/' + encodeURIComponent(editing.credentialId)) +
+      credentialScopeQuery();
+    payload = { name: name, fields: fields };
+  }
+
+  var saveBtn = document.getElementById('credential-save');
+  if (saveBtn) { saveBtn.disabled = true; saveBtn.textContent = 'Saving…'; }
+  try {
+    var resp = await fetch(url, {
+      method: method,
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    var data = await credentialReadJson(resp);
+    if (!resp.ok) {
+      // The form stays open so the value can be corrected; the message names
+      // a type, a field or a status — never the submitted value.
+      credentialSetError(credentialErrorText(data, resp.status));
+      return;
+    }
+    clearCredentialSecretInputs();
+    resetCredentialForm();
+    var fingerprint = data && data.fingerprint
+      ? String(data.fingerprint).slice(0, 8) : '';
+    await loadCredentialList();
+    credentialSetStatus(fingerprint
+      ? 'Saved — fingerprint ' + fingerprint
+      : 'Saved');
+  } catch (e) {
+    credentialSetError('Could not save the key: ' +
+      (e && e.message ? e.message : 'network error'));
+  } finally {
+    if (saveBtn) { saveBtn.disabled = false; saveBtn.textContent = 'Save'; }
+  }
+};
+
+async function revokeCredential(provider, credential) {
+  if (credentialEntityChanged()) {
+    credentialSetError('The selected company changed — reloading keys.');
+    await loadCredentialList();
+    return;
+  }
+  var label = (provider && (provider.label || provider.id)) || credential.provider_id || 'key';
+  var name = credential.name || 'default';
+  if (!window.confirm('Revoke this key? ' + label + ' — ' + name +
+      ' will stop working immediately.')) {
+    return;
+  }
+  credentialSetError('');
+  credentialSetStatus('');
+  var path = _credentialState.scope === 'entity' ? '/entity' : '/user';
+  var url = credentialBase(path + '/' + encodeURIComponent(credential.id)) +
+    credentialScopeQuery();
+  try {
+    var resp = await fetch(url, { method: 'DELETE' });
+    var data = await credentialReadJson(resp);
+    if (resp.status === 404) {
+      // Already gone: the list is the truth, so reload rather than argue.
+      await loadCredentialList();
+      return;
+    }
+    if (!resp.ok) {
+      credentialSetError(credentialErrorText(data, resp.status));
+      return;
+    }
+    await loadCredentialList();
+    credentialSetStatus('Revoked ' + label + ' (' + name + ')');
+  } catch (e) {
+    credentialSetError('Could not revoke the key: ' +
+      (e && e.message ? e.message : 'network error'));
+  }
+}
 
 // ═══════════════════════════════════════════
 //  ADMIN (F27) — add company, company details, users, contacts
