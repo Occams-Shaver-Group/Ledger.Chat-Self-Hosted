@@ -230,7 +230,7 @@ def _entity_scoped_class_names() -> set[str]:
 
 
 def test_every_entity_scoped_model_is_reachable_from_some_route() -> None:
-    """The mixin's 34 models are not decoration: something must scope them.
+    """The mixin's 35 models are not decoration: something must scope them.
 
     This is a cheap coherence check on the two halves of the programme -- T3's
     columns and T2's declarations. A scoped model no route can reach is either
@@ -238,4 +238,4 @@ def test_every_entity_scoped_model_is_reachable_from_some_route() -> None:
     two stock models are reached through the inventory routes.
     """
     scoped_classes = _entity_scoped_class_names()
-    assert len(scoped_classes) == 34, len(scoped_classes)
+    assert len(scoped_classes) == 35, len(scoped_classes)

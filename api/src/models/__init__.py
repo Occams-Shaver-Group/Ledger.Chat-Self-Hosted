@@ -7,6 +7,7 @@ from src.models.bank_rule import BankRule
 from src.models.bug_report import BugReport
 from src.models.chat_memory import ChatMemoryTurn
 from src.models.chat_turn import OrchestratorTurn
+from src.models.credential import IntegrationCredential, IntegrationCredentialAudit
 from src.models.document import Document
 from src.models.entity import Entity
 from src.models.invoice import (
@@ -49,6 +50,8 @@ __all__ = [
     "InvoiceSettlement",
     "InventoryItem",
     "StockMovement",
+    "IntegrationCredential",
+    "IntegrationCredentialAudit",
     "Posting",
     "ReconciliationMatch",
     "ReconciliationSession",
