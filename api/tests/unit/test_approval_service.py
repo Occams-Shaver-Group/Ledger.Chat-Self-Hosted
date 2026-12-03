@@ -24,6 +24,7 @@ from src.services.approval_service import (
 )
 from src.validators.approval import ApprovalCreate
 from tests.conftest import NOW
+from src.tenancy.scope_enforcement import entity_scope
 
 
 # ---------------------------------------------------------------------------
@@ -966,3 +967,108 @@ async def test_reject_step_allows_the_requester_to_withdraw(
     result = await ApprovalService.reject_step(mock_db, req.id, bookkeeper.id)
 
     assert result.status == "rejected"
+
+
+# ---------------------------------------------------------------------------
+# T3/T6 — an approval belongs to an entity
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_create_request_stamps_the_transactions_entity(
+    mock_db: AsyncMock,
+    bookkeeper: User,
+) -> None:
+    """The request carries the entity of the transaction it approves.
+
+    Regression: ApprovalRequest is EntityScoped but was created with
+    entity_id NULL. The tenancy loader filters reads by the bound entity, so
+    auto_approve could not reload the request it had just committed and
+    raised ApprovalNotFound on every post at or above £500.
+    """
+    entity_id = uuid.uuid4()
+    transaction_id = uuid.uuid4()
+    settings = ApprovalSettings(
+        id=1,
+        dual_approval_enabled=True,
+        dual_approval_threshold_pence=50000,
+    )
+
+    def _get(model, ident=None, *args, **kwargs):
+        name = getattr(model, "__name__", "")
+        if name == "Transaction":
+            return SimpleNamespace(id=ident, entity_id=entity_id)
+        if name == "User":
+            return SimpleNamespace(id=ident, role="bookkeeper", is_active=True)
+        return settings
+
+    mock_db.get = AsyncMock(side_effect=_get)
+    mock_db.scalar = AsyncMock(return_value=2)
+    mock_db.execute = AsyncMock()
+
+    async def _refresh(obj, **kwargs):
+        if isinstance(obj, ApprovalRequest):
+            obj.id = uuid.uuid4()
+            obj.created_at = NOW
+            obj.updated_at = NOW
+            obj.steps = []
+
+    mock_db.refresh = _refresh
+
+    data = ApprovalCreate(
+        transaction_id=transaction_id, threshold_amount=100000
+    )
+    await ApprovalService.create_request(mock_db, data, bookkeeper.id)
+
+    created = next(
+        call.args[0]
+        for call in mock_db.add.call_args_list
+        if isinstance(call.args[0], ApprovalRequest)
+    )
+    assert created.entity_id == entity_id
+
+
+@pytest.mark.asyncio
+async def test_create_request_falls_back_to_the_bound_entity_scope(
+    mock_db: AsyncMock,
+    bookkeeper: User,
+) -> None:
+    """No source row with an entity: the request's own bound scope stamps it."""
+    entity_id = uuid.uuid4()
+    settings = ApprovalSettings(
+        id=1,
+        dual_approval_enabled=True,
+        dual_approval_threshold_pence=50000,
+    )
+
+    def _get(model, ident=None, *args, **kwargs):
+        name = getattr(model, "__name__", "")
+        if name == "User":
+            return SimpleNamespace(id=ident, role="bookkeeper", is_active=True)
+        return settings
+
+    mock_db.get = AsyncMock(side_effect=_get)
+    mock_db.scalar = AsyncMock(return_value=2)
+    mock_db.execute = AsyncMock()
+
+    async def _refresh(obj, **kwargs):
+        if isinstance(obj, ApprovalRequest):
+            obj.id = uuid.uuid4()
+            obj.created_at = NOW
+            obj.updated_at = NOW
+            obj.steps = []
+
+    mock_db.refresh = _refresh
+
+    data = ApprovalCreate(
+        transaction_id=uuid.uuid4(), threshold_amount=100000
+    )
+    with entity_scope(entity_id):
+        await ApprovalService.create_request(mock_db, data, bookkeeper.id)
+
+    created = next(
+        call.args[0]
+        for call in mock_db.add.call_args_list
+        if isinstance(call.args[0], ApprovalRequest)
+    )
+    assert created.entity_id == entity_id

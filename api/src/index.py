@@ -109,12 +109,12 @@ app = FastAPI(
     description="Headless LLM-Native Small Business Accounting System",
     version="0.1.0",
     lifespan=lifespan,
-    route_class=PermissionRoute,
 )
-# This FastAPI (0.143) has no ``route_class`` constructor parameter — an unknown
-# keyword lands in ``**extra`` and is ignored — so set it on the app's router,
-# which is what ``@app.get`` reads when it builds a route.  Without this,
-# ``/health`` would stay a plain APIRoute and the declaration above would lie.
+# FastAPI has no ``route_class`` constructor parameter: it used to land in
+# ``**extra`` and be ignored, and newer releases reject the keyword outright.
+# Set it on the app's router, which is what ``@app.get`` reads when it builds
+# a route.  Without this, ``/health`` would stay a plain APIRoute and the
+# isolation declaration would lie.
 app.router.route_class = PermissionRoute
 
 # ---- CORS ------------------------------------------------------------------

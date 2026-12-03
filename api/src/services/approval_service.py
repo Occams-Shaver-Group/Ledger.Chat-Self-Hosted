@@ -44,7 +44,11 @@ from src.models.approval import (
     ApprovalSettings,
     ApprovalStep,
 )
+from src.models.invoice import Invoice
+from src.models.transaction import Transaction
 from src.models.user import User
+from src.models.vat import VatReturn
+from src.tenancy.scope_enforcement import current_entity_scope
 from src.validators.approval import (
     ApprovalCreate,
     ApprovalResponse,
@@ -386,6 +390,35 @@ class ApprovalService:
     # ------------------------------------------------------------------
 
     @staticmethod
+    async def _approval_entity_id(
+        db: AsyncSession, data: ApprovalCreate
+    ) -> uuid.UUID | None:
+        """The entity an approval belongs to (T3/T6).
+
+        ``ApprovalRequest`` is ``EntityScoped``. When the request is created
+        inside an entity-scoped route the tenancy loader binds the entity and
+        filters reads by it — so a NULL stamp makes the row invisible to the
+        very service that just created it (``auto_approve`` then raises
+        ``ApprovalNotFound`` on a request that exists). Resolve the source
+        document's entity first, then the request's bound scope.
+        """
+        lookups = (
+            (Transaction, data.transaction_id),
+            (Invoice, data.invoice_id),
+            (VatReturn, data.vat_return_id),
+        )
+        for model, key in lookups:
+            if key is None:
+                continue
+            row = await db.get(model, key)
+            entity_id = getattr(row, "entity_id", None) if row is not None else None
+            # Only a real UUID is an entity: a mocked/stubbed row must not
+            # turn into one, and the scope fallback below is the honest answer.
+            if isinstance(entity_id, uuid.UUID):
+                return entity_id
+        return current_entity_scope.get()
+
+    @staticmethod
     async def create_request(
         db: AsyncSession,
         data: ApprovalCreate,
@@ -401,8 +434,10 @@ class ApprovalService:
         plan = await ApprovalService.resolve_plan(
             db, data.threshold_amount, requested_by
         )
+        entity_id = await ApprovalService._approval_entity_id(db, data)
 
         approval_request = ApprovalRequest(
+            entity_id=entity_id,
             transaction_id=data.transaction_id,
             invoice_id=data.invoice_id,
             vat_return_id=data.vat_return_id,

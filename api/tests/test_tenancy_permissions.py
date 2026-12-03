@@ -207,13 +207,46 @@ def test_every_router_and_app_is_constructed_with_permission_route() -> None:
     # the scanner, not a pass.
     assert len(constructions) >= 30, len(constructions)
 
+    routers = [
+        (relative, node)
+        for relative, node in constructions
+        if getattr(node.func, "id", "") == "APIRouter"
+    ]
+    apps = [
+        (relative, node)
+        for relative, node in constructions
+        if getattr(node.func, "id", "") == "FastAPI"
+    ]
+    assert routers, "no APIRouter constructions found"
+    assert len(apps) == 1, apps
+
     offenders: list[str] = []
-    for relative, node in constructions:
+    for relative, node in routers:
         keywords = {keyword.arg: keyword.value for keyword in node.keywords}
         value = keywords.get("route_class")
         if not (isinstance(value, ast.Name) and value.id == "PermissionRoute"):
             offenders.append(f"{relative}:{node.lineno}")
     assert not offenders, "route_class=PermissionRoute missing at: " + ", ".join(offenders)
+
+    # FastAPI has no ``route_class`` constructor parameter (it only ever
+    # worked through deprecated ``**extra`` tolerance; newer releases reject
+    # it). The app's router is what builds its routes, so the invariant is
+    # the assignment on ``app.router``.
+    index_tree = ast.parse((API_DIR / "src" / "index.py").read_text(encoding="utf-8"))
+    assignment = any(
+        isinstance(node, ast.Assign)
+        and any(
+            isinstance(target, ast.Attribute)
+            and target.attr == "route_class"
+            and isinstance(target.value, ast.Attribute)
+            and target.value.attr == "router"
+            for target in node.targets
+        )
+        and isinstance(node.value, ast.Name)
+        and node.value.id == "PermissionRoute"
+        for node in ast.walk(index_tree)
+    )
+    assert assignment, "app.router.route_class = PermissionRoute is missing"
 
 
 # ---------------------------------------------------------------------------
