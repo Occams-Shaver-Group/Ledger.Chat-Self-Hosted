@@ -143,6 +143,10 @@ class Leg:
     """One side of a journal entry.
 
     Exactly one of ``debit_amount`` / ``credit_amount`` is non-zero.
+    ``asset`` names THIS leg's Formance asset (``GBP/2``, ``JPY/0``,
+    ``BTC/8``); ``None`` keeps the historical behavior — the entry's
+    currency at two decimals — so every pre-multi-asset constructor is
+    byte-identical.
     """
 
     account: str          # account CODE resolved from the company COA
@@ -150,6 +154,7 @@ class Leg:
     debit_amount: int     # pence, 0 for credit legs
     credit_amount: int    # pence, 0 for debit legs
     description: str
+    asset: str | None = None  # per-leg Formance asset, None = <currency>/2
 
 
 @dataclass(frozen=True)
@@ -258,6 +263,7 @@ CONSTRUCTORS: dict[str, Any] = {
     "card-purchase": _entry.card_purchase,
     "customer-receipt": _entry.customer_receipt,
     "depreciation": _entry.depreciation,
+    "fx-conversion": _entry.fx_conversion,
     "journal-accrual": _entry.journal_accrual,
     "opening-balances": _entry.opening_balances,
     "payout": _entry.payout,

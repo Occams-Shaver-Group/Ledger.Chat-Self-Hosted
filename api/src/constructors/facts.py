@@ -17,12 +17,14 @@ __all__ = [
     "QueryFacts",
     "QUERY_TYPES",
     "BankTransferFacts",
+    "FxConversionFacts",
     "CardPurchaseFacts",
     "CustomerReceiptFacts",
     "DepreciationFacts",
     "JournalAccrualFacts",
     "OpeningBalanceItem",
     "OpeningBalancesFacts",
+    "PayoutFacts",
     "PayrollFacts",
     "PrepaymentFacts",
     "SalesInvoiceLineFacts",
@@ -78,6 +80,28 @@ class BankTransferFacts(BaseModel):
     destination_account_code: str
     amount_pence: int
     transfer_date: date
+    reference: str | None = None
+
+
+class FxConversionFacts(BaseModel):
+    """Convert one asset into another through ONE clearing account per asset.
+
+    Amounts are integer MINOR UNITS IN THEIR OWN ASSET: ``from_amount`` is
+    minor units of ``from_asset`` (GBP/2 pence, JPY/0 yen, BTC/8 satoshi)
+    and ``to_amount`` is minor units of ``to_asset``. The rate is implied by
+    the two amounts — it is never passed and never guessed. Each asset needs
+    its own clearing account because one account may not hold two assets in
+    one entry, so a clearing code equal to either bank code is refused.
+    """
+
+    from_account_code: str
+    from_clearing_code: str
+    to_account_code: str
+    to_clearing_code: str
+    from_asset: str
+    to_asset: str
+    from_amount: int
+    to_amount: int
     reference: str | None = None
 
 
@@ -327,13 +351,20 @@ class QueryFacts(BaseModel):
     account_code: str | None = None
 
 
+#: Every skill id the orchestrator may dispatch to a constructor.  One entry
+#: per ``CONSTRUCTORS`` key: a skill missing here is rejected by
+#: :func:`parse_facts` as an "unknown skill id" before construction, so the
+#: chat/document path could never reach it (point 5: payout and
+#: fx-conversion were exactly that gap).
 FACTS_MODELS: dict[str, type[BaseModel]] = {
     "bank-transfer": BankTransferFacts,
     "card-purchase": CardPurchaseFacts,
     "customer-receipt": CustomerReceiptFacts,
     "depreciation": DepreciationFacts,
+    "fx-conversion": FxConversionFacts,
     "journal-accrual": JournalAccrualFacts,
     "opening-balances": OpeningBalancesFacts,
+    "payout": PayoutFacts,
     "payroll": PayrollFacts,
     "prepayment": PrepaymentFacts,
     "sales-invoice": SalesInvoiceFacts,

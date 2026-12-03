@@ -20,6 +20,7 @@ import httpx
 import pytest
 
 from src.constructors import ConstructorError
+from src.constructors.facts import FACTS_MODELS
 from src.models.account import Account
 from src.models.contact import Contact
 from src.models.transaction import Posting, Transaction
@@ -30,6 +31,7 @@ from src.services.orchestrator import (
     DOCUMENT_SOURCE_TEXT_CHARS,
     DOCUMENT_TEXT_CHAR_LIMIT,
     DOCUMENT_USER_MESSAGE,
+    SKILL_DESCRIPTIONS,
     EntityScopeError,
     LLMError,
     _document_description,
@@ -225,6 +227,20 @@ def test_build_system_prompt_lists_all_skills_with_schemas() -> None:
     assert "[user] hi" in prompt
 
 
+def test_every_constructor_skill_has_a_catalogue_description() -> None:
+    """Point 5: every skill the prompt can offer is described, not just its id.
+
+    ``build_system_prompt`` falls back to the raw skill id when
+    ``SKILL_DESCRIPTIONS`` has no entry — a working but unusable catalogue.
+    ``payout`` and ``fx-conversion`` were missing from both the prompt's
+    schema list and this description map.
+    """
+    prompt = build_system_prompt()
+    for skill_id in FACTS_MODELS:
+        assert f'"skill_id": "{skill_id}"' in prompt
+        assert SKILL_DESCRIPTIONS.get(skill_id) not in (None, skill_id)
+
+
 def test_build_system_prompt_grounds_in_todays_date() -> None:
     """Contract F23: rule 3 carries the REAL current date so the LLM never
     dates drafts 2024-01-01 (which pushed posted transactions outside the
@@ -418,6 +434,52 @@ async def test_orchestrate_bank_transfer_preview(
     assert result.formance_preview == [
         {"source": "1000", "destination": "1001", "amount": "500.00", "asset": "GBP/2"}
     ]
+
+
+@pytest.mark.asyncio
+async def test_orchestrate_payout_reaches_its_constructor(
+    mock_db: AsyncMock, coa: dict[str, Account]
+) -> None:
+    """Point 5: a payout facts payload is parsed and constructed.
+
+    ``CONSTRUCTORS`` carried ``payout`` but ``FACTS_MODELS`` did not, so the
+    generic chat path died at ``parse_facts`` with "unknown skill id" — only
+    tests calling the constructor directly ever worked.
+    """
+    llm = await _llm_returning(
+        '{"skill_id": "payout", "facts": {'
+        '"platform": "Shopify", "payout_date": "2026-10-05", '
+        '"gross_pence": 100000, "bank_account_code": "1000", '
+        '"revenue_account_code": "4000", "fees_account_code": "5000", '
+        '"refunds_account_code": "4000", "fees_pence": 5000}}'
+    )
+    mock_db.execute.side_effect = [
+        _result(scalars=[]),  # resolve_entity_scope — no entities (legacy)
+        _result(scalars=list(coa.values())),  # list_accounts
+        _result(scalar=coa["1000"]),  # get_account_by_code: bank
+        _result(scalar=coa["5000"]),  # fees
+        _result(scalar=coa["4000"]),  # revenue
+        _result(scalar=None),  # idempotency check
+        _result(scalars=[coa["1000"], coa["5000"], coa["4000"]]),  # validate
+    ]
+
+    result = await orchestrate_message(mock_db, "Shopify payout", llm=llm)
+
+    assert result.status == "preview"
+    assert result.skill_id == "payout"
+    assert result.total_pence == 100000
+    assert [(l.code, l.debit_pence, l.credit_pence) for l in result.legs] == [
+        ("1000", 95000, 0),
+        ("5000", 5000, 0),
+        ("4000", 0, 100000),
+    ]
+    assert result.formance_preview == [
+        {"source": "4000", "destination": "1000", "amount": "950.00", "asset": "GBP/2"},
+        {"source": "4000", "destination": "5000", "amount": "50.00", "asset": "GBP/2"},
+    ]
+    drafts = [o for o in mock_db.added if isinstance(o, Transaction)]
+    assert len(drafts) == 1
+    assert drafts[0].effective_date == date(2026, 10, 5)
 
 
 @pytest.mark.asyncio
@@ -1487,4 +1549,80 @@ async def test_orchestrate_document_description_never_carries_the_blob(
     assert "\n" not in description
     assert "Total due" not in description
     assert "Printer paper 100.00" not in description
+
+
+# ---------------------------------------------------------------------------
+# fx-conversion round trip: leg assets survive the orchestrator AND the draft
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_orchestrate_fx_conversion_stores_each_legs_asset(
+    mock_db: AsyncMock, coa: dict[str, Account]
+) -> None:
+    """A GBP->USD conversion draft stores GBP/2 and USD/2 per leg.
+
+    The constructor names each leg's asset; if the orchestrator drops it,
+    every Posting row is NULL and the mirror defaults the USD legs to
+    GBP/2 at the same number — dollars posted as pounds. The draft's
+    total_amount is the NOMINAL (GBP) debit total, 80000, never the
+    cross-asset sum 180000.
+    """
+    from_bank = coa["1000"]
+    to_bank = _account("1010", "USD Bank", "Asset", "Bank")
+    from_clearing = _account("1210", "GBP Clearing", "Asset", "CurrentAsset")
+    to_clearing = _account("1211", "USD Clearing", "Asset", "CurrentAsset")
+    fx_coa = {
+        **coa,
+        "1010": to_bank,
+        "1210": from_clearing,
+        "1211": to_clearing,
+    }
+    llm = await _llm_returning(
+        '{"skill_id": "fx-conversion", "facts": {'
+        '"from_account_code": "1000", "from_clearing_code": "1210", '
+        '"to_account_code": "1010", "to_clearing_code": "1211", '
+        '"from_asset": "GBP/2", "to_asset": "USD/2", '
+        '"from_amount": 80000, "to_amount": 100000, '
+        '"reference": "FX-2026-001"}}'
+    )
+    mock_db.execute.side_effect = [
+        _result(scalars=[]),  # resolve_entity_scope — no entities (legacy)
+        _result(scalars=list(fx_coa.values())),  # list_accounts
+        _result(scalar=to_bank),  # Dr USD bank
+        _result(scalar=to_clearing),  # Cr USD clearing
+        _result(scalar=from_clearing),  # Dr GBP clearing
+        _result(scalar=from_bank),  # Cr GBP bank
+        _result(scalar=None),  # idempotency check
+        _result(scalars=list(fx_coa.values())),  # validate accounts
+    ]
+
+    result = await orchestrate_message(
+        mock_db,
+        "Convert £800 into $1000 from the GBP account to the USD account",
+        llm=llm,
+    )
+
+    assert result.status == "preview", result.error
+
+    drafts = [o for o in mock_db.added if isinstance(o, Transaction)]
+    assert len(drafts) == 1
+    assert drafts[0].total_amount == 80_000  # GBP debits, not 180000
+    assert drafts[0].total_amount != 180_000
+
+    stored = [o for o in mock_db.added if isinstance(o, Posting)]
+    assert len(stored) == 4
+    assets_by_account = {p.account_id: p.asset for p in stored}
+    assert assets_by_account == {
+        to_bank.id: "USD/2",
+        to_clearing.id: "USD/2",
+        from_clearing.id: "GBP/2",
+        from_bank.id: "GBP/2",
+    }
+    # The mirror reads the same per-leg assets, not a currency-wide default:
+    # one balanced send per asset.
+    assert sorted(p["asset"] for p in result.formance_preview) == [
+        "GBP/2",
+        "USD/2",
+    ]
 

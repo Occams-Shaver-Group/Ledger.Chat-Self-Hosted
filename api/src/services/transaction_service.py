@@ -5,8 +5,9 @@ from __future__ import annotations
 import logging
 import os
 import asyncio
+import re
 import uuid
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from datetime import date, datetime, timezone
 from decimal import Decimal
 from typing import Any, Optional
@@ -21,6 +22,7 @@ from src.models.transaction import Posting, Transaction, VATLine
 from src.services.entity_service import get_ledger_for_entity
 from src.services.formance_client import formance_client, FormanceClient
 from src.validators.transaction import (
+    ASSET_PATTERN,
     PostingCreate,
     PostingResponse,
     TransactionCreate,
@@ -66,14 +68,30 @@ class EntityScopeMismatchError(TransactionServiceError):
 
 
 class UnbalancedTransactionError(TransactionServiceError):
-    """Debits do not equal credits."""
+    """Debits do not equal credits — globally, or within one asset.
 
-    def __init__(self, total_debits: int = 0, total_credits: int = 0) -> None:
-        super().__init__(
-            f"Transaction unbalanced: total debits {total_debits} != "
-            f"total credits {total_credits} (in pence)",
-            status_code=422,
-        )
+    A multi-asset entry is balanced per asset, so the failure names the
+    offending asset and both of ITS totals; pence and dollars are never
+    added together to decide "balanced".
+    """
+
+    def __init__(
+        self,
+        total_debits: int = 0,
+        total_credits: int = 0,
+        asset: str | None = None,
+    ) -> None:
+        if asset is None:
+            message = (
+                f"Transaction unbalanced: total debits {total_debits} != "
+                f"total credits {total_credits} (in pence)"
+            )
+        else:
+            message = (
+                f"Transaction unbalanced: asset {asset} debits "
+                f"{total_debits} != credits {total_credits} (minor units)"
+            )
+        super().__init__(message, status_code=422)
 
 
 class AccountNotFoundError(TransactionServiceError):
@@ -166,6 +184,114 @@ def _pence_to_major(pence: int) -> str:
     return str(Decimal(pence).scaleb(-2))
 
 
+def _minor_to_major(amount: int, precision: int) -> str:
+    """Convert integer minor units to an exact major-unit string.
+
+    The general form of :func:`_pence_to_major`: ``(5000, 2)`` -> "50.00",
+    ``(100, 0)`` -> "100", ``(1, 8)`` -> "0.00000001".  ``Decimal.scaleb``
+    keeps the arithmetic exact; ``format(..., "f")`` forces plain notation
+    because ``str()`` would render 1e-8 as ``1E-8``, which Formance does not
+    read as an amount.
+    """
+    return format(Decimal(amount).scaleb(-precision), "f")
+
+
+#: The asset grammar (also the API's validator): ``<CODE>/<precision>``.
+_ASSET_RE = re.compile(ASSET_PATTERN)
+
+
+def _asset_precision(asset: str) -> int:
+    """The decimal precision of an asset string (``GBP/2`` -> 2).
+
+    A malformed asset cannot be converted exactly.  It is refused here
+    rather than guessed at: silently rounding a minor unit into the wrong
+    scale would misstate the ledger by orders of magnitude.
+    """
+    if not _ASSET_RE.fullmatch(asset):
+        raise ValueError(
+            f"asset {asset!r} is not '<CODE>/<precision>'; refusing to "
+            "guess its scale"
+        )
+    return int(asset.rsplit("/", 1)[1])
+
+
+def posting_asset(posting: Any, currency: str = "GBP") -> str:
+    """The Formance asset of ONE leg: its own ``asset``, else ``<currency>/2``.
+
+    NULL is what every pre-multi-asset row means, so a legacy posting keeps
+    exactly the asset the mirror always gave it.  Duck-typed like the
+    encoder: an object without an ``asset`` attribute (a test leg, an older
+    caller) derives from the currency.
+    """
+    asset = getattr(posting, "asset", None)
+    return asset or f"{currency}/2"
+
+
+def _asset_totals(
+    postings: Iterable[Any], currency: str = "GBP"
+) -> tuple[dict[str, int], dict[str, int]]:
+    """Debit and credit totals PER asset, in first-appearance order.
+
+    A multi-asset entry balances within each asset: adding pence to dollars
+    would call Dr GBP 100 / Cr USD 100 "balanced".  Both mappings carry
+    every asset either side appears in, so a one-sided asset shows as
+    ``0`` on the missing side rather than vanishing.
+    """
+    debits: dict[str, int] = {}
+    credits: dict[str, int] = {}
+    for posting in postings:
+        asset = posting_asset(posting, currency)
+        debits.setdefault(asset, 0)
+        credits.setdefault(asset, 0)
+        debits[asset] += posting.debit_amount
+        credits[asset] += posting.credit_amount
+    return debits, credits
+
+
+def validate_one_asset_per_account(
+    postings: Iterable[Any], currency: str = "GBP"
+) -> None:
+    """Refuse one account appearing with two assets in a single entry.
+
+    An account's balance is a sum in ONE unit.  Letting 1000 hold both GBP
+    pence and USD cents in one journal makes that balance meaningless the
+    moment it is read, so the entry is refused before it is stored or
+    posted — naming the account and both assets, because the fix is a
+    separate account (or a clearing account, as ``fx-conversion`` uses).
+
+    Raises :class:`TransactionServiceError` (422 ``account_asset_conflict``).
+    """
+    seen: dict[uuid.UUID, str] = {}
+    for posting in postings:
+        asset = posting_asset(posting, currency)
+        account_id = posting.account_id
+        first = seen.get(account_id)
+        if first is None:
+            seen[account_id] = asset
+        elif first != asset:
+            raise TransactionServiceError(
+                f"account {account_id} appears with two assets in one "
+                f"transaction: {first} and {asset} — an account holds "
+                "exactly one asset per entry",
+                status_code=422,
+                error_type="account_asset_conflict",
+            )
+
+
+def nominal_debit_total(postings: Iterable[Any], currency: str) -> int:
+    """Sum of debit legs denominated in ``currency`` (any precision of it).
+
+    ``total_amount`` for a multi-asset entry is this, never the sum of
+    every debit: pence and dollars are not addends.  A single-asset entry
+    is unaffected — every leg is in the nominal currency.
+    """
+    total = 0
+    for posting in postings:
+        if posting_asset(posting, currency).rsplit("/", 1)[0] == currency:
+            total += posting.debit_amount
+    return total
+
+
 def build_formance_postings(
     postings: list[PostingCreate],
     currency: str = "GBP",
@@ -173,54 +299,74 @@ def build_formance_postings(
 ) -> list[dict[str, str]]:
     """Build paired double-entry Formance postings from journal postings.
 
-    Debit legs are paired with credit legs greedily in posting order: walk
+    Each leg is mirrored in ITS OWN asset (``posting.asset``, else
+    ``<currency>/2``) and its amount is converted from minor units at that
+    asset's precision — ``BTC/8`` minor 1 is "0.00000001", ``JPY/0`` minor
+    100 is "100" — so no leg is silently restated at two decimal places.
+
+    Debit legs are paired with credit legs greedily WITHIN each asset: walk
     both lists, pair min(remaining_dr, remaining_cr) chunks, and emit one
     Formance posting per chunk whose source is the credit account and
-    destination is the debit account.  Amounts are integer pence converted
-    to exact major-unit decimal strings.
+    destination is the debit account.  Pairing per asset is what keeps a
+    conversion honest — its GBP legs never net against its USD legs — and
+    every asset's debits must equal that asset's credits or the entry is
+    refused, naming the asset and both totals.
 
     ``postings`` items are duck-typed: any object exposing ``account_id``,
     ``debit_amount`` and ``credit_amount`` (PostingCreate or the ORM
-    Posting model) works.  ``codes`` optionally maps account_id -> account
-    code; when missing, ``str(account_id)`` is used.
+    Posting model) works, plus an optional ``asset``.  ``codes`` optionally
+    maps account_id -> account code; when missing, ``str(account_id)`` is
+    used.
     """
     code_map = codes or {}
 
     def code_of(posting: Any) -> str:
         return code_map.get(posting.account_id) or str(posting.account_id)
 
-    debit_legs = [(code_of(p), p.debit_amount) for p in postings if p.debit_amount]
-    credit_legs = [(code_of(p), p.credit_amount) for p in postings if p.credit_amount]
+    debits, credits = _asset_totals(postings, currency)
+    for asset, debit in debits.items():
+        credit = credits.get(asset, 0)
+        if debit != credit:
+            raise ValueError(
+                f"Unbalanced postings for asset {asset}: debits {debit} != "
+                f"credits {credit}"
+            )
 
-    total_debits = sum(amount for _, amount in debit_legs)
-    total_credits = sum(amount for _, amount in credit_legs)
-    if total_debits != total_credits:
-        raise ValueError(
-            f"Unbalanced postings: debits {total_debits} != credits {total_credits}"
-        )
+    # Group the legs by asset, preserving each list's posting order.
+    legs: dict[str, tuple[list[tuple[str, int]], list[tuple[str, int]]]] = {
+        asset: ([], []) for asset in debits
+    }
+    for posting in postings:
+        debit_legs, credit_legs = legs[posting_asset(posting, currency)]
+        if posting.debit_amount:
+            debit_legs.append((code_of(posting), posting.debit_amount))
+        if posting.credit_amount:
+            credit_legs.append((code_of(posting), posting.credit_amount))
 
     formance_postings: list[dict[str, str]] = []
-    i, j = 0, 0
-    remaining_dr = remaining_cr = 0
-    while i < len(debit_legs) and j < len(credit_legs):
-        if remaining_dr == 0:
-            remaining_dr = debit_legs[i][1]
-        if remaining_cr == 0:
-            remaining_cr = credit_legs[j][1]
-        chunk = min(remaining_dr, remaining_cr)
-        if chunk > 0:
-            formance_postings.append({
-                "source": credit_legs[j][0],
-                "destination": debit_legs[i][0],
-                "amount": _pence_to_major(chunk),
-                "asset": f"{currency}/2",
-            })
-        remaining_dr -= chunk
-        remaining_cr -= chunk
-        if remaining_dr == 0:
-            i += 1
-        if remaining_cr == 0:
-            j += 1
+    for asset, (debit_legs, credit_legs) in legs.items():
+        precision = _asset_precision(asset)
+        i, j = 0, 0
+        remaining_dr = remaining_cr = 0
+        while i < len(debit_legs) and j < len(credit_legs):
+            if remaining_dr == 0:
+                remaining_dr = debit_legs[i][1]
+            if remaining_cr == 0:
+                remaining_cr = credit_legs[j][1]
+            chunk = min(remaining_dr, remaining_cr)
+            if chunk > 0:
+                formance_postings.append({
+                    "source": credit_legs[j][0],
+                    "destination": debit_legs[i][0],
+                    "amount": _minor_to_major(chunk, precision),
+                    "asset": asset,
+                })
+            remaining_dr -= chunk
+            remaining_cr -= chunk
+            if remaining_dr == 0:
+                i += 1
+            if remaining_cr == 0:
+                j += 1
 
     return formance_postings
 
@@ -245,6 +391,7 @@ class TransactionService:
             account_id=posting.account_id,
             account_code=posting.account.code if posting.account else None,
             account_name=posting.account.name if posting.account else None,
+            asset=posting.asset,
             debit_amount=posting.debit_amount,
             credit_amount=posting.credit_amount,
             description=posting.description,
@@ -289,10 +436,20 @@ class TransactionService:
     # ------------------------------------------------------------------
 
     @staticmethod
-    def _validate_postings(postings: list[PostingCreate]) -> None:
-        """Validate double-entry: sum(debits) == sum(credits) and > 0.
+    def _validate_postings(
+        postings: list[PostingCreate], currency: str = "GBP"
+    ) -> None:
+        """Validate double-entry PER ASSET: each asset's debits == credits.
 
-        Raises ValueError if validation fails.
+        ``currency`` names the transaction's nominal asset: a leg without
+        its own ``asset`` is denominated ``<currency>/2``.  A conversion
+        keeps its GBP legs balanced in pence and its USD legs balanced in
+        cents; Dr GBP 100 / Cr USD 100 is NOT balanced, which a global sum
+        would have accepted.  A transaction with no positive amount at all
+        is refused too.
+
+        Raises ValueError if validation fails (the service layer types it
+        as a 422, so a bare one never escapes as a 500).
         """
         total_debits = sum(p.debit_amount for p in postings)
         total_credits = sum(p.credit_amount for p in postings)
@@ -300,10 +457,14 @@ class TransactionService:
         if total_debits == 0 and total_credits == 0:
             raise ValueError("Transaction must have at least one positive amount")
 
-        if total_debits != total_credits:
-            raise ValueError(
-                f"Transaction unbalanced: debits {total_debits} != credits {total_credits}"
-            )
+        debits, credits = _asset_totals(postings, currency)
+        for asset, debit in debits.items():
+            credit = credits.get(asset, 0)
+            if debit != credit:
+                raise ValueError(
+                    f"Transaction unbalanced: asset {asset} debits {debit} != "
+                    f"credits {credit} (minor units)"
+                )
 
     @staticmethod
     async def _validate_accounts(
@@ -504,18 +665,58 @@ class TransactionService:
                 )
             rate_e8 = fx.RATE_SCALE
 
+        # ---- Validate the entry per asset (never as one global total) ----
+        # A conversion's GBP legs balance among themselves and its USD legs
+        # among themselves; a global debit==credit sum would accept
+        # Dr GBP / Cr USD and refuse nothing real. The account check sits
+        # beside it because an account that holds two assets in one entry
+        # has no single-unit balance to compare. ValueError is typed here:
+        # the route turns a bare one into a 500.
+        try:
+            TransactionService._validate_postings(
+                data.postings, currency=tx_currency
+            )
+        except ValueError as exc:
+            raise TransactionServiceError(
+                str(exc),
+                status_code=422,
+                error_type="transaction_unbalanced",
+            ) from None
+        validate_one_asset_per_account(data.postings, currency=tx_currency)
+
         # ---- Translate the document postings into base when needed ----
         postings = list(data.postings)
         # The document's own total, captured BEFORE translation: the row's
         # ``total_amount`` stays in the document currency (F64-3), while the
         # postings are base. A base-posting caller (the invoice builder)
-        # passes it explicitly.
+        # passes it explicitly. A MULTI-ASSET entry has no single document
+        # total: its total is the debit side of the nominal asset, never the
+        # sum of pence and dollars.
+        nominal_total: Optional[int] = None
+        if len({posting_asset(p, tx_currency) for p in postings}) > 1:
+            nominal_total = nominal_debit_total(postings, base_currency)
         doc_total = (
             document_total
             if document_total is not None
-            else sum(p.debit_amount for p in data.postings)
+            else (
+                nominal_total
+                if nominal_total is not None
+                else sum(p.debit_amount for p in data.postings)
+            )
         )
         if not postings_in_base and rate_e8 != fx.RATE_SCALE:
+            if any(getattr(p, "asset", None) for p in postings):
+                # Translation restates every leg in the base currency; a
+                # per-leg asset would then name a different scale than the
+                # amount stored. A conversion is its own entry, not a
+                # foreign document.
+                raise TransactionServiceError(
+                    "a foreign document translates every leg into the base "
+                    "currency, so it cannot name per-leg assets; post the "
+                    "conversion without an exchange_rate",
+                    status_code=422,
+                    error_type="fx_multi_asset",
+                )
             debit_indexes = [
                 i for i, p in enumerate(postings) if p.debit_amount
             ]
@@ -596,6 +797,10 @@ class TransactionService:
                 # A new posting has no VAT lines yet; marking the collection
                 # loaded prevents the same MissingGreenlet on the response.
                 vat_lines=[],
+                # The leg's own asset must survive the constructor: with
+                # NULL the mirror defaults every leg to <currency>/2, which
+                # would post a USD leg as GBP at the same number.
+                asset=p_data.asset,
                 debit_amount=p_data.debit_amount,
                 credit_amount=p_data.credit_amount,
                 description=p_data.description,
@@ -650,14 +855,24 @@ class TransactionService:
         if entity_id is not None and transaction.entity_id != entity_id:
             raise EntityScopeMismatchError(transaction_id)
 
-        # ---- Validate postings ----
+        # ---- Validate postings (per asset, then one asset per account) ----
+        # The nominal asset is the same one the mirror falls back to, so a
+        # legacy NULL asset is compared as "<base or currency>/2" here and
+        # in Formance without a second rule.
+        currency = transaction.base_currency or transaction.currency or "GBP"
         total_debits = sum(p.debit_amount for p in transaction.postings)
         total_credits = sum(p.credit_amount for p in transaction.postings)
 
         if total_debits == 0 and total_credits == 0:
             raise UnbalancedTransactionError(total_debits, total_credits)
-        if total_debits != total_credits:
-            raise UnbalancedTransactionError(total_debits, total_credits)
+        debits_by_asset, credits_by_asset = _asset_totals(
+            transaction.postings, currency
+        )
+        for asset, debit in debits_by_asset.items():
+            credit = credits_by_asset.get(asset, 0)
+            if debit != credit:
+                raise UnbalancedTransactionError(debit, credit, asset=asset)
+        validate_one_asset_per_account(transaction.postings, currency)
 
         # ---- Assign JE reference (row is locked above) ----
         # post_transaction loaded the row with FOR UPDATE, so a concurrent
@@ -674,8 +889,16 @@ class TransactionService:
             # rows); stamp the posting sum. A row that already carries one —
             # a foreign document's base-currency equivalent, or a settlement
             # receipt whose cash differs from its debits by a realised FX
-            # loss — keeps its own truth.
-            transaction.total_amount = total_debits
+            # loss — keeps its own truth. A MULTI-ASSET row's stamp is the
+            # nominal asset's debit side only, never a cross-asset sum.
+            if len(
+                {posting_asset(p, currency) for p in transaction.postings}
+            ) > 1:
+                transaction.total_amount = nominal_debit_total(
+                    transaction.postings, currency
+                )
+            else:
+                transaction.total_amount = total_debits
 
         await db.commit()
         await db.refresh(transaction, attribute_names=["postings"])
@@ -1000,6 +1223,10 @@ class TransactionService:
             reversed_postings.append(
                 PostingCreate(
                     account_id=p.account_id,
+                    # The leg's asset is part of its meaning: a reversed
+                    # USD leg must stay USD, or the mirror would restate it
+                    # in the base currency at two decimals.
+                    asset=getattr(p, "asset", None),
                     debit_amount=p.credit_amount,  # swapped
                     credit_amount=p.debit_amount,  # swapped
                     description=f"Reversal of {p.description or 'posting'}",
@@ -1007,7 +1234,12 @@ class TransactionService:
             )
 
         # ---- Create new reversing transaction (inherits the entity) ----
+        nominal = original.base_currency or original.currency or "GBP"
         total = sum(pp.debit_amount for pp in reversed_postings)
+        if len({posting_asset(p, nominal) for p in reversed_postings}) > 1:
+            # A multi-asset reversal carries the nominal asset's debit side,
+            # never the cross-asset sum.
+            total = nominal_debit_total(reversed_postings, nominal)
         reversing_tx = Transaction(
             entity_id=original.entity_id,
             description=f"Reversal of {original.reference or original.id}",
@@ -1043,6 +1275,7 @@ class TransactionService:
                 Posting(
                     transaction_id=reversing_tx.id,
                     account_id=rp.account_id,
+                    asset=rp.asset,
                     debit_amount=rp.debit_amount,
                     credit_amount=rp.credit_amount,
                     description=rp.description,

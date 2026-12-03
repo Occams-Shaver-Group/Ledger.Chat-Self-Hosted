@@ -24,7 +24,7 @@ from typing import Literal, Mapping
 from src.services.tax_rate_service import input_tax_code, tax_liability_code
 from src.services.transaction_service import build_formance_postings
 from src.services.vat_math import vat_from_gross, vat_from_net
-from src.validators.transaction import PostingCreate
+from src.validators.transaction import ASSET_PATTERN, PostingCreate
 
 from . import ConstructorError, ConstructedEntry, Leg, role_account_code
 from .facts import (
@@ -32,6 +32,7 @@ from .facts import (
     CardPurchaseFacts,
     CustomerReceiptFacts,
     DepreciationFacts,
+    FxConversionFacts,
     JournalAccrualFacts,
     OpeningBalancesFacts,
     PayrollFacts,
@@ -47,6 +48,7 @@ __all__ = [
     "card_purchase",
     "customer_receipt",
     "depreciation",
+    "fx_conversion",
     "journal_accrual",
     "opening_balances",
     "payroll",
@@ -98,23 +100,39 @@ def _output_tax_account(tax_system: str | None) -> str:
     return code
 
 
-def _dr(code: str, cls: str, amount: int, description: str) -> Leg:
+def _dr(
+    code: str,
+    cls: str,
+    amount: int,
+    description: str,
+    *,
+    asset: str | None = None,
+) -> Leg:
     return Leg(
         account=code,
         account_class=cls,
         debit_amount=amount,
         credit_amount=0,
         description=description,
+        asset=asset,
     )
 
 
-def _cr(code: str, cls: str, amount: int, description: str) -> Leg:
+def _cr(
+    code: str,
+    cls: str,
+    amount: int,
+    description: str,
+    *,
+    asset: str | None = None,
+) -> Leg:
     return Leg(
         account=code,
         account_class=cls,
         debit_amount=0,
         credit_amount=amount,
         description=description,
+        asset=asset,
     )
 
 
@@ -187,11 +205,15 @@ def _formance_postings(legs: list[Leg], currency: str = "GBP") -> list[dict[str,
     """Mirror legs via the REAL build_formance_postings (F1).
 
     ``currency`` is the entity's (F63-5): the preview must not say GBP for a
-    USD company. The default keeps every pre-F63 call byte-identical.
+    USD company. A leg that names its own ``asset`` keeps it — that is how a
+    conversion previews one balanced send per asset — while a leg without
+    one derives ``<currency>/2`` exactly as before. The default keeps every
+    pre-F63 call byte-identical.
     """
     postings = [
         PostingCreate(
             account_id=_uuid_for(leg.account),
+            asset=leg.asset,
             debit_amount=leg.debit_amount,
             credit_amount=leg.credit_amount,
         )
@@ -474,6 +496,164 @@ def depreciation(
     ]
     return _finish(
         "depreciation", legs, checks, {"monthly_charge_pence": charge},
+        currency=currency,
+    )
+
+
+# ---------------------------------------------------------------------------
+# fx-conversion
+# ---------------------------------------------------------------------------
+
+
+def fx_conversion(
+    facts: FxConversionFacts,
+    codes: Mapping[str, str],
+    *,
+    currency: str = "GBP",
+) -> ConstructedEntry:
+    """Convert one asset into another through ONE clearing account per asset.
+
+    WHY TWO CLEARING ACCOUNTS
+    -------------------------
+    An account holds exactly one asset in an entry (the ledger refuses
+    otherwise), so a single "FX" account cannot receive pounds and pay out
+    dollars. The conversion is two balanced sends — the source asset's bank
+    to its clearing, and the destination asset's clearing to its bank — each
+    in its own units. The two clearings then carry the two sides of the
+    trade; the exchange difference (the value of one clearing against the
+    other) is not a leg of the conversion, it is a later valuation.
+
+    The rate is IMPLIED by the two amounts (``to_amount`` per
+    ``from_amount``): nothing is derived from a guessed rate. Each amount is
+    the caller's fact in that asset's own minor units (GBP/2 pence, JPY/0
+    yen, BTC/8 satoshi).
+    """
+    checks: list[str] = []
+    if facts.from_asset == facts.to_asset:
+        raise ConstructorError(
+            f"fx-conversion: from_asset and to_asset are both "
+            f"{facts.from_asset!r} — a conversion needs two assets"
+        )
+    for name, asset in (
+        ("from_asset", facts.from_asset),
+        ("to_asset", facts.to_asset),
+    ):
+        if not re.fullmatch(ASSET_PATTERN, asset):
+            raise ConstructorError(
+                f"fx-conversion: {name} {asset!r} is not "
+                "'<CODE>/<precision>' (GBP/2, JPY/0, BTC/8)"
+            )
+    for name, amount in (
+        ("from_amount", facts.from_amount),
+        ("to_amount", facts.to_amount),
+    ):
+        if amount <= 0:
+            raise ConstructorError(
+                f"fx-conversion: {name} must be > 0, got {amount}"
+            )
+    bank_codes = {facts.from_account_code, facts.to_account_code}
+    for label, clearing in (
+        ("from", facts.from_clearing_code),
+        ("to", facts.to_clearing_code),
+    ):
+        if clearing in bank_codes:
+            raise ConstructorError(
+                f"fx-conversion: {label} clearing account {clearing!r} is "
+                "the source or destination bank — the clearing leg must be "
+                "its own account"
+            )
+    if facts.from_clearing_code == facts.to_clearing_code:
+        raise ConstructorError(
+            f"fx-conversion: both assets would clear through "
+            f"{facts.from_clearing_code!r}; one account cannot hold "
+            f"{facts.from_asset} and {facts.to_asset} in one entry"
+        )
+    if facts.from_account_code == facts.to_account_code:
+        raise ConstructorError(
+            "fx-conversion: source and destination bank are the same "
+            f"account {facts.from_account_code!r}; one account cannot hold "
+            f"{facts.from_asset} and {facts.to_asset} in one entry"
+        )
+
+    from_cls = _resolve(
+        codes,
+        facts.from_account_code,
+        {"Asset (Bank)"},
+        "fx-conversion source bank",
+    )
+    to_cls = _resolve(
+        codes,
+        facts.to_account_code,
+        {"Asset (Bank)"},
+        "fx-conversion destination bank",
+    )
+    # A clearing account is an Asset: a bank-type clearing account, or an
+    # ordinary current-asset one (the shipped charts have no Clearing type).
+    clearing_classes = {"Asset (Bank)", "Asset (CurrentAsset)"}
+    from_clearing_cls = _resolve(
+        codes,
+        facts.from_clearing_code,
+        clearing_classes,
+        "fx-conversion source clearing",
+    )
+    to_clearing_cls = _resolve(
+        codes,
+        facts.to_clearing_code,
+        clearing_classes,
+        "fx-conversion destination clearing",
+    )
+
+    label = facts.reference or f"{facts.from_asset} to {facts.to_asset}"
+    legs = [
+        _dr(
+            facts.to_account_code,
+            to_cls,
+            facts.to_amount,
+            f"FX conversion {label}: {facts.to_asset} received",
+            asset=facts.to_asset,
+        ),
+        _cr(
+            facts.to_clearing_code,
+            to_clearing_cls,
+            facts.to_amount,
+            f"FX conversion {label}: {facts.to_asset} clearing",
+            asset=facts.to_asset,
+        ),
+        _dr(
+            facts.from_clearing_code,
+            from_clearing_cls,
+            facts.from_amount,
+            f"FX conversion {label}: {facts.from_asset} clearing",
+            asset=facts.from_asset,
+        ),
+        _cr(
+            facts.from_account_code,
+            from_cls,
+            facts.from_amount,
+            f"FX conversion {label}: {facts.from_asset} paid",
+            asset=facts.from_asset,
+        ),
+    ]
+    checks.append(
+        f"{facts.from_asset}: Dr clearing {facts.from_amount} == Cr bank "
+        f"{facts.from_amount}"
+    )
+    checks.append(
+        f"{facts.to_asset}: Dr bank {facts.to_amount} == Cr clearing "
+        f"{facts.to_amount}"
+    )
+    checks.append(
+        "each asset balances in its own units; no account carries both "
+        "assets"
+    )
+    return _finish(
+        "fx-conversion",
+        legs,
+        checks,
+        {
+            "from_amount": facts.from_amount,
+            "to_amount": facts.to_amount,
+        },
         currency=currency,
     )
 

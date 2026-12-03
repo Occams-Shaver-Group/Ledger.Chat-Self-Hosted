@@ -97,8 +97,16 @@ SKILL_DESCRIPTIONS: dict[str, str] = {
     "card-purchase": "Purchase paid immediately by card or bank transfer (expense or asset)",
     "customer-receipt": "Receive an AR balance into bank",
     "depreciation": "Monthly straight-line depreciation",
+    "fx-conversion": (
+        "Convert one asset into another through ONE clearing account per "
+        "asset; no account ever holds two assets"
+    ),
     "journal-accrual": "Accrued expense / provision journal",
     "opening-balances": "Initial capital, assets, liabilities",
+    "payout": (
+        "Marketplace payout: gross sales less fees and refunds, one bank "
+        "credit; refunds are contra-revenue"
+    ),
     "payroll": "Net pay + PAYE/NIC liabilities",
     "prepayment": "Prepaid expense & deferred income",
     "sales-invoice": (
@@ -329,7 +337,7 @@ def build_system_prompt(
     tax_profile: dict[str, Any] | None = None,
     vat_rates: list[Any] | None = None,
 ) -> str:
-    """System prompt listing all 10 skills with their Facts JSON schemas.
+    """System prompt listing every constructor skill with its Facts JSON schema.
 
     Schemas come from the F4 pydantic models via ``.model_json_schema()``;
     rules enforce integer pence, ISO dates, the entity's own tax rate labels,
@@ -346,8 +354,9 @@ def build_system_prompt(
                 "facts_schema": model.model_json_schema(),
             }
         )
-    # Contract F29: the read-only query skill rides alongside the 10
-    # transaction skills — same envelope, deterministic answer.
+    # Contract F29: the read-only query skill rides alongside the
+    # transaction skills (one per CONSTRUCTORS entry) — same envelope,
+    # deterministic answer.
     skill_snippets.append(
         {
             "skill_id": QUERY_SKILL_ID,
@@ -633,6 +642,7 @@ _DATE_FACT_FIELDS = (
     "receipt_date",
     "invoice_date",
     "payment_date",
+    "payout_date",
     "pay_date",
     "period_end_date",
     "opening_date",
@@ -1620,6 +1630,10 @@ async def _classify_and_preview(
             postings.append(
                 PostingCreate(
                     account_id=account.id,
+                    # Carry the constructor leg's asset through: an
+                    # fx-conversion leg without one is stored (and mirrored)
+                    # as <currency>/2, restating dollars as pounds.
+                    asset=leg.asset,
                     debit_amount=leg.debit_amount,
                     credit_amount=leg.credit_amount,
                     description=leg.description,

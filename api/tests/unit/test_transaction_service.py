@@ -16,7 +16,9 @@ from src.services.transaction_service import (
     TransactionNotFoundError,
     TransactionNotDraftError,
     TransactionService,
+    TransactionServiceError,
     UnbalancedTransactionError,
+    validate_one_asset_per_account,
 )
 from src.validators.transaction import PostingCreate, TransactionCreate
 
@@ -689,3 +691,361 @@ def test_validate_postings_all_zero() -> None:
     ]
     # These are balanced — should not raise
     TransactionService._validate_postings(postings)
+
+
+# ---------------------------------------------------------------------------
+# per-asset balance and one-asset-per-account (point 5)
+# ---------------------------------------------------------------------------
+
+
+def test_validate_postings_balanced_per_asset_passes() -> None:
+    """Balanced GBP legs AND balanced USD legs are a valid multi-asset entry."""
+    gbp_bank, gbp_clearing = uuid.uuid4(), uuid.uuid4()
+    usd_bank, usd_clearing = uuid.uuid4(), uuid.uuid4()
+    postings = [
+        PostingCreate(account_id=usd_bank, debit_amount=100000, asset="USD/2"),
+        PostingCreate(account_id=usd_clearing, credit_amount=100000, asset="USD/2"),
+        PostingCreate(account_id=gbp_clearing, debit_amount=80000, asset="GBP/2"),
+        PostingCreate(account_id=gbp_bank, credit_amount=80000, asset="GBP/2"),
+    ]
+
+    TransactionService._validate_postings(postings, currency="GBP")
+
+
+def test_validate_postings_refuses_a_cross_asset_debit_and_credit() -> None:
+    """Dr GBP 100 / Cr USD 100 sums to zero globally but balances NO asset."""
+    postings = [
+        PostingCreate(account_id=uuid.uuid4(), debit_amount=100, asset="GBP/2"),
+        PostingCreate(account_id=uuid.uuid4(), credit_amount=100, asset="USD/2"),
+    ]
+
+    with pytest.raises(ValueError) as exc_info:
+        TransactionService._validate_postings(postings)
+
+    message = str(exc_info.value)
+    assert "asset GBP/2" in message
+    assert "debits 100" in message and "credits 0" in message
+
+
+def test_validate_postings_names_the_unbalanced_asset_and_both_totals() -> None:
+    postings = [
+        PostingCreate(account_id=uuid.uuid4(), debit_amount=100, asset="GBP/2"),
+        PostingCreate(account_id=uuid.uuid4(), credit_amount=99, asset="GBP/2"),
+    ]
+
+    with pytest.raises(ValueError, match=r"asset GBP/2 debits 100 != credits 99"):
+        TransactionService._validate_postings(postings)
+
+
+def test_validate_one_asset_per_account_refuses_two_assets() -> None:
+    account_id = uuid.uuid4()
+    postings = [
+        PostingCreate(account_id=account_id, debit_amount=100, asset="GBP/2"),
+        PostingCreate(account_id=account_id, credit_amount=100, asset="USD/2"),
+    ]
+
+    with pytest.raises(TransactionServiceError) as exc_info:
+        validate_one_asset_per_account(postings)
+
+    assert exc_info.value.status_code == 422
+    assert exc_info.value.error_type == "account_asset_conflict"
+    message = exc_info.value.message
+    assert str(account_id) in message
+    assert "GBP/2" in message and "USD/2" in message
+
+
+def test_validate_one_asset_per_account_allows_one_asset() -> None:
+    account_id = uuid.uuid4()
+    postings = [
+        PostingCreate(account_id=account_id, debit_amount=100, asset="GBP/2"),
+        PostingCreate(account_id=account_id, credit_amount=100, asset="GBP/2"),
+    ]
+
+    validate_one_asset_per_account(postings)
+
+
+@pytest.mark.asyncio
+async def test_post_transaction_refuses_a_cross_asset_draft(
+    mock_db: AsyncMock,
+) -> None:
+    """A stored draft that balances globally but not per asset is not posted."""
+    tx_id = uuid.uuid4()
+    draft = Transaction(id=tx_id, status="draft", currency="GBP")
+    draft.postings = [
+        Posting(
+            id=uuid.uuid4(),
+            transaction_id=tx_id,
+            account_id=uuid.uuid4(),
+            debit_amount=100,
+            credit_amount=0,
+            asset="GBP/2",
+        ),
+        Posting(
+            id=uuid.uuid4(),
+            transaction_id=tx_id,
+            account_id=uuid.uuid4(),
+            debit_amount=0,
+            credit_amount=100,
+            asset="USD/2",
+        ),
+    ]
+    mock_db.execute.return_value = _mock_result(draft)
+
+    with pytest.raises(UnbalancedTransactionError) as exc_info:
+        await TransactionService.post_transaction(mock_db, tx_id)
+
+    assert exc_info.value.status_code == 422
+    assert "asset GBP/2" in exc_info.value.message
+    assert "debits 100" in exc_info.value.message
+    assert "credits 0" in exc_info.value.message
+    mock_db.commit.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_post_transaction_refuses_one_account_in_two_assets(
+    mock_db: AsyncMock,
+) -> None:
+    tx_id = uuid.uuid4()
+    shared_account = uuid.uuid4()
+    draft = Transaction(id=tx_id, status="draft", currency="GBP")
+    draft.postings = [
+        Posting(
+            id=uuid.uuid4(),
+            transaction_id=tx_id,
+            account_id=shared_account,
+            debit_amount=100,
+            credit_amount=0,
+            asset="GBP/2",
+        ),
+        Posting(
+            id=uuid.uuid4(),
+            transaction_id=tx_id,
+            account_id=uuid.uuid4(),
+            debit_amount=0,
+            credit_amount=100,
+            asset="GBP/2",
+        ),
+        Posting(
+            id=uuid.uuid4(),
+            transaction_id=tx_id,
+            account_id=shared_account,
+            debit_amount=100,
+            credit_amount=0,
+            asset="USD/2",
+        ),
+        Posting(
+            id=uuid.uuid4(),
+            transaction_id=tx_id,
+            account_id=uuid.uuid4(),
+            debit_amount=0,
+            credit_amount=100,
+            asset="USD/2",
+        ),
+    ]
+    mock_db.execute.return_value = _mock_result(draft)
+
+    with pytest.raises(TransactionServiceError) as exc_info:
+        await TransactionService.post_transaction(mock_db, tx_id)
+
+    assert exc_info.value.error_type == "account_asset_conflict"
+    assert str(shared_account) in exc_info.value.message
+    mock_db.commit.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_create_transaction_refuses_cross_asset_global_balance(
+    mock_db: AsyncMock,
+    bank_account: Account,
+    expense_account: Account,
+) -> None:
+    """The pydantic sum-to-zero gate cannot see assets; the service can."""
+    data = TransactionCreate(
+        description="Dr GBP / Cr USD",
+        currency="GBP",
+        idempotency_key=uuid.uuid4(),
+        postings=[
+            PostingCreate(
+                account_id=expense_account.id,
+                debit_amount=10000,
+                asset="GBP/2",
+            ),
+            PostingCreate(
+                account_id=bank_account.id,
+                credit_amount=10000,
+                asset="USD/2",
+            ),
+        ],
+    )
+    mock_db.execute.side_effect = [
+        _mock_result(None),  # idempotency
+        _mock_result([bank_account, expense_account]),  # accounts
+    ]
+
+    with pytest.raises(TransactionServiceError) as exc_info:
+        await TransactionService.create_transaction(mock_db, data)
+
+    assert exc_info.value.status_code == 422
+    assert "asset GBP/2" in exc_info.value.message
+    mock_db.add.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_create_transaction_refuses_one_account_in_two_assets(
+    mock_db: AsyncMock,
+) -> None:
+    shared = uuid.uuid4()
+    shared_account = Account(
+        id=shared,
+        code="1020",
+        name="Cash",
+        category="Asset",
+        type="CurrentAsset",
+        is_active=True,
+    )
+    bank = Account(
+        id=uuid.uuid4(),
+        code="1000",
+        name="Bank",
+        category="Asset",
+        type="Bank",
+        is_active=True,
+    )
+    second = Account(
+        id=uuid.uuid4(),
+        code="1010",
+        name="Bank 2",
+        category="Asset",
+        type="Bank",
+        is_active=True,
+    )
+    data = TransactionCreate(
+        description="One account, two assets",
+        currency="GBP",
+        idempotency_key=uuid.uuid4(),
+        postings=[
+            PostingCreate(account_id=shared, debit_amount=100, asset="GBP/2"),
+            PostingCreate(account_id=bank.id, credit_amount=100, asset="GBP/2"),
+            PostingCreate(account_id=shared, debit_amount=100, asset="USD/2"),
+            PostingCreate(account_id=second.id, credit_amount=100, asset="USD/2"),
+        ],
+    )
+    mock_db.execute.side_effect = [
+        _mock_result(None),  # idempotency
+        _mock_result([shared_account, bank, second]),  # accounts
+    ]
+
+    with pytest.raises(TransactionServiceError) as exc_info:
+        await TransactionService.create_transaction(mock_db, data)
+
+    assert exc_info.value.error_type == "account_asset_conflict"
+    assert str(shared) in exc_info.value.message
+    mock_db.add.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# multi-asset round trip: the leg's asset must reach the ORM Posting
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_create_transaction_persists_the_leg_asset(
+    mock_db: AsyncMock,
+    bank_account: Account,
+    expense_account: Account,
+) -> None:
+    """PostingCreate(asset="USD/2") is stored as Posting.asset, not dropped.
+
+    NULL here is not neutral: the mirror reads a NULL leg as
+    ``<currency>/2``, so a USD leg would post as GBP at the same number.
+    """
+    data = TransactionCreate(
+        description="USD purchase",
+        currency="GBP",
+        idempotency_key=uuid.uuid4(),
+        postings=[
+            PostingCreate(
+                account_id=expense_account.id,
+                debit_amount=100_000,
+                asset="USD/2",
+            ),
+            PostingCreate(
+                account_id=bank_account.id,
+                credit_amount=100_000,
+                asset="USD/2",
+            ),
+        ],
+    )
+    mock_db.execute.side_effect = [
+        _mock_result(None),  # idempotency
+        _mock_result([bank_account, expense_account]),  # accounts
+    ]
+
+    await TransactionService.create_transaction(mock_db, data)
+
+    stored = [
+        call.args[0]
+        for call in mock_db.add.call_args_list
+        if isinstance(call.args[0], Posting)
+    ]
+    assert [p.asset for p in stored] == ["USD/2", "USD/2"]
+    assert [p.debit_amount for p in stored] == [100_000, 0]
+    assert [p.credit_amount for p in stored] == [0, 100_000]
+
+
+@pytest.mark.asyncio
+async def test_create_transaction_total_amount_is_the_nominal_asset_total(
+    mock_db: AsyncMock,
+    bank_account: Account,
+    expense_account: Account,
+) -> None:
+    """A multi-asset entry's total is GBP's debit side (80000), not 180000.
+
+    The fixture carries a full fx-conversion shape: Dr USD bank 100000 /
+    Cr USD clearing 100000 / Dr GBP clearing 80000 / Cr GBP bank 80000.
+    Summing every debit would add dollars to pence.
+    """
+    usd_clearing = Account(
+        id=uuid.uuid4(),
+        code="1211",
+        name="USD Clearing",
+        category="Asset",
+        type="CurrentAsset",
+        is_active=True,
+    )
+    gbp_clearing = Account(
+        id=uuid.uuid4(),
+        code="1210",
+        name="GBP Clearing",
+        category="Asset",
+        type="CurrentAsset",
+        is_active=True,
+    )
+    data = TransactionCreate(
+        description="GBP to USD conversion",
+        currency="GBP",
+        idempotency_key=uuid.uuid4(),
+        postings=[
+            PostingCreate(
+                account_id=bank_account.id, debit_amount=100_000, asset="USD/2"
+            ),
+            PostingCreate(
+                account_id=usd_clearing.id, credit_amount=100_000, asset="USD/2"
+            ),
+            PostingCreate(
+                account_id=gbp_clearing.id, debit_amount=80_000, asset="GBP/2"
+            ),
+            PostingCreate(
+                account_id=expense_account.id, credit_amount=80_000, asset="GBP/2"
+            ),
+        ],
+    )
+    mock_db.execute.side_effect = [
+        _mock_result(None),  # idempotency
+        _mock_result(
+            [bank_account, expense_account, usd_clearing, gbp_clearing]
+        ),  # accounts
+    ]
+
+    transaction = await TransactionService.create_transaction(mock_db, data)
+
+    assert transaction.total_amount == 80_000
+    assert transaction.total_amount != 180_000

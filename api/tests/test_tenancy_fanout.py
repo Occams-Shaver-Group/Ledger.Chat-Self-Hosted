@@ -144,7 +144,7 @@ async def _set_revision(path: Path, revision: str) -> None:
 
 def test_the_real_chain_has_exactly_one_head() -> None:
     """More than one head means an unmerged branch, and drift is unaskable."""
-    assert head_revision() == "058"
+    assert head_revision() == "059"
 
 
 def test_a_throwaway_chain_reports_its_own_head(project: Path) -> None:

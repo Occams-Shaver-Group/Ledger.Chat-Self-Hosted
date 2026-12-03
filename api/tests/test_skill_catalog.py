@@ -1,7 +1,7 @@
 """Validation tests for the transaction-type skill catalog (Contract F3).
 
 Implements the six contract checks:
-1. 11 transaction skills present; registry complete and consistent
+1. 13 transaction skills present; registry complete and consistent
    (bidirectional; report entries under Contract F8 are excluded).
 2. Every SKILL.md has all 10 required sections (frontmatter + 9 headings).
 3. Frontmatter parses and constraints hold (id matches directory,
@@ -55,6 +55,9 @@ REQUIRED_SKILL_IDS = {
     "opening-balances",
     "card-purchase",
     "payout",
+    # Point 5: a conversion balances per asset, so its worked example names
+    # each leg's asset as a "(ASSET)" marker in the dr-cr block.
+    "fx-conversion",
 }
 
 REQUIRED_SECTIONS = [
@@ -136,6 +139,29 @@ def _parse_drcr_blocks(text: str) -> list[list[tuple[str, str, int]]]:
     return blocks
 
 
+#: A per-leg asset marker inside a dr-cr line: ``(USD/2)``. A dr-cr block
+#: has no asset column, so a multi-asset skill names each leg's asset in the
+#: line itself; the harness then feeds the REAL encoder the same assets the
+#: constructor uses.
+LEG_ASSET_RE = re.compile(r"\(([A-Z][A-Z0-9]{1,11}/[0-9])\)")
+
+
+def _drcr_leg_assets(text: str) -> list[list[str | None]]:
+    """Per dr-cr block, each leg's declared asset (``None`` = the currency)."""
+    blocks: list[list[str | None]] = []
+    for m in DRCR_FENCE_RE.finditer(text):
+        assets: list[str | None] = []
+        for line in m.group(1).splitlines():
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            marker = LEG_ASSET_RE.search(line)
+            assets.append(marker.group(1) if marker else None)
+        if assets:
+            blocks.append(assets)
+    return blocks
+
+
 def _coa_classes() -> tuple[set[str], set[str]]:
     categories: set[str] = set()
     types: set[str] = set()
@@ -198,10 +224,10 @@ def _code_to_class() -> dict[str, tuple[str, str]]:
 
 def test_registry_is_complete_and_bidirectional() -> None:
     registry = [e for e in _registry() if e.get("category") == "transaction"]
-    assert len(registry) == 12, "catalog must contain exactly 12 transaction skills"
+    assert len(registry) == 13, "catalog must contain exactly 13 transaction skills"
 
     reg_ids = [entry["id"] for entry in registry]
-    assert len(set(reg_ids)) == 12, "registry ids must be unique"
+    assert len(set(reg_ids)) == 13, "registry ids must be unique"
     assert set(reg_ids) == REQUIRED_SKILL_IDS, "registry ids mismatch contract"
 
     dir_ids = {p.parent.name for p in TRANSACTIONS_DIR.glob("*/SKILL.md")}
@@ -320,14 +346,27 @@ def test_drcr_account_classes_match_coa() -> None:
 
 def test_formance_postings_are_well_formed() -> None:
     for skill_id in REQUIRED_SKILL_IDS:
-        dicts = _formance_dicts(_read_skill(skill_id))
+        text = _read_skill(skill_id)
+        dicts = _formance_dicts(text)
         assert dicts, f"{skill_id}: no Formance posting dicts found"
+        # The asset is the book's currency at 2 decimals unless the skill's
+        # own worked example declares a per-leg asset — an FX conversion
+        # names GBP/2 and USD/2 on its legs.
+        declared = {
+            asset
+            for block in _drcr_leg_assets(text)
+            for asset in block
+            if asset
+        } or {"GBP/2"}
         for posting in dicts:
             assert set(posting.keys()) == {"source", "destination", "amount", "asset"}, (
                 f"{skill_id}: posting keys {sorted(posting.keys())} must be "
                 "exactly source/destination/amount/asset"
             )
-            assert posting["asset"] == "GBP/2"
+            assert posting["asset"] in declared, (
+                f"{skill_id}: asset {posting['asset']!r} is not one the "
+                f"worked example declares {sorted(declared)}"
+            )
             assert AMOUNT_RE.match(posting["amount"]), (
                 f"{skill_id}: amount {posting['amount']!r} must be a decimal string"
             )
@@ -404,9 +443,14 @@ def test_formance_postings_match_worked_example() -> None:
         text = _read_skill(skill_id)
         blocks = _parse_drcr_blocks(text)
         fences = _formance_fences(text)
+        leg_assets = _drcr_leg_assets(text)
         assert len(fences) == len(blocks), (
             f"{skill_id}: {len(blocks)} dr-cr blocks but {len(fences)} "
             "Formance posting fences — every worked example needs a fence"
+        )
+        assert len(leg_assets) == len(blocks), (
+            f"{skill_id}: {len(blocks)} dr-cr blocks but {len(leg_assets)} "
+            "asset-marker lists"
         )
         for i, (block, expected) in enumerate(zip(blocks, fences)):
             ids = {
@@ -419,8 +463,9 @@ def test_formance_postings_match_worked_example() -> None:
                     account_id=ids[code],
                     debit_amount=amount if direction == "Dr" else 0,
                     credit_amount=amount if direction == "Cr" else 0,
+                    asset=leg_assets[i][j],
                 )
-                for direction, code, amount in block
+                for j, (direction, code, amount) in enumerate(block)
             ]
             actual = build_formance_postings(
                 postings, currency="GBP", codes=codes

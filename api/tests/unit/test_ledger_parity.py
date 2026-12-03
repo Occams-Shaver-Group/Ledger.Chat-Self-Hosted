@@ -1418,6 +1418,53 @@ async def test_foreign_asset_balance_flagged() -> None:
     assert "foreign assets" in report.summary
 
 
+async def test_expected_assets_follow_the_postings_not_the_currency() -> None:
+    """Point 5: a leg's own asset is expected even when it differs from the
+    transaction's currency. An EUR/2 leg in a GBP entry is mirrored by
+    ``build_formance_postings``, so its balance must not read as foreign —
+    the old {GBP/2, currency/2} set would have flagged it."""
+    bank = make_account("1000")
+    revenue = make_account("4000")
+    tx = make_transaction(
+        "JE-2026-0002",
+        "posted",
+        [make_posting(bank, debit=10000), make_posting(revenue, credit=10000)],
+        currency="GBP",
+    )
+    for posting in tx.postings:
+        posting.asset = "EUR/2"
+    db = FakeSession(transactions=[tx], accounts=[bank, revenue])
+
+    mirrors = list_response(
+        f_tx(
+            2,
+            "JE-2026-0002",
+            str(tx.id),
+            [
+                {
+                    "source": "4000",
+                    "destination": "1000",
+                    "amount": "100.00",
+                    "asset": "EUR/2",
+                }
+            ],
+        )
+    )
+    balances = {
+        "data": [
+            {"address": "1000", "balances": {"EUR/2": "100.00"}},
+            {"address": "4000", "balances": {"EUR/2": "-100.00"}},
+        ]
+    }
+
+    report = await run_verify(db, client_mock(mirrors, balances))
+
+    assert report.ok is True
+    assert report.foreign_assets == []
+    assert report.leg_mismatches == []
+    assert report.balance_mismatches == []
+
+
 async def test_zero_valued_foreign_asset_ignored() -> None:
     """A zero-valued non-expected asset is not a finding."""
     bank = make_account("1000")
@@ -1450,6 +1497,241 @@ async def test_zero_valued_foreign_asset_ignored() -> None:
     assert report.ok is True
     assert report.foreign_assets == []
     assert report.balance_mismatches == []
+
+
+# ---------------------------------------------------------------------------
+# Point 5: balances are parsed at THEIR OWN asset's precision
+# ---------------------------------------------------------------------------
+
+
+async def test_jpy_balance_parses_at_its_own_precision() -> None:
+    """A correct JPY/0 balance of "100" is 100 yen — not 10000 pence.
+
+    The old 2-decimal-everywhere parse read "100" as 10000 against an
+    expected 100 and reported a false balance_mismatch.
+    """
+    bank = make_account("1000")
+    revenue = make_account("4000")
+    tx = make_transaction(
+        "JE-JPY-0001",
+        "posted",
+        [make_posting(bank, debit=100), make_posting(revenue, credit=100)],
+        currency="JPY",
+    )
+    for posting in tx.postings:
+        posting.asset = "JPY/0"
+    db = FakeSession(transactions=[tx], accounts=[bank, revenue])
+
+    mirrors = list_response(
+        f_tx(
+            1,
+            "JE-JPY-0001",
+            str(tx.id),
+            [
+                {
+                    "source": "4000",
+                    "destination": "1000",
+                    "amount": "100",
+                    "asset": "JPY/0",
+                }
+            ],
+        )
+    )
+    balances = {
+        "data": [
+            {"address": "1000", "balances": {"JPY/0": "100"}},
+            {"address": "4000", "balances": {"JPY/0": "-100"}},
+        ]
+    }
+
+    report = await run_verify(db, client_mock(mirrors, balances))
+
+    assert report.ok is True
+    assert report.balance_mismatches == []
+    assert report.parse_errors == []
+    assert report.foreign_assets == []
+
+
+async def test_btc_satoshi_balance_is_not_a_parse_error() -> None:
+    """BTC/8 "0.00000001" is one satoshi, not a sub-penny parse error."""
+    bank = make_account("1000")
+    revenue = make_account("4000")
+    tx = make_transaction(
+        "JE-BTC-0001",
+        "posted",
+        [make_posting(bank, debit=1), make_posting(revenue, credit=1)],
+        currency="BTC",
+    )
+    for posting in tx.postings:
+        posting.asset = "BTC/8"
+    db = FakeSession(transactions=[tx], accounts=[bank, revenue])
+
+    mirrors = list_response(
+        f_tx(
+            1,
+            "JE-BTC-0001",
+            str(tx.id),
+            [
+                {
+                    "source": "4000",
+                    "destination": "1000",
+                    "amount": "0.00000001",
+                    "asset": "BTC/8",
+                }
+            ],
+        )
+    )
+    balances = {
+        "data": [
+            {"address": "1000", "balances": {"BTC/8": "0.00000001"}},
+            {"address": "4000", "balances": {"BTC/8": "-0.00000001"}},
+        ]
+    }
+
+    report = await run_verify(db, client_mock(mirrors, balances))
+
+    assert report.ok is True
+    assert report.parse_errors == []
+    assert report.balance_mismatches == []
+
+
+async def test_jpy_genuine_mismatch_still_reported() -> None:
+    """Per-asset precision does not excuse real drift: 101 yen != 100 yen."""
+    bank = make_account("1000")
+    revenue = make_account("4000")
+    tx = make_transaction(
+        "JE-JPY-0002",
+        "posted",
+        [make_posting(bank, debit=100), make_posting(revenue, credit=100)],
+        currency="JPY",
+    )
+    for posting in tx.postings:
+        posting.asset = "JPY/0"
+    db = FakeSession(transactions=[tx], accounts=[bank, revenue])
+
+    mirrors = list_response(
+        f_tx(
+            2,
+            "JE-JPY-0002",
+            str(tx.id),
+            [
+                {
+                    "source": "4000",
+                    "destination": "1000",
+                    "amount": "100",
+                    "asset": "JPY/0",
+                }
+            ],
+        )
+    )
+    balances = {
+        "data": [
+            {"address": "1000", "balances": {"JPY/0": "101"}},
+            {"address": "4000", "balances": {"JPY/0": "-100"}},
+        ]
+    }
+
+    report = await run_verify(db, client_mock(mirrors, balances))
+
+    assert report.ok is False
+    assert report.balance_mismatches == [
+        {
+            "kind": "balance",
+            "account_id": str(bank.id),
+            "account_code": "1000",
+            "expected": 100,
+            "actual": 101,
+        }
+    ]
+
+
+async def test_expected_balances_are_compared_per_account_and_asset() -> None:
+    """An account holding GBP in one entry and USD in another is compared
+    per (account, asset): a wrong split that keeps the same total still
+    fails. Summing the assets would have hidden it."""
+    bank = make_account("1000")
+    revenue = make_account("4000")
+    gbp_tx = make_transaction(
+        "JE-GBP-0001",
+        "posted",
+        [make_posting(bank, debit=10000), make_posting(revenue, credit=10000)],
+        currency="GBP",
+    )
+    usd_tx = make_transaction(
+        "JE-USD-0001",
+        "posted",
+        [make_posting(bank, debit=10000), make_posting(revenue, credit=10000)],
+        currency="USD",
+    )
+    for posting in usd_tx.postings:
+        posting.asset = "USD/2"
+    db = FakeSession(transactions=[gbp_tx, usd_tx], accounts=[bank, revenue])
+
+    mirrors = list_response(
+        f_tx(
+            1,
+            "JE-GBP-0001",
+            str(gbp_tx.id),
+            [{"source": "4000", "destination": "1000", "amount": "100.00", "asset": GBP}],
+        ),
+        f_tx(
+            2,
+            "JE-USD-0001",
+            str(usd_tx.id),
+            [
+                {
+                    "source": "4000",
+                    "destination": "1000",
+                    "amount": "100.00",
+                    "asset": "USD/2",
+                }
+            ],
+        ),
+    )
+    balances = {
+        "data": [
+            {"address": "1000", "balances": {GBP: "50.00", "USD/2": "150.00"}},
+            {"address": "4000", "balances": {GBP: "-50.00", "USD/2": "-150.00"}},
+        ]
+    }
+
+    report = await run_verify(db, client_mock(mirrors, balances))
+
+    assert report.ok is False
+    assert report.balance_mismatches == [
+        {
+            "kind": "balance",
+            "account_id": str(bank.id),
+            "account_code": "1000",
+            "expected": 10000,
+            "actual": 5000,
+            "asset": GBP,
+        },
+        {
+            "kind": "balance",
+            "account_id": str(bank.id),
+            "account_code": "1000",
+            "expected": 10000,
+            "actual": 15000,
+            "asset": "USD/2",
+        },
+        {
+            "kind": "balance",
+            "account_id": str(revenue.id),
+            "account_code": "4000",
+            "expected": -10000,
+            "actual": -5000,
+            "asset": GBP,
+        },
+        {
+            "kind": "balance",
+            "account_id": str(revenue.id),
+            "account_code": "4000",
+            "expected": -10000,
+            "actual": -15000,
+            "asset": "USD/2",
+        },
+    ]
 
 
 # Strict parse helper (function level)

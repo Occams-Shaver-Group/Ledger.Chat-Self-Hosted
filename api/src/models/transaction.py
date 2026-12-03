@@ -35,7 +35,9 @@ class Transaction(AttributedMixin, Base):
     """A double-entry journal entry with 2+ postings.
 
     Created in Draft status.  Must be validated and posted before it
-    appears in the General Ledger.
+    appears in the General Ledger.  A multi-asset entry is balanced per
+    asset, and its ``total_amount`` is the debit side of the transaction's
+    nominal asset (``base_currency or currency``), never a cross-asset sum.
     """
 
     __tablename__ = "transactions"
@@ -91,7 +93,11 @@ class Transaction(AttributedMixin, Base):
     total_amount: Mapped[Optional[int]] = mapped_column(
         Integer,
         nullable=True,
-        comment="Total transaction amount in pence (signed: positive=net debit)",
+        comment=(
+            "Total transaction amount in minor units (signed: positive=net "
+            "debit). Multi-asset entries: the debit side of base_currency or "
+            "currency only — never a sum across assets."
+        ),
     )
     currency: Mapped[str] = mapped_column(
         String(3),
@@ -209,6 +215,16 @@ class Posting(EntityScoped, AttributedMixin, Base):
         ForeignKey("accounts.id", ondelete="RESTRICT"),
         nullable=False,
         index=True,
+    )
+    asset: Mapped[Optional[str]] = mapped_column(
+        String(20),
+        nullable=True,
+        comment=(
+            "Per-leg Formance asset as '<CODE>/<precision>' (GBP/2, JPY/0, "
+            "BTC/8); NULL = derive '<currency>/2' from the transaction "
+            "(every pre-multi-asset row). One account holds one asset per "
+            "transaction."
+        ),
     )
     debit_amount: Mapped[int] = mapped_column(
         Integer,

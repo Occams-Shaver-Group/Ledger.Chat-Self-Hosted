@@ -22,9 +22,13 @@ Contract F13 hardening (the 7 F2 verifier gaps):
    ``foreign_addresses`` entry with its value.
 6. Strict parsing rejects balance strings with more than 2 decimal places as
    ``parse_errors`` instead of truncating (1.005 no longer reads as 100).
-7. Balances are parsed per asset; the mirror asset ``<currency>/2`` (F1's
-   convention, default ``GBP/2``) is compared and any other asset holding a
-   nonzero value is a ``foreign_assets`` entry.
+7. Balances are parsed per asset AT THAT ASSET'S OWN PRECISION and expected
+   balances are keyed by ``(account_id, asset)``: a JPY/0 balance of
+   ``"100"`` is 100 yen, not 10000, and a BTC/8 ``"0.00000001"`` is one
+   satoshi, not a parse error. The assets the transaction's postings
+   actually use (each leg's own asset, else ``<base or currency>/2``,
+   default ``GBP/2``) are compared, and any OTHER asset holding a nonzero
+   value is a ``foreign_assets`` entry.
 
 Strict mode is opt-in inside :func:`verify_parity`: the default behavior of
 :func:`_parse_balances` / :func:`_decimal_to_pence` is unchanged (F9's report
@@ -44,7 +48,11 @@ from sqlalchemy.orm import selectinload
 from src.models.account import Account
 from src.models.transaction import Transaction
 from src.services.formance_client import formance_client
-from src.services.transaction_service import build_formance_postings
+from src.services.transaction_service import (
+    _asset_precision,
+    build_formance_postings,
+    posting_asset,
+)
 
 IN_SCOPE_STATUSES = ("posted", "reversed")
 PAGE_SIZE = 500
@@ -73,7 +81,8 @@ class ParityReport:
                              "actual": <postings list or reference str>,
                              "formance_txid": <row txid, duplicate groups only>}
       balance_mismatches:   {"kind": "balance", "account_id", "account_code",
-                             "expected": <pence int>, "actual": <pence int>}
+                             "expected": <minor units>, "actual": <minor units>,
+                             "asset": <asset, multi-asset accounts only>}
       parse_errors:         {"kind": "parse_error", "address", "asset", "raw", "error"}
       duplicate_rows:       {"kind": "duplicate", "transaction_id", "reference",
                              "txids": [<every claiming Formance txid>],
@@ -102,6 +111,23 @@ class ParityReport:
 # ---------------------------------------------------------------------------
 
 
+def _decimal_to_minor(raw: Any, precision: int) -> int:
+    """Exact major-unit string -> integer MINOR units of ``precision``.
+
+    ``("100", 0)`` -> 100 yen, ``("0.00000001", 8)`` -> 1 satoshi,
+    ``("1.00", 2)`` -> 100 pence.  A value with more decimals than the asset
+    can express (or a non-finite one) is refused with ``InvalidOperation``:
+    it is not representable, so it is never silently rounded or truncated.
+    """
+    value = Decimal(str(raw))
+    if not value.is_finite() or value.as_tuple().exponent < -precision:
+        raise InvalidOperation(
+            f"amount {str(raw)!r} has more than {precision} decimal places; "
+            f"it is not representable in {precision} minor units"
+        )
+    return int(value.scaleb(precision))
+
+
 def _decimal_to_pence(raw: Any, strict: bool = False) -> int:
     """Exact Decimal round-trip: Formance amount string -> integer pence.
 
@@ -110,11 +136,9 @@ def _decimal_to_pence(raw: Any, strict: bool = False) -> int:
     than 2 decimal places (or a non-finite value) with ``InvalidOperation``
     instead of silently truncating — 1.005 is a parse error, never 100.
     """
+    if strict:
+        return _decimal_to_minor(raw, 2)
     value = Decimal(str(raw))
-    if strict and (not value.is_finite() or value.as_tuple().exponent < -2):
-        raise InvalidOperation(
-            f"amount {str(raw)!r} has more than 2 decimal places"
-        )
     return int(value * 100)
 
 
@@ -146,19 +170,33 @@ def _postings_multiset(
     return sorted(normalised, key=lambda t: (t[0], t[1], str(t[2]), t[3]))
 
 
-def _parse_balances_strict(
+def _balance_precision(asset: str) -> int:
+    """The minor-unit precision of ONE balance row's asset.
+
+    An empty asset is the legacy plain-amount shape, which the mirror always
+    wrote at two decimals (``GBP/2``).  Any other asset reuses the posting
+    path's own grammar helper: ``JPY/0`` -> 0, ``BTC/8`` -> 8.  A malformed
+    asset is refused (``ValueError``) rather than guessed at — the same rule
+    ``build_formance_postings`` applies to a leg.
+    """
+    if not asset:
+        return 2
+    return _asset_precision(asset)
+
+
+def _parse_balances_per_asset(
     raw: Any, expected_assets: set[str]
-) -> tuple[dict[str, int], list[dict[str, Any]], list[dict[str, Any]]]:
-    """Strict per-asset parse of ``get_balances`` (Contract F13).
+) -> tuple[
+    dict[tuple[str, str], int], list[dict[str, Any]], list[dict[str, Any]]
+]:
+    """Strict per-(address, asset) parse of ``get_balances``.
 
-    Returns ``(balances, parse_errors, foreign_assets)``:
-
-    - ``balances``: ``address -> pence`` summed over the expected assets
-      only; an address holding a zero expected-asset total is still present.
-    - ``parse_errors``: every balance value that cannot be parsed exactly
-      (garbage or more than 2 decimal places), raw string preserved.
-    - ``foreign_assets``: every nonzero balance held in an asset outside
-      the expected set.
+    Returns ``((address, asset) -> minor units, parse_errors,
+    foreign_assets)``.  Every value is converted using ITS OWN asset's
+    precision — a JPY/0 ``"100"`` is 100 yen (not 10000) and a BTC/8
+    ``"0.00000001"`` is one satoshi (not a parse error).  Only expected
+    assets are returned in the balance map; a nonzero balance in any other
+    asset is a ``foreign_assets`` finding.
     """
     if not isinstance(raw, dict):
         return {}, [
@@ -174,13 +212,15 @@ def _parse_balances_strict(
     if isinstance(data, dict):
         data = data.get("balances", data)
 
-    balances: dict[str, int] = {}
+    balances: dict[tuple[str, str], int] = {}
     parse_errors: list[dict[str, Any]] = []
     foreign_assets: list[dict[str, Any]] = []
 
     def record(address: str, asset: str, value: Any) -> None:
+        # A plain amount (no asset key) is the legacy 2-decimal shape.
+        key_asset = asset or DEFAULT_EXPECTED_ASSET
         try:
-            pence = _decimal_to_pence(value, strict=True)
+            minor = _decimal_to_minor(value, _balance_precision(asset))
         except (InvalidOperation, Overflow, TypeError, ValueError) as exc:
             parse_errors.append(
                 {
@@ -192,18 +232,19 @@ def _parse_balances_strict(
                 }
             )
             return
-        if asset and asset not in expected_assets:
-            if pence != 0:
+        if key_asset not in expected_assets:
+            if minor != 0:
                 foreign_assets.append(
                     {
                         "kind": "foreign_asset",
                         "address": address,
-                        "asset": asset,
-                        "value": pence,
+                        "asset": key_asset,
+                        "value": minor,
                     }
                 )
             return
-        balances[address] = balances.get(address, 0) + pence
+        key = (address, key_asset)
+        balances[key] = balances.get(key, 0) + minor
 
     if isinstance(data, list):
         for item in data:
@@ -229,6 +270,29 @@ def _parse_balances_strict(
     return balances, parse_errors, foreign_assets
 
 
+def _parse_balances_strict(
+    raw: Any, expected_assets: set[str]
+) -> tuple[dict[str, int], list[dict[str, Any]], list[dict[str, Any]]]:
+    """Strict parse of ``get_balances``, flattened to ``address -> minor units``.
+
+    A thin fold of :func:`_parse_balances_per_asset`: the per-asset values
+    are summed per address, each ALREADY converted at its own asset's
+    precision.  For the single-asset addresses every real book produces
+    (criterion 4: an account holds one asset), this is exactly that asset's
+    minor units — pence for a GBP/2 row, unchanged from before.
+
+    Returns ``(balances, parse_errors, foreign_assets)``; see
+    :func:`_parse_balances_per_asset` for the findings' shapes.
+    """
+    per_asset, parse_errors, foreign_assets = _parse_balances_per_asset(
+        raw, expected_assets
+    )
+    balances: dict[str, int] = {}
+    for (address, _asset), minor in per_asset.items():
+        balances[address] = balances.get(address, 0) + minor
+    return balances, parse_errors, foreign_assets
+
+
 def _parse_balances(
     raw: Any,
     strict: bool = False,
@@ -240,9 +304,10 @@ def _parse_balances(
     every asset per address with :func:`_safe_pence`, garbage degrading to 0
     and sub-penny values truncating; the behavior is unchanged.
 
-    ``strict=True`` switches to the F13 strict parse: only the expected
-    assets contribute to the returned balances and the caller additionally
-    receives the ``parse_errors`` and ``foreign_assets`` findings as
+    ``strict=True`` switches to the strict parse: only the expected
+    assets contribute to the returned balances (each value converted at its
+    own asset's precision) and the caller additionally receives the
+    ``parse_errors`` and ``foreign_assets`` findings as
     ``(balances, parse_errors, foreign_assets)``.
     """
     if strict:
@@ -412,11 +477,19 @@ async def verify_parity(
             continue
         formance_by_txid.setdefault(str(txid_meta), []).append(ftx)
 
-    # Expected assets: F1 mirrors with "<currency>/2"; GBP/2 is the default
-    # when a transaction carries no currency.
+    # Expected assets: each posting's OWN asset (its ``asset``, else
+    # "<base or currency>/2"), plus GBP/2 for a legacy row with no postings.
+    # A per-asset mirror therefore compares every asset it actually uses; a
+    # hardcoded {GBP/2, currency/2} would flag a legitimate JPY/0 or BTC/8
+    # balance as foreign even though the posting path produced it.
     expected_assets = {DEFAULT_EXPECTED_ASSET}
     for tx in pg_transactions:
-        expected_assets.add(f"{tx.currency or 'GBP'}/2")
+        nominal = tx.base_currency or tx.currency or "GBP"
+        if not tx.postings:
+            expected_assets.add(f"{nominal}/2")
+            continue
+        for posting in tx.postings:
+            expected_assets.add(posting_asset(posting, nominal))
 
     # Addresses the in-scope mirror postings touch — each must be present in
     # get_balances (Contract F13 gap 1).
@@ -491,16 +564,31 @@ async def verify_parity(
                 leg_mismatches.append(entry)
 
     # ---- Balance-level parity -------------------------------------------
-    expected_balance: dict[Any, int] = {}
+    # Expected balances are keyed by (account, asset): an account may hold
+    # GBP in one entry and USD in another (criterion 4 only forbids two
+    # assets in ONE entry), and summing them would compare pence to cents.
+    # Each total is in that asset's own minor units.
+    expected_balance: dict[tuple[Any, str], int] = {}
+    expected_assets_by_account: dict[Any, set[str]] = {}
     for tx in pg_transactions:
+        nominal = tx.base_currency or tx.currency or "GBP"
         for posting in tx.postings:
-            expected_balance[posting.account_id] = expected_balance.get(
-                posting.account_id, 0
-            ) + (posting.debit_amount - posting.credit_amount)
+            asset = posting_asset(posting, nominal)
+            key = (posting.account_id, asset)
+            expected_balance[key] = expected_balance.get(key, 0) + (
+                posting.debit_amount - posting.credit_amount
+            )
+            expected_assets_by_account.setdefault(
+                posting.account_id, set()
+            ).add(asset)
 
-    formance_balances, parse_errors, foreign_assets = _parse_balances(
-        balances_response, strict=True, expected_assets=expected_assets
+    per_asset_balances, parse_errors, foreign_assets = (
+        _parse_balances_per_asset(balances_response, expected_assets)
     )
+    # Flat address -> minor units, for the address-level checks below.
+    formance_balances: dict[str, int] = {}
+    for (address, _asset), minor in per_asset_balances.items():
+        formance_balances[address] = formance_balances.get(address, 0) + minor
 
     seen_addresses = set(formance_balances)
     seen_addresses.update(f["address"] for f in foreign_assets)
@@ -532,7 +620,9 @@ async def verify_parity(
     # Gap 2: the balance universe is every COA account with an in-scope
     # posting (posted+reversed), regardless of is_active, plus every COA
     # account Formance holds a nonzero balance for.
-    universe: list[Account] = [a for a in accounts if a.id in expected_balance]
+    universe: list[Account] = [
+        a for a in accounts if a.id in expected_assets_by_account
+    ]
     universe_ids = {a.id for a in universe}
     for address in sorted(seen_addresses):
         account = code_to_account.get(address)
@@ -550,18 +640,58 @@ async def verify_parity(
     for account in universe:
         if account.code in unfixed:
             continue
-        expected = expected_balance.get(account.id, 0)
-        actual = formance_balances.get(account.code, 0)
-        if actual != expected:
-            balance_mismatches.append(
-                {
+        actuals = {
+            asset: minor
+            for (address, asset), minor in per_asset_balances.items()
+            if address == account.code
+        }
+        account_assets = expected_assets_by_account.get(account.id)
+        if not account_assets:
+            # No in-scope postings: any expected-asset balance is drift
+            # (the pre-multi-asset behavior, byte-identical for GBP rows).
+            actual = sum(actuals.values())
+            if actual != 0:
+                balance_mismatches.append(
+                    {
+                        "kind": "balance",
+                        "account_id": str(account.id),
+                        "account_code": account.code,
+                        "expected": 0,
+                        "actual": actual,
+                    }
+                )
+            continue
+        multi = len(account_assets) > 1
+        for asset in sorted(account_assets):
+            expected = expected_balance.get((account.id, asset), 0)
+            actual = actuals.pop(asset, 0)
+            if actual != expected:
+                entry = {
                     "kind": "balance",
                     "account_id": str(account.id),
                     "account_code": account.code,
                     "expected": expected,
                     "actual": actual,
                 }
-            )
+                # The report shape for a single-asset account is unchanged;
+                # the asset is named only where it disambiguates.
+                if multi:
+                    entry["asset"] = asset
+                balance_mismatches.append(entry)
+        # A balance the account holds in ANOTHER expected asset (typically
+        # GBP/2 when the account books in USD) is drift too: expected 0.
+        for asset in sorted(actuals):
+            if actuals[asset] != 0:
+                balance_mismatches.append(
+                    {
+                        "kind": "balance",
+                        "account_id": str(account.id),
+                        "account_code": account.code,
+                        "expected": 0,
+                        "actual": actuals[asset],
+                        "asset": asset,
+                    }
+                )
 
     # ---- Report ----------------------------------------------------------
     ok = not (

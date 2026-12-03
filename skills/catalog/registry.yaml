@@ -78,6 +78,12 @@
   frameworks: [uk-gaap, ifrs, us-gaap]
   status: v0
   path: transactions/card-purchase/SKILL.md
+- id: fx-conversion
+  name: Convert one currency into another (FX conversion)
+  category: transaction
+  frameworks: [uk-gaap, ifrs, us-gaap]
+  status: v0
+  path: transactions/fx-conversion/SKILL.md
 - id: profit-and-loss
   name: Income statement (profit and loss)
   category: report

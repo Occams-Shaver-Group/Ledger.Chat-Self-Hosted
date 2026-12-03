@@ -33,7 +33,12 @@ from src.constructors import (
     Leg,
     resolve_from_coa,
 )
-from src.constructors.facts import parse_facts
+from src.constructors.facts import (
+    FACTS_MODELS,
+    FxConversionFacts,
+    PayoutFacts,
+    parse_facts,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 SKILLS_DIR = REPO_ROOT / "skills" / "catalog" / "transactions"
@@ -998,6 +1003,47 @@ def test_error_unknown_skill_id() -> None:
         parse_facts("not-a-skill", {})
 
 
+def test_every_constructor_skill_is_parseable() -> None:
+    """Point 5: FACTS_MODELS and CONSTRUCTORS are the same set.
+
+    The chat/document path gates on CONSTRUCTORS and then calls
+    ``parse_facts``, which rejects an id missing from FACTS_MODELS as
+    "unknown skill id" — a constructor without a facts model is unreachable
+    by any real caller. ``payout`` and ``fx-conversion`` were exactly that.
+    """
+    assert set(FACTS_MODELS) == set(CONSTRUCTORS)
+
+
+def test_parse_facts_reaches_payout_and_fx_conversion() -> None:
+    """Point 5: both shipped constructors get their facts model parsed."""
+    payout = parse_facts("payout", {
+        "platform": "Shopify",
+        "payout_date": "2026-10-05",
+        "gross_pence": 100000,
+        "bank_account_code": "1000",
+        "revenue_account_code": "4000",
+        "fees_account_code": "5000",
+        "refunds_account_code": "4000",
+        "fees_pence": 5000,
+    })
+    assert isinstance(payout, PayoutFacts)
+    assert payout.net_pence == 95000
+
+    conversion = parse_facts("fx-conversion", {
+        "from_account_code": "1000",
+        "from_clearing_code": "1210",
+        "to_account_code": "1010",
+        "to_clearing_code": "1211",
+        "from_asset": "GBP/2",
+        "to_asset": "USD/2",
+        "from_amount": 80000,
+        "to_amount": 100000,
+        "reference": "FX-2026-001",
+    })
+    assert isinstance(conversion, FxConversionFacts)
+    assert conversion.to_asset == "USD/2"
+
+
 def test_error_unknown_account_class() -> None:
     codes = _template_codes()
     facts = parse_facts("customer-receipt", {
@@ -1253,9 +1299,9 @@ def test_error_card_purchase_unknown_account_code() -> None:
 def test_registry_covers_every_catalog_skill() -> None:
     skill_ids = {path.parent.name for path in SKILLS_DIR.glob("*/SKILL.md")}
     assert set(CONSTRUCTORS) == skill_ids
-    # 12 since T8's coverage investigation added `payout` (a marketplace
-    # settlement could not be expressed at all before it).
-    assert len(CONSTRUCTORS) == 12
+    # 13 since point 5 added `fx-conversion` (before it every leg was forced
+    # to one asset, so a conversion could not be expressed at all).
+    assert len(CONSTRUCTORS) == 13
     for skill_id, constructor in CONSTRUCTORS.items():
         assert callable(constructor), f"{skill_id} constructor is not callable"
 

@@ -670,6 +670,7 @@ _SQLITE_LEDGER_SCHEMA = [
         debit_amount INTEGER NOT NULL DEFAULT 0,
         credit_amount INTEGER NOT NULL DEFAULT 0,
         description TEXT,
+        asset VARCHAR(20),
         created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
     )
     """,

@@ -42,19 +42,37 @@ def make_account(code: str) -> Account:
     )
 
 
-def posting_create(account: Account, *, debit: int = 0, credit: int = 0) -> PostingCreate:
-    return PostingCreate(account_id=account.id, debit_amount=debit, credit_amount=credit)
+def posting_create(
+    account: Account,
+    *,
+    debit: int = 0,
+    credit: int = 0,
+    asset: str | None = None,
+) -> PostingCreate:
+    return PostingCreate(
+        account_id=account.id,
+        asset=asset,
+        debit_amount=debit,
+        credit_amount=credit,
+    )
 
 
 def codes_for(*accounts: Account) -> dict[uuid.UUID, str]:
     return {a.id: a.code for a in accounts}
 
 
-def orm_posting(account: Account, *, debit: int = 0, credit: int = 0) -> Posting:
+def orm_posting(
+    account: Account,
+    *,
+    debit: int = 0,
+    credit: int = 0,
+    asset: str | None = None,
+) -> Posting:
     return Posting(
         id=uuid.uuid4(),
         transaction_id=uuid.uuid4(),
         account_id=account.id,
+        asset=asset,
         debit_amount=debit,
         credit_amount=credit,
     )
@@ -215,6 +233,143 @@ def test_exact_decimal_conversion(pence: int, expected: str) -> None:
     assert len(result) == 1
     assert result[0]["amount"] == expected
     assert isinstance(result[0]["amount"], str)
+
+
+# ---------------------------------------------------------------------------
+# build_formance_postings — per-leg asset precision (point 5)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "asset,minor,expected",
+    [
+        ("GBP/2", 1, "0.01"),
+        ("GBP/2", 5000, "50.00"),
+        ("JPY/0", 100, "100"),
+        ("JPY/0", 1, "1"),
+        ("BTC/8", 1, "0.00000001"),
+        ("BTC/8", 123456789, "1.23456789"),
+    ],
+)
+def test_each_leg_converts_at_its_own_asset_precision(
+    asset: str, minor: int, expected: str
+) -> None:
+    """A JPY/0 or BTC/8 leg is no longer silently restated at two decimals."""
+    dr = make_account("4000")
+    cr = make_account("2000")
+    postings = [
+        posting_create(dr, debit=minor, asset=asset),
+        posting_create(cr, credit=minor, asset=asset),
+    ]
+
+    result = build_formance_postings(postings, codes=codes_for(dr, cr))
+
+    assert result == [
+        {
+            "source": "2000",
+            "destination": "4000",
+            "amount": expected,
+            "asset": asset,
+        }
+    ]
+
+
+def test_legacy_null_asset_derives_currency_at_two_decimals() -> None:
+    """Every pre-multi-asset row has asset NULL; it keeps <currency>/2."""
+    dr = make_account("4000")
+    cr = make_account("2000")
+    postings = [
+        posting_create(dr, debit=5000),
+        orm_posting(cr, credit=5000),
+    ]
+
+    result = build_formance_postings(postings, currency="USD", codes=codes_for(dr, cr))
+
+    assert result == [
+        {
+            "source": "2000",
+            "destination": "4000",
+            "amount": "50.00",
+            "asset": "USD/2",
+        }
+    ]
+
+
+def test_two_assets_pair_within_their_own_units() -> None:
+    """Balanced GBP legs + balanced USD legs post as TWO sends, never netted."""
+    to_bank = make_account("1010")
+    to_clearing = make_account("1211")
+    from_clearing = make_account("1210")
+    from_bank = make_account("1000")
+    postings = [
+        posting_create(to_bank, debit=100000, asset="USD/2"),
+        posting_create(to_clearing, credit=100000, asset="USD/2"),
+        posting_create(from_clearing, debit=80000, asset="GBP/2"),
+        posting_create(from_bank, credit=80000, asset="GBP/2"),
+    ]
+
+    result = build_formance_postings(
+        postings, codes=codes_for(to_bank, to_clearing, from_clearing, from_bank)
+    )
+
+    assert result == [
+        {
+            "source": "1211",
+            "destination": "1010",
+            "amount": "1000.00",
+            "asset": "USD/2",
+        },
+        {
+            "source": "1000",
+            "destination": "1210",
+            "amount": "800.00",
+            "asset": "GBP/2",
+        },
+    ]
+
+
+def test_imbalance_within_one_asset_is_refused_and_names_it() -> None:
+    dr = make_account("4000")
+    cr = make_account("2000")
+    postings = [
+        posting_create(dr, debit=100, asset="GBP/2"),
+        posting_create(cr, credit=99, asset="GBP/2"),
+    ]
+
+    with pytest.raises(
+        ValueError, match=r"asset GBP/2: debits 100 != credits 99"
+    ):
+        build_formance_postings(postings, codes=codes_for(dr, cr))
+
+
+def test_cross_asset_debit_and_credit_is_not_balanced() -> None:
+    """Dr GBP 100 / Cr USD 100 sums to zero globally but balances no asset."""
+    gbp = make_account("1000")
+    usd = make_account("1010")
+    postings = [
+        posting_create(gbp, debit=100, asset="GBP/2"),
+        posting_create(usd, credit=100, asset="USD/2"),
+    ]
+
+    with pytest.raises(ValueError) as exc_info:
+        build_formance_postings(postings, codes=codes_for(gbp, usd))
+
+    message = str(exc_info.value)
+    assert "asset GBP/2" in message
+    assert "debits 100 != credits 0" in message
+
+
+def test_a_malformed_asset_is_refused_not_rounded() -> None:
+    """An asset without a precision has no exact scale: refuse, never guess."""
+    dr = make_account("4000")
+    cr = make_account("2000")
+    postings = [
+        orm_posting(dr, debit=100, asset="GBP"),
+        orm_posting(cr, credit=100, asset="GBP"),
+    ]
+
+    with pytest.raises(ValueError, match="is not '<CODE>/<precision>'"):
+        build_formance_postings(postings, codes=codes_for(dr, cr))
 
 
 # ---------------------------------------------------------------------------

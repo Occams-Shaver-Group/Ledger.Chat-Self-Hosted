@@ -9,6 +9,12 @@ from typing import Optional
 from pydantic import BaseModel, Field, model_validator
 
 
+#: Formance's asset grammar: an asset code and its decimal precision
+#: (``GBP/2``, ``JPY/0``, ``BTC/8``). The precision is what makes a leg's
+#: minor units exact — one asset per leg is what lets a journal convert.
+ASSET_PATTERN = r"^[A-Z][A-Z0-9]{1,11}/[0-9]$"
+
+
 # ---------------------------------------------------------------------------
 # PostingCreate
 # ---------------------------------------------------------------------------
@@ -19,6 +25,15 @@ class PostingCreate(BaseModel):
     account_id: uuid.UUID = Field(
         ...,
         description="Chart of Accounts account UUID",
+    )
+    asset: Optional[str] = Field(
+        default=None,
+        pattern=ASSET_PATTERN,
+        description=(
+            "The leg's own Formance asset as '<CODE>/<precision>' "
+            "(GBP/2, JPY/0, BTC/8). NULL derives '<currency>/2' from the "
+            "transaction. One account may not hold two assets in one entry."
+        ),
     )
     debit_amount: int = Field(
         default=0,
@@ -142,6 +157,7 @@ class PostingResponse(BaseModel):
     account_id: uuid.UUID
     account_code: Optional[str] = None
     account_name: Optional[str] = None
+    asset: Optional[str] = None
     debit_amount: int
     credit_amount: int
     description: Optional[str] = None
