@@ -115,7 +115,8 @@ async def receive_stock(
     data: StockReceipt,
     db: AsyncSession = Depends(get_db),
 ) -> StockMovementResponse:
-    """Receive stock; the item's unit cost becomes the weighted average."""
+    """Receive stock; the item's unit cost becomes the weighted average and
+    the receipt posts its purchase journal (Dr stock / Cr AP or bank)."""
     try:
         return await InventoryService.receive_stock(
             db,
@@ -123,6 +124,11 @@ async def receive_stock(
             data.quantity,
             data.unit_cost_pence,
             note=data.note,
+            supplier_id=data.supplier_id,
+            bank_account_code=data.bank_account_code,
+            vat_rate=data.vat_rate,
+            received_on=data.received_on,
+            idempotency_key=data.idempotency_key,
         )
     except InventoryServiceError as exc:
         raise _inventory_error(exc) from exc

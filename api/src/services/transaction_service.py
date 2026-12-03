@@ -789,6 +789,12 @@ class TransactionService:
         for p_data in postings:
             posting = Posting(
                 transaction_id=transaction.id,
+                # A posting is an EntityScoped row: written NULL-scoped, the
+                # tenancy loader criteria filters it out of the transaction
+                # that owns it (post_transaction then sees zero legs and
+                # refuses with "unbalanced 0 != 0"). Stamp the transaction's
+                # own resolved entity so the row is visible in its scope.
+                entity_id=entity_id,
                 account_id=p_data.account_id,
                 # Attach the account now: _transaction_to_response reads its
                 # code/name, and a lazy load after the commit fails in the
@@ -1274,6 +1280,13 @@ class TransactionService:
             db.add(
                 Posting(
                     transaction_id=reversing_tx.id,
+                    # The reversal owns its entity, and a Posting written
+                    # NULL-scoped is invisible to every scoped read of the
+                    # transaction that owns it (the tenancy loader filters
+                    # it out), so the reversal would come back with no
+                    # legs. Stamp the reversing transaction's own entity:
+                    # a NULL/global original keeps NULL.
+                    entity_id=reversing_tx.entity_id,
                     account_id=rp.account_id,
                     asset=rp.asset,
                     debit_amount=rp.debit_amount,

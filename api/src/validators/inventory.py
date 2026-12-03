@@ -8,7 +8,7 @@ models mirror the stored row: ``quantity_on_hand`` is whole units and
 from __future__ import annotations
 
 import uuid
-from datetime import datetime
+from datetime import date, datetime
 from typing import Optional
 
 from pydantic import BaseModel, Field
@@ -81,7 +81,15 @@ class InventoryItemListResponse(BaseModel):
 
 
 class StockReceipt(BaseModel):
-    """One receipt of stock at a stated unit cost."""
+    """One receipt of stock at a stated NET unit cost — the purchase document.
+
+    A receipt moves the units and posts the purchase journal in one
+    transaction, so it must name where the money went: a supplier (credit
+    purchase — Cr Accounts Payable) or a bank account (cash purchase — Cr
+    Bank). ``unit_cost_pence`` is the NET cost; ``vat_rate`` is the
+    recoverable input-tax label, and the gross is net + the same
+    ``vat_from_net`` the other constructors use.
+    """
 
     quantity: int = Field(
         ...,
@@ -91,7 +99,48 @@ class StockReceipt(BaseModel):
     unit_cost_pence: int = Field(
         ...,
         ge=0,
-        description="Unit cost paid, in pence (>= 0)",
+        description="NET unit cost paid, in pence (>= 0)",
+    )
+    supplier_id: Optional[uuid.UUID] = Field(
+        default=None,
+        description=(
+            "Credit purchase: the supplier contact in the receipt's entity. "
+            "The gross is credited to Accounts Payable 2000 and the journal "
+            "carries this contact. Exactly one of supplier_id / "
+            "bank_account_code is required"
+        ),
+    )
+    bank_account_code: Optional[str] = Field(
+        default=None,
+        min_length=1,
+        max_length=10,
+        description=(
+            "Cash purchase: the COA code of the bank account the gross was "
+            "paid from (must be Asset/Bank). Exactly one of supplier_id / "
+            "bank_account_code is required"
+        ),
+    )
+    vat_rate: Optional[str] = Field(
+        default=None,
+        max_length=20,
+        description=(
+            "Recoverable input-tax rate label ('20%', '5%', '0%', 'exempt'); "
+            "unit_cost_pence is NET. A 'vat' entity that names no rate buys "
+            "with no recoverable tax; a 'none'/'sales_tax' entity that names "
+            "a rate is refused — only VAT has a recoverable input account"
+        ),
+    )
+    received_on: date = Field(
+        default_factory=date.today,
+        description="Business date of the receipt; the journal's effective date",
+    )
+    idempotency_key: Optional[uuid.UUID] = Field(
+        default=None,
+        description=(
+            "Retry key: a repeat with the same key returns the ORIGINAL "
+            "movement and journal instead of receiving twice. Without one, a "
+            "retry receives again (a keyless retry can double-receive)"
+        ),
     )
     note: Optional[str] = Field(
         default=None,
@@ -109,6 +158,7 @@ class StockMovementResponse(BaseModel):
     quantity_delta: int
     cost_pence: int
     movement_type: str
+    transaction_id: Optional[uuid.UUID] = None
     invoice_line_id: Optional[uuid.UUID] = None
     note: Optional[str] = None
     created_at: datetime

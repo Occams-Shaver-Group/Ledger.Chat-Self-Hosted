@@ -618,7 +618,7 @@ def test_migration_057_is_the_head() -> None:
             parents.add(down_revision)
         elif isinstance(down_revision, (tuple, list)):
             parents.update(down_revision)
-    assert {"052", "053", "054", "055", "056", "057", "058", "059", "060", "061"} <= revisions
+    assert {"052", "053", "054", "055", "056", "057", "058", "059", "060", "061", "062"} <= revisions
     assert "054" in parents  # 055 revises it
     assert "055" in parents  # 056 revises it
     assert "056" in parents  # 057 revises it
@@ -626,7 +626,8 @@ def test_migration_057_is_the_head() -> None:
     assert "058" in parents  # 059 revises it
     assert "059" in parents  # 060 revises it
     assert "060" in parents  # 061 revises it
-    assert "061" not in parents
+    assert "061" in parents  # 062 revises it
+    assert "062" not in parents
 
 
 def test_migration_053_compiles_offline() -> None:

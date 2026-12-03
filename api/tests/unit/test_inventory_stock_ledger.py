@@ -28,6 +28,11 @@ from src.services.inventory_service import (
 )
 from src.tenancy.scope_enforcement import entity_scope
 from src.validators.inventory import InventoryItemCreate
+from tests.unit.inventory_receipt_support import (
+    ACCOUNTING_TABLES,
+    BANK_ACCOUNT_CODE,
+    seed_accounts,
+)
 
 _SQLITE_SCHEMA = [
     """
@@ -53,12 +58,14 @@ _SQLITE_SCHEMA = [
         quantity_delta INTEGER NOT NULL,
         cost_pence INTEGER NOT NULL DEFAULT 0,
         movement_type VARCHAR(20) NOT NULL,
+        transaction_id CHAR(36) UNIQUE,
         invoice_line_id CHAR(36),
         note TEXT,
         created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
         created_by CHAR(36)
     )
     """,
+    *ACCOUNTING_TABLES,
 ]
 
 
@@ -82,6 +89,7 @@ async def _ledger(entity_id: uuid.UUID | None = None):
     )
     async with factory() as db:
         with entity_scope(entity_id):
+            await seed_accounts(db, entity_id)
             yield db
     await engine.dispose()
 
@@ -110,8 +118,12 @@ async def test_two_receipts_at_different_costs_set_the_weighted_average() -> Non
         created = await InventoryService.create_item(
             db, InventoryItemCreate(sku="W-1", name="Widget")
         )
-        await InventoryService.receive_stock(db, created.id, 10, 300)
-        await InventoryService.receive_stock(db, created.id, 10, 500)
+        await InventoryService.receive_stock(
+            db, created.id, 10, 300, bank_account_code=BANK_ACCOUNT_CODE
+        )
+        await InventoryService.receive_stock(
+            db, created.id, 10, 500, bank_account_code=BANK_ACCOUNT_CODE
+        )
 
         item = await InventoryService.get_item(db, created.id)
 
@@ -135,8 +147,12 @@ async def test_the_weighted_average_rounds_half_up() -> None:
         created = await InventoryService.create_item(
             db, InventoryItemCreate(sku="W-2", name="Widget")
         )
-        await InventoryService.receive_stock(db, created.id, 1, 100)
-        await InventoryService.receive_stock(db, created.id, 1, 101)
+        await InventoryService.receive_stock(
+            db, created.id, 1, 100, bank_account_code=BANK_ACCOUNT_CODE
+        )
+        await InventoryService.receive_stock(
+            db, created.id, 1, 101, bank_account_code=BANK_ACCOUNT_CODE
+        )
 
         item = await InventoryService.get_item(db, created.id)
 
@@ -155,7 +171,9 @@ async def test_issue_decrements_stock_and_writes_one_sale_movement() -> None:
         created = await InventoryService.create_item(
             db, InventoryItemCreate(sku="W-3", name="Widget")
         )
-        await InventoryService.receive_stock(db, created.id, 10, 250)
+        await InventoryService.receive_stock(
+            db, created.id, 10, 250, bank_account_code=BANK_ACCOUNT_CODE
+        )
         line = _sale_line(created.id, quantity=3, cost=750)
 
         await InventoryService.issue_for_sale(db, line)
@@ -180,7 +198,9 @@ async def test_insufficient_stock_is_refused_by_name() -> None:
         created = await InventoryService.create_item(
             db, InventoryItemCreate(sku="W-4", name="Widget")
         )
-        await InventoryService.receive_stock(db, created.id, 2, 100)
+        await InventoryService.receive_stock(
+            db, created.id, 2, 100, bank_account_code=BANK_ACCOUNT_CODE
+        )
         item = await InventoryService.get_item(db, created.id)
 
         with pytest.raises(InsufficientStockError) as planning:
@@ -208,7 +228,9 @@ async def test_a_line_issues_exactly_once() -> None:
         created = await InventoryService.create_item(
             db, InventoryItemCreate(sku="W-5", name="Widget")
         )
-        await InventoryService.receive_stock(db, created.id, 10, 400)
+        await InventoryService.receive_stock(
+            db, created.id, 10, 400, bank_account_code=BANK_ACCOUNT_CODE
+        )
         line = _sale_line(created.id, quantity=4, cost=1600)
 
         await InventoryService.issue_for_sale(db, line)
@@ -259,7 +281,9 @@ async def test_restore_returns_units_and_value_once() -> None:
         created = await InventoryService.create_item(
             db, InventoryItemCreate(sku="W-6", name="Widget")
         )
-        await InventoryService.receive_stock(db, created.id, 10, 200)
+        await InventoryService.receive_stock(
+            db, created.id, 10, 200, bank_account_code=BANK_ACCOUNT_CODE
+        )
         line = _sale_line(created.id, quantity=4, cost=800)
         await InventoryService.issue_for_sale(db, line)
 

@@ -37,6 +37,11 @@ from src.services.invoice_service import InvoiceService, InvoiceServiceError
 from src.tenancy.scope_enforcement import entity_scope
 from src.validators.inventory import InventoryItemCreate
 from src.validators.invoice import InvoiceCreate, InvoiceLineCreate
+from tests.unit.inventory_receipt_support import (
+    ACCOUNTING_TABLES,
+    BANK_ACCOUNT_CODE,
+    seed_accounts,
+)
 
 ENTITY_ID = uuid.uuid4()
 TODAY = date.today()
@@ -63,12 +68,6 @@ _SQLITE_SCHEMA = [
         total_owing INTEGER NOT NULL DEFAULT 0,
         created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
         updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
-    )
-    """,
-    """
-    CREATE TABLE IF NOT EXISTS transactions (
-        id CHAR(36) PRIMARY KEY NOT NULL DEFAULT (gen_random_uuid()),
-        status VARCHAR(10) NOT NULL DEFAULT 'draft'
     )
     """,
     """
@@ -161,11 +160,13 @@ _SQLITE_SCHEMA = [
         quantity_delta INTEGER NOT NULL,
         cost_pence INTEGER NOT NULL DEFAULT 0,
         movement_type VARCHAR(20) NOT NULL,
+        transaction_id CHAR(36) UNIQUE,
         invoice_line_id CHAR(36), note TEXT,
         created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
         created_by CHAR(36)
     )
     """,
+    *ACCOUNTING_TABLES,
 ]
 
 
@@ -185,6 +186,7 @@ async def _world():
     )
     async with factory() as db:
         with entity_scope(None):
+            await seed_accounts(db)
             yield db
     await engine.dispose()
 
@@ -382,7 +384,9 @@ async def test_a_draft_stores_the_cost_without_moving_stock(monkeypatch) -> None
         created = await InventoryService.create_item(
             db, InventoryItemCreate(sku="W-1", name="Widget")
         )
-        await InventoryService.receive_stock(db, created.id, 10, 200)
+        await InventoryService.receive_stock(
+            db, created.id, 10, 200, bank_account_code=BANK_ACCOUNT_CODE
+        )
 
         result = await InvoiceService.create_invoice(
             db,
@@ -421,7 +425,9 @@ async def test_a_draft_beyond_the_shelf_is_refused(monkeypatch) -> None:
         created = await InventoryService.create_item(
             db, InventoryItemCreate(sku="W-2", name="Widget")
         )
-        await InventoryService.receive_stock(db, created.id, 1, 200)
+        await InventoryService.receive_stock(
+            db, created.id, 1, 200, bank_account_code=BANK_ACCOUNT_CODE
+        )
 
         with pytest.raises(InvoiceServiceError) as refusal:
             await InvoiceService.create_invoice(
@@ -503,7 +509,9 @@ async def _issued_invoice(db: AsyncSession):
     created = await InventoryService.create_item(
         db, InventoryItemCreate(sku=f"W-{uuid.uuid4().hex[:6]}", name="Widget")
     )
-    await InventoryService.receive_stock(db, created.id, 10, 200)
+    await InventoryService.receive_stock(
+        db, created.id, 10, 200, bank_account_code=BANK_ACCOUNT_CODE
+    )
 
     invoice_id = uuid.uuid4()
     line = InvoiceLine(

@@ -677,6 +677,12 @@ class TaxReturnService:
         postings = [
             Posting(
                 transaction_id=transaction.id,
+                # The draft's legs belong to the draft's entity. Written
+                # NULL-scoped they are filtered out of the very transaction
+                # that owns them, so posting the draft under the same bound
+                # scope sees zero legs and refuses as unbalanced. Stamp the
+                # transaction's own resolved entity (NULL stays NULL).
+                entity_id=transaction.entity_id,
                 account_id=liability.id,
                 debit_amount=total,
                 credit_amount=0,
@@ -684,6 +690,7 @@ class TaxReturnService:
             ),
             Posting(
                 transaction_id=transaction.id,
+                entity_id=transaction.entity_id,
                 account_id=bank_gl.id,
                 debit_amount=0,
                 credit_amount=total,

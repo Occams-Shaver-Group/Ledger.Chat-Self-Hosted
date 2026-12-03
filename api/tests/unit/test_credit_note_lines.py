@@ -44,6 +44,11 @@ from src.services.invoice_service import InvoiceService, InvoiceServiceError
 from src.tenancy.scope_enforcement import entity_scope
 from src.validators.inventory import InventoryItemCreate
 from src.validators.invoice import CreditNoteLineCreate
+from tests.unit.inventory_receipt_support import (
+    ACCOUNTING_TABLES,
+    BANK_ACCOUNT_CODE,
+    seed_accounts,
+)
 
 ENTITY_ID = uuid.uuid4()
 TODAY = date.today()
@@ -69,12 +74,6 @@ _SQLITE_SCHEMA = [
         total_owing INTEGER NOT NULL DEFAULT 0,
         created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
         updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
-    )
-    """,
-    """
-    CREATE TABLE IF NOT EXISTS transactions (
-        id CHAR(36) PRIMARY KEY NOT NULL DEFAULT (gen_random_uuid()),
-        status VARCHAR(10) NOT NULL DEFAULT 'draft'
     )
     """,
     """
@@ -167,11 +166,13 @@ _SQLITE_SCHEMA = [
         quantity_delta INTEGER NOT NULL,
         cost_pence INTEGER NOT NULL DEFAULT 0,
         movement_type VARCHAR(20) NOT NULL,
+        transaction_id CHAR(36) UNIQUE,
         invoice_line_id CHAR(36), note TEXT,
         created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
         created_by CHAR(36)
     )
     """,
+    *ACCOUNTING_TABLES,
 ]
 
 
@@ -191,6 +192,7 @@ async def _world():
     )
     async with factory() as db:
         with entity_scope(None):
+            await seed_accounts(db)
             yield db
     await engine.dispose()
 
@@ -237,7 +239,9 @@ async def _issued_invoice(
             db,
             InventoryItemCreate(sku=f"W-{uuid.uuid4().hex[:6]}", name="Widget"),
         )
-        await InventoryService.receive_stock(db, item.id, 10, unit_cost)
+        await InventoryService.receive_stock(
+            db, item.id, 10, unit_cost, bank_account_code=BANK_ACCOUNT_CODE
+        )
 
     invoice_id = uuid.uuid4()
     line = InvoiceLine(
@@ -483,6 +487,9 @@ def _wire_chart(monkeypatch) -> dict[str, SimpleNamespace]:
         "4000": _account("4000", "Revenue", "Revenue"),
         "4100": _account("4100", "Revenue", "Revenue"),
         "2210": _account("2210", "Liability", "CurrentLiability"),
+        "2220": _account("2220", "Liability", "CurrentLiability"),
+        "2000": _account("2000", "Liability", "CurrentLiability"),
+        "1010": _account("1010", "Asset", "Bank"),
         "1200": _account("1200", "Asset", "CurrentAsset"),
         "5000": _account("5000", "Expense", "DirectCost"),
     }
@@ -527,7 +534,9 @@ async def test_the_line_named_journal_balances_and_uses_the_exact_accounts(
         item = await InventoryService.create_item(
             db, InventoryItemCreate(sku="W-J", name="Widget")
         )
-        await InventoryService.receive_stock(db, item.id, 10, 400)
+        await InventoryService.receive_stock(
+            db, item.id, 10, 400, bank_account_code=BANK_ACCOUNT_CODE
+        )
         invoice_id = uuid.uuid4()
         stock_line = InvoiceLine(
             id=uuid.uuid4(),
@@ -762,7 +771,9 @@ async def _two_line_invoice(db: AsyncSession):
     item = await InventoryService.create_item(
         db, InventoryItemCreate(sku=f"W-{uuid.uuid4().hex[:6]}", name="Widget")
     )
-    await InventoryService.receive_stock(db, item.id, 10, 2000)
+    await InventoryService.receive_stock(
+        db, item.id, 10, 2000, bank_account_code=BANK_ACCOUNT_CODE
+    )
 
     invoice_id = uuid.uuid4()
     free_line = InvoiceLine(

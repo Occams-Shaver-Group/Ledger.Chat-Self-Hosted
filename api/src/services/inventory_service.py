@@ -50,17 +50,40 @@ Each return is valued at the SALE's stored cost, never the item's current
 average: the value that left is the value that comes back. The closing units
 take the remainder of the line's cost, so cumulative returns add back to the
 penny instead of leaving a rounding residue.
+
+A RECEIPT IS THE PURCHASE DOCUMENT
+----------------------------------
+``receive_stock`` is not a quantity edit: it moves the units AND posts the
+purchase journal — Dr the item's inventory account (net) + Dr the entity's
+input-tax account (when a rate is given), Cr Accounts Payable (a credit
+purchase that names a supplier) or Cr the named Bank account (a cash
+purchase) — in ONE database transaction with the movement. Without this the
+first sale of received stock relieved an Inventory account nothing had ever
+debited (GL 1200 went negative while the shelf said it was worth something).
+
+The movement and the journal are therefore one fact, linked by
+``stock_movements.transaction_id`` (UNIQUE): the journal commits with the
+movement, and a refused journal rolls the quantity, the weighted average, the
+movement and the draft journal back with it — a POST-stage refusal is
+compensated explicitly because the draft has already committed by then. A
+supplier bill is NOT the stock document: supplier invoices are
+constructor-produced journals with no persisted lines and no posting hook,
+and a receipt already achieves the same accounting — Dr Inventory / Cr AP
+with the contact set — while the existing supplier-payment path settles the
+AP control account.
 """
 
 from __future__ import annotations
 
 import uuid
+from datetime import date
 from typing import Optional
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.models.inventory import (
+    DEFAULT_INVENTORY_ACCOUNT_CODE,
     InventoryItem,
     StockMovement,
 )
@@ -71,6 +94,12 @@ from src.validators.inventory import (
     InventoryItemResponse,
     StockMovementResponse,
 )
+
+#: The trade-creditors control account a credit purchase credits. It is a
+#: convention of every shipped chart (an AP control account), not an item
+#: field: a supplier receipt must settle through the same 2000 the supplier
+#: payment path debits.
+ACCOUNTS_PAYABLE_CODE = "2000"
 
 
 def round_half_up(numerator: int, denominator: int) -> int:
@@ -148,6 +177,23 @@ class StockAlreadyIssuedError(InventoryServiceError):
             "a line issues exactly once.",
             status_code=409,
             error_type="stock_already_issued",
+        )
+
+
+class StockReceiptSupplierNotFoundError(InventoryServiceError):
+    """The named supplier is not a contact in the receipt's entity (404).
+
+    A contact id from another entity is invisible here for the same reason a
+    foreign item id is: crediting one company's Accounts Payable for another
+    company's purchase is a cross-tenant payable, not a validation nit.
+    """
+
+    def __init__(self, supplier_id: object) -> None:
+        super().__init__(
+            f"supplier {supplier_id!r} is not a contact in this stock "
+            "receipt's entity — a receipt can only credit its own supplier.",
+            status_code=404,
+            error_type="stock_receipt_supplier_not_found",
         )
 
 
@@ -286,20 +332,292 @@ class InventoryService:
     # ------------------------------------------------------------------
 
     @staticmethod
+    async def _receipt_account(
+        db: AsyncSession,
+        code: str,
+        entity_id: Optional[uuid.UUID],
+        *,
+        allowed: tuple[tuple[str, str], ...],
+        context: str,
+        error_type: str,
+        expected: str,
+    ):
+        """Resolve one receipt leg's account and refuse a wrong class by name.
+
+        The class is what the leg MEANS — a code alone is not: some charts
+        use 1200 for Deposits Held, and 2000 is only creditors because it is
+        Liability/CurrentLiability in the book. Resolve per entity, and name
+        the code, the class found and the class required; never post to
+        "whatever shares the code".
+        """
+        from src.services.coa_service import CoaService
+
+        account = await CoaService.get_account_by_code(
+            db, code, entity_id=entity_id
+        )
+        if account is None:
+            raise InventoryServiceError(
+                f"stock receipt: {context} account {code!r} is not in the "
+                "chart of accounts for this entity — add the account or "
+                "correct the receipt.",
+                status_code=422,
+                error_type="stock_receipt_account_missing",
+            )
+        if (account.category, account.type) not in allowed:
+            raise InventoryServiceError(
+                f"stock receipt: account {code!r} is {account.category} "
+                f"({account.type}), not {expected}, and cannot be used as "
+                f"{context}.",
+                status_code=422,
+                error_type=error_type,
+            )
+        return account
+
+    @staticmethod
+    async def _receipt_postings(
+        db: AsyncSession,
+        item: InventoryItem,
+        entity_id: Optional[uuid.UUID],
+        quantity: int,
+        unit_cost_pence: int,
+        vat_rate: Optional[str],
+        supplier_id: Optional[uuid.UUID],
+        bank_account_code: Optional[str],
+    ) -> tuple[list, int, int]:
+        """The purchase journal's legs, and the (net, vat) they were built from.
+
+        Dr the item's inventory account (NET) · Dr the entity's recoverable
+        input-tax account for the tax (when a rate is given) · Cr Accounts
+        Payable 2000 for the gross (a supplier-named credit purchase) or Cr
+        the named Bank account (a cash purchase). VAT is ``vat_from_net`` —
+        the ONE floor rule every constructor uses — so a receipt's gross is
+        the same pence a supplier invoice for the same net would produce.
+
+        Tax-system gate: only a VAT chart has a recoverable input account
+        (``input_tax_code`` gives 2220 for ``vat`` and nothing else). A
+        ``none``/``sales_tax`` entity that sends a rate is refused by name
+        rather than booking tax to an account that does not represent it;
+        a VAT entity that sends no rate buys with no recoverable tax, which
+        is a stated choice, not a guess.
+        """
+        from src.services.invoice_service import InvoiceService
+        from src.services.tax_rate_service import (
+            UnknownTaxRateError,
+            input_tax_code,
+        )
+        from src.services.vat_math import vat_from_net
+        from src.validators.transaction import PostingCreate
+
+        tax_system = await InvoiceService._entity_tax_system(db, entity_id)
+        if vat_rate and (tax_system or "").strip().lower() != "vat":
+            raise InventoryServiceError(
+                f"stock receipt: this entity's tax system is {tax_system!r} "
+                "and only a VAT entity has a recoverable input-tax account — "
+                "book the receipt without vat_rate.",
+                status_code=422,
+                error_type="stock_receipt_vat_unsupported",
+            )
+        input_code = input_tax_code(tax_system) if vat_rate else None
+        if vat_rate and input_code is None:
+            # vat always maps to 2220 today; a chart-less tax system that
+            # later loses its input account must refuse, never debit 0.
+            raise InventoryServiceError(
+                f"stock receipt: this entity's tax system {tax_system!r} has "
+                "no recoverable input-tax account; book the receipt without "
+                "vat_rate.",
+                status_code=422,
+                error_type="stock_receipt_vat_unsupported",
+            )
+
+        net = quantity * unit_cost_pence
+        try:
+            vat = vat_from_net(net, vat_rate) if vat_rate else 0
+        except UnknownTaxRateError as exc:
+            # A label the VAT engine cannot read is a refusal, not a 500 —
+            # and never a silent zero (F63-4 defect 1).
+            raise InventoryServiceError(
+                f"stock receipt: {exc}",
+                status_code=422,
+                error_type="stock_receipt_vat_rate_invalid",
+            ) from None
+        gross = net + vat
+        if gross <= 0:
+            # PostingCreate requires one positive side, so a zero-value
+            # journal is not expressible; a free receipt is refused by name
+            # instead of inventing a penny.
+            raise InventoryServiceError(
+                "stock receipt: a receipt whose net and tax are both zero "
+                "cannot post a purchase journal — give the units a cost.",
+                status_code=422,
+                error_type="stock_receipt_zero_value",
+            )
+
+        inventory_code = (
+            item.inventory_account_code or DEFAULT_INVENTORY_ACCOUNT_CODE
+        )
+        inventory_account = await InventoryService._receipt_account(
+            db,
+            inventory_code,
+            entity_id,
+            allowed=(("Asset", "CurrentAsset"),),
+            context="the stock inventory",
+            error_type="stock_receipt_inventory_account_invalid",
+            expected="Asset (CurrentAsset)",
+        )
+
+        postings = [
+            PostingCreate(
+                account_id=inventory_account.id,
+                debit_amount=net,
+                description=(
+                    f"Stock receipt {item.sku} — {quantity} × "
+                    f"{unit_cost_pence}p (net)"
+                ),
+            )
+        ]
+        if vat > 0:
+            input_account = await InventoryService._receipt_account(
+                db,
+                input_code,
+                entity_id,
+                allowed=(("Liability", "CurrentLiability"),),
+                context="the recoverable input tax",
+                error_type="stock_receipt_input_tax_account_invalid",
+                expected="Liability (CurrentLiability)",
+            )
+            postings.append(
+                PostingCreate(
+                    account_id=input_account.id,
+                    debit_amount=vat,
+                    description=f"Input VAT {vat_rate}",
+                )
+            )
+
+        if supplier_id is not None:
+            payable_account = await InventoryService._receipt_account(
+                db,
+                ACCOUNTS_PAYABLE_CODE,
+                entity_id,
+                allowed=(("Liability", "CurrentLiability"),),
+                context="the supplier payable",
+                error_type="stock_receipt_ap_account_invalid",
+                expected="Liability (CurrentLiability)",
+            )
+            postings.append(
+                PostingCreate(
+                    account_id=payable_account.id,
+                    credit_amount=gross,
+                    description=f"Stock received from supplier {supplier_id}",
+                )
+            )
+        else:
+            bank_account = await InventoryService._receipt_account(
+                db,
+                bank_account_code,
+                entity_id,
+                allowed=(("Asset", "Bank"),),
+                context="the paying bank",
+                error_type="stock_receipt_bank_account_invalid",
+                expected="Asset (Bank)",
+            )
+            postings.append(
+                PostingCreate(
+                    account_id=bank_account.id,
+                    credit_amount=gross,
+                    description=f"Stock paid from {bank_account_code}",
+                )
+            )
+        return postings, net, vat
+
+    @staticmethod
+    async def _replay_receipt(
+        db: AsyncSession,
+        transaction_id: uuid.UUID,
+        entity_id: Optional[uuid.UUID],
+        idempotency_key: uuid.UUID,
+    ) -> StockMovementResponse:
+        """The movement an existing receipt journal already backs.
+
+        A retry with the same key must return the ORIGINAL receipt — not
+        receive again. The journal is found by key, its movement by the
+        UNIQUE ``transaction_id``. A journal with no movement cannot be
+        replayed (it should be impossible: the two commit together), so it is
+        refused by name rather than guessed at.
+        """
+        from src.models.transaction import Transaction
+
+        transaction = await db.get(Transaction, transaction_id)
+        if transaction is None or transaction.entity_id != entity_id:
+            raise InventoryServiceError(
+                f"stock receipt idempotency key {idempotency_key!r} belongs "
+                "to a journal that is not in this entity.",
+                status_code=409,
+                error_type="stock_receipt_idempotency_conflict",
+            )
+        movement = (
+            await db.execute(
+                select(StockMovement).where(
+                    StockMovement.transaction_id == transaction.id
+                )
+            )
+        ).scalar_one_or_none()
+        if movement is None:
+            raise InventoryServiceError(
+                f"stock receipt idempotency key {idempotency_key!r} already "
+                f"belongs to journal {transaction.id}, which carries no "
+                "receipt movement — it cannot be replayed.",
+                status_code=409,
+                error_type="stock_receipt_idempotency_conflict",
+            )
+        return StockMovementResponse.model_validate(movement)
+
+    @staticmethod
     async def receive_stock(
         db: AsyncSession,
         item_id: uuid.UUID,
         quantity: int,
         unit_cost_pence: int,
+        *,
         note: Optional[str] = None,
+        supplier_id: Optional[uuid.UUID] = None,
+        bank_account_code: Optional[str] = None,
+        vat_rate: Optional[str] = None,
+        received_on: Optional[date] = None,
+        idempotency_key: Optional[uuid.UUID] = None,
     ) -> StockMovementResponse:
-        """Receive ``quantity`` units at ``unit_cost_pence`` and average them.
+        """Receive ``quantity`` units at ``unit_cost_pence`` — the purchase.
 
         The item's unit cost becomes the weighted average of what was already
-        there and what arrived. The movement records the TOTAL cost of the
-        receipt (``quantity × unit_cost_pence``), because a movement is a
-        value fact too; the purchase side of stock is out of scope, so no
-        supplier bill is created here.
+        there and what arrived, AND the receipt posts its purchase journal in
+        the SAME transaction: Dr inventory (net) + Dr input tax (when a rate
+        is given) = Cr Accounts Payable (``supplier_id``) or Cr Bank
+        (``bank_account_code``). A receipt is the purchase document for
+        stocked items, so ``stock_movements.transaction_id`` records the
+        journal and the two facts are written together.
+
+        Exactly one payment target is required. A supplier-named receipt is a
+        credit purchase: its journal carries the contact and its gross sits
+        on the AP control account the supplier-payment path settles. A
+        bank-named receipt is a cash purchase. An ambiguous or missing target
+        is refused by name, never defaulted.
+
+        ``unit_cost_pence`` is NET; ``vat_rate`` is the recoverable
+        input-tax label. A VAT entity that names no rate buys with no
+        recoverable tax (documented); a ``none``/``sales_tax`` entity that
+        names one is refused, because only VAT has an input-tax account.
+
+        Retry safety: with ``idempotency_key`` a repeat returns the ORIGINAL
+        movement and journal (looked up by key, then by the movement's UNIQUE
+        ``transaction_id``) instead of receiving twice. Without a key a fresh
+        transaction is created, so a keyless retry can double-receive — the
+        caller's key is the guarantee.
+
+        A refused journal rolls back the quantity, the weighted average, the
+        movement AND the draft journal: a refusal while creating the journal
+        is rolled back by that call, and a refusal while POSTING it is
+        compensated explicitly (the draft was already committed), so a stock
+        receipt cannot exist without its ledger entry — nor a draft without
+        its movement.
         """
         if quantity <= 0:
             raise InventoryServiceError(
@@ -313,8 +631,62 @@ class InventoryService:
                 status_code=422,
                 error_type="stock_unit_cost_invalid",
             )
+        if supplier_id is None and not bank_account_code:
+            raise InventoryServiceError(
+                "a stock receipt is a purchase: name either supplier_id (a "
+                "credit purchase, Cr Accounts Payable 2000) or "
+                "bank_account_code (a cash purchase, Cr that Bank account) — "
+                "exactly one of the two is required.",
+                status_code=422,
+                error_type="stock_receipt_payment_required",
+            )
+        if supplier_id is not None and bank_account_code:
+            raise InventoryServiceError(
+                "a stock receipt cannot be both a credit purchase "
+                "(supplier_id) and a cash purchase (bank_account_code); name "
+                "exactly one.",
+                status_code=422,
+                error_type="stock_receipt_payment_ambiguous",
+            )
 
         item = await InventoryService.get_item(db, item_id)
+        entity_id = item.entity_id
+
+        if supplier_id is not None:
+            from src.models.contact import Contact
+
+            supplier = await db.get(Contact, supplier_id)
+            if supplier is None or supplier.entity_id != entity_id:
+                raise StockReceiptSupplierNotFoundError(supplier_id)
+
+        # A repeat must return the ORIGINAL receipt before anything moves.
+        if idempotency_key is not None:
+            from src.models.transaction import Transaction
+
+            replay = (
+                await db.execute(
+                    select(Transaction.id).where(
+                        Transaction.idempotency_key == idempotency_key
+                    )
+                )
+            ).scalar_one_or_none()
+            if replay is not None:
+                return await InventoryService._replay_receipt(
+                    db, replay, entity_id, idempotency_key
+                )
+
+        postings, net, vat = await InventoryService._receipt_postings(
+            db,
+            item,
+            entity_id,
+            quantity,
+            unit_cost_pence,
+            vat_rate,
+            supplier_id,
+            bank_account_code,
+        )
+
+        # ── Stage the shelf and the movement; the journal commits them ──
         old_quantity = item.quantity_on_hand
         old_cost = item.unit_cost_pence
         new_quantity = old_quantity + quantity
@@ -328,12 +700,104 @@ class InventoryService:
             entity_id=item.entity_id,
             item_id=item.id,
             quantity_delta=quantity,
-            cost_pence=quantity * unit_cost_pence,
+            cost_pence=net,
             movement_type="receipt",
             note=note,
         )
         db.add(movement)
+
+        from src.models.transaction import Transaction
+        from src.services.transaction_service import (
+            IdempotencyConflictError,
+            TransactionService,
+            TransactionServiceError,
+        )
+        from src.validators.transaction import TransactionCreate
+
+        data = TransactionCreate(
+            idempotency_key=idempotency_key or uuid.uuid4(),
+            description=f"Stock receipt {item.sku} × {quantity}",
+            effective_date=received_on or date.today(),
+            contact_id=supplier_id,
+            postings=postings,
+        )
+        try:
+            # create_transaction commits the movement and the journal as one
+            # unit of work — the same discipline approval uses for a sale.
+            transaction = await TransactionService.create_transaction(
+                db,
+                data,
+                entity_id=entity_id,
+                document_total=net + vat,
+            )
+        except IdempotencyConflictError as exc:
+            # Lost the race to another writer with the same key: undo this
+            # receipt's staged quantity/cost and replay the winner's movement.
+            await db.rollback()
+            return await InventoryService._replay_receipt(
+                db, exc.existing_transaction_id, entity_id, data.idempotency_key
+            )
+        except TransactionServiceError as exc:
+            await db.rollback()
+            raise InventoryServiceError(
+                f"stock receipt refused: {exc.message}",
+                status_code=exc.status_code or 422,
+                error_type="stock_receipt_journal_refused",
+            ) from None
+
+        # Link the movement to its journal before posting: the draft's own
+        # commit must carry the link. A refusal at POST time is compensated
+        # below — the draft there has already committed, so it is deleted
+        # with the movement and the shelf change, not left behind.
+        movement_id = movement.id
+        draft_id = transaction.id
+        movement.transaction_id = draft_id
         await db.commit()
+        try:
+            await TransactionService.post_transaction(db, draft_id)
+        except TransactionServiceError as exc:
+            # ``create_transaction`` already committed the draft journal and
+            # the movement, so its rollback cannot undo a POST-stage refusal:
+            # without compensation the shelf stays moved, the movement stays,
+            # and a same-key retry is answered with the unposted draft. Undo
+            # the whole receipt explicitly — restore the exact prior quantity
+            # and unit cost, then delete the movement and the draft journal
+            # with its postings.
+            await db.rollback()
+            draft = await db.get(Transaction, draft_id)
+            if draft is None or draft.status == "draft":
+                # Only a DRAFT is deletable; a journal that did post keeps
+                # its movement (posted rows are append-only).
+                compensated_item = await db.get(InventoryItem, item_id)
+                if compensated_item is not None:
+                    compensated_item.quantity_on_hand = old_quantity
+                    compensated_item.unit_cost_pence = old_cost
+                stored_movement = await db.get(StockMovement, movement_id)
+                if stored_movement is not None:
+                    await db.delete(stored_movement)
+                if draft is not None:
+                    await db.delete(draft)
+                await db.commit()
+                raise InventoryServiceError(
+                    f"stock receipt refused: journal {draft_id} could not be "
+                    f"posted ({exc.message}); the receipt was rolled back — "
+                    "quantity, unit cost, movement and draft journal are all "
+                    "restored, so a retry with the same idempotency key is "
+                    "safe.",
+                    status_code=422,
+                    error_type="stock_receipt_journal_refused",
+                ) from None
+            raise InventoryServiceError(
+                f"stock receipt refused: journal {draft_id} could not be "
+                f"posted ({exc.message}).",
+                status_code=422,
+                error_type="stock_receipt_journal_refused",
+            ) from None
+
+        # ``post_transaction`` already committed; the flush makes the movement
+        # persistent even for a caller whose journal service mock did not,
+        # so the response is read from the stored row either way.
+        await db.flush()
         await db.refresh(movement)
         return StockMovementResponse.model_validate(movement)
 

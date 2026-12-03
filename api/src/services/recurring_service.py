@@ -695,6 +695,11 @@ class RecurringService:
         # Create postings (debit and credit)
         debit_posting = Posting(
             transaction_id=transaction.id,
+            # A Posting written NULL-scoped is filtered out of its own
+            # transaction by the tenancy loader, so the recurring journal
+            # disappeared from every entity-scoped GL read. Stamp the
+            # transaction's own resolved entity (NULL stays NULL).
+            entity_id=transaction.entity_id,
             account_id=rt.debit_account_id,
             debit_amount=rt.amount_pence,
             credit_amount=0,
@@ -704,6 +709,7 @@ class RecurringService:
 
         credit_posting = Posting(
             transaction_id=transaction.id,
+            entity_id=transaction.entity_id,
             account_id=rt.credit_account_id,
             debit_amount=0,
             credit_amount=rt.amount_pence,

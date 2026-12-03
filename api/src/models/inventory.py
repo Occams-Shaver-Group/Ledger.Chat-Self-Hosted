@@ -47,6 +47,17 @@ WHY ``invoice_line_id`` IS ``ON DELETE SET NULL``
 A draft invoice can be rejected after approval issued its stock, and rejecting
 deletes the row. The movement is a stock fact and must survive its document's
 deletion; the FK is released, the quantity and cost stay.
+
+WHY A RECEIPT CARRIES ``transaction_id``
+----------------------------------------
+A goods receipt IS the purchase document for stock (see
+``InventoryService.receive_stock``): it moves the units AND posts
+Dr Inventory (+ recoverable input tax) / Cr Accounts Payable or Bank in the
+same transaction. ``transaction_id`` is that journal, stored on the movement
+so the two facts cannot be read apart. UNIQUE is the retry backstop: one
+journal can have at most one receipt movement, so a duplicated posting
+cannot quietly receive the same units twice. RESTRICT because the journal is
+the accounting record and must not be deleted out from under the movement.
 """
 
 from __future__ import annotations
@@ -197,7 +208,8 @@ class StockMovement(EntityScoped, AttributedMixin, Base):
     cost of the movement (unit cost is derived from it when needed), so a
     movement is a value fact as well as a quantity fact. A sale carries the
     invoice line's stored ``cost_pence``, which is what makes the later
-    stock return exact even if the item's average has moved on.
+    stock return exact even if the item's average has moved on. A RECEIPT
+    also carries ``transaction_id``: the purchase journal it posted.
     """
 
     __tablename__ = "stock_movements"
@@ -230,6 +242,18 @@ class StockMovement(EntityScoped, AttributedMixin, Base):
         String(20),
         nullable=False,
         comment=f"One of: {', '.join(MOVEMENT_TYPES)}",
+    )
+    transaction_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("transactions.id", ondelete="RESTRICT"),
+        nullable=True,
+        unique=True,
+        comment=(
+            "The journal this RECEIPT posted (Dr stock / input tax, Cr AP or "
+            "bank); NULL for sales and returns, whose journal is the "
+            "invoice's. UNIQUE: one journal may back at most one receipt, so "
+            "a retried posting cannot receive the same units twice"
+        ),
     )
     invoice_line_id: Mapped[Optional[uuid.UUID]] = mapped_column(
         UUID(as_uuid=True),
