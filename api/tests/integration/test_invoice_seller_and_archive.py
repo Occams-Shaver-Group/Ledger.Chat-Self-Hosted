@@ -119,6 +119,7 @@ _SQLITE_SCHEMA = [
         currency VARCHAR(3) NOT NULL DEFAULT 'GBP',
         exchange_rate_e8 BIGINT,
         base_currency VARCHAR(3),
+        mirror_hub_account_code VARCHAR(10),
         status VARCHAR(10) NOT NULL DEFAULT 'draft',
         effective_date DATE,
         idempotency_key CHAR(36) UNIQUE,

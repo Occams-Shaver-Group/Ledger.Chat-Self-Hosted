@@ -126,6 +126,16 @@ class TransactionCreate(BaseModel):
             "when no number was read. Not the JE reference."
         ),
     )
+    mirror_hub_account_code: Optional[str] = Field(
+        default=None,
+        max_length=10,
+        description=(
+            "F3: the account code the money actually moved through (a "
+            "marketplace payout's settlement account). The Formance mirror "
+            "then emits one posting per other leg against it, so the ledger "
+            "narrates the entry. Omitted: the historical greedy pairing."
+        ),
+    )
 
     @model_validator(mode="after")
     def balanced_transaction(self) -> "TransactionCreate":

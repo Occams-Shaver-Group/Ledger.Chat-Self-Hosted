@@ -473,13 +473,18 @@ async def test_orchestrate_payout_reaches_its_constructor(
         ("5000", 5000, 0),
         ("4000", 0, 100000),
     ]
+    # F3: the payout declares its settlement account (1000) as the mirror's
+    # hub, so the preview is one flow per non-hub leg — the gross arrives,
+    # the fee leaves — not the old greedy split of one credit across two
+    # debits (which showed 4000 -> 5000). The draft carries the hub too.
     assert result.formance_preview == [
-        {"source": "4000", "destination": "1000", "amount": "950.00", "asset": "GBP/2"},
-        {"source": "4000", "destination": "5000", "amount": "50.00", "asset": "GBP/2"},
+        {"source": "4000", "destination": "1000", "amount": "1000.00", "asset": "GBP/2"},
+        {"source": "1000", "destination": "5000", "amount": "50.00", "asset": "GBP/2"},
     ]
     drafts = [o for o in mock_db.added if isinstance(o, Transaction)]
     assert len(drafts) == 1
     assert drafts[0].effective_date == date(2026, 10, 5)
+    assert drafts[0].mirror_hub_account_code == "1000"
 
 
 @pytest.mark.asyncio

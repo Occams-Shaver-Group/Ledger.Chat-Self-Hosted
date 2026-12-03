@@ -122,6 +122,16 @@ class Transaction(AttributedMixin, Base):
             "(snapshot; NULL = legacy pre-FX row)"
         ),
     )
+    mirror_hub_account_code: Mapped[Optional[str]] = mapped_column(
+        String(10),
+        nullable=True,
+        comment=(
+            "F3: the account code the entry's money actually moved through. "
+            "The Formance mirror posts every other leg against it, one "
+            "posting per leg, instead of pairing debits and credits "
+            "greedily. NULL = greedy pairing (every pre-F3 row)."
+        ),
+    )
     status: Mapped[str] = mapped_column(
         String(10),
         nullable=False,

@@ -201,7 +201,11 @@ def _check_balance(legs: list[Leg], checks: list[str]) -> tuple[int, int]:
     return debits, credits
 
 
-def _formance_postings(legs: list[Leg], currency: str = "GBP") -> list[dict[str, str]]:
+def _formance_postings(
+    legs: list[Leg],
+    currency: str = "GBP",
+    hub_code: str | None = None,
+) -> list[dict[str, str]]:
     """Mirror legs via the REAL build_formance_postings (F1).
 
     ``currency`` is the entity's (F63-5): the preview must not say GBP for a
@@ -209,6 +213,12 @@ def _formance_postings(legs: list[Leg], currency: str = "GBP") -> list[dict[str,
     conversion previews one balanced send per asset — while a leg without
     one derives ``<currency>/2`` exactly as before. The default keeps every
     pre-F63 call byte-identical.
+
+    ``hub_code`` is the account the money actually moved through (F3). It
+    is the constructor's own declaration — a payout's settlement account —
+    so the preview and the mirror show one flow per leg against it rather
+    than a greedy pairing. ``None`` leaves this function's output exactly
+    as it was.
     """
     postings = [
         PostingCreate(
@@ -220,7 +230,9 @@ def _formance_postings(legs: list[Leg], currency: str = "GBP") -> list[dict[str,
         for leg in legs
     ]
     codes = {_uuid_for(leg.account): leg.account for leg in legs}
-    return build_formance_postings(postings, currency=currency, codes=codes)
+    return build_formance_postings(
+        postings, currency=currency, codes=codes, hub_code=hub_code
+    )
 
 
 def _finish(
@@ -230,6 +242,7 @@ def _finish(
     derived: dict[str, int],
     *,
     currency: str = "GBP",
+    hub_account_code: str | None = None,
 ) -> ConstructedEntry:
     if not legs:
         raise ConstructorError(f"{skill_id}: entry has no legs")
@@ -237,9 +250,12 @@ def _finish(
     return ConstructedEntry(
         skill_id=skill_id,
         legs=legs,
-        formance_postings=_formance_postings(legs, currency),
+        formance_postings=_formance_postings(
+            legs, currency, hub_code=hub_account_code
+        ),
         derived=derived,
         checks=checks,
+        hub_account_code=hub_account_code,
     )
 
 
@@ -1228,6 +1244,11 @@ def payout(
     checks.append(
         "refunds are contra-revenue (a Revenue-class debit), never an expense"
     )
+    checks.append(
+        f"hub: the settlement account {facts.bank_account_code} is the "
+        "account the money moved through, so the mirror posts every other "
+        "leg against it"
+    )
     return _finish(
         "payout",
         legs,
@@ -1240,6 +1261,12 @@ def payout(
             "vat_pence": facts.vat_pence,
         },
         currency=currency,
+        # F3: the marketplace paid the gross INTO this account and deducted
+        # its fees and the refunds FROM it. Declaring it as the hub is what
+        # makes the ledger say so; greedy pairing would have the VAT account
+        # paying the fees, because one credit across two debits can only be
+        # split.
+        hub_account_code=facts.bank_account_code,
     )
 
 

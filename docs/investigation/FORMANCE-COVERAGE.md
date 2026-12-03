@@ -136,6 +136,17 @@ parity passing does not detect this.
 placeholder accounts for split legs), or accept that Postgres is the only
 posting-level source of truth and say so in the API the wrapper calls.
 
+**Fixed (F3, migration 064):** `build_formance_postings` takes an optional
+`hub_code` — the account the money actually moved through. An entry that
+declares one is mirrored as ONE posting per non-hub leg against it (a debit leg
+is `hub -> account`, a credit leg `account -> hub`) in the leg's own asset and
+precision; the hub leg itself emits nothing and the flows into it less the flows
+out of it are its own posted `debit - credit`. An entry with no hub keeps the
+greedy output byte-identical, including posting order. The declaration lives on
+the row (`transactions.mirror_hub_account_code`), `payout` sets it to its
+settlement account, and the posting path and `verify_parity` read it. Before and
+after postings are in §4b.
+
 ### F4 — A sale does not relieve stock or post COGS
 
 `sales_invoice` builds AR, revenue and VAT legs only (`entry_constructors.py:848`).
@@ -219,11 +230,39 @@ Posting the five-leg worked example to v2.3.21 produced:
 
 Every balance is right (`1000 +921.00`, `2210 -166.67`, `4000 -833.33`, `5000 +29.00`,
 `4900 +50.00`), but the narrative says **the VAT account paid the fees and the
-refunds**. That is F3 not as a theory but as the first real payout. It is why the
-catalogue's worked example uses a deduction-free settlement: the harness compares
-postings exactly, and a multi-leg entry cannot be made to match a hand-written
-pairing while the encoder pairs greedily. Any MCP wrapper that wants to answer
-"what was in this payout?" from the ledger must fix this first.
+refunds**. That is F3 not as a theory but as the first real payout.
+
+### F3 is fixed: a declared hub narrates the payout (migration 064)
+
+An entry may now declare the account its money actually moved through.
+`payout` declares its settlement account (`bank_account_code`); the declaration
+travels on the row as `transactions.mirror_hub_account_code` (NULL = greedy, the
+state of every pre-064 row), and `build_formance_postings`, the posting path,
+the chat preview and `verify_parity` all read it. The same five-leg payout now
+mirrors as:
+
+```
+4000 -> 1000   833.33 GBP/2     revenue paid into the settlement
+2210 -> 1000  166.67 GBP/2      VAT paid into the settlement
+1000 -> 5000   29.00 GBP/2      the settlement paid the fees
+1000 -> 4900   50.00 GBP/2      the settlement paid the refunds
+```
+
+The settlement receives 833.33 + 166.67 and pays 29 + 50, netting its posted
+921.00: **no balance moved** — the encoder asserts per asset that the flows into
+the hub less the flows out of it are the hub's own `debit - credit` — and no
+posting makes 2210 the source of 5000 or 4900. An entry with no hub keeps the
+greedy output byte-identical, including posting order (locked against a frozen
+copy of the old algorithm), so every existing mirror is untouched.
+
+The catalogue's payout worked example stays as written: it is a two-leg,
+deduction-free settlement whose single non-hub leg is the credit into the
+settlement account, so the hub shape and the greedy pairing render the same one
+posting.
+
+Any MCP wrapper answering "what was in this payout?" from the ledger can now
+read the truth: one flow per payout leg, all routed through the account the
+money actually passed through.
 
 ## 5. What an eCommerce event needs — coverage today
 
@@ -235,7 +274,7 @@ pairing while the encoder pairs greedily. Any MCP wrapper that wants to answer
 | Refund, **full** | ✅ | credit note cancels the invoice |
 | **Refund, partial** | ❌ | F6 |
 | **Payment, partial / deposit** | ❌ | F5 |
-| **Marketplace payout, net of fees** | ❌ | F3, F5, F7, F8 |
+| **Marketplace payout, net of fees** | ✅ | one settlement per payout, mirrored as one flow per leg through the declared settlement hub (F3 closed, 064); partial payouts need F5 and the fee/clearing account convention (F7) is still a suggestion, not a template role |
 | **Marketplace fee / commission** | partial | no account convention (F7); journal-accrual can post it |
 | **Sale in a foreign currency** | partial | posted at spot in base (F1); no position, no FX leg |
 | **Settlement in a second currency** | ❌ | F1 |

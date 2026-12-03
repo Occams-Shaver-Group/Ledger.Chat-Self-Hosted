@@ -132,18 +132,29 @@ def test_the_payout_is_in_the_registry() -> None:
 def test_the_payout_survives_the_formance_encoding() -> None:
     """The entry must survive the encoding step, not just the leg check.
 
-    ``entry.formance_postings`` is the constructor's own output through the real
-    ``build_formance_postings``; the amounts are major-unit strings. Every
-    credit leg is consumed exactly once, so the postings sum to the gross.
+    F3: the payout declares its settlement account as the mirror's hub, so
+    every other leg is ONE flow against it — the gross arrives (two credits
+    into the hub) and the fees and refunds leave it (two debits out). The
+    old assertion that the postings sum to the gross only held while greedy
+    pairing split one credit across two debits; a hub records both sides of
+    every leg, so the two directions are counted separately here.
     """
     entry = construct("payout", _facts(), CODES)
     postings = entry.formance_postings
+    assert entry.hub_account_code == "1000"
     assert postings
     assert {p["asset"] for p in postings} == {"GBP/2"}
 
-    total_pence = sum(int(round(float(p["amount"]) * 100)) for p in postings)
-    assert total_pence == 100_000
+    def pence(posting: dict) -> int:
+        return int(round(float(posting["amount"]) * 100))
 
-    # Greedy pairing may split legs, but no account may appear on both sides of
-    # the same movement: a posting from an account to itself would be a no-op.
+    into_hub = sum(pence(p) for p in postings if p["destination"] == "1000")
+    out_of_hub = sum(pence(p) for p in postings if p["source"] == "1000")
+    assert into_hub == 100_000              # the gross arrived
+    assert out_of_hub == 2_900 + 5_000      # fees + refunds left
+    assert into_hub - out_of_hub == 92_100  # what the bank actually kept
+
+    # One flow per non-hub leg: no leg is split, and no account appears on
+    # both sides of the same movement (a posting to itself would be a no-op).
+    assert len(postings) == len(entry.legs) - 1
     assert all(p["source"] != p["destination"] for p in postings)

@@ -7,7 +7,7 @@ import os
 import asyncio
 import re
 import uuid
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from datetime import date, datetime, timezone
 from decimal import Decimal
 from typing import Any, Optional
@@ -292,10 +292,103 @@ def nominal_debit_total(postings: Iterable[Any], currency: str) -> int:
     return total
 
 
+def _hub_formance_postings(
+    postings: list[PostingCreate],
+    currency: str,
+    code_of: Callable[[Any], str],
+    hub_code: str,
+) -> list[dict[str, str]]:
+    """One Formance posting per non-hub leg, all against ``hub_code`` (F3).
+
+    WHY A HUB, AND NOT BETTER ORDERING
+    ---------------------------------
+    Greedy pairing answers "which credit funded which debit" by posting
+    order, so for a marketplace payout it splits one credit across two
+    debits and the leftover funds whatever comes next: the VAT account
+    ends up "paying" the fees and the refunds. Every balance is right and
+    the story is false. No ordering fixes it — revenue + VAT against
+    settlement + fees + refunds exhausts a credit across two debits whatever
+    the order. The account the money actually moved through is a fact the
+    caller knows and the encoder cannot guess, so it is declared: each leg
+    then records the flow that really happened (a debit leg is the hub
+    paying that account; a credit leg is that account paying into the hub),
+    no leg is split, and no balance changes.
+
+    The hub's own leg emits nothing — it is the counterparty of every other
+    leg. The flows into the hub minus the flows out of it must equal the
+    hub's posted ``debit - credit``. That follows from the entry balancing
+    per asset; it is asserted here because a hub on an entry that does not
+    route through it would silently invent or lose money, and a ValueError
+    naming the asset is the only honest outcome.
+
+    Order: credits INTO the hub first (in posting order), then the hub's
+    payments out — the order a settlement reads in, and the order the live
+    ledger's four sends are quoted in.
+    """
+    present = {code_of(posting) for posting in postings}
+    if hub_code not in present:
+        raise ValueError(
+            f"hub account {hub_code!r} is not among the postings' accounts "
+            f"{sorted(present)}; a hub names the account the money actually "
+            "moved through, so it must be one of the entry's own legs"
+        )
+
+    # Group per asset in first-appearance order (the greedy path's order),
+    # carrying the hub's own posted net as debit - credit.
+    legs: dict[str, tuple[list[tuple[str, int]], list[tuple[str, int]]]] = {}
+    hub_net: dict[str, int] = {}
+    for posting in postings:
+        asset = posting_asset(posting, currency)
+        debit_legs, credit_legs = legs.setdefault(asset, ([], []))
+        code = code_of(posting)
+        if posting.debit_amount:
+            debit_legs.append((code, posting.debit_amount))
+            if code == hub_code:
+                hub_net[asset] = hub_net.get(asset, 0) + posting.debit_amount
+        if posting.credit_amount:
+            credit_legs.append((code, posting.credit_amount))
+            if code == hub_code:
+                hub_net[asset] = hub_net.get(asset, 0) - posting.credit_amount
+
+    formance_postings: list[dict[str, str]] = []
+    for asset, (debit_legs, credit_legs) in legs.items():
+        precision = _asset_precision(asset)
+        received = paid = 0
+        for code, amount in credit_legs:
+            if code == hub_code:
+                continue
+            formance_postings.append({
+                "source": code,
+                "destination": hub_code,
+                "amount": _minor_to_major(amount, precision),
+                "asset": asset,
+            })
+            received += amount
+        for code, amount in debit_legs:
+            if code == hub_code:
+                continue
+            formance_postings.append({
+                "source": hub_code,
+                "destination": code,
+                "amount": _minor_to_major(amount, precision),
+                "asset": asset,
+            })
+            paid += amount
+        if received - paid != hub_net.get(asset, 0):
+            raise ValueError(
+                f"hub account {hub_code!r} cannot be the counterparty for "
+                f"asset {asset}: the flows into it ({received}) less the "
+                f"flows out of it ({paid}) do not equal its posted "
+                f"debit - credit ({hub_net.get(asset, 0)})"
+            )
+    return formance_postings
+
+
 def build_formance_postings(
     postings: list[PostingCreate],
     currency: str = "GBP",
     codes: Optional[Mapping[uuid.UUID, str]] = None,
+    hub_code: Optional[str] = None,
 ) -> list[dict[str, str]]:
     """Build paired double-entry Formance postings from journal postings.
 
@@ -311,6 +404,17 @@ def build_formance_postings(
     conversion honest — its GBP legs never net against its USD legs — and
     every asset's debits must equal that asset's credits or the entry is
     refused, naming the asset and both totals.
+
+    ``hub_code`` declares the account the money actually moved through (F3).
+    When it is given, the greedy pairing is NOT used: every non-hub leg
+    becomes exactly one posting against the hub — a debit leg as
+    ``hub -> account``, a credit leg as ``account -> hub`` — in the leg's
+    own asset and precision, and the hub's leg itself emits nothing. That is
+    what makes a multi-leg marketplace payout narrate truthfully instead of
+    letting the VAT account "pay" the fees. ``None`` keeps the historical
+    greedy output byte-for-byte, including posting order, so every pre-F3
+    caller and every existing mirror is untouched. A hub that is not one of
+    the postings' own accounts is a ValueError naming it.
 
     ``postings`` items are duck-typed: any object exposing ``account_id``,
     ``debit_amount`` and ``credit_amount`` (PostingCreate or the ORM
@@ -331,6 +435,9 @@ def build_formance_postings(
                 f"Unbalanced postings for asset {asset}: debits {debit} != "
                 f"credits {credit}"
             )
+
+    if hub_code is not None:
+        return _hub_formance_postings(postings, currency, code_of, hub_code)
 
     # Group the legs by asset, preserving each list's posting order.
     legs: dict[str, tuple[list[tuple[str, int]], list[tuple[str, int]]]] = {
@@ -781,6 +888,13 @@ class TransactionService:
                 getattr(data, "counterparty_required", False)
             ),
             document_reference=getattr(data, "document_reference", None),
+            # F3: the declared hub travels with the row, not with the
+            # caller's request, so every later mirror of this entry (the
+            # posting, a parity check) reads the same account the entry was
+            # created with. NULL keeps the greedy pairing.
+            mirror_hub_account_code=getattr(
+                data, "mirror_hub_account_code", None
+            ),
         )
         db.add(transaction)
         await db.flush()  # Get transaction.id for postings
@@ -1257,6 +1371,13 @@ class TransactionService:
             # while the entry it cancels still counts).
             exchange_rate_e8=getattr(original, "exchange_rate_e8", None),
             base_currency=getattr(original, "base_currency", None),
+            # F3: a reversal is the same story backwards. The swapped legs
+            # only narrate truthfully against the SAME hub; without it the
+            # reversal falls back to greedy pairing and the VAT account
+            # "pays" the fees and refunds again — silently. NULL stays NULL.
+            mirror_hub_account_code=getattr(
+                original, "mirror_hub_account_code", None
+            ),
             status="posted",
             effective_date=date.today(),
             total_amount=(
@@ -1346,6 +1467,12 @@ class TransactionService:
                 or transaction.currency
                 or "GBP",
                 codes=codes,
+                # F3: an entry that declared the account its money actually
+                # moved through is narrated one flow per leg against it;
+                # NULL keeps the greedy pairing every pre-F3 row used.
+                hub_code=getattr(
+                    transaction, "mirror_hub_account_code", None
+                ),
             )
             if not formance_postings:
                 return None

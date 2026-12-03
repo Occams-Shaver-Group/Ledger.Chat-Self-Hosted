@@ -561,6 +561,11 @@ async def verify_parity(
             # mirror in the same currency the posting path used.
             currency=tx.base_currency or tx.currency or "GBP",
             codes=codes,
+            # F3: parity must expect the SAME postings the mirror sent. An
+            # entry with a declared hub was mirrored one flow per leg
+            # against it; expecting the greedy pairing here would report a
+            # faithful mirror as mismatch. NULL = greedy, per row.
+            hub_code=getattr(tx, "mirror_hub_account_code", None),
         )
         expected_ref = tx.reference or tid
         expected_multiset = _postings_multiset(expected_postings)

@@ -75,12 +75,15 @@ entry per sale.
 
 ## Formance interaction
 
-Each Dr/Cr leg is paired into a Formance posting by the shared encoder, so the
-asset is the book's base currency at `GBP/2` precision and amounts are
-converted to minor units on the wire. The payout posts as **one** transaction:
-the bank statement has one line and the journal has one line, which is the
-reason this corrector exists. Metadata carries the platform and payout date, and
-the reference is the platform's payout id where one is available.
+The settlement account (`bank_account_code`) is declared as the entry's **hub**
+— the account the money actually moved through. The shared encoder therefore
+emits one posting per non-hub leg, each credit into the hub and each debit out
+of it, instead of pairing legs greedily. The asset is the book's base currency
+at `GBP/2` precision and amounts are converted from minor units on the wire.
+The payout posts as **one** transaction: the bank statement has one line and
+the journal has one line, which is the reason this corrector exists. Metadata
+carries the platform and payout date, and the reference is the platform's
+payout id where one is available.
 
 ```json
 [
@@ -103,11 +106,23 @@ Debits 100000 == credits 100000. One Formance posting.
 A realistic settlement carries fees, refunds and VAT — £1,000.00 gross less
 £29.00 fees and £50.00 refunds, with £166.67 of VAT, arrives as £921.00. The
 entry then has five legs (`tests/unit/test_payout_constructor.py` asserts that
-exact case and its balances). It is not used as the worked example here because
-the encoder pairs legs greedily, so a five-leg entry can be posted as flows that
-do not match a hand-written pairing even though every balance is right. That is
-a known limitation of the mirror, recorded as F3 in
-`docs/investigation/FORMANCE-COVERAGE.md`, not a property of this corrector.
+exact case and its balances). Because the settlement is the declared hub, its
+mirror is four sends that tell the settlement story:
+
+```
+4000 -> 1000   833.33    revenue paid into the settlement account
+2210 -> 1000   166.67    VAT paid into the settlement account
+1000 -> 5000    29.00    the settlement account paid the fees
+1000 -> 4900    50.00    the settlement account paid the refunds
+```
+
+The settlement receives 833.33 + 166.67 and pays 29 + 50, netting its posted
+921.00, so no balance moves. The worked example above stays the two-leg,
+deduction-free case because it is the one the catalogue harness executes; its
+single non-hub leg is the credit into the settlement account, which the hub
+shape and the greedy pairing both render as the same one posting. F3 in
+`docs/investigation/FORMANCE-COVERAGE.md` records why the old greedy pairing
+put the VAT account on the wrong side of the deductions.
 
 ## Verification checks
 

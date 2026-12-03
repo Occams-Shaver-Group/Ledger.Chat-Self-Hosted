@@ -164,6 +164,11 @@ class ConstructedEntry:
     formance_postings: list[dict]       # via build_formance_postings (F1)
     derived: dict[str, int]             # vat_pence, gross_pence, ... derived values
     checks: list[str]                   # verification checks executed + results
+    # F3: the account the money actually moved through, when the entry has
+    # one (a marketplace payout's settlement account). The mirror then
+    # records one flow per non-hub leg against it instead of pairing legs
+    # greedily; None keeps every existing constructor's mirror unchanged.
+    hub_account_code: str | None = None
 
 
 def canonical_class(category: str, account_type: str) -> str:

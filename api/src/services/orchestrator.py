@@ -1833,6 +1833,14 @@ async def _classify_and_preview(
                 postings=postings,
                 counterparty_required=counterparty_required,
                 document_reference=document_reference,
+                # F3: a constructor that declares the account its money
+                # actually moved through (a payout's settlement account)
+                # hands it to the row here, so this draft's mirror — now or
+                # at posting time — narrates the entry instead of pairing
+                # its legs greedily. None for every other skill.
+                mirror_hub_account_code=(
+                    entry.hub_account_code if entry is not None else None
+                ),
             ),
             entity_id=scope_id,
         )
@@ -1887,10 +1895,23 @@ async def _classify_and_preview(
             for i, leg in enumerate(legs)
         ]
         total_pence = sum(base_debits)
+        # F3: the base rebuild is a re-rendering of the SAME entry, so it
+        # keeps the entry's hub — otherwise a foreign payout would preview
+        # the greedy flows while the same-currency one previews the truth.
+        # Only a real string counts: a stubbed/absent row must not turn the
+        # hub into a Mock; the constructor's own declaration is the
+        # fallback.
+        row_hub = getattr(transaction, "mirror_hub_account_code", None)
+        preview_hub = (
+            row_hub
+            if isinstance(row_hub, str)
+            else (entry.hub_account_code if entry is not None else None)
+        )
         formance_preview = build_formance_postings(
             base_postings,
             currency=currency,
             codes={a.id: a.code for a in accounts},
+            hub_code=preview_hub,
         )
 
     # ---- 7) PREVIEW (nothing posted) --------------------------------------
