@@ -8,16 +8,19 @@ import os
 import uuid
 from typing import Any, Optional
 
-from fastapi import APIRouter, Depends, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, Depends, HTTPException, Request, WebSocket, WebSocketDisconnect
 import logging
 
 logger = logging.getLogger("accounting-api.chat")
 from pydantic import BaseModel
+from sqlalchemy.ext.asyncio import AsyncSession
 
+from src.config.database import get_db
 from src.middleware.auth import get_current_user
 from src.models.user import User
 from src.services import llm_config as llm_cfg
 from src.services.chat_service import ChatService
+from src.services.llm_credential import use_llm_credential
 from src.services.skill_registry import SkillRegistry
 from src.validators.chat import (
     ErrorMessage,
@@ -26,7 +29,7 @@ from src.validators.chat import (
     UserMessage,
 )
 from src.tenancy.scope import isolated
-from src.tenancy.context import websocket_entity_scope
+from src.tenancy.context import resolve_entity_id, websocket_entity_scope
 from src.middleware.permissions import PermissionRoute
 
 router = APIRouter(prefix="/api/v1", tags=["Chat"], route_class=PermissionRoute)
@@ -303,22 +306,36 @@ class ChatMessageResponse(BaseModel):
 @isolated(auth="authenticated", scope="entity:required", module="chat", access="write")
 async def chat_message(
     body: ChatMessageRequest,
+    request: Request,
     current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
 ) -> ChatMessageResponse:
     """Process a chat message through the same pipeline as the WebSocket endpoint.
 
     This is the fallback REST endpoint used by the Chat UI when WebSocket
     bridging is unavailable.  It returns the full pipeline result including the
     formatted response and tool-call metadata.
+
+    The LLM credential override is installed around the pipeline call, so the
+    model is called with the acting user's stored key when one exists.  A
+    helper 503 (an unopenable stored credential) propagates unchanged; only a
+    pipeline failure becomes a 502.
     """
-    try:
-        result = await _chat_service.process_message(
-            body.session_id, body.message, user_id=current_user.id
-        )
-    except Exception as exc:
-        logger.error("Chat processing failed (session %s): %s", body.session_id, exc)
-        from fastapi import HTTPException
-        raise HTTPException(status_code=502, detail=f"LLM processing failed: {exc}")
+    entity_id = resolve_entity_id(request, required=False)
+    async with use_llm_credential(
+        db, user_id=current_user.id, entity_id=entity_id
+    ):
+        try:
+            result = await _chat_service.process_message(
+                body.session_id, body.message, user_id=current_user.id
+            )
+        except HTTPException:
+            raise
+        except Exception as exc:
+            logger.error(
+                "Chat processing failed (session %s): %s", body.session_id, exc
+            )
+            raise HTTPException(status_code=502, detail=f"LLM processing failed: {exc}")
     return ChatMessageResponse(
         session_id=result["session_id"],
         message=result["message"],

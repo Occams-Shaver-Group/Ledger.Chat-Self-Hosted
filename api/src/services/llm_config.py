@@ -13,6 +13,8 @@ import json
 import logging
 import os
 import threading
+from contextvars import ContextVar, Token
+from dataclasses import dataclass
 from pathlib import Path
 
 from src.services import llm_vault
@@ -31,6 +33,60 @@ _config: dict[str, str] = {
 }
 
 _FIELDS = ("api_url", "model", "api_key")
+
+
+#: Request-scoped override installed by the LLM credential resolver (F3).
+#: Invisible until set: ``None`` means "use the deployment config".
+_request_api_key: ContextVar[str | None] = ContextVar(
+    "llm_request_api_key", default=None
+)
+_request_key_source: ContextVar[str] = ContextVar(
+    "llm_request_key_source", default=""
+)
+
+
+@dataclass(frozen=True)
+class RequestKeyTokens:
+    """The two reset tokens for one request-scoped override.
+
+    Deliberately holds nothing but opaque tokens, so its ``repr`` cannot
+    contain the key it installs.
+    """
+
+    key: Token
+    source: Token
+
+
+def set_request_api_key(key: str, source: str) -> RequestKeyTokens:
+    """Install a request-scoped key and return its reset tokens.
+
+    The caller must hand the pair to :func:`reset_request_api_key` in a
+    ``finally``; nesting is safe because each call owns its own tokens.
+    """
+    return RequestKeyTokens(
+        key=_request_api_key.set(key),
+        source=_request_key_source.set(source),
+    )
+
+
+def reset_request_api_key(tokens: RequestKeyTokens) -> None:
+    """Restore the pre-request state, the newest token first."""
+    _request_key_source.reset(tokens.source)
+    _request_api_key.reset(tokens.key)
+
+
+def request_key_source() -> str:
+    """Where the effective key comes from -- never the key itself.
+
+    ``katra-vault`` in vault mode, the override's source (``user``/``entity``)
+    while one is installed, ``config`` when the deployment config holds a key,
+    and ``none`` otherwise.
+    """
+    if llm_vault.vault_enabled():
+        return "katra-vault"
+    if _request_api_key.get() is not None:
+        return _request_key_source.get()
+    return "config" if _config["api_key"] else "none"
 
 
 def _load_from_disk() -> None:
@@ -72,9 +128,17 @@ def get_model() -> str:
 
 
 def get_api_key() -> str:
-    """The provider key held by this process — always empty in vault mode."""
+    """The key this process would use for an LLM call.
+
+    Always empty in vault mode (the key never enters this process).  A
+    request-scoped override, installed by the credential resolver, wins over
+    the deployment config and is reset when that request ends.
+    """
     if llm_vault.vault_enabled():
         return ""
+    override = _request_api_key.get()
+    if override is not None:
+        return override
     return _config["api_key"]
 
 

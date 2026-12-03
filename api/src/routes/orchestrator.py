@@ -23,6 +23,7 @@ import json
 import logging
 import os
 import uuid
+from contextlib import nullcontext
 from dataclasses import asdict
 from typing import Any, Optional
 
@@ -54,6 +55,7 @@ from src.services.entity_service import (
 from src.middleware.auth import get_current_user
 from src.models.user import User
 from src.services import chat_audit_service
+from src.services.llm_credential import use_llm_credential
 from src.services.orchestrator import (
     EntityScopeError,
     LLMError,
@@ -276,7 +278,18 @@ async def message(
             response=_entity_not_found_response(exc),
         )
 
-    response = await _message_response(data, db, scope_id)
+    # The LLM calls inside this block use the effective stored credential
+    # (user > entity > config).  A direct in-process call -- a unit test
+    # invoking the handler without FastAPI -- receives the ``Depends``
+    # sentinel instead of a session; there is no store to read then, so the
+    # config fallback applies.
+    credential_scope = (
+        use_llm_credential(db, user_id=current_user.id, entity_id=scope_id)
+        if isinstance(db, AsyncSession)
+        else nullcontext()
+    )
+    async with credential_scope:
+        response = await _message_response(data, db, scope_id)
     return await _audited_response(
         db,
         session_id=session_id,
@@ -647,13 +660,19 @@ async def document(
         except Exception:  # noqa: BLE001 — never let cleanup block the entry
             pass
 
-    result = await orchestrate_document(
-        db,
-        text,
-        filename=filename,
-        entity_id=scope_id,
-        history=parsed_history,
+    credential_scope = (
+        use_llm_credential(db, user_id=current_user.id, entity_id=scope_id)
+        if isinstance(db, AsyncSession)
+        else nullcontext()
     )
+    async with credential_scope:
+        result = await orchestrate_document(
+            db,
+            text,
+            filename=filename,
+            entity_id=scope_id,
+            history=parsed_history,
+        )
 
     document_id = (
         str(stored_document.id)

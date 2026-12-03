@@ -298,9 +298,8 @@ async def _get_owned_row(
     return row
 
 
-def _decrypt_row(
-    row: IntegrationCredential, cipher: CredentialCipher
-) -> dict[str, str]:
+def _decrypt_row(row: Any, cipher: CredentialCipher) -> dict[str, str]:
+    """Decrypt one row, whether it is an ORM object or a Core row mapping."""
     owner_id = row.user_id if row.scope_type == "user" else row.entity_id
     if owner_id is None:
         # A row the owner CHECK should have made impossible.  Fail closed.
@@ -572,13 +571,27 @@ async def resolve_credential(
     scopes = catalog.allowed_scopes(provider)
 
     if "user" in scopes and user_id is not None:
-        row = await _find_active(
-            db,
-            provider_id=provider.id,
-            scope_type="user",
-            owner_id=user_id,
-            name=clean_name,
+        # Core table select, deliberately different from the entity branch
+        # below: under ``ENTITY_SCOPE_MODE=enforce`` the T3 ``do_orm_execute``
+        # listener ANDs ``entity_id = <bound entity>`` onto every ORM SELECT of
+        # ``IntegrationCredential``.  A user-scope row has ``entity_id NULL``,
+        # so an ORM lookup would hide the caller's own key on any
+        # entity-scoped request (the chat route is one).  ``select(Table)``
+        # carries no ORM entity, which is the documented escape hatch in
+        # ``tenancy/scope_enforcement.py``; the query is pinned to the
+        # caller's ``user_id`` here, so bypassing the entity filter cannot
+        # widen access -- user-scope credentials are deliberately not
+        # entity-scoped.  The entity branch stays ORM so ``enforce`` keeps
+        # filtering it by the bound entity.
+        user_table = IntegrationCredential.__table__
+        stmt = select(user_table).where(
+            user_table.c.provider_id == provider.id,
+            user_table.c.scope_type == "user",
+            user_table.c.user_id == user_id,
+            user_table.c.name == clean_name,
+            user_table.c.status == "active",
         )
+        row = (await db.execute(stmt)).mappings().first()
         if row is not None:
             cipher = _load_cipher()
             fields = _decrypt_row(row, cipher)
