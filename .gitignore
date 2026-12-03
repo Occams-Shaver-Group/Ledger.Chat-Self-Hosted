@@ -27,3 +27,6 @@ Thumbs.db
 
 # Docker
 data/
+
+# Graphify code graph (derived; rebuilt by the git hooks)
+graphify-out/
