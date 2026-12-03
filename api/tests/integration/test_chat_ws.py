@@ -4,21 +4,50 @@ from __future__ import annotations
 
 import json
 import uuid
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 from typing import Iterator
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from fastapi.websockets import WebSocketDisconnect
 
 from src.index import app
+from src.routes import chat as chat_routes
+from src.services import llm_config
 from src.services.chat_service import ChatService
 from src.services.llm_router import LLMRouter
 from src.services.skill_registry import SkillRegistry
 from src.services.tool_executor import ToolExecutor
 
 client = TestClient(app)
+
+#: The real context manager, captured before the autouse stub replaces it, so
+#: one test can prove the DB-session lifecycle without a database.
+_REAL_WS_LLM_CONTEXT = chat_routes._ws_llm_context
+
+#: Request-scoped key installed by the credential proof test.  Fake by
+#: construction: no real credential is used or printed.
+WS_TEST_KEY = "sk-ws-test"
+DEPLOYMENT_KEY = "sk-ws-deployment-config"
+
+
+@asynccontextmanager
+async def _noop_ws_llm_context(user, websocket):  # noqa: ANN001, ANN202
+    """Stand-in for the DB-backed credential context.
+
+    The WS suite has no Postgres, and its subject is routing, not credential
+    resolution.  The credential tests override this patch with a fake context.
+    """
+    yield
+
+
+@pytest.fixture(autouse=True)
+def _stub_ws_llm_context():
+    """Keep the no-Postgres WS suite from opening a database session."""
+    with patch("src.routes.chat._ws_llm_context", _noop_ws_llm_context):
+        yield
 
 
 class _FakeMemory:
@@ -276,6 +305,180 @@ class TestWebSocketChat:
                 _ = ws.receive_json()  # progress
                 tc2 = ws.receive_json()  # tool_call
                 assert tc2["skill_id"] == "recon.start"
+
+
+# ---------------------------------------------------------------------------
+# WebSocket credential resolution (CONTRACT-KEYS-6)
+# ---------------------------------------------------------------------------
+class TestWebSocketCredential:
+    """The socket installs the acting user's stored key for one message.
+
+    The context manager is faked here on purpose: the credential resolution
+    itself is covered against SQLite by the F3 tests, and this suite has no
+    Postgres.  What is proven is the property the socket owes the resolver --
+    the key is visible while the message is processed, and gone afterwards.
+    """
+
+    @pytest.fixture(autouse=True)
+    def _ws_identity(self):
+        from types import SimpleNamespace
+
+        with patch(
+            "src.routes.chat._authenticate_websocket",
+            AsyncMock(return_value=SimpleNamespace(id=uuid.uuid4(), role="owner")),
+        ):
+            yield
+
+    def test_the_socket_uses_and_resets_the_request_scoped_key(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.delenv("LLM_VAULT_URL", raising=False)
+        monkeypatch.setitem(llm_config._config, "api_key", DEPLOYMENT_KEY)
+
+        captured: list[tuple[str, str]] = []
+        after_context_exit: list[str] = []
+
+        @asynccontextmanager
+        async def _key_context(user, websocket):
+            tokens = llm_config.set_request_api_key(WS_TEST_KEY, "user")
+            try:
+                yield
+            finally:
+                llm_config.reset_request_api_key(tokens)
+                after_context_exit.append(llm_config.get_api_key())
+
+        async def fake_process_message(session_id, message, user_id=None, **kwargs):
+            captured.append(
+                (llm_config.get_api_key(), llm_config.request_key_source())
+            )
+            return {
+                "message": {"text": "ok"},
+                "tool_call": None,
+                "session_id": session_id,
+            }
+
+        with (
+            patch("src.routes.chat._ws_llm_context", _key_context),
+            patch.object(
+                chat_routes._chat_service, "process_message", fake_process_message
+            ),
+            client.websocket_connect("/api/v1/ws/chat/test-session-key") as ws,
+        ):
+            ws.send_json({
+                "type": "user_message",
+                "content": "hello",
+                "session_id": "test-session-key",
+            })
+            data = ws.receive_json()
+
+        assert data["type"] == "assistant_message"
+        assert data["content"] == "ok"
+        # The key the LLM layer would have sent was the request-scoped one.
+        assert captured == [(WS_TEST_KEY, "user")]
+        # Resetting happened when the message context exited, not later.
+        assert after_context_exit == [DEPLOYMENT_KEY]
+        assert llm_config.get_api_key() == DEPLOYMENT_KEY
+        assert llm_config.request_key_source() == "config"
+        # No secret crosses the socket payload.
+        assert WS_TEST_KEY not in json.dumps(data)
+
+    async def test_the_real_context_opens_one_session_and_closes_it(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The wiring around ``use_llm_credential``: one session, always closed.
+
+        ``get_db`` and the credential context are faked (no Postgres); what is
+        real is the lifecycle the socket depends on -- the session is opened
+        for the message, the credential gets the acting user and the resolved
+        entity, and the generator is closed even when the credential fails.
+        """
+        from types import SimpleNamespace
+
+        opened: list[object] = []
+        closed: list[bool] = []
+        seen: list[tuple] = []
+        fake_db = SimpleNamespace()
+
+        async def _fake_get_db():
+            opened.append(fake_db)
+            try:
+                yield fake_db
+            finally:
+                closed.append(True)
+
+        @asynccontextmanager
+        async def _fake_credential(db, *, user_id, entity_id):
+            seen.append((db, user_id, entity_id))
+            yield
+
+        user = SimpleNamespace(id=uuid.uuid4())
+        # No entity signal anywhere: the context resolves ``None`` and the
+        # user-level key still gets its chance.
+        websocket = SimpleNamespace(headers={}, query_params={}, path_params={})
+
+        monkeypatch.setattr(chat_routes, "get_db", _fake_get_db)
+        monkeypatch.setattr(chat_routes, "use_llm_credential", _fake_credential)
+
+        async with _REAL_WS_LLM_CONTEXT(user, websocket):
+            assert opened == [fake_db]
+            assert seen == [(fake_db, user.id, None)]
+
+        assert closed == [True]
+
+        @asynccontextmanager
+        async def _broken_credential(db, *, user_id, entity_id):
+            raise HTTPException(status_code=503, detail={"type": "vault_unavailable"})
+            yield
+
+        monkeypatch.setattr(chat_routes, "use_llm_credential", _broken_credential)
+        with pytest.raises(HTTPException):
+            async with _REAL_WS_LLM_CONTEXT(user, websocket):
+                pass
+
+        assert closed == [True, True]
+
+    def test_a_503_credential_context_is_a_typed_error_and_the_socket_survives(
+        self,
+    ) -> None:
+        @asynccontextmanager
+        async def _unavailable_context(user, websocket):
+            # Exactly what ``use_llm_credential`` raises for a row that exists
+            # but cannot be opened: fail closed, before the pipeline runs.
+            raise HTTPException(
+                status_code=503,
+                detail={
+                    "type": "vault_unavailable",
+                    "message": "The stored credential could not be opened.",
+                },
+            )
+            yield
+
+        async def _must_not_run(*args, **kwargs):
+            raise AssertionError("process_message must not run without a credential")
+
+        with (
+            patch("src.routes.chat._ws_llm_context", _unavailable_context),
+            patch.object(
+                chat_routes._chat_service, "process_message", _must_not_run
+            ),
+            client.websocket_connect("/api/v1/ws/chat/test-session-503") as ws,
+        ):
+            ws.send_json({
+                "type": "user_message",
+                "content": "hello",
+                "session_id": "test-session-503",
+            })
+            data = ws.receive_json()
+            assert data["type"] == "error"
+            assert data["code"] == "VAULT_UNAVAILABLE"
+            assert "vault" in data["content"].lower()
+            assert "LLM processing failed" not in data["content"]
+
+            # The failure is per message: the loop keeps serving.
+            ws.send_json({"type": "wrong_type", "content": "hello"})
+            again = ws.receive_json()
+            assert again["type"] == "error"
+            assert again["code"] == "BAD_REQUEST"
 
 
 # ---------------------------------------------------------------------------

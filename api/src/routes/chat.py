@@ -6,6 +6,8 @@ import asyncio
 import json
 import os
 import uuid
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from typing import Any, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Request, WebSocket, WebSocketDisconnect
@@ -30,6 +32,7 @@ from src.validators.chat import (
 )
 from src.tenancy.scope import isolated
 from src.tenancy.context import resolve_entity_id, websocket_entity_scope
+from src.tenancy.scope_enforcement import current_entity_scope
 from src.middleware.permissions import PermissionRoute
 
 router = APIRouter(prefix="/api/v1", tags=["Chat"], route_class=PermissionRoute)
@@ -109,6 +112,36 @@ def _websocket_permitted(user: "User") -> bool:
     return False
 
 
+@asynccontextmanager
+async def _ws_llm_context(user: User, websocket: WebSocket) -> AsyncIterator[None]:
+    """One DB session for this message, one request-scoped key, always reset.
+
+    The REST route wraps its pipeline call in ``use_llm_credential``; the
+    socket does the same, but *per message* rather than per connection, so a
+    key rotated between two messages takes effect on the next one and no
+    override outlives the message that installed it.
+
+    The entity comes from the scope ``websocket_entity_scope`` bound (absent
+    when ``ENTITY_SCOPE_MODE=off``); otherwise it is read from the socket's
+    own signals.  A malformed or ambiguous signal is treated as no entity --
+    the user-level key still resolves, and the socket is not dropped over it.
+    """
+    entity_id = current_entity_scope.get()
+    if entity_id is None:
+        try:
+            entity_id = resolve_entity_id(websocket, required=False)
+        except HTTPException:
+            entity_id = None
+
+    gen = get_db()
+    db = await anext(gen)
+    try:
+        async with use_llm_credential(db, user_id=user.id, entity_id=entity_id):
+            yield
+    finally:
+        await gen.aclose()
+
+
 @ws_router.websocket("/ws/chat/{session_id}")
 @websocket_entity_scope
 @isolated(auth="public", scope="entity:required", module="chat", access="read")
@@ -178,15 +211,28 @@ async def chat_websocket(websocket: WebSocket, session_id: str) -> None:
                 }))
 
             try:
-                result = await asyncio.wait_for(
-                    _chat_service.process_message(
-                        session_id, content,
-                        user_id=user.id,
-                        cancel_event=cancel_event,
-                        on_tool_start=_send_progress,
-                    ),
-                    timeout=PROCESSING_TIMEOUT,
-                )
+                async with _ws_llm_context(user, websocket):
+                    result = await asyncio.wait_for(
+                        _chat_service.process_message(
+                            session_id, content,
+                            user_id=user.id,
+                            cancel_event=cancel_event,
+                            on_tool_start=_send_progress,
+                        ),
+                        timeout=PROCESSING_TIMEOUT,
+                    )
+            except HTTPException:
+                # A stored credential that cannot be opened is a 503 from
+                # ``use_llm_credential``; on a socket there is no status code,
+                # so it is a typed error and the loop continues.  It is not a
+                # pipeline failure and never falls back to the config key.
+                logger.error("LLM credential unavailable (session %s)", session_id)
+                await websocket.send_text(json.dumps({
+                    "type": "error",
+                    "code": "VAULT_UNAVAILABLE",
+                    "content": "Credential vault unavailable; ask an owner to check the key.",
+                }))
+                continue
             except asyncio.TimeoutError:
                 logger.warning("Processing timed out (session %s)", session_id)
                 await websocket.send_text(json.dumps({
