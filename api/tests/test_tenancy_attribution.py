@@ -586,10 +586,20 @@ def test_criterion_2_the_four_real_models_expose_created_by() -> None:
 def test_criterion_2_nothing_else_gained_the_column() -> None:
     import src.models  # noqa: F401  -- registers every model on the real Base
     from src.config.database import Base
+    from src.models.inventory import InventoryItem, StockMovement
     from src.models.invoice import CreditNote, Invoice
     from src.models.transaction import Posting, Transaction
 
-    attributed = {Transaction, Posting, Invoice, CreditNote}
+    # Point 6 added the two stock tables to the attributed set: who received
+    # or issued stock is as much a financial fact as who wrote the invoice.
+    attributed = {
+        Transaction,
+        Posting,
+        Invoice,
+        CreditNote,
+        InventoryItem,
+        StockMovement,
+    }
     offenders = sorted(
         mapper.class_.__name__
         for mapper in Base.registry.mappers

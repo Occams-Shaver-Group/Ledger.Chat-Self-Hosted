@@ -79,6 +79,15 @@ class InvoiceLineCreate(BaseModel):
         ),
         examples=["4000"],
     )
+    inventory_item_id: Optional[uuid.UUID] = Field(
+        default=None,
+        description=(
+            "Point 6 — the stocked item this line sells. The cost of goods is "
+            "computed from the item's weighted average when the draft is "
+            "written and stored on the line; approval issues the stock. Only "
+            "legal on a same-currency (base) invoice."
+        ),
+    )
 
     @field_validator("tax_state")
     @classmethod
@@ -108,6 +117,9 @@ class InvoiceLineResponse(BaseModel):
     tax_state: Optional[str] = None
     # F57 — the account this line credits; NULL falls back to 4000.
     revenue_account_code: Optional[str] = None
+    # Point 6 — the stocked item and the cost of goods stored with the line.
+    inventory_item_id: Optional[uuid.UUID] = None
+    cost_pence: Optional[int] = None
 
     @field_validator("reverse_charge", mode="before")
     @classmethod

@@ -35,6 +35,11 @@ def _settlement_lookup_unavailable(exc: BaseException) -> bool:
 from src.models.contact import Contact
 from src.models.invoice import CreditNote, Invoice, InvoiceLine, InvoiceSettlement
 from src.services.currency import symbol_for
+from src.services.inventory_service import (
+    InventoryService,
+    InventoryServiceError,
+    round_half_up,
+)
 from src.services.report_presentation import (
     identity_labels_for,
     postal_country_for,
@@ -58,6 +63,15 @@ if TYPE_CHECKING:  # imported lazily at runtime to keep model loading light
     from src.validators.transaction import PostingCreate
 
 logger = logging.getLogger(__name__)
+
+# Point 6 — the two cost legs' description markers. The credit-note reversal
+# has to tell the self-balancing COGS pair (Dr cost / Cr stock) apart from the
+# invoice's monetary legs (AR / revenue / VAT) so it can reverse the cost
+# value in full on a closing credit without disturbing the existing pro-rata
+# revenue reversal. A marker in the generated description is the only signal
+# the postings carry; account ids alone cannot say which leg is which.
+COGS_LEG_TAG = " — COGS "
+INVENTORY_LEG_TAG = " — Inventory "
 
 
 # ---------------------------------------------------------------------------
@@ -348,6 +362,23 @@ def _invoice_to_response(
 def _credit_note_to_response(cn: CreditNote) -> CreditNoteResponse:
     """Map an ORM CreditNote to a CreditNoteResponse."""
     return CreditNoteResponse.model_validate(cn)
+
+
+def _allocate_pro_rata(total: int, weights: list[int]) -> list[int]:
+    """Split ``total`` across ``weights`` with the largest-remainder rule.
+
+    The shares sum to ``total`` exactly and each is proportional to its
+    weight, so a reversal balances to the penny without a plug leg. Zero
+    weights get zero; an all-zero weight list cannot arise here (a leg list
+    is built only from non-zero amounts) and yields all-zero shares.
+    """
+    weight_total = sum(weights)
+    if weight_total <= 0:
+        return [0 for _ in weights]
+    shares = [total * weight // weight_total for weight in weights]
+    largest = max(range(len(weights)), key=lambda index: weights[index])
+    shares[largest] += total - sum(shares)
+    return shares
 
 
 # ---------------------------------------------------------------------------
@@ -779,6 +810,68 @@ class InvoiceService:
         vat_amount = vat_from_net_bp(net, bp)
         return vat_amount, net + vat_amount
 
+    @staticmethod
+    async def _stock_line_costs(
+        db: AsyncSession,
+        lines: list[InvoiceLineCreate],
+        entity_id: Optional[uuid.UUID],
+        *,
+        invoice_is_foreign: bool,
+        invoice_id: object = None,
+    ) -> list[tuple[Optional[uuid.UUID], Optional[int]]]:
+        """Resolve each line's stocked item and its cost at DRAFT time.
+
+        Returns one ``(inventory_item_id, cost_pence)`` pair per line, in
+        order. Nothing moves: an abandoned draft must leave the shelf
+        untouched, so this only reads the item's weighted average through
+        :meth:`InventoryService.plan_sale_cost` (which also refuses a
+        quantity the shelf cannot cover, by name).
+
+        WHY A STOCKED LINE CANNOT BE FOREIGN
+        ------------------------------------
+        The cost is a base-currency stock fact: the shelf was received in the
+        entity's base and the weighted average is base pence. A document in
+        another currency would need a second translation of a number that
+        never was in the document currency, so a stocked line on a foreign
+        invoice is refused before any line is built.
+
+        A cross-entity item is invisible here (``get_item`` is entity-scoped),
+        so it is a 404 rather than a line that could never issue at approval.
+        """
+        if all(line.inventory_item_id is None for line in lines):
+            return [(None, None) for _ in lines]
+        if invoice_is_foreign:
+            raise InvoiceServiceError(
+                f"invoice {invoice_id or '(new draft)'} names a stocked item "
+                "on a foreign-currency invoice — stock cost is a base-currency "
+                "fact and cannot be translated from the document currency.",
+                status_code=422,
+                error_type="inventory_item_foreign_currency",
+            )
+
+        costs: list[tuple[Optional[uuid.UUID], Optional[int]]] = []
+        for line_data in lines:
+            if line_data.inventory_item_id is None:
+                costs.append((None, None))
+                continue
+            try:
+                item = await InventoryService.get_item(
+                    db, line_data.inventory_item_id, entity_id=entity_id
+                )
+                cost = await InventoryService.plan_sale_cost(
+                    db, item, line_data.quantity
+                )
+            except InventoryServiceError as exc:
+                # The invoice route maps InvoiceServiceError only; the stock
+                # refusal keeps its own name and status through the wrap.
+                raise InvoiceServiceError(
+                    exc.message,
+                    status_code=exc.status_code,
+                    error_type=exc.error_type,
+                ) from None
+            costs.append((item.id, cost))
+        return costs
+
     # ------------------------------------------------------------------
     # Create invoice (Draft)
     # ------------------------------------------------------------------
@@ -865,6 +958,15 @@ class InvoiceService:
                 )
             invoice_rate = None  # NULL is the same-currency marker
 
+        # Point 6 — the shelf's fact, read once: each stocked line's item and
+        # the cost of the units it sells. Nothing moves here.
+        stock_costs = await InvoiceService._stock_line_costs(
+            db,
+            data.lines,
+            entity_id,
+            invoice_is_foreign=foreign,
+        )
+
         # Calculate line totals
         lines_orm: list[InvoiceLine] = []
         subtotal = 0
@@ -879,6 +981,7 @@ class InvoiceService:
                 line_data.quantity,
                 line_tax.vat_rate_bp,
             )
+            stock_item_id, stock_cost = stock_costs[i]
             line = InvoiceLine(
                 description=line_data.description,
                 quantity=line_data.quantity,
@@ -891,6 +994,8 @@ class InvoiceService:
                 line_total=line_total,
                 sort_order=i,
                 revenue_account_code=line_data.revenue_account_code or None,
+                inventory_item_id=stock_item_id,
+                cost_pence=stock_cost,
             )
             lines_orm.append(line)
             subtotal += line_data.unit_price * line_data.quantity
@@ -1005,6 +1110,17 @@ class InvoiceService:
         if data.lines is not None:
             entity_id = await InvoiceService._invoice_entity_scope(db, invoice)
             tax_system = await InvoiceService._entity_tax_system(db, entity_id)
+            # A stored rate is the same-currency marker's opposite (F64-3):
+            # the draft cannot change currency, so this is the invoice's own
+            # fact, not a guess.
+            stock_costs = await InvoiceService._stock_line_costs(
+                db,
+                data.lines,
+                entity_id,
+                invoice_is_foreign=getattr(invoice, "exchange_rate_e8", None)
+                is not None,
+                invoice_id=invoice.id,
+            )
             replacement: list[InvoiceLine] = []
             subtotal = 0
             vat_total = 0
@@ -1017,6 +1133,7 @@ class InvoiceService:
                     line_data.quantity,
                     line_tax.vat_rate_bp,
                 )
+                stock_item_id, stock_cost = stock_costs[i]
                 replacement.append(
                     InvoiceLine(
                         description=line_data.description,
@@ -1032,6 +1149,8 @@ class InvoiceService:
                         revenue_account_code=(
                             line_data.revenue_account_code or None
                         ),
+                        inventory_item_id=stock_item_id,
+                        cost_pence=stock_cost,
                     )
                 )
                 subtotal += line_data.unit_price * line_data.quantity
@@ -1322,6 +1441,20 @@ class InvoiceService:
                 status_code=422,
                 error_type="fx_rate_required",
             )
+        if foreign and any(
+            (getattr(line, "cost_pence", None) or 0) > 0
+            for line in invoice.lines
+        ):
+            # A stock cost is base pence by construction; a foreign document
+            # would need a second translation of a number that never was in
+            # the document currency (point 6). Refuse rather than invent one.
+            raise InvoiceServiceError(
+                f"invoice {invoice.id} posting: it is in {invoice_currency} "
+                f"but carries stock cost in {entity_currency or 'base'} — a "
+                "stocked line is only legal on a same-currency invoice.",
+                status_code=422,
+                error_type="inventory_item_foreign_currency",
+            )
 
         if tax_system == TAX_SYSTEM_NONE and invoice.vat_total > 0:
             # C refuses a rated line under 'none', so this is a row written
@@ -1499,7 +1632,147 @@ class InvoiceService:
                 credit_amount=vat_amount,
                 description=f"{ref} — {tax_label}",
             ))
+
+        # ── Point 6 — the cost of the goods this sale moves ────────────
+        # Dr Cost of Sales / Cr Stock, from the STORED line cost only. This
+        # builder never touches the shelf: the movement was made at approval
+        # (once), and preview/cancellation/credit reversal must all see the
+        # same cost legs without moving anything.
+        postings.extend(
+            await InvoiceService._cogs_postings(db, invoice, entity_id, ref)
+        )
         return postings
+
+    @staticmethod
+    async def _cogs_postings(
+        db: AsyncSession,
+        invoice: Invoice,
+        entity_id: Optional[uuid.UUID],
+        ref: str,
+    ) -> list[PostingCreate]:
+        """The Dr COGS / Cr Inventory legs for one invoice's stocked lines.
+
+        One leg per distinct account on each side, appended after the
+        AR/revenue/VAT legs so the AR debit stays the first debit (the
+        credit-note reversal identifies its AR leg that way).
+
+        Both accounts are resolved against the invoice's entity and checked by
+        CLASS: a stock credit must be Asset/CurrentAsset and a cost debit must
+        be Expense/DirectCost. The codes are the ITEM's, defaulted to 1200 and
+        5000 — never assumed from the code alone, because some charts use 1200
+        for something else (Deposits Held in the landlord template).
+        """
+        from src.models.inventory import (
+            DEFAULT_COGS_ACCOUNT_CODE,
+            DEFAULT_INVENTORY_ACCOUNT_CODE,
+            InventoryItem,
+        )
+        from src.services.coa_service import CoaService
+        from src.validators.transaction import PostingCreate
+
+        cogs_by_code: dict[str, int] = {}
+        inventory_by_code: dict[str, int] = {}
+        for line in invoice.lines:
+            cost = getattr(line, "cost_pence", None)
+            if not cost:
+                continue
+            item_id = getattr(line, "inventory_item_id", None)
+            if item_id is None:
+                raise InvoiceServiceError(
+                    f"invoice {invoice.id} posting: line "
+                    f"{line.description!r} carries a cost of {cost} pence but "
+                    "names no inventory item — the cost cannot be posted to "
+                    "an account nobody chose.",
+                    status_code=422,
+                    error_type="inventory_item_missing",
+                )
+            item = await db.get(InventoryItem, item_id)
+            if item is None:
+                raise InvoiceServiceError(
+                    f"invoice {invoice.id} posting: line "
+                    f"{line.description!r} names inventory item {item_id}, "
+                    "which no longer exists.",
+                    status_code=422,
+                    error_type="inventory_item_missing",
+                )
+            cogs_code = (
+                item.cogs_account_code or DEFAULT_COGS_ACCOUNT_CODE
+            )
+            inventory_code = (
+                item.inventory_account_code or DEFAULT_INVENTORY_ACCOUNT_CODE
+            )
+            cogs_by_code[cogs_code] = cogs_by_code.get(cogs_code, 0) + cost
+            inventory_by_code[inventory_code] = (
+                inventory_by_code.get(inventory_code, 0) + cost
+            )
+
+        if not cogs_by_code:
+            return []
+
+        cogs_accounts: dict[str, Any] = {}
+        inventory_accounts: dict[str, Any] = {}
+        for code in cogs_by_code:
+            acct = await CoaService.get_account_by_code(
+                db, code, entity_id=entity_id
+            )
+            if acct is None:
+                raise InvoiceServiceError(
+                    f"invoice {invoice.id} posting: cost-of-sales account "
+                    f"{code!r} is not in the chart of accounts for this "
+                    "entity — add the account or correct the stock item.",
+                    status_code=422,
+                    error_type="invoice_account_missing",
+                )
+            if acct.category != "Expense" or acct.type != "DirectCost":
+                raise InvoiceServiceError(
+                    f"invoice {invoice.id} posting: account {code!r} is "
+                    f"{acct.category} ({acct.type}), not Expense (DirectCost), "
+                    "and cannot be debited as cost of sales.",
+                    status_code=422,
+                    error_type="invoice_cogs_account_invalid",
+                )
+            cogs_accounts[code] = acct
+        for code in inventory_by_code:
+            acct = await CoaService.get_account_by_code(
+                db, code, entity_id=entity_id
+            )
+            if acct is None:
+                raise InvoiceServiceError(
+                    f"invoice {invoice.id} posting: stock account {code!r} is "
+                    "not in the chart of accounts for this entity — add the "
+                    "account or correct the stock item.",
+                    status_code=422,
+                    error_type="invoice_account_missing",
+                )
+            if acct.category != "Asset" or acct.type != "CurrentAsset":
+                raise InvoiceServiceError(
+                    f"invoice {invoice.id} posting: account {code!r} is "
+                    f"{acct.category} ({acct.type}), not Asset (CurrentAsset), "
+                    "and cannot be credited as stock.",
+                    status_code=422,
+                    error_type="invoice_inventory_account_invalid",
+                )
+            inventory_accounts[code] = acct
+
+        legs = [
+            PostingCreate(
+                account_id=account.id,
+                debit_amount=amount,
+                description=f"{ref}{COGS_LEG_TAG}{code}",
+            )
+            for code, amount in cogs_by_code.items()
+            for account in (cogs_accounts[code],)
+        ]
+        legs.extend(
+            PostingCreate(
+                account_id=account.id,
+                credit_amount=amount,
+                description=f"{ref}{INVENTORY_LEG_TAG}{code}",
+            )
+            for code, amount in inventory_by_code.items()
+            for account in (inventory_accounts[code],)
+        )
+        return legs
 
     @staticmethod
     async def post_invoice_gl(
@@ -1556,7 +1829,10 @@ class InvoiceService:
             # The journal is refused by the transaction service (a currency
             # mismatch against the invoice's entity, say). That is a refusal
             # of the invoice, not an unhandled server error: the invoice
-            # routes map InvoiceServiceError and nothing else.
+            # routes map InvoiceServiceError and nothing else. Point 6: the
+            # stock issue staged by approval is in this same transaction, so
+            # the rollback is what keeps a refused journal from moving stock.
+            await db.rollback()
             raise InvoiceServiceError(
                 exc.message,
                 status_code=exc.status_code,
@@ -1629,6 +1905,41 @@ class InvoiceService:
         }
 
     @staticmethod
+    async def _issue_stock_for_lines(db: AsyncSession, invoice: Invoice) -> None:
+        """Issue each stocked line's units, once, before the journal is built.
+
+        A service-line invoice answers without touching the stock tables.
+        A line whose sale movement already exists is skipped: approval is
+        retried after a pending approval or a lost response, and re-issuing
+        would double-count the sale. The UNIQUE ``invoice_line_id`` remains
+        the database's own guarantee if two writers race.
+
+        The issue is staged, not committed — the caller's transaction (the
+        journal's) is what makes it durable, so a refused journal removes it.
+        """
+        if not any(
+            getattr(line, "inventory_item_id", None) is not None
+            for line in invoice.lines
+        ):
+            return
+        issued = await InventoryService.issued_line_ids(
+            db, [line.id for line in invoice.lines]
+        )
+        for line in invoice.lines:
+            if getattr(line, "inventory_item_id", None) is None:
+                continue
+            if line.id in issued:
+                continue
+            try:
+                await InventoryService.issue_for_sale(db, line)
+            except InventoryServiceError as exc:
+                raise InvoiceServiceError(
+                    exc.message,
+                    status_code=exc.status_code,
+                    error_type=exc.error_type,
+                ) from None
+
+    @staticmethod
     async def approve_invoice(
         db: AsyncSession,
         invoice_id: uuid.UUID,
@@ -1645,6 +1956,12 @@ class InvoiceService:
         - a posted journal is returned as ``posted`` and posts nothing again;
         - a draft journal is reused, never recreated, so a retry while
           pending cannot leave a second transaction behind.
+
+        Point 6: stocked lines issue their stock immediately before the draft
+        journal is built, in the SAME database transaction — a refused journal
+        rolls the movement back with it. A movement that already exists (a
+        retry after the journal committed) is skipped, so approval never
+        issues twice.
         """
         from src.models.transaction import Transaction
         from src.services.orchestrator import ApprovalRequiredError, ensure_approved
@@ -1699,8 +2016,15 @@ class InvoiceService:
             await db.commit()
 
         # ── 3. The draft journal, created once and kept across retries ─
+        # The shelf moves in the same transaction as the journal: issue
+        # first, build second, and roll the issue back if the build refuses.
         if tx is None:
-            tx = await InvoiceService.post_invoice_gl(db, invoice)
+            try:
+                await InvoiceService._issue_stock_for_lines(db, invoice)
+                tx = await InvoiceService.post_invoice_gl(db, invoice)
+            except InvoiceServiceError:
+                await db.rollback()
+                raise
 
         # ── 4. The one gate every posting path uses ────────────────
         try:
@@ -1765,6 +2089,12 @@ class InvoiceService:
             if tx is not None and tx.status != "draft":
                 raise InvoiceAlreadyPostedError(invoice_id, tx.id)
 
+        # Point 6 — an approved-but-pending invoice may already have issued
+        # its stock with the journal draft. Rejecting discards the document,
+        # so the units must return first; the movement survives the line's
+        # deletion (its line FK is ON DELETE SET NULL).
+        await InvoiceService._restore_stock(db, invoice)
+
         # One transaction, invoice first: the FK is ON DELETE RESTRICT, so
         # the row that points at the journal must be gone before it goes.
         await db.delete(invoice)
@@ -1774,10 +2104,29 @@ class InvoiceService:
         await db.commit()
 
     @staticmethod
+    async def _restore_stock(db: AsyncSession, invoice: Invoice) -> int:
+        """Return an invoice's issued units to stock (whole reversal only).
+
+        A stock refusal keeps its own name and status through the wrap — the
+        invoice routes map ``InvoiceServiceError`` only.
+        """
+        try:
+            return await InventoryService.restore_for_invoice(db, invoice)
+        except InventoryServiceError as exc:
+            raise InvoiceServiceError(
+                exc.message,
+                status_code=exc.status_code,
+                error_type=exc.error_type,
+            ) from None
+
+    @staticmethod
     async def _post_credit_note_to_gl(
         db: AsyncSession,
         invoice: Invoice,
         credit_total: int,
+        *,
+        credited_before_document: int = 0,
+        closes_invoice: bool = False,
     ) -> None:
         """Reverse the CREDITED PORTION of the invoice's ledger entry.
 
@@ -1795,6 +2144,19 @@ class InvoiceService:
         rate)`` — the document total on the credit note is not the ledger
         amount. The legs from the builder are already base, so the journal is
         created with ``postings_in_base`` and is never translated twice.
+
+        Point 6 — the cost legs are reversed as their OWN balanced pair, never
+        mixed into the revenue pro-rata. On a closing credit (``closes_invoice``
+        and ``credited_before_document`` complete the picture) the whole
+        remaining cost value is reversed, so the GL stock account returns to
+        where it was when the invoice was approved and quantity and value move
+        together (``restore_for_invoice`` returns the units). A PARTIAL credit
+        reverses cost in proportion to the money credited but returns NO
+        quantity: whole units cannot be attributed from a monetary partial
+        credit, so guessing which units came back would invent a stock fact.
+        (The closing note's "already reversed" figure applies the same
+        pro-rata rule to the sum of earlier credits, so a credit sequence can
+        differ from a single full reversal by at most a penny of rounding.)
         """
         from src.services import fx
         from src.services.transaction_service import (
@@ -1824,8 +2186,18 @@ class InvoiceService:
         rate_e8 = getattr(invoice, "exchange_rate_e8", None)
         credited_base = fx.translate(credited_document, rate_e8)
         source = await InvoiceService.build_invoice_postings(db, invoice)
-        credit_legs = [p for p in source if p.credit_amount > 0]
-        ar_leg = next((p for p in source if p.debit_amount > 0), None)
+        # Point 6 — the COGS pair balances itself (Dr cost / Cr stock) and is
+        # reversed separately, so it must not join the revenue pro-rata.
+        cogs_leg_ids = {
+            id(p)
+            for p in source
+            if COGS_LEG_TAG in (p.description or "")
+            or INVENTORY_LEG_TAG in (p.description or "")
+        }
+        invoice_legs = [p for p in source if id(p) not in cogs_leg_ids]
+        cogs_legs = [p for p in source if id(p) in cogs_leg_ids]
+        credit_legs = [p for p in invoice_legs if p.credit_amount > 0]
+        ar_leg = next((p for p in invoice_legs if p.debit_amount > 0), None)
         if not credit_legs or ar_leg is None:
             raise InvoiceServiceError(
                 f"Invoice {invoice.id} journal has no revenue/AR legs to "
@@ -1871,6 +2243,57 @@ class InvoiceService:
             for leg, share in zip(credit_legs, shares)
             if share > 0
         )
+
+        # ── Point 6 — reverse the cost value, as its own pair ──────────
+        # The stock leg (a credit on the sale) becomes a debit, and the cost
+        # leg (a debit) becomes a credit, for the same total. On a closing
+        # credit that total is what remains of the full cost; on a partial it
+        # is pro-rata to the money credited. Quantity is returned only for a
+        # closing credit (restore_for_invoice), never for a partial.
+        cogs_debit_legs = [p for p in cogs_legs if p.debit_amount > 0]
+        stock_credit_legs = [p for p in cogs_legs if p.credit_amount > 0]
+        cost_total = sum(p.debit_amount for p in cogs_debit_legs)
+        if cost_total:
+            if closes_invoice:
+                already = round_half_up(
+                    cost_total * credited_before_document, gross
+                )
+                cost_reversal = max(0, cost_total - already)
+            else:
+                cost_reversal = round_half_up(
+                    cost_total * credited_document, gross
+                )
+            if cost_reversal:
+                cost_shares = _allocate_pro_rata(
+                    cost_reversal,
+                    [p.debit_amount for p in cogs_debit_legs],
+                )
+                stock_shares = _allocate_pro_rata(
+                    cost_reversal,
+                    [p.credit_amount for p in stock_credit_legs],
+                )
+                postings.extend(
+                    PostingCreate(
+                        account_id=leg.account_id,
+                        credit_amount=share,
+                        description=(
+                            f"Credit note reversal of {leg.description}"
+                        ),
+                    )
+                    for leg, share in zip(cogs_debit_legs, cost_shares)
+                    if share > 0
+                )
+                postings.extend(
+                    PostingCreate(
+                        account_id=leg.account_id,
+                        debit_amount=share,
+                        description=(
+                            f"Credit note reversal of {leg.description}"
+                        ),
+                    )
+                    for leg, share in zip(stock_credit_legs, stock_shares)
+                    if share > 0
+                )
 
         entity_id = await InvoiceService._invoice_entity_scope(db, invoice)
         ref = invoice.reference or "INV"
@@ -2880,6 +3303,10 @@ class InvoiceService:
         Without this the invoice was cancelled while its postings stayed live,
         and both a credit note and a reject then refused: a dead end.
 
+        Point 6: cancellation is a whole reversal, so any stock approval
+        issued comes back — including the approval-pending case, where the
+        journal draft is discarded and the shelf would otherwise stay short.
+
         Raises:
             InvoiceNotFoundError if invoice does not exist.
             InvoiceLifecycleError if not in Draft status.
@@ -2910,6 +3337,10 @@ class InvoiceService:
             invoice.transaction_id = None
             await db.flush()
             await db.delete(tx)
+
+        # Point 6 — the units go back with the reversal (a no-op when the
+        # invoice never issued stock, which is the ordinary case).
+        await InvoiceService._restore_stock(db, invoice)
 
         invoice.status = "cancelled"
         invoice.updated_at = datetime.now(timezone.utc)
@@ -2979,6 +3410,14 @@ class InvoiceService:
         The status follows the cumulative credit rather than the latest note:
         the invoice becomes ``cancelled`` only when the credits equal its
         gross, so a partial credit leaves a ``paid`` invoice paid.
+
+        Point 6: a credit that CLOSES the invoice returns the stock its lines
+        issued (``restore_for_invoice``), so quantity and value move together.
+        A PARTIAL credit reverses the cost value pro-rata in the journal but
+        returns no quantity — whole units cannot be attributed from a monetary
+        partial credit, and guessing them would invent a stock fact. The
+        limitation is deliberate; see ``InventoryService`` and
+        ``FORMANCE-COVERAGE.md`` §4b.
 
         Raises:
             InvoiceNotFoundError if invoice does not exist.
@@ -3069,7 +3508,19 @@ class InvoiceService:
         await db.flush()
 
         # Reverse the invoice's ledger entry (review finding 28)
-        await InvoiceService._post_credit_note_to_gl(db, invoice, cn_total)
+        closes_invoice = credited_after == gross
+        await InvoiceService._post_credit_note_to_gl(
+            db,
+            invoice,
+            cn_total,
+            credited_before_document=credited_before,
+            closes_invoice=closes_invoice,
+        )
+        if closes_invoice:
+            # Point 6 — a credit that closes the invoice is a WHOLE reversal:
+            # the units go back with the cost value the journal just reversed.
+            # A partial credit deliberately does not move quantity.
+            await InvoiceService._restore_stock(db, invoice)
 
         await db.commit()
         await db.refresh(credit_note)

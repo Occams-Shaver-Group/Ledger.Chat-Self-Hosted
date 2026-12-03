@@ -24,9 +24,9 @@ MCP_DOC = REPO / "MCP_DOCUMENTATION.md"
 SKILL_DOC = REPO / "SKILL.md"
 
 #: The API's surface at the time of writing; a test pins the OpenAPI count.
-#: 160/132 after P3's invoice-settlements read (one new path).
-API_OPERATIONS = 160
-API_PATHS = 132
+#: 164/135 after point 6's stock ledger (three new paths, four operations).
+API_OPERATIONS = 164
+API_PATHS = 135
 
 CATEGORY_ORDER = [
     "Business",

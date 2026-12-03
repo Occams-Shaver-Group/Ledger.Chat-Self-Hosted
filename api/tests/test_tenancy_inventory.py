@@ -745,7 +745,11 @@ def test_real_t3b_models_have_entity_id(real: Inventory) -> None:
 
 
 def test_real_tree_entity_id_totals_and_remaining_unscoped_set(real: Inventory) -> None:
-    """32 models carry ``entity_id``; exactly eight legitimately do not.
+    """34 models carry ``entity_id``; exactly eight legitimately do not.
+
+    Point 6's ``inventory_items`` and ``stock_movements`` joined the scoped
+    set: stock belongs to one company, and a cross-entity read must be
+    filtered like every other ledger table.
 
     ``user_invites`` (T5b) joins the unscoped set by design: an invitation is
     tenant-wide, not for one company, because ``T-D1`` is database-per-customer.
@@ -755,7 +759,7 @@ def test_real_tree_entity_id_totals_and_remaining_unscoped_set(real: Inventory) 
     """
     with_column = [model for model in real.models if model.has_entity_id]
     without = [model for model in real.models if not model.has_entity_id]
-    assert len(with_column) == 32
+    assert len(with_column) == 34
     assert sorted(model.table for model in without) == [
         "approval_settings",
         "bug_reports",

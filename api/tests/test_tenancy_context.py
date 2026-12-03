@@ -339,13 +339,14 @@ def test_the_socket_binds_its_own_entity_scope() -> None:
 def test_every_entity_scoped_route_in_the_manifest_is_bound() -> None:
     """A number a reader should be able to check, and to see move.
 
-    129 = the 128 HTTP entity routes plus the chat WebSocket; the invoice
-    settlements read (P3) is the newest HTTP route, and it was 127 before the
-    T8 matrix moved ``/entities/{entity_id}/tax-registrations`` out of
-    ``tenant`` once the binding learned to read a path parameter.
+    133 = the 132 HTTP entity routes plus the chat WebSocket; point 6's four
+    inventory routes are the newest HTTP routes (it was 129 after P3's invoice
+    settlements read, and 127 before the T8 matrix moved
+    ``/entities/{entity_id}/tax-registrations`` out of ``tenant`` once the
+    binding learned to read a path parameter).
     """
     scoped = [r for r in _manifest() if r["scope"] in ENTITY_SCOPES]
-    assert len(scoped) == 129, len(scoped)
+    assert len(scoped) == 133, len(scoped)
     assert {r["scope"] for r in scoped} == {"entity:required", "entity:optional"}
 
 

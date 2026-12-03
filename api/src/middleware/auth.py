@@ -56,6 +56,10 @@ MODULE_PERMISSIONS: dict[str, dict[str, str]] = {
     "bank":               {"read": "viewer",     "write": "bookkeeper"},
     "reconciliation":     {"read": "bookkeeper", "write": "bookkeeper"},  # no viewer read
     "invoices":           {"read": "bookkeeper", "write": "bookkeeper"},  # no viewer read
+    # Point 6 — the stock ledger. Reading stock is a bookkeeper's view;
+    # receiving stock changes the value of the shelf, so it takes the same
+    # role as an invoice rather than a viewer's.
+    "inventory":          {"read": "bookkeeper", "write": "bookkeeper"},
     "vat":                {"read": "viewer",     "write": "accountant"},
     "reports":            {"read": "viewer",     "write": "viewer"},      # all can read
     "admin":              {"read": "admin",      "write": "admin"},

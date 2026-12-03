@@ -802,6 +802,46 @@
   {
     "access": "write",
     "auth": "authenticated",
+    "function": "create_item",
+    "method": "POST",
+    "module": "src/routes/inventory.py",
+    "path": "/api/v1/inventory/items",
+    "perm_module": "inventory",
+    "scope": "entity:required"
+  },
+  {
+    "access": "read",
+    "auth": "authenticated",
+    "function": "list_items",
+    "method": "GET",
+    "module": "src/routes/inventory.py",
+    "path": "/api/v1/inventory/items",
+    "perm_module": "inventory",
+    "scope": "entity:required"
+  },
+  {
+    "access": "write",
+    "auth": "authenticated",
+    "function": "receive_stock",
+    "method": "POST",
+    "module": "src/routes/inventory.py",
+    "path": "/api/v1/inventory/items/{item_id}/receive",
+    "perm_module": "inventory",
+    "scope": "entity:required"
+  },
+  {
+    "access": "read",
+    "auth": "authenticated",
+    "function": "list_movements",
+    "method": "GET",
+    "module": "src/routes/inventory.py",
+    "path": "/api/v1/inventory/items/{item_id}/movements",
+    "perm_module": "inventory",
+    "scope": "entity:required"
+  },
+  {
+    "access": "write",
+    "auth": "authenticated",
     "function": "create_invoice",
     "method": "POST",
     "module": "src/routes/invoices.py",

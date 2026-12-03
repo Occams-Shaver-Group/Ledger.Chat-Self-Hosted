@@ -491,8 +491,19 @@ T3B_MIXIN_CLASSES: dict[str, str] = {
     "VATLine": "vat_lines",
 }
 
-#: Every class carrying the mixin: 15 + 6 = 21.
-MIXIN_CLASSES: dict[str, str] = {**T3_MIXIN_CLASSES, **T3B_MIXIN_CLASSES}
+#: Point 6 -- the stock ledger. Both tables are one entity's stock, and the
+#: request binding must filter them exactly like every other ledger table.
+P6_MIXIN_CLASSES: dict[str, str] = {
+    "InventoryItem": "inventory_items",
+    "StockMovement": "stock_movements",
+}
+
+#: Every class carrying the mixin: 15 + 6 + 2 = 23.
+MIXIN_CLASSES: dict[str, str] = {
+    **T3_MIXIN_CLASSES,
+    **T3B_MIXIN_CLASSES,
+    **P6_MIXIN_CLASSES,
+}
 
 #: The six that legitimately stay unscoped, and why, restated so a future
 #: "fix" has to argue with the contract instead of a comment.
@@ -531,7 +542,7 @@ def test_every_listed_model_has_entity_id() -> None:
 def test_mixin_is_on_exactly_the_listed_models() -> None:
     models = _real_models()
     scoped = {name for name, cls in models.items() if issubclass(cls, EntityScoped)}
-    assert len(MIXIN_CLASSES) == 21  # 15 from T3 + 6 from T3b
+    assert len(MIXIN_CLASSES) == 23  # 15 from T3 + 6 from T3b + 2 from P6
     assert scoped == set(MIXIN_CLASSES)
 
 
@@ -585,14 +596,14 @@ def test_migration_053_declares_the_head_and_the_tables() -> None:
 
 
 def test_migration_057_is_the_head() -> None:
-    """057 (T6b) revises 056, and no migration revises 057, so it is the head.
+    """060 (point 6) revises 059, and no migration revises 060, so it is the head.
 
     (A source-only "set difference" head check is unreliable here: migration
     014 spells its revision ``014_contacts_other_type``.  The authoritative
     ``alembic heads`` check is the offline compile test in
     ``test_tenancy_attribution.py``; this one guards the link in the chain that
-    T5a, T5b and T6b moved -- each time a new slice extends the head, the last
-    link must move with it.)
+    T5a, T5b, T6b and each later slice moved -- each time a new slice extends
+    the head, the last link must move with it.)
     """
     revisions: set[str] = set()
     parents: set[str] = set()
@@ -607,13 +618,14 @@ def test_migration_057_is_the_head() -> None:
             parents.add(down_revision)
         elif isinstance(down_revision, (tuple, list)):
             parents.update(down_revision)
-    assert {"052", "053", "054", "055", "056", "057", "058", "059"} <= revisions
+    assert {"052", "053", "054", "055", "056", "057", "058", "059", "060"} <= revisions
     assert "054" in parents  # 055 revises it
     assert "055" in parents  # 056 revises it
     assert "056" in parents  # 057 revises it
     assert "057" in parents  # 058 revises it
     assert "058" in parents  # 059 revises it
-    assert "059" not in parents
+    assert "059" in parents  # 060 revises it
+    assert "060" not in parents
 
 
 def test_migration_053_compiles_offline() -> None:

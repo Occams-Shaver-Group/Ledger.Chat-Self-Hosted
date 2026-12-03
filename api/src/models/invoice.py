@@ -26,6 +26,10 @@ from sqlalchemy.orm import Mapped, column_property, mapped_column, relationship
 
 from src.config.database import Base
 from src.models.document import Document
+# Point 6 — imported (not just referenced by string FK) so ``inventory_items``
+# is registered in ``Base.metadata`` whenever an invoice model is loaded: a
+# ``create_all`` over the invoice tables must be able to resolve the FK.
+from src.models.inventory import InventoryItem  # noqa: F401
 from src.models.transaction import Transaction
 from src.tenancy.attribution import AttributedMixin
 from src.tenancy.scope_enforcement import EntityScoped
@@ -341,6 +345,25 @@ class InvoiceLine(EntityScoped, Base):
             "4000 in the posting builder"
         ),
     )
+    inventory_item_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("inventory_items.id", ondelete="RESTRICT"),
+        nullable=True,
+        index=True,
+        comment=(
+            "The stocked item this line sells (point 6); NULL = a service "
+            "line with no stock behind it"
+        ),
+    )
+    cost_pence: Mapped[Optional[int]] = mapped_column(
+        Integer,
+        nullable=True,
+        comment=(
+            "Cost of goods for this line (point 6), computed at draft "
+            "creation from the item's weighted average; NULL = not a "
+            "stocked line"
+        ),
+    )
     sort_order: Mapped[int] = mapped_column(
         Integer,
         nullable=False,
@@ -367,6 +390,10 @@ class InvoiceLine(EntityScoped, Base):
         CheckConstraint("unit_price >= 0", name="ck_invoice_lines_unit_price_non_negative"),
         CheckConstraint("vat_amount >= 0", name="ck_invoice_lines_vat_amount_non_negative"),
         CheckConstraint("line_total >= 0", name="ck_invoice_lines_line_total_non_negative"),
+        CheckConstraint(
+            "cost_pence IS NULL OR cost_pence >= 0",
+            name="ck_invoice_lines_cost_non_negative",
+        ),
         Index("ix_invoice_lines_invoice_id", "invoice_id"),
     )
 

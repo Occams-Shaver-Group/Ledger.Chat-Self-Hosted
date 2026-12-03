@@ -86,6 +86,7 @@ TAXONOMY: dict[str, tuple[str, str]] = {
     "fx": ("entity:required", "authenticated"),
     "health": ("none", "public"),
     "invoices": ("entity:required", "authenticated"),
+    "inventory": ("entity:required", "authenticated"),
     "ledger_outbox": ("entity:required", "authenticated"),
     "mtd": ("entity:required", "authenticated"),
     "orchestrator": ("entity:required", "authenticated"),

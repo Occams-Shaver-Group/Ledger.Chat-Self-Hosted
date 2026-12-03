@@ -216,6 +216,8 @@ _SQLITE_SCHEMA = [
         vat_amount INTEGER NOT NULL DEFAULT 0,
         line_total INTEGER NOT NULL DEFAULT 0,
         revenue_account_code VARCHAR(10),
+        inventory_item_id CHAR(36),
+        cost_pence INTEGER,
         sort_order INTEGER NOT NULL DEFAULT 0
     )
     """,

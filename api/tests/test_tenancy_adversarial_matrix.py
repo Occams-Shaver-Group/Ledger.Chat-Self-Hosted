@@ -136,12 +136,13 @@ def _binding_refusal(response: Any) -> bool:
 
 def test_the_matrix_is_generated_and_non_trivial() -> None:
     """A matrix that quietly stopped generating would pass forever."""
-    # 128 entity-scoped HTTP routes + 32 others = the 160 HTTP routes; the 161st
-    # manifest entry is the chat WebSocket, which is exercised by its own tests
-    # because a socket has no HTTP status to assert.
-    assert len(ENTITY_ROUTES) == 128, len(ENTITY_ROUTES)
+    # 132 entity-scoped HTTP routes + 32 others = the 164 HTTP routes; the
+    # 165th manifest entry is the chat WebSocket, which is exercised by its own
+    # tests because a socket has no HTTP status to assert. Point 6 added the
+    # four inventory routes (three paths) to the entity-scoped set.
+    assert len(ENTITY_ROUTES) == 132, len(ENTITY_ROUTES)
     assert len(NON_ENTITY_ROUTES) == 32, len(NON_ENTITY_ROUTES)
-    assert len(ENTITY_ROUTES) + len(NON_ENTITY_ROUTES) == 160
+    assert len(ENTITY_ROUTES) + len(NON_ENTITY_ROUTES) == 164
 
 
 @pytest.mark.parametrize(
@@ -227,11 +228,12 @@ def _entity_scoped_class_names() -> set[str]:
 
 
 def test_every_entity_scoped_model_is_reachable_from_some_route() -> None:
-    """The mixin's 32 models are not decoration: something must scope them.
+    """The mixin's 34 models are not decoration: something must scope them.
 
     This is a cheap coherence check on the two halves of the programme -- T3's
     columns and T2's declarations. A scoped model no route can reach is either
-    dead or reached only through a path that never binds an entity.
+    dead or reached only through a path that never binds an entity. Point 6's
+    two stock models are reached through the inventory routes.
     """
     scoped_classes = _entity_scoped_class_names()
-    assert len(scoped_classes) == 32, len(scoped_classes)
+    assert len(scoped_classes) == 34, len(scoped_classes)

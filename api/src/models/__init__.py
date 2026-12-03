@@ -15,6 +15,7 @@ from src.models.invoice import (
     InvoiceLine,
     InvoiceSettlement,
 )
+from src.models.inventory import InventoryItem, StockMovement
 from src.models.fx_revaluation import FxRevaluation
 from src.models.invite import UserInvite
 from src.models.reconciliation import ReconciliationMatch, ReconciliationSession
@@ -46,6 +47,8 @@ __all__ = [
     "Invoice",
     "InvoiceLine",
     "InvoiceSettlement",
+    "InventoryItem",
+    "StockMovement",
     "Posting",
     "ReconciliationMatch",
     "ReconciliationSession",
