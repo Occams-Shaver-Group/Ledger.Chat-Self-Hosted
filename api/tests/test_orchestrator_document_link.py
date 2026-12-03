@@ -32,6 +32,10 @@ DOC_FILES = {"file": ("acme-invoice.pdf", PAYLOAD, "application/pdf")}
 #: The route module seam used to resolve the entity scope in these tests.
 SCOPE_SEAM = "src.routes.orchestrator.resolve_entity_scope"
 
+#: The entity every routed upload resolves to.  A document is stored
+#: against a company now (P9), so the seam returns one rather than None.
+ENTITY_ID = uuid.uuid4()
+
 
 class _FakeResult:
     """Minimal stand-in for a SQLAlchemy Result (scalar lookups only)."""
@@ -143,7 +147,7 @@ def _post_document(
         patch(
             "src.routes.orchestrator.extract_document_text", return_value=DOC_TEXT
         ),
-        patch(SCOPE_SEAM, AsyncMock(return_value=None)),
+        patch(SCOPE_SEAM, AsyncMock(return_value=ENTITY_ID)),
         patch(
             "src.routes.orchestrator.orchestrate_document", new_callable=AsyncMock
         ) as mock,
@@ -172,6 +176,9 @@ def test_document_upload_stores_one_document_and_links_the_draft(
     assert body["document_id"] == str(document.id)
     # The draft's id is on the stored row.
     assert document.transaction_id == transaction_id
+    # ...and the route's resolved entity is on it too (P9): the stored bill
+    # belongs to the company whose entry it justifies.
+    assert document.entity_id == ENTITY_ID
     # The bytes were kept, content-addressed.
     digest = hashlib.sha256(PAYLOAD).hexdigest()
     assert document.content == PAYLOAD
@@ -194,7 +201,7 @@ def test_identical_bytes_twice_reuse_one_blob(
         patch(
             "src.routes.orchestrator.extract_document_text", return_value=DOC_TEXT
         ),
-        patch(SCOPE_SEAM, AsyncMock(return_value=None)),
+        patch(SCOPE_SEAM, AsyncMock(return_value=ENTITY_ID)),
         patch(
             "src.routes.orchestrator.orchestrate_document", new_callable=AsyncMock
         ) as orchestrate,
@@ -229,7 +236,7 @@ def test_storage_failure_previews_with_null_document_id(
         patch(
             "src.routes.orchestrator.extract_document_text", return_value=DOC_TEXT
         ),
-        patch(SCOPE_SEAM, AsyncMock(return_value=None)),
+        patch(SCOPE_SEAM, AsyncMock(return_value=ENTITY_ID)),
         patch(
             "src.routes.orchestrator.orchestrate_document", new_callable=AsyncMock
         ) as orchestrate,

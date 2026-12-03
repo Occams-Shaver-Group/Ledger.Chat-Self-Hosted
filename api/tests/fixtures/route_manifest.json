@@ -607,7 +607,7 @@
     "module": "src/routes/documents.py",
     "path": "/api/v1/documents/upload",
     "perm_module": "documents",
-    "scope": "tenant"
+    "scope": "entity:required"
   },
   {
     "access": "read",
@@ -617,7 +617,7 @@
     "module": "src/routes/documents.py",
     "path": "/api/v1/documents/",
     "perm_module": "documents",
-    "scope": "tenant"
+    "scope": "entity:required"
   },
   {
     "access": "read",
@@ -627,7 +627,7 @@
     "module": "src/routes/documents.py",
     "path": "/api/v1/documents/{document_id}",
     "perm_module": "documents",
-    "scope": "tenant"
+    "scope": "entity:required"
   },
   {
     "access": "read",
@@ -637,7 +637,7 @@
     "module": "src/routes/documents.py",
     "path": "/api/v1/documents/{document_id}/download",
     "perm_module": "documents",
-    "scope": "tenant"
+    "scope": "entity:required"
   },
   {
     "access": "write",
@@ -647,7 +647,7 @@
     "module": "src/routes/documents.py",
     "path": "/api/v1/documents/{document_id}/extract",
     "perm_module": "documents",
-    "scope": "tenant"
+    "scope": "entity:required"
   },
   {
     "access": "write",
@@ -657,7 +657,7 @@
     "module": "src/routes/documents.py",
     "path": "/api/v1/documents/{document_id}/confirm",
     "perm_module": "documents",
-    "scope": "tenant"
+    "scope": "entity:required"
   },
   {
     "access": "write",

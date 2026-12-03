@@ -1,8 +1,10 @@
 # T7 — Trust boundary
 
 **Status:** delivered for the items that were holes. One item (JWT refresh) is
-**deferred with a reason**, one (socket attribution) remains open, and arming
-`enforce` is now known to be **blocked** by a specific surface — see §5.
+**deferred with a reason**, one (socket attribution) remains open. The §5
+blocker to arming `enforce` was **reversed by the owner** (2026-12-03): documents
+are attributable, all six document routes bind an entity, and the armed mode is
+proven in tests — see §5 for what that does and does not claim.
 
 ## 1. What this slice is for
 
@@ -107,31 +109,58 @@ added). Consequences: rows the chat path creates get `created_by = NULL`, and
 `ATTRIBUTION_MODE=log` records a violation each time. It fails into the log, not
 into corruption, which is why it is a recorded gap rather than a blocker.
 
-## 5. `enforce` is blocked, and now we know by what
+## 5. `enforce` was blocked by documents — the owner reversed it
 
-`docs/VERIFICATION-BACKLOG.md` V5 said arming `ENTITY_SCOPE_MODE=enforce` needs
-a clean `violations()` under real traffic. This slice found a concrete reason it
-cannot be clean yet:
+**The finding (kept as history).** `docs/VERIFICATION-BACKLOG.md` V5 said arming
+`ENTITY_SCOPE_MODE=enforce` needs a clean `violations()` under real traffic. This
+slice found a concrete reason it could not be clean:
 
-`Document` **is** `EntityScoped`, but all six document routes declare
-`scope="tenant"`, so no entity is bound, and `DocumentService.list_documents`
-issues `select(Document)` with **no entity predicate at all**. Under `enforce`
+`Document` **is** `EntityScoped`, but all six document routes declared
+`scope="tenant"`, so no entity was bound, and `DocumentService.list_documents`
+issued `select(Document)` with **no entity predicate at all**. Under `enforce`
 those statements raise `UnscopedQuery` — every document list, upload and fetch
 would 500.
 
-**Decision: documents stay tenant-wide, deliberately.** A document is uploaded
-*before* anyone knows which company it belongs to; the `reviewed` status is the
-assignment step. Filtering the list by entity would hide exactly the unattributed
-uploads the reviewer needs to see. This is a product decision, not an oversight,
-and it is consistent with tenant-wide roles (G3): the entity axis is a
-correctness boundary, and here correctness means "show me everything awaiting
-assignment".
+**The previous decision: documents stay tenant-wide, deliberately.** A document
+was uploaded *before* anyone knew which company it belonged to; the `reviewed`
+status was the assignment step. Filtering the list by entity would hide exactly
+the unattributed uploads the reviewer needed to see. It was a product decision,
+consistent with tenant-wide roles (G3).
 
-**The consequence must be honoured:** `enforce` cannot be armed until every
-tenant-scoped route over an `EntityScoped` model is either resolved or exempted.
+**The reversal (owner, 2026-12-03).** Documents must not remain unattributed or
+tenant-wide. A document is a row of one company's books: the company is known
+when the document is created (the request is bound to it), and the "reviewer can
+see every upload" argument is served by listing *that company's* uploads, not
+every company's. The mismatch was also the last known blocker to arming
+`enforce`, so leaving it was a standing cost, not a neutral choice.
 
-**Correction (T8).** §5 originally said "documents is currently the only one".
-That was wrong, and it was wrong in the way that matters: it was a coverage
+What changed:
+
+| Surface | Before | After |
+|---|---|---|
+| Six document routes | `scope="tenant"` | `scope="entity:required"` |
+| Upload | no entity on the row | argument, else bound scope, else **422 `document_entity_required`** |
+| `store_document` (archive/attachment) | no entity on the row | argument, else bound scope, else the linked invoice's own `entity_id`, else 422 |
+| Deduplication | digest-only (tenant-wide) | digest **and** entity — two companies' identical bytes are two rows |
+| Reads | unfiltered under no binding | bounded by T3's listener: another entity's id is a 404 |
+| Legacy rows | NULL | migration **063** attributes them only when exactly one active entity exists; otherwise NULL stays NULL and the migration names the count |
+
+The column stays nullable: NULL is the legacy/global book, a real self-hosted
+deployment. The mode's **default is still `log`** — readiness is demonstrated,
+not deployed; arming it is an operator step that still needs V5's runtime drain.
+
+**`enforce` is provable.** `test_tenancy_trust_boundary.py::
+test_documents_are_entity_scoped_and_enforce_is_armed` asserts, against the
+shipped manifest and routes and a real (SQLite) database: every document route
+declares `entity:required`; with `ENTITY_SCOPE_MODE=enforce` and a bound scope,
+upload, list and get succeed and the row carries that entity; another entity's
+document is a 404 on every read route and absent from the list; and a document
+read executed with **no** scope bound raises `UnscopedQuery`. The last point is
+what makes the first three evidence of an armed tripwire rather than of a quiet
+one.
+
+**Correction (T8), still true.** §5 originally said "documents is currently the
+only one". That was wrong, and it was wrong in the way that matters: a coverage
 claim with no scan behind it. The T8 matrix found a second surface —
 `GET /entities/{entity_id}/tax-registrations`, which takes the entity in the
 **path**, filtered correctly with its own predicate, and therefore never leaked
@@ -140,12 +169,15 @@ by declaration rather than exempted: the binding now accepts a path parameter
 named `entity_id` as a third signal, and the route declares `entity:required`.
 See `T8-adversarial-matrix.md` §4.
 
-The honest residue: **documents is now the only *known* surface, established by
-reading the service**, not by a complete static scan. Static reachability turned
-out to be unreliable in both directions (it misses a model reached through a
-service and over-flags a module that imports a model another route uses), so the
-complete enumeration is a **runtime** measurement — arm `log`, drain
-`violations()` — not a source scan.
+**The honest residue.** Documents were the only *known* surface, established by
+reading the service, not by a complete static scan. Both are now resolved, which
+removes the known blocker; it does not prove the absence of others. Static
+reachability turned out to be unreliable in both directions (it misses a model
+reached through a service and over-flags a module that imports a model another
+route uses), so the complete enumeration remains a **runtime** measurement —
+arm `log`, drain `violations()` — not a source scan. The remaining open
+trust-boundary gaps are the socket's attribution actor (§4) and JWT refresh
+(§6).
 
 ## 6. Deferred: JWT refresh
 

@@ -626,6 +626,11 @@ async def test_send_archives_exactly_one_pdf_document(world: SimpleNamespace) ->
     assert document.content_sha256 == hashlib.sha256(document.content).hexdigest()
     assert document.content.startswith(b"%PDF-")
     assert document.content.rstrip().endswith(b"%%EOF")
+    # This world's invoice has entity_id NULL (the legacy/global book), so the
+    # archived copy is NULL too — the global book's own scope, per P9. It is
+    # never guessed onto the single active entity: a document's entity is a
+    # fact about its invoice, not an inference.
+    assert document.entity_id is None
 
     # The document that was sent carries the invoice reference. WeasyPrint is
     # not available here, so the reference is asserted in the rendered HTML
@@ -634,6 +639,33 @@ async def test_send_archives_exactly_one_pdf_document(world: SimpleNamespace) ->
     assert sent.reference in html
     assert sent.reference.encode() in document.content
     assert await _count_documents(world.db) == 1
+
+
+async def test_send_archives_under_the_invoices_entity(world: SimpleNamespace) -> None:
+    """P9: the sent copy is attributed to the invoice's own company.
+
+    ``store_document`` is called by ``send_invoice`` without an ``entity_id``
+    argument (that path is invoice logic and out of this slice), so the
+    service derives it from the linked invoice row. An invoice that names an
+    entity therefore produces a document that names the same one — the fact
+    the archive is supposed to preserve.
+    """
+    world.invoice.entity_id = world.entity.id
+    await world.db.commit()
+    await _approve(world)
+
+    with patch(
+        "src.services.invoice_service.render_pdf_bytes",
+        side_effect=_pdf_for_html,
+    ):
+        await InvoiceService.send_invoice(world.db, world.invoice.id)
+
+    document = (
+        await world.db.execute(
+            select(Document).where(Document.invoice_id == world.invoice.id)
+        )
+    ).scalar_one()
+    assert document.entity_id == world.entity.id
 
 
 async def test_second_fetch_is_byte_identical_after_address_edit(
@@ -738,13 +770,21 @@ async def test_send_refuses_incomplete_seller_and_sends_nothing(
 
 
 async def test_store_document_default_still_commits_for_f47_callers() -> None:
-    """The F47 callers keep the old commit-inside behaviour by default."""
+    """The F47 callers keep the old commit-inside behaviour by default.
+
+    Attribution is now mandatory (P9), so the caller names its entity — the
+    behaviour under test is still the commit boundary, not the scope.
+    """
     world = await _make_world()
     try:
         from src.services.document_service import DocumentService
 
         stored = await DocumentService.store_document(
-            world.db, b"%PDF-1.4 f47", "bill.pdf", "application/pdf"
+            world.db,
+            b"%PDF-1.4 f47",
+            "bill.pdf",
+            "application/pdf",
+            entity_id=world.entity.id,
         )
         # store_document committed: another session already sees the row.
         async with world.factory() as observer:
@@ -754,6 +794,7 @@ async def test_store_document_default_still_commits_for_f47_callers() -> None:
         assert count == 1
         assert stored.content_sha256 is not None
         assert stored.invoice_id is None
+        assert stored.entity_id == world.entity.id
     finally:
         await world.db.close()
         await world.engine.dispose()
@@ -868,6 +909,7 @@ async def test_restoring_the_same_bytes_never_steals_an_existing_link() -> None:
             "one.pdf",
             "application/pdf",
             invoice_id=world.invoice.id,
+            entity_id=world.entity.id,
         )
 
         # A different owner asks for the same bytes: the link is NOT stolen.
@@ -877,6 +919,7 @@ async def test_restoring_the_same_bytes_never_steals_an_existing_link() -> None:
             "one.pdf",
             "application/pdf",
             transaction_id=uuid.uuid4(),
+            entity_id=world.entity.id,
         )
         await DocumentService.store_document(
             world.db,
@@ -884,6 +927,7 @@ async def test_restoring_the_same_bytes_never_steals_an_existing_link() -> None:
             "one.pdf",
             "application/pdf",
             invoice_id=uuid.uuid4(),
+            entity_id=world.entity.id,
         )
         await world.db.refresh(owned)
         assert owned.invoice_id == world.invoice.id

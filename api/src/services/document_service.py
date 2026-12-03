@@ -2,6 +2,20 @@
 
 In MVP mode, uses template-based extraction (simulated OCR).
 Phase 3 will add Tesseract/DocTR + GPT-4o Vision for real extraction.
+
+ATTRIBUTION (owner decision, 2026-12-03)
+----------------------------------------
+``Document`` is :class:`~src.tenancy.scope_enforcement.EntityScoped`, and the
+owner reversed T7's "documents stay tenant-wide" decision: a document is a row
+of *one* company's books, so a document created with no company named is a
+refusal (422 ``document_entity_required``), not an unattributed row.  The
+column stays nullable — a NULL row is the legacy/global book, which is a real
+deployment, not a missing attribution — and every creation path must name its
+scope: the upload's request binding, an explicit argument from a service that
+already holds the fact (an invoice's own ``entity_id``), or the linked
+invoice's row.  Reads need nothing here: T3's listener already injects
+``Document.entity_id == <bound scope>``, which is what turns another entity's
+id into a 404.
 """
 
 from __future__ import annotations
@@ -16,6 +30,8 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.models.document import Document
+from src.models.invoice import Invoice
+from src.tenancy.scope_enforcement import current_entity_scope
 from src.validators.document import (
     ConfirmExtractionRequest,
     DocumentResponse,
@@ -30,12 +46,38 @@ from src.validators.document import (
 
 
 class DocumentServiceError(Exception):
-    """Base exception for document service errors."""
+    """Base exception for document service errors.
+
+    ``error_type`` is a machine-readable name when the refusal has a rule a
+    client can branch on (the invoice route's ``{type, code, message}`` shape);
+    ``None`` means the message alone carries it, which is what the older
+    document refusals do.
+    """
+
+    error_type: Optional[str] = None
 
     def __init__(self, message: str, status_code: int = 400) -> None:
         self.message = message
         self.status_code = status_code
         super().__init__(message)
+
+
+class DocumentEntityRequiredError(DocumentServiceError):
+    """A document is being created with no accounting entity named.
+
+    The refusal is by name (``document_entity_required``) because the client's
+    fix is specific: send ``X-Entity-Id`` (or the entity_id query parameter),
+    not "retry" and not "check the file".
+    """
+
+    error_type = "document_entity_required"
+
+    def __init__(self) -> None:
+        super().__init__(
+            "a document must belong to one accounting entity: send X-Entity-Id "
+            "(or the entity_id query parameter) so the document can be attributed",
+            status_code=422,
+        )
 
 
 class DocumentNotFoundError(DocumentServiceError):
@@ -140,6 +182,7 @@ class DocumentService:
         file_content: bytes,
         filename: str,
         content_type: str,
+        entity_id: Optional[uuid.UUID] = None,
     ) -> DocumentUploadResponse:
         """Save a document, store its bytes, and trigger extraction.
 
@@ -148,7 +191,20 @@ class DocumentService:
         download returns exactly what was uploaded (Finding 29). Files
         larger than :data:`MAX_DOCUMENT_BYTES` are refused rather than
         truncated.
+
+        ``entity_id`` is the route's resolved scope.  An explicit argument
+        wins; otherwise the request-bound scope applies.  Neither means the
+        document would be an unattributed row in a company's books, so that
+        is a 422 ``document_entity_required`` — the owner's reversal of T7's
+        tenant-wide decision.  The upload path cannot store a NULL scope: it
+        has no invoice row to read a fact from, so the legacy/global book's
+        documents arrive through the archive paths (``store_document``), not
+        through an unattributed upload.
         """
+        scope = entity_id if entity_id is not None else current_entity_scope.get()
+        if scope is None:
+            raise DocumentEntityRequiredError()
+
         if content_type not in DocumentService.SUPPORTED_TYPES:
             raise InvalidDocumentTypeError(content_type)
 
@@ -160,6 +216,7 @@ class DocumentService:
         minio_key = f"documents/{digest}"
 
         document = Document(
+            entity_id=scope,
             filename=filename,
             content_type=content_type,
             file_size=file_size,
@@ -189,18 +246,40 @@ class DocumentService:
         transaction_id: Optional[uuid.UUID] = None,
         *,
         invoice_id: Optional[uuid.UUID] = None,
+        entity_id: Optional[uuid.UUID] = None,
         commit: bool = True,
     ) -> Document:
         """Store an upload content-addressed without running OCR (F47).
 
         This is the attachment path's entry point: the caller has already
         extracted the text, so only the bytes need keeping. Identical bytes
-        are stored once — the digest is the address, so a second upload
-        reuses the existing row/object instead of double-storing the blob.
+        are stored once *per entity* — the digest is the address and the
+        entity is part of the key, so two companies that upload the same bytes
+        get two rows (neither can read the other's), while a second upload
+        inside one company still reuses its row/object.
 
         ``transaction_id`` links the row to the draft it justifies when it
         is known; ``invoice_id`` links it to the invoice whose sent copy it
         is (F53). Both are NULL when not known.
+
+        ATTRIBUTION.  The row is created with exactly one scope, resolved in
+        this order:
+
+        1. ``entity_id`` — the caller holds the fact and says so (the
+           orchestrator passes the request's resolved entity; Factur-X and
+           the e-invoice archive pass the invoice's own ``entity_id``);
+        2. the request-bound ``current_entity_scope`` — the route already
+           decided which company this request acts for;
+        3. the linked invoice's own ``entity_id`` — the archive path
+           (``send_invoice``) may not be modified to pass it, and the fact is
+           on the invoice row it just loaded, so ``db.get`` returns the
+           identity-mapped instance without a query.  A NULL invoice entity
+           is the legacy/global book and stores a NULL document — a
+           legitimate scope, not an unattributed row.
+
+        If none of the three applies, the refusal is a 422
+        ``document_entity_required``: guessing a company would corrupt its
+        books more thoroughly than refusing.
 
         ``commit=False`` lets a caller own the transaction (F53's
         ``send_invoice`` commits the reference, the status and the archived
@@ -209,6 +288,21 @@ class DocumentService:
         rest. Callers that do not pass it keep today's commit-inside
         behaviour.
         """
+        scope = entity_id if entity_id is not None else current_entity_scope.get()
+        if scope is None and invoice_id is not None:
+            # ``send_invoice`` passes the invoice it already holds; ``db.get``
+            # answers from the identity map, so this is a fact read, not a
+            # second query.  An invoice row with entity_id NULL is the
+            # global book's own scope and stays NULL.
+            invoice = await db.get(Invoice, invoice_id)
+            if invoice is None:
+                # No row means no fact to read; the FK would reject the insert
+                # anyway, and refusing here names the problem before a write.
+                raise DocumentEntityRequiredError()
+            scope = invoice.entity_id
+        if scope is None and invoice_id is None:
+            raise DocumentEntityRequiredError()
+
         if content_type not in DocumentService.SUPPORTED_TYPES:
             raise InvalidDocumentTypeError(content_type)
 
@@ -219,7 +313,10 @@ class DocumentService:
         digest = hashlib.sha256(file_content).hexdigest()
         stmt = (
             select(Document)
-            .where(Document.content_sha256 == digest)
+            .where(
+                Document.content_sha256 == digest,
+                Document.entity_id == scope,
+            )
             .limit(1)
         )
         result = await db.execute(stmt)
@@ -227,6 +324,7 @@ class DocumentService:
 
         if document is None:
             document = Document(
+                entity_id=scope,
                 filename=filename,
                 content_type=content_type,
                 file_size=file_size,

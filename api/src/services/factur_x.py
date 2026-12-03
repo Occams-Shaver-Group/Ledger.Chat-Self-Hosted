@@ -54,12 +54,17 @@ class FacturXService:
 
         from src.services.document_service import DocumentService
 
+        # The hybrid is the invoice's own archived copy, so it is attributed
+        # to the invoice's entity (NULL for a legacy/global-book invoice --
+        # a legitimate scope, not an unattributed row).  The invoice is
+        # already loaded above, so this is a fact, not a second query.
         await DocumentService.store_document(
             db,
             hybrid,
             f"{document.number}{HYBRID_SUFFIX}",
             "application/pdf",
             invoice_id=invoice_id,
+            entity_id=invoice.entity_id,
         )
         return hybrid, document
 

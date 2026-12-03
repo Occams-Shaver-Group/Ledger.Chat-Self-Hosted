@@ -51,7 +51,7 @@ second list of scoped routes to keep in sync — the description *is* what binds
 |---|---|---|
 | `entity:required` | yes | The route acts for one company. |
 | `entity:optional` | yes, when given | `POST /tools/execute` — the tool may or may not be entity-bound. |
-| `tenant` | no | Listing companies, managing users, documents: binding these would hide the rows they exist to show. |
+| `tenant` | no | Listing companies, managing users: binding these would hide the rows they exist to show. (Documents used to be listed here; P9 made them `entity:required`.) |
 | `self` | no | The route acts for the caller, not a company. |
 | `none` | no | `/health`. |
 

@@ -75,10 +75,10 @@ Status values: `open` (never run), `blocked` (cannot run here), `partial`
 |---|---|
 | **Claim** | `ENTITY_SCOPE_MODE=enforce` refuses unscoped statements instead of recording them. |
 | **Slice** | T6a (`T6-tenant-context.md`) |
-| **Status** | `partial` |
-| **What was run** | Unit tests set `enforce` and assert the 400 on a missing entity and the `UnscopedQuery` on an unscoped read/write. Proven at unit level. |
+| **Status** | `partial` — the known blocker is resolved; the deployment-wide drain is not run. |
+| **What was run** | Unit tests set `enforce` and assert the 400 on a missing entity and the `UnscopedQuery` on an unscoped read/write. Proven at unit level. P9 added the end-to-end version for documents: with `enforce` and a bound scope, upload/list/get succeed, another entity's document is a 404 on every read route, and a read with no scope raises `UnscopedQuery` (`test_tenancy_trust_boundary.py::test_documents_are_entity_scoped_and_enforce_is_armed`). |
 | **What remains unproven** | That a **real deployment** can run `enforce` without 500s — i.e. that `violations()` drains to empty under real traffic first. Arming it without that evidence is the step that would break the scheduler. |
-| **Now known to be blocked** | T7 found the concrete reason `violations()` cannot drain yet: `Document` is `EntityScoped` but its six routes declare `scope="tenant"`, and `list_documents` issues `select(Document)` with no entity predicate — so `enforce` would 500 every document route. Documents staying tenant-wide is a decision (`T7-trust-boundary.md` §5), so `enforce` is blocked until each such surface is resolved or exempted. |
+| **Was known to be blocked — now resolved (P9, 2026-12-03)** | T7 found the concrete reason `violations()` could not drain: `Document` is `EntityScoped` but its six routes declared `scope="tenant"`, and `list_documents` issued `select(Document)` with no entity predicate — so `enforce` would 500 every document route. The owner **reversed** that decision: documents are attributable (all six routes `entity:required`, creation refuses 422 `document_entity_required` when no entity can be named, deduplication is per entity, migration 063 attributes legacy rows only when unambiguous). The known mismatch is closed; the remaining claim is now the runtime measurement below, not a known surface. `T7-trust-boundary.md` §5 records the reversal. |
 | **To prove it** | Run with `ENTITY_SCOPE_MODE=log` under real traffic, drain `violations()`, then flip to `enforce` and watch for `UnscopedQuery`. |
 | **Blocks** | The stronger form of the isolation claim ("queries cannot span companies" as an enforced property rather than a recorded one). |
 

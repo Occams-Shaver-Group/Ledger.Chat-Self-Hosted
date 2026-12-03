@@ -136,12 +136,14 @@ def _binding_refusal(response: Any) -> bool:
 
 def test_the_matrix_is_generated_and_non_trivial() -> None:
     """A matrix that quietly stopped generating would pass forever."""
-    # 132 entity-scoped HTTP routes + 32 others = the 164 HTTP routes; the
+    # 138 entity-scoped HTTP routes + 26 others = the 164 HTTP routes; the
     # 165th manifest entry is the chat WebSocket, which is exercised by its own
     # tests because a socket has no HTTP status to assert. Point 6 added the
-    # four inventory routes (three paths) to the entity-scoped set.
-    assert len(ENTITY_ROUTES) == 132, len(ENTITY_ROUTES)
-    assert len(NON_ENTITY_ROUTES) == 32, len(NON_ENTITY_ROUTES)
+    # four inventory routes (three paths) to the entity-scoped set, and P9
+    # moved the six document routes out of ``tenant`` once documents became
+    # attributable (T7 §5, reversed).
+    assert len(ENTITY_ROUTES) == 138, len(ENTITY_ROUTES)
+    assert len(NON_ENTITY_ROUTES) == 26, len(NON_ENTITY_ROUTES)
     assert len(ENTITY_ROUTES) + len(NON_ENTITY_ROUTES) == 164
 
 

@@ -814,6 +814,9 @@ class EInvoiceImportService:
             f"{document.number}.xml",
             "application/xml",
             transaction_id=transaction.id,
+            # The imported XML is the bill of the entity the import resolved
+            # for the posting; the same fact, named once.
+            entity_id=entity.id,
         )
 
         groups: dict[tuple[int, str], dict] = {}

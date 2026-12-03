@@ -20,11 +20,13 @@ os.environ["DATABASE_URL"] = "postgresql+asyncpg://test:test@localhost:5432/test
 
 from src.index import app
 from src.services.document_service import (
+    DocumentEntityRequiredError,
     DocumentNotFoundError,
     DocumentTooLargeError,
     ExtractionAlreadyConfirmedError,
     InvalidDocumentTypeError,
 )
+from src.tenancy.context import ENTITY_HEADER
 from src.validators.document import (
     DocumentResponse,
     DocumentUploadResponse,
@@ -166,6 +168,54 @@ class TestUploadDocument:
             },
         )
         assert response.status_code == 422
+
+    def test_upload_without_an_entity_is_422_named(self, client: TestClient) -> None:
+        """The service's refusal reaches the client with its rule named.
+
+        The route no longer swallows the code into prose: a client that has
+        to decide whether to prompt for a company reads ``type`` here.
+        """
+        with patch(
+            "src.routes.documents.DocumentService.upload_document",
+            new_callable=AsyncMock,
+        ) as mock_upload:
+            mock_upload.side_effect = DocumentEntityRequiredError()
+
+            response = client.post(
+                "/api/v1/documents/upload",
+                files={"file": ("receipt.jpg", b"fake-jpeg-data", "image/jpeg")},
+            )
+
+        assert response.status_code == 422
+        detail = response.json()["detail"]
+        assert detail["type"] == detail["code"] == "document_entity_required"
+        assert ENTITY_HEADER in detail["message"]
+
+    def test_upload_passes_the_bound_scope_to_the_service(
+        self, client: TestClient
+    ) -> None:
+        """The route resolves the entity (via ``PermissionRoute``) and says so.
+
+        The binding is what turns ``X-Entity-Id`` into a scope; the route
+        passes that resolved id to the service rather than relying on the
+        listener, because *creation* has no predicate for the listener to
+        rewrite -- the row must be stamped by its creator.
+        """
+        entity_id = uuid.uuid4()
+        with patch(
+            "src.routes.documents.DocumentService.upload_document",
+            new_callable=AsyncMock,
+        ) as mock_upload:
+            mock_upload.return_value = make_upload_response()
+
+            response = client.post(
+                "/api/v1/documents/upload",
+                files={"file": ("receipt.jpg", b"fake-jpeg-data", "image/jpeg")},
+                headers={ENTITY_HEADER: str(entity_id)},
+            )
+
+        assert response.status_code == 201
+        assert mock_upload.call_args.kwargs["entity_id"] == entity_id
 
 
 # ---------------------------------------------------------------------------

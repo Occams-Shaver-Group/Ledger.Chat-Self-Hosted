@@ -12,6 +12,7 @@ import pytest
 
 from src.models.document import Document
 from src.services.document_service import (
+    DocumentEntityRequiredError,
     DocumentNotFoundError,
     DocumentService,
     DocumentServiceError,
@@ -19,11 +20,16 @@ from src.services.document_service import (
     ExtractionAlreadyConfirmedError,
     InvalidDocumentTypeError,
 )
+from src.tenancy.scope_enforcement import entity_scope
 from src.validators.document import (
     ConfirmExtractionRequest,
     ExtractionLineItem,
     ExtractionResult,
 )
+
+#: The company every upload test names.  Attribution is mandatory now, so a
+#: test that uploads without one would be asserting the old, reversed decision.
+ENTITY = uuid.uuid4()
 
 
 # ---------------------------------------------------------------------------
@@ -158,6 +164,7 @@ class TestUploadDocument:
                 file_content=b"fake-jpeg-data",
                 filename="receipt.jpg",
                 content_type="image/jpeg",
+                entity_id=ENTITY,
             )
 
         assert result.document.filename == "receipt.jpg"
@@ -172,6 +179,7 @@ class TestUploadDocument:
                 file_content=b"fake-data",
                 filename="document.docx",
                 content_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                entity_id=ENTITY,
             )
         assert "Unsupported" in exc.value.message
 
@@ -182,7 +190,9 @@ class TestUploadDocument:
         """The bytes are persisted and the object key is the SHA-256 address.
 
         Regression for Finding 29: upload used to compute a throwaway key
-        and drop the file, so a download could not return it.
+        and drop the file, so a download could not return it.  The row is
+        also stamped with the entity — the owner's reversal of T7 §5 makes
+        attribution part of what an upload *is*.
         """
         mock_db.refresh.return_value = None
 
@@ -198,6 +208,7 @@ class TestUploadDocument:
                 file_content=b"test-content",
                 filename="amazon_invoice.pdf",
                 content_type="application/pdf",
+                entity_id=ENTITY,
             )
 
         created = mock_db.add.call_args[0][0]
@@ -207,6 +218,52 @@ class TestUploadDocument:
         assert created.minio_key == f"documents/{digest}"
         assert created.file_size == len(b"test-content")
         assert created.filename == "amazon_invoice.pdf"
+        assert created.entity_id == ENTITY
+
+    @pytest.mark.asyncio
+    async def test_upload_without_an_entity_is_refused_by_name(
+        self, mock_db: AsyncMock
+    ) -> None:
+        """No argument and no bound scope is a 422, not an unattributed row.
+
+        ``document_entity_required`` is the name a client branches on: the
+        fix is to send the entity, so the error says which signal is missing.
+        Nothing is added to the session — a refusal must not leave a row for
+        a later commit to bless.
+        """
+        with pytest.raises(DocumentEntityRequiredError) as exc:
+            await DocumentService.upload_document(
+                mock_db,
+                file_content=b"fake-data",
+                filename="receipt.jpg",
+                content_type="image/jpeg",
+            )
+        assert exc.value.status_code == 422
+        assert exc.value.error_type == "document_entity_required"
+        mock_db.add.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_upload_uses_the_bound_scope(
+        self, mock_db: AsyncMock, sample_document: Document
+    ) -> None:
+        """With no argument, the request-bound scope is the attribution."""
+        mock_db.refresh.return_value = None
+
+        with patch.object(
+            DocumentService, "extract_data", new_callable=AsyncMock
+        ) as mock_extract:
+            mock_extract.return_value = (
+                DocumentService._document_to_response(sample_document)
+            )
+            with entity_scope(ENTITY):
+                await DocumentService.upload_document(
+                    mock_db,
+                    file_content=b"bound-scope",
+                    filename="receipt.jpg",
+                    content_type="image/jpeg",
+                )
+
+        assert mock_db.add.call_args[0][0].entity_id == ENTITY
 
     @pytest.mark.asyncio
     async def test_upload_rejects_oversized_file(self, mock_db: AsyncMock) -> None:
@@ -218,6 +275,7 @@ class TestUploadDocument:
                     file_content=b"12345",
                     filename="big.pdf",
                     content_type="application/pdf",
+                    entity_id=ENTITY,
                 )
         assert exc.value.status_code == 413
         mock_db.add.assert_not_called()

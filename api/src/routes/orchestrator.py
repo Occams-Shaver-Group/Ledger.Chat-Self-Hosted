@@ -618,8 +618,12 @@ async def document(
         )
 
     # F47 — keep the bill that justifies the entry.  Bytes are already in
-    # memory; the store is content-addressed, so repeat uploads reuse it.
-    # A failure here never blocks the preview.
+    # memory; the store is content-addressed, so repeat uploads reuse it
+    # inside the same company.  ``scope_id`` is the entity this request
+    # resolved above; the document is stamped with it so the stored bill
+    # belongs to the company whose entry it justifies (and a second company's
+    # identical bytes get their own row).  A failure here never blocks the
+    # preview.
     stored_document = None
     try:
         stored_document = await DocumentService.store_document(
@@ -627,6 +631,7 @@ async def document(
             data,
             filename,
             _storage_content_type(filename, file.content_type or ""),
+            entity_id=scope_id,
         )
     except Exception as exc:  # noqa: BLE001 — storage must not block the entry
         logger.warning(

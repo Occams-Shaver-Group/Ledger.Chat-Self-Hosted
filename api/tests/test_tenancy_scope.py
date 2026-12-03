@@ -596,7 +596,7 @@ def test_migration_053_declares_the_head_and_the_tables() -> None:
 
 
 def test_migration_057_is_the_head() -> None:
-    """060 (point 6) revises 059, and no migration revises 060, so it is the head.
+    """063 (document attribution) revises 062, and no migration revises 063.
 
     (A source-only "set difference" head check is unreliable here: migration
     014 spells its revision ``014_contacts_other_type``.  The authoritative
@@ -618,7 +618,7 @@ def test_migration_057_is_the_head() -> None:
             parents.add(down_revision)
         elif isinstance(down_revision, (tuple, list)):
             parents.update(down_revision)
-    assert {"052", "053", "054", "055", "056", "057", "058", "059", "060", "061", "062"} <= revisions
+    assert {"052", "053", "054", "055", "056", "057", "058", "059", "060", "061", "062", "063"} <= revisions
     assert "054" in parents  # 055 revises it
     assert "055" in parents  # 056 revises it
     assert "056" in parents  # 057 revises it
@@ -627,7 +627,8 @@ def test_migration_057_is_the_head() -> None:
     assert "059" in parents  # 060 revises it
     assert "060" in parents  # 061 revises it
     assert "061" in parents  # 062 revises it
-    assert "062" not in parents
+    assert "062" in parents  # 063 revises it
+    assert "063" not in parents
 
 
 def test_migration_053_compiles_offline() -> None:

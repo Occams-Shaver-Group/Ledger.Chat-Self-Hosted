@@ -897,11 +897,17 @@ class EInvoiceService:
             # A human-readable copy is never the document of record.
             from src.services.document_service import DocumentService
 
+            # Attribute the archive to the invoice's own entity.  ``build``
+            # already loaded the invoice, so ``db.get`` answers from the
+            # identity map (no query) and a NULL entity is the legacy/global
+            # book's legitimate scope.
+            invoice = await db.get(Invoice, invoice_id)
             await DocumentService.store_document(
                 db,
                 payload,
                 f"{document.number}-{syntax}.xml",
                 "application/xml",
                 invoice_id=invoice_id,
+                entity_id=invoice.entity_id if invoice is not None else None,
             )
         return payload, document

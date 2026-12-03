@@ -54,7 +54,7 @@ def isolated(*, auth: Auth, scope: Scope, module: str | None = None, access: str
 |---|---|
 | `none` | no session and no ledger data (health) |
 | `self` | the caller's own record only (`/auth/me`) |
-| `tenant` | whole-tenant data (`/entities/`, `/documents/`) |
+| `tenant` | whole-tenant data (`/entities/`, `/approval-settings/`) |
 | `entity:required` | exactly one `entity_id`; unscoped access is an error |
 | `entity:optional` | filter accepted and applied when present |
 
@@ -128,7 +128,7 @@ is the single register of "asserted, not yet proven" across every slice.
 | T5b | Invitations: hashed single-use expiring tokens, accept flow | **Delivered.** An owner adds a bookkeeper without sharing a password. Roles are tenant-wide; per-company roles are a deferred refinement, named in the contract |
 | T6a | Entity context: the request resolves the entity, `PermissionRoute` binds it from the declaration, **`ENTITY_SCOPE_MODE` defaults to `log`** | **Delivered.** Entity scoping starts filtering for any request that names an entity; unscoped statements are recorded, not refused. `enforce` remains an operator step |
 | T6b | Tenant resolver, DB-per-tenant provisioning, Alembic fan-out | **Delivered in mechanism, not in execution.** Registry, `Host`→database resolution (unspoofable, fail-closed, apex refused), provision/deprovision CLI, drift fan-out all tested. **`CREATE DATABASE` never ran here** — no Postgres on the build machine; `T6b-tenant-databases.md` §7 names the gap. Background jobs still do not iterate tenants (§8) |
-| T7 | Trust boundary: entities list scoping, documents, CORS, login throttle, JWT refresh; the chat socket's unenforced `module`/`access` | **Delivered in part.** Login throttled on two keys (pair + client); CORS `*` no longer carries credentials; the socket's declared permission is enforced (and refuses nobody, because `chat` read is `viewer`). **Deferred:** JWT refresh (G7 — needs rotation/revocation, its own slice); socket attribution (G2). **Found:** `enforce` is blocked by the documents surface — `T7-trust-boundary.md` §5 |
+| T7 | Trust boundary: entities list scoping, documents, CORS, login throttle, JWT refresh; the chat socket's unenforced `module`/`access` | **Delivered in part.** Login throttled on two keys (pair + client); CORS `*` no longer carries credentials; the socket's declared permission is enforced (and refuses nobody, because `chat` read is `viewer`). **Deferred:** JWT refresh (G7 — needs rotation/revocation, its own slice); socket attribution (G2). **Found then resolved:** `enforce` was blocked by the documents surface; the owner reversed that decision (P9) — documents are attributable, all six routes bind an entity, and the armed mode is proven in tests (`T7-trust-boundary.md` §5; the runtime drain remains V5) |
 | T8 | Adversarial matrix (tests 3–4) generated from the manifest | **Delivered for the no-database half.** 281 generated cases over 127 entity-scoped + 32 non-entity HTTP routes: every entity route refuses a bad entity before its handler runs, no non-entity route does. Found and fixed a second `enforce` blocker (`tax-registrations`). **Root isolation at scale needs Postgres** — V10 in `../VERIFICATION-BACKLOG.md` |
 
 T1 is read-only; T2 is the point of no return for every later route.

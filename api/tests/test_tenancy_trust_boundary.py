@@ -378,30 +378,83 @@ def test_the_socket_adds_nothing_in_off_mode(monkeypatch: pytest.MonkeyPatch) ->
 
 
 # ---------------------------------------------------------------------------
-# The one deliberate scope mismatch, pinned
+# Documents: the reversed decision, and `enforce` actually armed
 # ---------------------------------------------------------------------------
 
+#: The documents table as the ORM sees it.  SQLite cannot render the Postgres
+#: UUID/JSONB types, so the physical table is spelled out here (the same
+#: pattern as the invoice/FX worlds); the columns and their nullability match
+#: ``src/models/document.py``.
+_DOCUMENTS_DDL = """
+CREATE TABLE IF NOT EXISTS documents (
+    id CHAR(36) PRIMARY KEY NOT NULL DEFAULT (gen_random_uuid()),
+    entity_id CHAR(36),
+    filename VARCHAR(255) NOT NULL,
+    content_type VARCHAR(127) NOT NULL,
+    file_size INTEGER NOT NULL,
+    minio_key VARCHAR(512) NOT NULL,
+    content BLOB,
+    content_sha256 VARCHAR(64),
+    transaction_id CHAR(36),
+    invoice_id CHAR(36),
+    status VARCHAR(20) NOT NULL DEFAULT 'uploaded',
+    extraction_data TEXT,
+    confidence_score FLOAT,
+    created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+)
+"""
 
-def test_documents_are_tenant_scoped_and_that_blocks_enforce() -> None:
-    """A mismatch that is a decision, recorded where it cannot drift.
 
-    ``Document`` is ``EntityScoped``, but the document routes declare
-    ``scope="tenant"`` so no entity is bound, and ``list_documents`` issues
-    ``select(Document)`` with no entity predicate.  Under
-    ``ENTITY_SCOPE_MODE=enforce`` those statements raise.
+async def test_documents_are_entity_scoped_and_enforce_is_armed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """T7 §5's tenant-wide decision is reversed; ``enforce`` is provable here.
 
-    The decision (``T7-trust-boundary.md`` §5) is that documents stay
-    tenant-wide: a document is uploaded before it is assigned to a company, and
-    filtering the list by entity would hide the unattributed uploads the reviewer
-    needs to see.  This test exists so the mismatch is visible in the suite
-    rather than only in prose, and so that reclassifying the routes without
-    revisiting the contract fails here.
+    ``Document`` was ``EntityScoped`` while all six document routes declared
+    ``scope="tenant"``: nothing bound an entity, ``list_documents`` issued
+    ``select(Document)`` with no predicate, and ``ENTITY_SCOPE_MODE=enforce``
+    would have raised on every document route.  That was the last *known*
+    blocker to arming the mode.
+
+    The owner reversed it (2026-12-03): a document belongs to one company.
+    This test asserts the new decision the way the old one was asserted --
+    against the real manifest, the real routes, the real binding and a real
+    (SQLite) database -- so the claim is about what ships:
+
+    * all six routes declare ``entity:required`` (no route keeps tenant scope);
+    * with ``enforce`` and a bound scope, upload, list and get succeed, and the
+      uploaded row carries that entity;
+    * another entity's document is a 404 on every read route and absent from
+      the list -- not a 200;
+    * a document read with NO scope bound raises ``UnscopedQuery``.  That is
+      the tripwire being *armed*, not merely quiet: without it the first three
+      claims would hold in ``log`` mode too, where nothing is refused.
     """
     import json
+    import uuid
     from pathlib import Path
 
+    import httpx
+    from sqlalchemy import event, select, text
+    from sqlalchemy.ext.asyncio import (
+        AsyncSession,
+        async_sessionmaker,
+        create_async_engine,
+    )
+    from sqlalchemy.pool import StaticPool
+
+    from src.config.database import get_db
+    from src.index import app
     from src.models.document import Document
-    from src.tenancy.scope_enforcement import EntityScoped
+    from src.services.document_service import DocumentService
+    from src.tenancy.context import ENTITY_HEADER
+    from src.tenancy.scope_enforcement import (
+        EntityScoped,
+        UnscopedQuery,
+        current_entity_scope,
+        entity_scope,
+    )
 
     assert issubclass(Document, EntityScoped), "the model is entity-scoped"
 
@@ -410,8 +463,96 @@ def test_documents_are_tenant_scoped_and_that_blocks_enforce() -> None:
         .read_text()
     )
     routes = manifest["routes"] if isinstance(manifest, dict) else manifest
-    document_scopes = {
-        route["scope"] for route in routes if "/documents" in route["path"]
-    }
+    document_routes = [route for route in routes if "/documents" in route["path"]]
+    document_scopes = {route["scope"] for route in document_routes}
+    assert document_scopes == {"entity:required"}, document_scopes
+    assert len(document_routes) == 6, document_routes
 
-    assert document_scopes == {"tenant"}, document_scopes
+    monkeypatch.setenv("ENTITY_SCOPE_MODE", "enforce")
+    entity_a, entity_b = uuid.uuid4(), uuid.uuid4()
+
+    engine = create_async_engine("sqlite+aiosqlite://", poolclass=StaticPool)
+
+    @event.listens_for(engine.sync_engine, "connect")
+    def _register_random_uuid(dbapi_conn: Any, _record: Any) -> None:
+        # The model's server default is ``gen_random_uuid()``; SQLite has no
+        # such function, and the tests run the real DDL defaults.
+        dbapi_conn.create_function("gen_random_uuid", 0, lambda: uuid.uuid4().hex)
+
+    async with engine.begin() as conn:
+        await conn.execute(text(_DOCUMENTS_DDL))
+
+    factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+    async with factory() as db:
+        # Another company's document, created through the real service.
+        with entity_scope(entity_b):
+            other = await DocumentService.upload_document(
+                db, b"%PDF-1.4 another company's bill", "other.pdf", "application/pdf"
+            )
+        other_id = str(other.document.id)
+
+        # The tripwire, with nothing bound: a read is not merely unfiltered.
+        assert current_entity_scope.get() is None
+        with pytest.raises(UnscopedQuery):
+            await DocumentService.get_document(db, other.document.id)
+
+        app.dependency_overrides[get_db] = lambda: db
+        try:
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(
+                transport=transport, base_url="http://test"
+            ) as client:
+                headers = {ENTITY_HEADER: str(entity_a)}
+                uploaded = await client.post(
+                    "/api/v1/documents/upload",
+                    files={"file": ("receipt.jpg", b"fake-jpeg-data", "image/jpeg")},
+                    headers=headers,
+                )
+                assert uploaded.status_code == 201, uploaded.text
+                own_id = uploaded.json()["document"]["id"]
+
+                own = await client.get(
+                    f"/api/v1/documents/{own_id}", headers=headers
+                )
+                assert own.status_code == 200, own.text
+
+                listed = await client.get("/api/v1/documents/", headers=headers)
+                assert listed.status_code == 200, listed.text
+                assert listed.json()["total"] == 1, listed.text
+                assert {item["id"] for item in listed.json()["items"]} == {own_id}
+
+                # Every read route answers the other entity's id with 404.
+                crosses = (
+                    ("GET", f"/api/v1/documents/{other_id}"),
+                    ("GET", f"/api/v1/documents/{other_id}/download"),
+                    ("POST", f"/api/v1/documents/{other_id}/extract"),
+                    ("POST", f"/api/v1/documents/{other_id}/confirm"),
+                )
+                for method, path in crosses:
+                    response = await client.request(
+                        method, path, headers=headers, json={}
+                    )
+                    assert response.status_code == 404, (
+                        method,
+                        path,
+                        response.status_code,
+                        response.text,
+                    )
+
+                # The same routes still work for this entity's own document.
+                download = await client.get(
+                    f"/api/v1/documents/{own_id}/download", headers=headers
+                )
+                assert download.status_code == 200
+                assert download.content == b"fake-jpeg-data"
+        finally:
+            app.dependency_overrides.pop(get_db, None)
+
+        with entity_scope(entity_a):
+            stored = (
+                await db.execute(select(Document).where(Document.id == uuid.UUID(own_id)))
+            ).scalar_one()
+        assert stored.entity_id == entity_a
+
+    await engine.dispose()
+

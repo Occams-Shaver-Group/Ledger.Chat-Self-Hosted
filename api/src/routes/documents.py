@@ -1,4 +1,14 @@
-"""FastAPI router for Document OCR & Extraction endpoints."""
+"""FastAPI router for Document OCR & Extraction endpoints.
+
+Every route here declares ``scope="entity:required"``.  The owner reversed
+T7's tenant-wide decision (``docs/contracts/T7-trust-boundary.md`` §5): a
+document is one company's record, so ``PermissionRoute`` binds the request's
+entity (``X-Entity-Id`` or the ``entity_id`` query parameter) on all six, the
+upload stamps it on the row, and T3's listener turns another entity's id into
+a 404.  ``scope="tenant"`` bound nothing and left ``list_documents`` issuing
+``select(Document)`` with no entity predicate -- the known reason ``enforce``
+could not be armed.
+"""
 
 from __future__ import annotations
 
@@ -25,6 +35,7 @@ from src.services.document_service import (
     DocumentServiceError,
     ExtractionAlreadyConfirmedError,
 )
+from src.tenancy.scope_enforcement import current_entity_scope
 from src.validators.document import (
     ConfirmExtractionRequest,
     DocumentListResponse,
@@ -35,6 +46,26 @@ from src.tenancy.scope import isolated
 from src.middleware.permissions import PermissionRoute
 
 router = APIRouter(prefix="/api/v1/documents", tags=["Document OCR"], route_class=PermissionRoute)
+
+
+def _document_error(exc: DocumentServiceError) -> HTTPException:
+    """A refusal that names its rule when it has one (the invoice route's shape).
+
+    ``document_entity_required`` is the one a client must branch on -- it says
+    which signal is missing, not merely that the upload failed.  The older
+    document refusals carry no ``error_type`` and keep their plain message, so
+    nothing already relying on that text changes shape.
+    """
+    if exc.error_type:
+        return HTTPException(
+            status_code=exc.status_code,
+            detail={
+                "type": exc.error_type,
+                "code": exc.error_type,
+                "message": exc.message,
+            },
+        )
+    return HTTPException(status_code=exc.status_code, detail=exc.message)
 
 
 # ---------------------------------------------------------------------------
@@ -51,7 +82,7 @@ router = APIRouter(prefix="/api/v1/documents", tags=["Document OCR"], route_clas
         422: {"description": "Unsupported content type"},
     },
 )
-@isolated(auth="authenticated", scope="tenant", module="documents", access="write")
+@isolated(auth="authenticated", scope="entity:required", module="documents", access="write")
 async def upload_document(
     file: UploadFile = File(..., description="Receipt or invoice document (JPEG, PNG, PDF)"),
     db: AsyncSession = Depends(get_db),
@@ -61,6 +92,13 @@ async def upload_document(
     Supported formats: image/jpeg, image/png, application/pdf.
     Extraction is triggered automatically after upload.
     In MVP mode, extraction is simulated based on filename patterns.
+
+    The document is attributed to the entity the request is bound to (the
+    ``PermissionRoute`` dependency installed it from ``X-Entity-Id`` or the
+    ``entity_id`` query parameter).  With no bound entity the service refuses
+    with 422 ``document_entity_required`` rather than storing an unattributed
+    row; the argument is explicit here so the route's decision is visible at
+    the seam that makes it.
     """
     if not file.content_type:
         raise HTTPException(
@@ -81,9 +119,10 @@ async def upload_document(
             file_content=file_content,
             filename=file.filename or "unnamed",
             content_type=file.content_type,
+            entity_id=current_entity_scope.get(),
         )
     except DocumentServiceError as exc:
-        raise HTTPException(status_code=exc.status_code, detail=exc.message)
+        raise _document_error(exc) from exc
 
 
 # ---------------------------------------------------------------------------
@@ -97,7 +136,7 @@ async def upload_document(
     summary="List documents",
     status_code=status.HTTP_200_OK,
 )
-@isolated(auth="authenticated", scope="tenant", module="documents", access="read")
+@isolated(auth="authenticated", scope="entity:required", module="documents", access="read")
 async def list_documents(
     status_filter: Optional[str] = Query(
         None,
@@ -108,7 +147,13 @@ async def list_documents(
     offset: int = Query(0, ge=0),
     db: AsyncSession = Depends(get_db),
 ) -> DocumentListResponse:
-    """List all uploaded documents with optional status filter and pagination."""
+    """List all uploaded documents with optional status filter and pagination.
+
+    The result is this entity's documents only: T3's listener injects
+    ``Document.entity_id == <bound scope>`` into both the page and the count,
+    so an unattributed legacy row is invisible to a scoped read rather than
+    shared between companies.
+    """
     items, total = await DocumentService.list_documents(
         db,
         status_filter=status_filter,
@@ -130,7 +175,7 @@ async def list_documents(
     status_code=status.HTTP_200_OK,
     responses={404: {"description": "Document not found"}},
 )
-@isolated(auth="authenticated", scope="tenant", module="documents", access="read")
+@isolated(auth="authenticated", scope="entity:required", module="documents", access="read")
 async def get_document(
     document_id: uuid.UUID,
     db: AsyncSession = Depends(get_db),
@@ -159,7 +204,7 @@ async def get_document(
         410: {"description": "Stored content unavailable (legacy upload)"},
     },
 )
-@isolated(auth="authenticated", scope="tenant", module="documents", access="read")
+@isolated(auth="authenticated", scope="entity:required", module="documents", access="read")
 async def download_document(
     document_id: uuid.UUID,
     db: AsyncSession = Depends(get_db),
@@ -210,7 +255,7 @@ async def download_document(
         404: {"description": "Document not found"},
     },
 )
-@isolated(auth="authenticated", scope="tenant", module="documents", access="write")
+@isolated(auth="authenticated", scope="entity:required", module="documents", access="write")
 async def extract_document(
     document_id: uuid.UUID,
     db: AsyncSession = Depends(get_db),
@@ -243,7 +288,7 @@ async def extract_document(
         409: {"description": "Extraction already reviewed"},
     },
 )
-@isolated(auth="authenticated", scope="tenant", module="documents", access="write")
+@isolated(auth="authenticated", scope="entity:required", module="documents", access="write")
 async def confirm_extraction(
     document_id: uuid.UUID,
     data: ConfirmExtractionRequest,
