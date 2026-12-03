@@ -27,15 +27,20 @@ every pre-existing invoice line means. ``cost_pence`` on the line likewise
 stays NULL until a stocked draft computes it, and a zero-cost item is stored
 as 0 (a real cost), never confused with "not stocked".
 
-WHY ``stock_movements.invoice_line_id`` IS UNIQUE
--------------------------------------------------
+WHY ONLY A SALE IS UNIQUE PER LINE, AND WHY RETURNS CARRY THE LINE
+------------------------------------------------------------------
 Approval must issue stock exactly once per line even if it is retried after a
-refused journal or a lost response. The UNIQUE column is the idempotency key:
-two issue attempts cannot both write a movement for one line, and because the
-movement is written in the same database transaction as the journal posting a
-rollback removes both. Return movements are not linked to the line (the column
-is UNIQUE and already holds the sale's link); they carry a per-invoice note
-marker instead, which is what makes ``restore_for_invoice`` safe to call twice.
+refused journal or a lost response. A partial UNIQUE index on
+``(invoice_line_id) WHERE movement_type = 'sale'`` is that idempotency key:
+two issue attempts cannot both write a sale, and because the movement is
+written in the same database transaction as the journal posting a rollback
+removes both.
+
+A return ALSO carries ``invoice_line_id``. It must: "how many units may still
+come back" is ``issued (sale) - returned (sale_return)`` per line, and without
+the link a return cannot be counted against what it returns. A single UNIQUE
+column could not have both, which is why the uniqueness moved to the partial
+index (migration 061) instead of a note marker on the movement.
 
 WHY ``invoice_line_id`` IS ``ON DELETE SET NULL``
 -------------------------------------------------
@@ -230,17 +235,21 @@ class StockMovement(EntityScoped, AttributedMixin, Base):
         UUID(as_uuid=True),
         ForeignKey("invoice_lines.id", ondelete="SET NULL"),
         nullable=True,
-        unique=True,
         comment=(
-            "The invoice line this movement issues stock to (UNIQUE = "
-            "exactly-once issuance); NULL for receipts, returns and "
-            "adjustments"
+            "The invoice line this movement issues to or returns from; NULL "
+            "for receipts and adjustments. A SALE is unique per line (the "
+            "partial unique index below is the exactly-once key); a return "
+            "also carries it, which is what makes the returnable quantity "
+            "issued minus returned"
         ),
     )
     note: Mapped[Optional[str]] = mapped_column(
         Text,
         nullable=True,
-        comment="Free-text reason; a stock return carries its invoice marker",
+        comment=(
+            "Free-text reason; a return names the invoice it came back from, "
+            "but the arithmetic (not the text) is the idempotency key"
+        ),
     )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
@@ -249,6 +258,17 @@ class StockMovement(EntityScoped, AttributedMixin, Base):
     )
 
     __table_args__ = (
+        # Point 7 — exactly-once issuance is now a partial UNIQUE: the line
+        # may hold one SALE, but any number of returns (a partial credit and
+        # then a closing one). Postgres and SQLite both enforce it.
+        Index(
+            "uq_stock_movements_sale_invoice_line",
+            "invoice_line_id",
+            unique=True,
+            postgresql_where=text("movement_type = 'sale'"),
+            sqlite_where=text("movement_type = 'sale'"),
+        ),
+        Index("ix_stock_movements_invoice_line_id", "invoice_line_id"),
         CheckConstraint(
             "quantity_delta <> 0", name="ck_stock_movements_quantity_non_zero"
         ),

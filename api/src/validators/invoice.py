@@ -96,6 +96,78 @@ class InvoiceLineCreate(BaseModel):
         return value.upper() if value else None
 
 
+class CreditNoteLineCreate(BaseModel):
+    """One line of a credit note (point 7) — what is coming back.
+
+    The point of naming ``invoice_line_id`` is that the caller must NOT have
+    to restate the invoice: description, unit price, rate label, revenue
+    account, tax treatment and stocked item are taken from that invoice line,
+    and only the fields given here override them. A line with no
+    ``invoice_line_id`` is a goodwill line: it posts revenue and VAT but
+    returns no stock, so it still has to be priced.
+    """
+
+    invoice_line_id: Optional[uuid.UUID] = Field(
+        default=None,
+        description=(
+            "The invoice line being returned. Its description, price, rate, "
+            "revenue account and stocked item are inherited; only send a "
+            "field to override one. Omitted = a goodwill line (value only)."
+        ),
+    )
+    description: Optional[str] = Field(
+        default=None,
+        max_length=500,
+        description="Override for the printed line description",
+    )
+    quantity: int = Field(
+        ...,
+        gt=0,
+        description="Whole units returned by this line",
+    )
+    unit_price: Optional[int] = Field(
+        default=None,
+        ge=0,
+        description=(
+            "Document minor units per unit; inherited from the invoice line "
+            "when it is named, required on a goodwill line"
+        ),
+    )
+    vat_rate: Optional[str] = Field(
+        default=None,
+        pattern=r"^(\d+(\.\d{1,2})?%|exempt)$",
+        description=(
+            "Rate LABEL overriding the invoice line's; omitted inherits it. "
+            "Resolved by the same per-tax-system table the invoice uses."
+        ),
+    )
+    revenue_account_code: Optional[str] = Field(
+        default=None,
+        max_length=10,
+        description=(
+            "Revenue account to debit; inherited from the invoice line when "
+            "it is named, otherwise 4000"
+        ),
+    )
+
+
+class CreditNoteLineResponse(BaseModel):
+    """One returned line, as stored on the credit note."""
+
+    id: uuid.UUID
+    invoice_line_id: Optional[uuid.UUID] = None
+    item_id: Optional[uuid.UUID] = None
+    description: str
+    quantity: int
+    unit_price: int
+    vat_rate: str
+    net_pence: int
+    vat_pence: int
+    cost_pence: int
+
+    model_config = {"from_attributes": True}
+
+
 class InvoiceLineResponse(BaseModel):
     """Schema for invoice line responses."""
 
@@ -443,8 +515,30 @@ class InvoiceListResponse(BaseModel):
     total: int
 
 
+class CreditNoteCreate(BaseModel):
+    """Optional request body for creating a credit note (point 7).
+
+    Every field is optional: the no-body call still credits the remaining
+    uncredited gross (the historical behaviour). Supplying ``lines`` is what
+    names the invoice lines and quantities being returned.
+    """
+
+    reason: Optional[str] = Field(
+        default=None,
+        description="Why the credit is being issued",
+    )
+    lines: Optional[list[CreditNoteLineCreate]] = Field(
+        default=None,
+        max_length=200,
+        description=(
+            "The invoice lines being returned, with quantities. Omit for a "
+            "value-only credit of everything still uncredited."
+        ),
+    )
+
+
 class CreditNoteResponse(BaseModel):
-    """Schema for credit note responses."""
+    """Schema for credit note responses — the note and what it returned."""
 
     id: uuid.UUID
     invoice_id: uuid.UUID
@@ -453,5 +547,7 @@ class CreditNoteResponse(BaseModel):
     total: int
     reason: Optional[str] = None
     created_at: datetime
+    # Point 7 — the returned lines. Empty for a value-only (no-lines) credit.
+    lines: list[CreditNoteLineResponse] = Field(default_factory=list)
 
     model_config = {"from_attributes": True}

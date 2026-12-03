@@ -3,7 +3,8 @@
 The service is exercised with real rows rather than mocked sessions because
 the properties being proved are row-level facts: a weighted average survives
 two receipts, an issue decrements the shelf by exactly the units sold, and
-the UNIQUE ``invoice_line_id`` makes issuance exactly-once. A mock could only
+the partial UNIQUE on sale movement per ``invoice_line_id`` makes issuance
+exactly-once (returns may share the link, point 7). A mock could only
 assert that the code called add(); these assert what the ledger then says.
 """
 
@@ -52,7 +53,7 @@ _SQLITE_SCHEMA = [
         quantity_delta INTEGER NOT NULL,
         cost_pence INTEGER NOT NULL DEFAULT 0,
         movement_type VARCHAR(20) NOT NULL,
-        invoice_line_id CHAR(36) UNIQUE,
+        invoice_line_id CHAR(36),
         note TEXT,
         created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
         created_by CHAR(36)

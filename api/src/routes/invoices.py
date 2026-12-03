@@ -8,6 +8,7 @@ from typing import Optional
 
 from fastapi import (
     APIRouter,
+    Body,
     Depends,
     File,
     Form,
@@ -38,6 +39,7 @@ from src.services.invoice_service import (
     SellerIdentityError,
 )
 from src.validators.invoice import (
+    CreditNoteCreate,
     CreditNoteResponse,
     InvoiceApprovalResponse,
     InvoiceCreate,
@@ -592,17 +594,36 @@ async def create_credit_note(
         None,
         description="Reason for issuing credit note",
     ),
+    data: Optional[CreditNoteCreate] = Body(
+        default=None,
+        description=(
+            "Optional body. ``lines`` names the invoice lines and quantities "
+            "being returned; omitted credits everything still uncredited."
+        ),
+    ),
     db: AsyncSession = Depends(get_db),
 ) -> CreditNoteResponse:
     """Create a credit note for a sent/viewed/paid/overdue invoice.
 
-    Marks the original invoice as cancelled.
+    Without a body it credits the remaining uncredited gross. With ``lines``
+    it returns exactly those units: the revenue and VAT of the named lines,
+    their stored cost, and their quantity back on the shelf. A credit that
+    closes the invoice cancels it.
     """
     try:
+        # The query parameter predates the body; a body reason wins when both
+        # are sent, so an old client keeps working and a new one has one place
+        # to put everything.
+        body_reason = (
+            data.reason
+            if data is not None and data.reason is not None
+            else reason
+        )
         return await InvoiceService.create_credit_note(
             db,
             invoice_id,
-            reason=reason,
+            reason=body_reason,
+            lines=data.lines if data is not None else None,
         )
     except InvoiceNotFoundError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message)

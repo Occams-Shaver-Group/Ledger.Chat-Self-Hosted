@@ -1083,28 +1083,39 @@ async def _invoice_mark_paid(db: AsyncSession, params: dict) -> Any:
 async def _invoice_credit_note(db: AsyncSession, params: dict) -> Any:
     """Credit an invoice.
 
-    ``create_credit_note`` reverses the original total, or computes from
-    ``lines``. There is no ``amount`` argument, and inventing one here would
+    ``create_credit_note`` credits the remaining uncredited gross, or the
+    lines given. There is no ``amount`` argument, and inventing one here would
     mean choosing a VAT rate for the user — so the tool refuses it by name
     instead of silently crediting the wrong figure (review finding 20).
+
+    Point 7: a line may name ``invoice_line_id`` (and then inherits that
+    line's price, rate and stocked item) or carry its own price as a goodwill
+    line. Either way the quantity is required.
     """
     from src.services.invoice_service import InvoiceService
-    from src.validators.invoice import InvoiceLineCreate
+    from src.validators.invoice import CreditNoteLineCreate
 
     if params.get("amount") is not None and not params.get("lines"):
         raise ToolExecutorError(
             "invoice.credit_note does not take a bare amount: a partial credit "
-            "needs its own VAT rate. Pass lines[{description, quantity, "
-            "unit_price, vat_rate}], or omit both for a full reversal."
+            "needs its own VAT rate. Pass lines[{invoice_line_id, quantity}], "
+            "lines[{description, quantity, unit_price, vat_rate}], or omit "
+            "both to credit the remainder."
         )
     lines = None
     if params.get("lines"):
         lines = [
-            InvoiceLineCreate(
-                description=ln.get("description", "Credit"),
+            CreditNoteLineCreate(
+                invoice_line_id=ln.get("invoice_line_id"),
+                description=ln.get("description"),
                 quantity=int(ln.get("quantity", 1)),
-                unit_price=int(ln.get("unit_price", 0)),
-                vat_rate=ln.get("vat_rate", "20%"),
+                unit_price=(
+                    int(ln["unit_price"])
+                    if ln.get("unit_price") is not None
+                    else None
+                ),
+                vat_rate=ln.get("vat_rate"),
+                revenue_account_code=ln.get("revenue_account_code"),
             )
             for ln in params["lines"]
         ]

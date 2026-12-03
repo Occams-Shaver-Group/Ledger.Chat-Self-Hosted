@@ -40,7 +40,7 @@ def mock_db() -> AsyncMock:
     db.add = MagicMock()
     db.commit = AsyncMock()
 
-    async def mock_refresh(obj: object) -> None:
+    async def mock_refresh(obj: object, attribute_names=None) -> None:
         if hasattr(obj, "id") and obj.id is None:
             obj.id = uuid.uuid4()
         if hasattr(obj, "created_at") and obj.created_at is None:

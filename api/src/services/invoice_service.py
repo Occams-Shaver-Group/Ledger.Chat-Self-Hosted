@@ -33,11 +33,18 @@ def _settlement_lookup_unavailable(exc: BaseException) -> bool:
     )
 
 from src.models.contact import Contact
-from src.models.invoice import CreditNote, Invoice, InvoiceLine, InvoiceSettlement
+from src.models.invoice import (
+    CreditNote,
+    CreditNoteLine,
+    Invoice,
+    InvoiceLine,
+    InvoiceSettlement,
+)
 from src.services.currency import symbol_for
 from src.services.inventory_service import (
     InventoryService,
     InventoryServiceError,
+    returned_cost,
     round_half_up,
 )
 from src.services.report_presentation import (
@@ -46,6 +53,8 @@ from src.services.report_presentation import (
     tax_labels_for,
 )
 from src.validators.invoice import (
+    CreditNoteLineCreate,
+    CreditNoteLineResponse,
     CreditNoteResponse,
     InvoiceCreate,
     InvoiceLineCreate,
@@ -292,6 +301,29 @@ def _tax_refusal(message: str, error_type: str) -> InvoiceServiceError:
     return InvoiceServiceError(message, status_code=422, error_type=error_type)
 
 
+@dataclass(frozen=True)
+class CreditLineFact:
+    """One resolved credit-note line, as the journal and the stock need it.
+
+    The stored row keeps the quantity, price, rate and pence; the REVENUE
+    ACCOUNT is resolved here and not persisted (the contract's table has no
+    such column), because the journal is posted at creation, when the
+    override is still in hand. ``item_id`` and ``cost_pence`` are what the
+    stock return and the cost reversal move.
+    """
+
+    invoice_line_id: Optional[uuid.UUID]
+    item_id: Optional[uuid.UUID]
+    description: str
+    quantity: int
+    unit_price: int
+    vat_rate: str
+    net_pence: int
+    vat_pence: int
+    cost_pence: int
+    revenue_account_code: str
+
+
 def _rate_label(rate_bp: int) -> str:
     """A stored basis-point rate as a parseable label: ``725 -> '7.25%'``.
 
@@ -359,9 +391,30 @@ def _invoice_to_response(
     return response
 
 
-def _credit_note_to_response(cn: CreditNote) -> CreditNoteResponse:
-    """Map an ORM CreditNote to a CreditNoteResponse."""
-    return CreditNoteResponse.model_validate(cn)
+def _credit_note_to_response(
+    cn: CreditNote,
+    lines: Optional[list[CreditNoteLine]] = None,
+) -> CreditNoteResponse:
+    """Map an ORM CreditNote to its response, naming what it returned.
+
+    ``lines`` is passed by the create path, which holds the rows it just
+    wrote. When omitted the collection is read only if it is LOADED — an
+    unloaded relationship stays empty rather than triggering an async lazy
+    load inside this sync mapper (the ``_invoice_to_response`` pattern).
+    """
+    if lines is None:
+        state = sa_inspect(cn)
+        lines = [] if "lines" in state.unloaded else list(cn.lines or [])
+    return CreditNoteResponse(
+        id=cn.id,
+        invoice_id=cn.invoice_id,
+        reference=cn.reference,
+        contact_id=cn.contact_id,
+        total=cn.total,
+        reason=cn.reason,
+        created_at=cn.created_at,
+        lines=[CreditNoteLineResponse.model_validate(line) for line in lines],
+    )
 
 
 def _allocate_pro_rata(total: int, weights: list[int]) -> list[int]:
@@ -2105,13 +2158,35 @@ class InvoiceService:
 
     @staticmethod
     async def _restore_stock(db: AsyncSession, invoice: Invoice) -> int:
-        """Return an invoice's issued units to stock (whole reversal only).
+        """Return an invoice's remaining units to stock (whole reversal).
 
         A stock refusal keeps its own name and status through the wrap — the
         invoice routes map ``InvoiceServiceError`` only.
         """
         try:
             return await InventoryService.restore_for_invoice(db, invoice)
+        except InventoryServiceError as exc:
+            raise InvoiceServiceError(
+                exc.message,
+                status_code=exc.status_code,
+                error_type=exc.error_type,
+            ) from None
+
+    @staticmethod
+    async def _restore_stock_lines(
+        db: AsyncSession,
+        invoice: Invoice,
+        quantities: dict[uuid.UUID, int],
+    ) -> int:
+        """Return a NAMED quantity per invoice line (point 7).
+
+        The partial-credit half of the pair: a line-named note restores
+        exactly what its lines say came back, and the service refuses more
+        than ``issued - returned`` remains. Wrapped like
+        :meth:`_restore_stock` so the routes see one error type.
+        """
+        try:
+            return await InventoryService.restore_lines(db, invoice, quantities)
         except InventoryServiceError as exc:
             raise InvoiceServiceError(
                 exc.message,
@@ -2127,6 +2202,8 @@ class InvoiceService:
         *,
         credited_before_document: int = 0,
         closes_invoice: bool = False,
+        credit_lines: Optional[list[CreditLineFact]] = None,
+        closing_cost_lines: Optional[list[CreditLineFact]] = None,
     ) -> None:
         """Reverse the CREDITED PORTION of the invoice's ledger entry.
 
@@ -2139,6 +2216,16 @@ class InvoiceService:
         credited that same total. The largest leg takes the division's residue,
         which is what makes the reversal's debits and credits equal to the
         penny without a plug account.
+
+        POINT 7 — A CREDIT NOTE WITH LINES POSTS ITS OWN ENTRY. When
+        ``credit_lines`` is given there is no pro-rata: the note credits AR
+        for its own gross, debits each revenue account for that line's net,
+        debits the entity's tax liability account for its VAT, and reverses
+        the EXACT stored cost of the returned stock (Dr Inventory / Cr Cost of
+        Sales). Every figure is the document's own, so a total made of
+        several rates cannot be scaled into the wrong accounts. A note with
+        NO lines keeps the remaining-portion pro-rata path below, because
+        money alone cannot name the accounts a line-level reversal needs.
 
         A foreign invoice's credited base is ``round_half_up(|credit_total| ×
         rate)`` — the document total on the credit note is not the ledger
@@ -2157,13 +2244,14 @@ class InvoiceService:
         (The closing note's "already reversed" figure applies the same
         pro-rata rule to the sum of earlier credits, so a credit sequence can
         differ from a single full reversal by at most a penny of rounding.)
+        That is the NO-LINES path only; point 7's line-named credit reverses
+        the exact unit cost and returns the units (see ``_credit_lines_postings``).
+        When a LINE-NAMED credit CLOSES the invoice its cost legs come from
+        ``closing_cost_lines`` instead — every remaining unit's cost, not
+        just the named ones — so the two paths agree about a closing note.
         """
         from src.services import fx
-        from src.services.transaction_service import (
-            TransactionService,
-            TransactionServiceError,
-        )
-        from src.validators.transaction import PostingCreate, TransactionCreate
+        from src.validators.transaction import PostingCreate
 
         gross = invoice.subtotal + invoice.vat_total
         credited_document = abs(int(credit_total))
@@ -2184,6 +2272,21 @@ class InvoiceService:
             )
 
         rate_e8 = getattr(invoice, "exchange_rate_e8", None)
+        if credit_lines is not None:
+            # Point 7 — the note names its lines, so the entry is the note's
+            # own: no builder, no pro-rata. Shared tail with the no-lines path
+            # so both post through the same creating/refusing discipline.
+            postings = await InvoiceService._credit_lines_postings(
+                db,
+                invoice,
+                credit_lines,
+                rate_e8,
+                cost_lines=closing_cost_lines,
+            )
+            await InvoiceService._write_credit_journal(
+                db, invoice, postings, credited_document, rate_e8
+            )
+            return
         credited_base = fx.translate(credited_document, rate_e8)
         source = await InvoiceService.build_invoice_postings(db, invoice)
         # Point 6 — the COGS pair balances itself (Dr cost / Cr stock) and is
@@ -2295,6 +2398,32 @@ class InvoiceService:
                     if share > 0
                 )
 
+        await InvoiceService._write_credit_journal(
+            db, invoice, postings, credited_document, rate_e8
+        )
+
+    @staticmethod
+    async def _write_credit_journal(
+        db: AsyncSession,
+        invoice: Invoice,
+        postings: list["PostingCreate"],
+        credited_document: int,
+        rate_e8: Optional[int],
+    ) -> None:
+        """Create and post the credit note's journal, refusing by name.
+
+        The shared tail of both reversal paths: the no-lines pro-rata and the
+        point-7 line-named entry. A journal the transaction service refuses (a
+        pre-fix GBP invoice on a USD entity, for instance) is a refusal of the
+        credit note, not an unhandled 500; roll back first so a refused credit
+        note leaves no row — and no stock movement — behind.
+        """
+        from src.services.transaction_service import (
+            TransactionService,
+            TransactionServiceError,
+        )
+        from src.validators.transaction import TransactionCreate
+
         entity_id = await InvoiceService._invoice_entity_scope(db, invoice)
         ref = invoice.reference or "INV"
         tx = TransactionCreate(
@@ -2323,18 +2452,281 @@ class InvoiceService:
             )
             await TransactionService.post_transaction(db, created.id)
         except TransactionServiceError as exc:
-            # A journal the transaction service refuses (a pre-fix GBP
-            # invoice on a USD entity, for instance) is a refusal of the
-            # credit note, not an unhandled 500: the routes map
-            # InvoiceServiceError and nothing else, exactly as
-            # approve_invoice does. Roll back first so a refused credit
-            # note leaves no row behind.
             await db.rollback()
             raise InvoiceServiceError(
                 exc.message,
                 status_code=exc.status_code,
                 error_type="invoice_journal_refused",
             ) from exc
+
+    @staticmethod
+    async def _credit_lines_postings(
+        db: AsyncSession,
+        invoice: Invoice,
+        credit_lines: list[CreditLineFact],
+        rate_e8: Optional[int],
+        cost_lines: Optional[list[CreditLineFact]] = None,
+    ) -> list["PostingCreate"]:
+        """The exact reversal a line-named credit note posts (point 7).
+
+        Four facts, each from the note itself rather than from a fraction of
+        the invoice:
+
+        * Cr AR for the credited gross — what the customer no longer owes;
+        * Dr each named revenue account for its credited net — a sale split
+          across accounts is reversed on those accounts;
+        * Dr the ENTITY's tax liability account for the credited VAT, resolved
+          by tax system (2210 for VAT, 2200 for sales tax), never a literal;
+        * for returned stocked units, Dr Inventory / Cr Cost of Sales at the
+          EXACT stored cost — the value that left is the value that comes back.
+
+        Debits equal credits by construction: net + VAT is the gross, and the
+        cost pair balances itself. A foreign invoice translates the monetary
+        legs to one base target (largest remainder) and leaves the cost pair
+        alone — stock cost is a base fact and is never translated. When
+        ``cost_lines`` is given (a closing note), those facts replace the
+        named lines as the cost source: the note returns every remaining
+        unit, so it reverses every remaining unit's cost.
+        """
+        from src.services import fx
+        from src.services.coa_service import CoaService
+        from src.services.tax_rate_service import tax_liability_code
+        from src.validators.transaction import PostingCreate
+
+        entity_id = await InvoiceService._invoice_entity_scope(db, invoice)
+        tax_system = await InvoiceService._entity_tax_system(db, entity_id)
+        liability_code = tax_liability_code(tax_system)
+        ref = invoice.reference or "INV"
+
+        net_by_code: dict[str, int] = {}
+        vat_total = 0
+        for fact in credit_lines:
+            code = fact.revenue_account_code or DEFAULT_REVENUE_ACCOUNT_CODE
+            net_by_code[code] = net_by_code.get(code, 0) + fact.net_pence
+            vat_total += fact.vat_pence
+        credited_gross = sum(fact.net_pence + fact.vat_pence for fact in credit_lines)
+
+        if vat_total > 0 and liability_code is None:
+            raise InvoiceServiceError(
+                f"invoice {invoice.id} credit note: tax system {tax_system!r} "
+                "has no tax liability account, so its tax cannot be reversed.",
+                status_code=422,
+                error_type="invoice_tax_system_unknown",
+            )
+
+        ar_acct = await CoaService.get_account_by_code(db, "1100", entity_id=entity_id)
+        vat_acct = (
+            await CoaService.get_account_by_code(
+                db, liability_code, entity_id=entity_id
+            )
+            if vat_total > 0 and liability_code is not None
+            else None
+        )
+        if ar_acct is None or (vat_total > 0 and vat_acct is None):
+            missing = "1100" if ar_acct is None else str(liability_code)
+            raise InvoiceServiceError(
+                f"invoice {invoice.id} credit note: COA is missing {missing}",
+                status_code=422,
+                error_type="invoice_account_missing",
+            )
+
+        revenue_accounts: dict[str, Any] = {}
+        for code in net_by_code:
+            acct = await CoaService.get_account_by_code(
+                db, code, entity_id=entity_id
+            )
+            if acct is None:
+                raise InvoiceServiceError(
+                    f"invoice {invoice.id} credit note: revenue account "
+                    f"{code!r} is not in the chart of accounts for this "
+                    "entity — add the account or correct the credit line.",
+                    status_code=422,
+                    error_type="invoice_account_missing",
+                )
+            if acct.category != "Revenue":
+                raise InvoiceServiceError(
+                    f"invoice {invoice.id} credit note: account {code!r} is "
+                    f"{acct.category}, not Revenue, and cannot be debited as "
+                    "a sales reversal.",
+                    status_code=422,
+                    error_type="invoice_account_not_revenue",
+                )
+            revenue_accounts[code] = acct
+
+        # ── Foreign: allocate the DOCUMENT legs onto one base total ────
+        doc_amounts = [*net_by_code.values()]
+        if vat_total > 0:
+            doc_amounts.append(vat_total)
+        base_total = fx.translate(credited_gross, rate_e8)
+        if rate_e8 is not None and rate_e8 != fx.RATE_SCALE:
+            bases = fx.allocate(doc_amounts, rate_e8, base_total)
+            net_bases = dict(zip(net_by_code.keys(), bases[: len(net_by_code)]))
+            vat_base = bases[-1] if vat_total > 0 else 0
+        else:
+            net_bases = dict(net_by_code)
+            vat_base = vat_total
+
+        postings = [
+            PostingCreate(
+                account_id=ar_acct.id,
+                debit_amount=0,
+                credit_amount=base_total,
+                description=f"{ref} — Credit note Accounts Receivable",
+            )
+        ]
+        for code, net in net_bases.items():
+            postings.append(
+                PostingCreate(
+                    account_id=revenue_accounts[code].id,
+                    debit_amount=net,
+                    credit_amount=0,
+                    description=f"{ref} — Credit note Revenue {code}",
+                )
+            )
+        if vat_base > 0:
+            postings.append(
+                PostingCreate(
+                    account_id=vat_acct.id,
+                    debit_amount=vat_base,
+                    credit_amount=0,
+                    description=f"{ref} — Credit note {liability_code}",
+                )
+            )
+
+        postings.extend(
+            await InvoiceService._returned_cost_postings(
+                db,
+                invoice,
+                cost_lines if cost_lines is not None else credit_lines,
+                entity_id,
+            )
+        )
+        return postings
+
+    @staticmethod
+    async def _returned_cost_postings(
+        db: AsyncSession,
+        invoice: Invoice,
+        credit_lines: list[CreditLineFact],
+        entity_id: Optional[uuid.UUID],
+    ) -> list["PostingCreate"]:
+        """Dr Inventory / Cr Cost of Sales for the returned units (point 7).
+
+        The mirror of ``_cogs_postings``: the same item account codes, the
+        same class checks, the same refusal names. The amount is the credit
+        line's EXACT stored cost — never a pro-rata share of the invoice —
+        so the stock account returns to where it was when the invoice was
+        approved. A goodwill or service line carries no cost and adds nothing.
+        """
+        from src.models.inventory import (
+            DEFAULT_COGS_ACCOUNT_CODE,
+            DEFAULT_INVENTORY_ACCOUNT_CODE,
+            InventoryItem,
+        )
+        from src.services.coa_service import CoaService
+        from src.validators.transaction import PostingCreate
+
+        cogs_by_code: dict[str, int] = {}
+        inventory_by_code: dict[str, int] = {}
+        for fact in credit_lines:
+            if not fact.cost_pence:
+                continue
+            if fact.item_id is None:
+                raise InvoiceServiceError(
+                    f"invoice {invoice.id} credit note: line "
+                    f"{fact.description!r} returns {fact.cost_pence} pence of "
+                    "cost but names no inventory item.",
+                    status_code=422,
+                    error_type="inventory_item_missing",
+                )
+            item = await db.get(InventoryItem, fact.item_id)
+            if item is None:
+                raise InvoiceServiceError(
+                    f"invoice {invoice.id} credit note: line "
+                    f"{fact.description!r} names inventory item "
+                    f"{fact.item_id}, which no longer exists.",
+                    status_code=422,
+                    error_type="inventory_item_missing",
+                )
+            cogs_code = item.cogs_account_code or DEFAULT_COGS_ACCOUNT_CODE
+            inventory_code = (
+                item.inventory_account_code or DEFAULT_INVENTORY_ACCOUNT_CODE
+            )
+            cogs_by_code[cogs_code] = (
+                cogs_by_code.get(cogs_code, 0) + fact.cost_pence
+            )
+            inventory_by_code[inventory_code] = (
+                inventory_by_code.get(inventory_code, 0) + fact.cost_pence
+            )
+
+        if not cogs_by_code:
+            return []
+
+        cogs_accounts: dict[str, Any] = {}
+        for code in cogs_by_code:
+            acct = await CoaService.get_account_by_code(
+                db, code, entity_id=entity_id
+            )
+            if acct is None:
+                raise InvoiceServiceError(
+                    f"invoice {invoice.id} credit note: cost-of-sales account "
+                    f"{code!r} is not in the chart of accounts for this "
+                    "entity — add the account or correct the stock item.",
+                    status_code=422,
+                    error_type="invoice_account_missing",
+                )
+            if acct.category != "Expense" or acct.type != "DirectCost":
+                raise InvoiceServiceError(
+                    f"invoice {invoice.id} credit note: account {code!r} is "
+                    f"{acct.category} ({acct.type}), not Expense (DirectCost), "
+                    "and cannot be credited as cost of sales.",
+                    status_code=422,
+                    error_type="invoice_cogs_account_invalid",
+                )
+            cogs_accounts[code] = acct
+        inventory_accounts: dict[str, Any] = {}
+        for code in inventory_by_code:
+            acct = await CoaService.get_account_by_code(
+                db, code, entity_id=entity_id
+            )
+            if acct is None:
+                raise InvoiceServiceError(
+                    f"invoice {invoice.id} credit note: stock account {code!r} "
+                    "is not in the chart of accounts for this entity — add the "
+                    "account or correct the stock item.",
+                    status_code=422,
+                    error_type="invoice_account_missing",
+                )
+            if acct.category != "Asset" or acct.type != "CurrentAsset":
+                raise InvoiceServiceError(
+                    f"invoice {invoice.id} credit note: account {code!r} is "
+                    f"{acct.category} ({acct.type}), not Asset (CurrentAsset), "
+                    "and cannot be debited as stock.",
+                    status_code=422,
+                    error_type="invoice_inventory_account_invalid",
+                )
+            inventory_accounts[code] = acct
+
+        ref = invoice.reference or "INV"
+        legs = [
+            PostingCreate(
+                account_id=acct.id,
+                debit_amount=amount,
+                description=f"Credit note {ref} — Inventory {code}",
+            )
+            for code, amount in inventory_by_code.items()
+            for acct in (inventory_accounts[code],)
+        ]
+        legs.extend(
+            PostingCreate(
+                account_id=acct.id,
+                credit_amount=amount,
+                description=f"Credit note {ref} — COGS {code}",
+            )
+            for code, amount in cogs_by_code.items()
+            for acct in (cogs_accounts[code],)
+        )
+        return legs
 
     # ------------------------------------------------------------------
     # Send invoice (Draft → Sent)
@@ -3396,34 +3788,46 @@ class InvoiceService:
         db: AsyncSession,
         invoice_id: uuid.UUID,
         reason: Optional[str] = None,
-        lines: Optional[list[InvoiceLineCreate]] = None,
+        lines: Optional[list[CreditNoteLineCreate]] = None,
     ) -> CreditNoteResponse:
-        """Credit an invoice, in full or in part.
+        """Credit an invoice, in full or in part, naming what came back.
 
-        The credit note total is the negative of the original invoice total
-        (or calculated from provided lines). Only issued/part-paid/paid
-        invoices can be credited (not draft or already cancelled).
+        WITHOUT lines the note credits the REMAINING uncredited gross
+        (``gross - already credited``), which is what "credit the rest" means
+        in instalments; a second "full" credit can no longer over-credit by
+        construction, and the monetary cap still refuses one that would. The
+        note closes the invoice, so every remaining unit of stock comes back
+        (``restore_for_invoice``). Value alone cannot say which units came
+        back, so a no-lines credit never returns a partial quantity.
 
-        The cap is the invoice's GROSS (subtotal + VAT) in document currency,
-        summed over every credit note already on the invoice: crediting more
-        than was invoiced would reverse revenue the books never recognised.
-        The status follows the cumulative credit rather than the latest note:
-        the invoice becomes ``cancelled`` only when the credits equal its
-        gross, so a partial credit leaves a ``paid`` invoice paid.
+        WITH lines each line names an invoice line and a quantity (point 7).
+        The line's description, unit price, rate label, revenue account, tax
+        treatment and stocked item are inherited from that invoice line; only
+        an explicit override replaces one. The credited revenue and VAT are
+        exactly those lines, valued by the same per-tax-system resolution the
+        invoice uses, and the reversed cost is exactly the stored cost of the
+        returned units (``returned_cost``: pro-rata, with the closing units
+        taking the remainder so it reverses to the penny). Two ceilings hold:
+        the monetary cap above, and a CUMULATIVE QUANTITY cap per invoice line
+        across every credit note on the invoice — asking for more units than
+        the line sold is a 422 that names the line and what is left.
 
-        Point 6: a credit that CLOSES the invoice returns the stock its lines
-        issued (``restore_for_invoice``), so quantity and value move together.
-        A PARTIAL credit reverses the cost value pro-rata in the journal but
-        returns no quantity — whole units cannot be attributed from a monetary
-        partial credit, and guessing them would invent a stock fact. The
-        limitation is deliberate; see ``InventoryService`` and
-        ``FORMANCE-COVERAGE.md`` §4b.
+        Point 8: a credit that CLOSES the invoice (its cumulative credits
+        equal the gross) restores every remaining unit; one that does not
+        restores exactly the quantities its lines name, and nothing for a
+        service or goodwill line. A closing note's cost reversal therefore
+        covers EVERY remaining unit too, not only the units its lines name
+        (``_closing_cost_facts``): the shelf and the ledger return the same
+        value even when a zero-priced stocked line is unnamed. Cancellation
+        and rejection keep restoring everything through the same arithmetic.
 
         Raises:
             InvoiceNotFoundError if invoice does not exist.
             InvoiceLifecycleError if invoice cannot be credited.
             InvoiceServiceError (422 ``invoice_over_credited``) when the
-            cumulative credit would exceed the invoice gross.
+            cumulative credit would exceed the invoice gross;
+            (422 ``invoice_over_credited_quantity``) when a named line would
+            return more units than it sold.
         """
         invoice = await db.get(
             Invoice,
@@ -3438,30 +3842,11 @@ class InvoiceService:
                 invoice_id, invoice.status, "credit-credited"
             )
 
-        # Calculate credit note total (negative)
-        if lines:
-            # The same per-tax-system rule the create/re-price paths use:
-            # a credit note cannot be priced by a looser one.
-            entity_id = await InvoiceService._invoice_entity_scope(db, invoice)
-            tax_system = await InvoiceService._entity_tax_system(db, entity_id)
-            cn_total = 0
-            for line_data in lines:
-                line_tax = await InvoiceService._resolve_line_tax(
-                    db, tax_system, line_data, entity_id
-                )
-                _, line_total = InvoiceService._line_amounts(
-                    line_data.unit_price,
-                    line_data.quantity,
-                    line_tax.vat_rate_bp,
-                )
-                cn_total -= line_total
-        else:
-            # Default: full reversal of original invoice total
-            cn_total = -invoice.total
+        gross = invoice.subtotal + invoice.vat_total
 
         # Credit notes may be issued in instalments, so the cap is their sum,
-        # not "has this invoice been credited at all" (P3).
-        gross = invoice.subtotal + invoice.vat_total
+        # not "has this invoice been credited at all" (P3). ONE query, read
+        # before anything is written: an over-credit must leave no row.
         existing_rows = (
             await db.execute(
                 select(CreditNote).where(CreditNote.invoice_id == invoice_id)
@@ -3472,6 +3857,30 @@ class InvoiceService:
             for row in existing_rows
             if isinstance(row, CreditNote)
         )
+
+        facts: list[CreditLineFact] = []
+        if lines:
+            # The same per-tax-system rule the create/re-price paths use: a
+            # credit note cannot be priced by a looser one.
+            entity_id = await InvoiceService._invoice_entity_scope(db, invoice)
+            tax_system = await InvoiceService._entity_tax_system(db, entity_id)
+            facts = await InvoiceService._resolve_credit_lines(
+                db, invoice, lines, entity_id, tax_system
+            )
+            cn_total = -sum(fact.net_pence + fact.vat_pence for fact in facts)
+        else:
+            # Default: everything still uncredited, so a second "full" credit
+            # is the remainder rather than a second invoice total.
+            cn_total = -(gross - credited_before)
+
+        if cn_total >= 0:
+            raise InvoiceServiceError(
+                f"Invoice {invoice_id} would be credited by nothing: the note "
+                "prices no value (or the invoice is already fully credited).",
+                status_code=422,
+                error_type="invoice_credit_amount_invalid",
+            )
+
         credited_after = credited_before + abs(cn_total)
         if credited_after > gross:
             raise InvoiceServiceError(
@@ -3483,52 +3892,349 @@ class InvoiceService:
                 error_type="invoice_over_credited",
             )
 
+        # Only a credit that closes the invoice cancels it; a partial credit
+        # leaves the lifecycle where it was (a paid invoice stays paid).
+        closes_invoice = credited_after == gross
+
+        # Point 8 meets point 6 — a CLOSING credit restores EVERY remaining
+        # unit (``restore_for_invoice``), so its cost reversal must cover
+        # every remaining unit too, not only the units its lines name. A
+        # zero-priced stocked line adds nothing to the invoice gross, so a
+        # note can name only the paid line, close the invoice, and still
+        # bring that stock back — its cost must be reversed or the shelf
+        # returns value the ledger never books. The remainder is derived from
+        # the ACCOUNTING record (``line.cost_pence`` less what earlier notes
+        # reversed), not from the movements, so it cannot double-count a
+        # batch a prior credit note already returned. Computed BEFORE the
+        # note is added, so its own lines are not part of "already".
+        closing_cost_lines = (
+            await InvoiceService._closing_cost_facts(db, invoice)
+            if closes_invoice and facts
+            else None
+        )
+
         reference = await InvoiceService._generate_cn_reference(db)
 
+        # The lines are built first and attached through the relationship, so
+        # their FK is filled by the flush regardless of how the database
+        # returns server defaults.
+        stored_lines = [
+            CreditNoteLine(
+                invoice_line_id=fact.invoice_line_id,
+                item_id=fact.item_id,
+                description=fact.description,
+                quantity=fact.quantity,
+                unit_price=fact.unit_price,
+                vat_rate=fact.vat_rate,
+                net_pence=fact.net_pence,
+                vat_pence=fact.vat_pence,
+                cost_pence=fact.cost_pence,
+            )
+            for fact in facts
+        ]
         credit_note = CreditNote(
             invoice_id=invoice_id,
             reference=reference,
             contact_id=invoice.contact_id,
             total=cn_total,
             reason=reason,
+            lines=stored_lines,
         )
         db.add(credit_note)
 
-        # Only a credit that closes the invoice cancels it; a partial credit
-        # leaves the lifecycle where it was (a paid invoice stays paid).
-        if credited_after == gross:
+        if closes_invoice:
             invoice.status = "cancelled"
             invoice.updated_at = datetime.now(timezone.utc)
 
-        # The row and the reversing journal commit together. ``flush`` gives
-        # the credit note its id without committing it, so a journal the
-        # transaction service refuses leaves NO credit note behind (it used
-        # to be committed first, then the refused posting escaped as a 500
-        # on an already-credited invoice).
+        # The rows, the stock movements and the journal commit together.
+        # ``flush`` gives the note its id without committing it; the stock is
+        # staged BEFORE the journal so a refused journal rolls the movements
+        # back with it (approve_invoice's own discipline), and a refusal here
+        # rolls the rows back too.
         await db.flush()
-
-        # Reverse the invoice's ledger entry (review finding 28)
-        closes_invoice = credited_after == gross
-        await InvoiceService._post_credit_note_to_gl(
-            db,
-            invoice,
-            cn_total,
-            credited_before_document=credited_before,
-            closes_invoice=closes_invoice,
-        )
-        if closes_invoice:
-            # Point 6 — a credit that closes the invoice is a WHOLE reversal:
-            # the units go back with the cost value the journal just reversed.
-            # A partial credit deliberately does not move quantity.
-            await InvoiceService._restore_stock(db, invoice)
+        try:
+            if closes_invoice:
+                # Point 8 — a closing credit is a WHOLE reversal: everything
+                # still out comes back, whatever earlier partials returned.
+                await InvoiceService._restore_stock(db, invoice)
+            elif facts:
+                quantities: dict[uuid.UUID, int] = {}
+                for fact in facts:
+                    if fact.invoice_line_id is None or fact.item_id is None:
+                        continue
+                    quantities[fact.invoice_line_id] = (
+                        quantities.get(fact.invoice_line_id, 0) + fact.quantity
+                    )
+                await InvoiceService._restore_stock_lines(
+                    db, invoice, quantities
+                )
+            await InvoiceService._post_credit_note_to_gl(
+                db,
+                invoice,
+                cn_total,
+                credited_before_document=credited_before,
+                closes_invoice=closes_invoice,
+                credit_lines=facts if lines else None,
+                closing_cost_lines=closing_cost_lines,
+            )
+        except InvoiceServiceError:
+            await db.rollback()
+            raise
 
         await db.commit()
-        await db.refresh(credit_note)
+        # Only the server-default timestamp needs reloading: a plain refresh()
+        # would also EXPIRE the lines, and an expired row cannot be read
+        # synchronously in the async response mapper.
+        await db.refresh(credit_note, attribute_names=["created_at"])
 
         # Update contact AR balance
         await InvoiceService._update_contact_balance(db, invoice.contact_id)
 
-        return _credit_note_to_response(credit_note)
+        return _credit_note_to_response(credit_note, stored_lines)
+
+    @staticmethod
+    async def _credit_line_history(
+        db: AsyncSession,
+        invoice_id: uuid.UUID,
+    ) -> dict[uuid.UUID, tuple[int, int]]:
+        """What every credit note on this invoice already returned per line.
+
+        ``{invoice_line_id: (quantity, cost_pence)}`` across ALL the
+        invoice's credit notes — the quantity analogue of the monetary cap,
+        and the cost already reversed on that line. ONE grouped query, so the
+        guard cannot drift between the lines it checks.
+        """
+        rows = await db.execute(
+            select(
+                CreditNoteLine.invoice_line_id,
+                func.sum(CreditNoteLine.quantity),
+                func.sum(CreditNoteLine.cost_pence),
+            )
+            .join(CreditNote, CreditNote.id == CreditNoteLine.credit_note_id)
+            .where(
+                CreditNote.invoice_id == invoice_id,
+                CreditNoteLine.invoice_line_id.is_not(None),
+            )
+            .group_by(CreditNoteLine.invoice_line_id)
+        )
+        return {
+            line_id: (int(quantity or 0), int(cost or 0))
+            for line_id, quantity, cost in rows.all()
+        }
+
+    @staticmethod
+    async def _closing_cost_facts(
+        db: AsyncSession,
+        invoice: Invoice,
+    ) -> list[CreditLineFact]:
+        """The cost of EVERY unit still out, for a credit that closes (point 6/8).
+
+        A closing credit restores every remaining unit through
+        ``restore_for_invoice``, so the journal must reverse every remaining
+        unit's cost — otherwise the shelf returns value the ledger never
+        books. That is not the same as the units the note NAMES: a
+        zero-priced stocked line contributes no gross, so a note can name
+        only the paid line and still close the invoice while that stock comes
+        back.
+
+        Per invoice line the remaining cost is ``line.cost_pence`` less what
+        earlier credit notes already reversed (``CreditNoteLine.cost_pence``,
+        the accounting record — never the movements, which is what keeps the
+        journal from double-counting a batch a prior note returned). It is
+        the same closing-remainder rule ``returned_cost`` applies, so the
+        cumulative reversal is the line's cost to the penny. A service line,
+        a goodwill line or a line whose cost is already fully reversed
+        contributes nothing.
+        """
+        history = await InvoiceService._credit_line_history(db, invoice.id)
+        facts: list[CreditLineFact] = []
+        for line in getattr(invoice, "lines", None) or []:
+            if getattr(line, "inventory_item_id", None) is None:
+                continue
+            total_cost = int(getattr(line, "cost_pence", 0) or 0)
+            if total_cost <= 0:
+                continue
+            already_quantity, already_cost = history.get(line.id, (0, 0))
+            remaining_cost = max(0, total_cost - already_cost)
+            if remaining_cost <= 0:
+                continue
+            facts.append(
+                CreditLineFact(
+                    invoice_line_id=line.id,
+                    item_id=line.inventory_item_id,
+                    description=line.description,
+                    quantity=max(0, line.quantity - already_quantity),
+                    unit_price=0,
+                    vat_rate="",
+                    net_pence=0,
+                    vat_pence=0,
+                    cost_pence=remaining_cost,
+                    revenue_account_code=(
+                        line.revenue_account_code
+                        or DEFAULT_REVENUE_ACCOUNT_CODE
+                    ),
+                )
+            )
+        return facts
+
+    @staticmethod
+    async def _resolve_credit_lines(
+        db: AsyncSession,
+        invoice: Invoice,
+        lines: list[CreditNoteLineCreate],
+        entity_id: Optional[uuid.UUID],
+        tax_system: str,
+    ) -> list[CreditLineFact]:
+        """Turn the request's lines into priced, guarded credit facts.
+
+        A line naming an invoice line inherits everything the sale said —
+        description, price, rate, revenue account, jurisdiction and stocked
+        item — and only the fields it states override them: the caller must
+        not have to restate the invoice to return one unit. A line with no
+        invoice line is a goodwill line: it must carry its own price, debits
+        revenue and credits nothing back to stock.
+
+        The QUANTITY guard is cumulative and per invoice line: the units this
+        request names, added to everything already credited on that line,
+        may not exceed what the line sold. The refusal names the line and
+        what is left, because "returned too many" without the line is a
+        puzzle, and it is checked before any row is written.
+        """
+        by_id = {
+            line.id: line
+            for line in (invoice.lines or [])
+            if getattr(line, "id", None) is not None
+        }
+        # Only a line that NAMES an invoice line needs the history: a
+        # goodwill-only note never touches the credit-note lines table.
+        history = (
+            await InvoiceService._credit_line_history(db, invoice.id)
+            if any(
+                getattr(line_data, "invoice_line_id", None) is not None
+                for line_data in lines
+            )
+            else {}
+        )
+        requested: dict[uuid.UUID, int] = {}
+        facts: list[CreditLineFact] = []
+
+        for line_data in lines:
+            invoice_line_id = getattr(line_data, "invoice_line_id", None)
+            source = None
+            if invoice_line_id is not None:
+                source = by_id.get(invoice_line_id)
+                if source is None:
+                    raise InvoiceServiceError(
+                        f"Invoice {invoice.id} has no line {invoice_line_id} "
+                        "to credit; a credit note can only return a line it "
+                        "invoiced.",
+                        status_code=422,
+                        error_type="invoice_credit_line_unknown",
+                    )
+
+            if source is not None:
+                already_quantity, already_cost = history.get(source.id, (0, 0))
+                remaining = source.quantity - already_quantity
+                this_note = requested.get(source.id, 0) + line_data.quantity
+                if this_note > remaining:
+                    raise InvoiceServiceError(
+                        f"Invoice line {source.description!r} has only "
+                        f"{max(0, remaining)} of {source.quantity} unit(s) "
+                        f"left to credit; this note names {this_note}.",
+                        status_code=422,
+                        error_type="invoice_over_credited_quantity",
+                    )
+                requested[source.id] = this_note
+
+                description = line_data.description or source.description
+                unit_price = (
+                    line_data.unit_price
+                    if line_data.unit_price is not None
+                    else source.unit_price
+                )
+                vat_rate = (
+                    line_data.vat_rate
+                    if line_data.vat_rate is not None
+                    else source.vat_rate
+                )
+                revenue_code = (
+                    line_data.revenue_account_code
+                    or source.revenue_account_code
+                    or DEFAULT_REVENUE_ACCOUNT_CODE
+                )
+                item_id = source.inventory_item_id
+                if item_id is not None:
+                    cost = returned_cost(
+                        source.cost_pence or 0,
+                        source.quantity,
+                        already_quantity,
+                        line_data.quantity,
+                        already_cost,
+                    )
+                else:
+                    cost = 0
+                # Keep the running history honest for a second entry on the
+                # same line inside one note.
+                history[source.id] = (
+                    already_quantity + line_data.quantity,
+                    already_cost + cost,
+                )
+                jurisdiction_id = source.tax_jurisdiction_id
+                reverse_charge = source.reverse_charge
+            else:
+                if line_data.unit_price is None:
+                    raise InvoiceServiceError(
+                        f"Credit line {line_data.description!r} names no "
+                        "invoice line, so it must carry its own unit_price.",
+                        status_code=422,
+                        error_type="invoice_credit_line_unpriced",
+                    )
+                description = line_data.description or "Credit"
+                unit_price = line_data.unit_price
+                vat_rate = line_data.vat_rate
+                revenue_code = (
+                    line_data.revenue_account_code
+                    or DEFAULT_REVENUE_ACCOUNT_CODE
+                )
+                item_id = None
+                cost = 0
+                jurisdiction_id = None
+                reverse_charge = False
+
+            # ONE tax table: the inherited (or overridden) label, jurisdiction
+            # and reverse-charge flag go through the same resolver the sale
+            # did, so a credit cannot be taxed by a looser rule.
+            line_tax = await InvoiceService._resolve_line_tax(
+                db,
+                tax_system,
+                SimpleNamespace(
+                    description=description,
+                    vat_rate=vat_rate,
+                    tax_jurisdiction_id=jurisdiction_id,
+                    tax_state=None,
+                    reverse_charge=reverse_charge,
+                ),
+                entity_id,
+            )
+            net_pence = unit_price * line_data.quantity
+            vat_pence, _ = InvoiceService._line_amounts(
+                unit_price, line_data.quantity, line_tax.vat_rate_bp
+            )
+            facts.append(
+                CreditLineFact(
+                    invoice_line_id=invoice_line_id,
+                    item_id=item_id,
+                    description=description,
+                    quantity=line_data.quantity,
+                    unit_price=unit_price,
+                    vat_rate=line_tax.vat_rate,
+                    net_pence=net_pence,
+                    vat_pence=vat_pence,
+                    cost_pence=cost,
+                    revenue_account_code=revenue_code,
+                )
+            )
+        return facts
 
     # ------------------------------------------------------------------
     # Render the invoice document

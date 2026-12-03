@@ -23,23 +23,33 @@ if two processes race. Because approval issues the movement in the same
 database transaction as the journal posting, a refused journal rolls both
 back, and a retry issues again exactly once.
 
-FULL REVERSALS RETURN STOCK; PARTIAL CREDITS DO NOT
----------------------------------------------------
+FULL REVERSALS RETURN STOCK; VALUE-ONLY PARTIAL CREDITS DO NOT
+-------------------------------------------------------------
 ``restore_for_invoice`` is called only when the reversal is whole-invoice: a
 credit note that closes the invoice, or a cancellation/rejection. It returns
-each issued line's units and its stored cost, so quantity and value move
-together. A PARTIAL credit note reverses the cost VALUE pro-rata through the
-journal builder (see ``InvoiceService._post_credit_note_to_gl``) but does NOT
-return quantity: whole units cannot be attributed from a monetary partial
-credit, and guessing which units came back would invent a stock fact. That
+each line's remaining units and their stored cost, so quantity and value move
+together. A PARTIAL credit note that names its invoice lines calls
+``restore_lines`` and returns exactly those units. A partial credit with NO
+line detail reverses the cost value pro-rata through the journal builder (see
+``InvoiceService._post_credit_note_to_gl``) but does NOT return quantity: the
+money alone cannot say which units came back, so the caller names them. That
 limitation is deliberate, and documented in ``FORMANCE-COVERAGE.md`` §4b.
 
-WHY RETURNS CARRY A NOTE MARKER, NOT THE LINE ID
-------------------------------------------------
-The line-id column is UNIQUE and already holds the sale's link, so a return
-movement cannot carry it too. Returns instead carry
-``stock return for invoice <id>``; the marker is checked before restoring, so
-a retried full credit or cancellation cannot return the same units twice.
+WHAT MAY COME BACK IS ARITHMETIC, NOT A MARKER
+----------------------------------------------
+For each invoice line the returnable quantity is ``issued - returned``: the
+sum of its sale movements' units minus the sum of its ``sale_return``
+movements' units. A return carries ``invoice_line_id`` too (the partial UNIQUE
+index on the model permits it), so two partial credits and then a closing one
+add up exactly, and a retried credit cannot return the same unit twice. The
+old per-invoice ``note`` marker fired once and never again, which is why a
+partial credit followed by a closing credit could not restore the second
+batch.
+
+Each return is valued at the SALE's stored cost, never the item's current
+average: the value that left is the value that comes back. The closing units
+take the remainder of the line's cost, so cumulative returns add back to the
+penny instead of leaving a rounding residue.
 """
 
 from __future__ import annotations
@@ -66,6 +76,29 @@ from src.validators.inventory import (
 def round_half_up(numerator: int, denominator: int) -> int:
     """Round ``numerator / denominator`` half-up in integer arithmetic."""
     return (2 * numerator + denominator) // (2 * denominator)
+
+
+def returned_cost(
+    total_cost_pence: int,
+    issued_quantity: int,
+    already_returned_quantity: int,
+    quantity: int,
+    already_returned_pence: int,
+) -> int:
+    """The exact cost of ``quantity`` units coming back out of a sale.
+
+    ``round_half_up(total × quantity / issued)`` for a partial return; the
+    units that CLOSE the line take ``total - already_returned_pence`` instead,
+    so the cumulative return is the sale's cost to the penny and no rounding
+    residue is left on the shelf. ONE rule, used by the credit-note line (its
+    stored ``cost_pence``) and by the movement it writes, so the journal and
+    the ledger cannot disagree about what came back.
+    """
+    if quantity <= 0 or issued_quantity <= 0:
+        return 0
+    if already_returned_quantity + quantity >= issued_quantity:
+        return max(0, total_cost_pence - already_returned_pence)
+    return round_half_up(total_cost_pence * quantity, issued_quantity)
 
 
 class InventoryServiceError(Exception):
@@ -383,7 +416,10 @@ class InventoryService:
 
         issued = await db.execute(
             select(StockMovement.id).where(
-                StockMovement.invoice_line_id == line.id
+                StockMovement.invoice_line_id == line.id,
+                # Point 7 — a return also carries the line, so "already
+                # issued" means a SALE exists, not just any movement.
+                StockMovement.movement_type == "sale",
             )
         )
         if issued.scalar_one_or_none() is not None:
@@ -430,16 +466,176 @@ class InventoryService:
         return movement
 
     # ------------------------------------------------------------------
-    # Whole-invoice reversals
+    # Reversals — whole-invoice and per-line
     # ------------------------------------------------------------------
 
     @staticmethod
+    async def _movement_state(
+        db: AsyncSession,
+        line_ids: list[uuid.UUID],
+    ) -> dict[uuid.UUID, dict[str, object]]:
+        """What each line issued, what has already come back, and its sale.
+
+        ONE query for the whole invoice: the returnable quantity is
+        ``issued - returned`` per line, and the sale movement holds both the
+        item and the stored cost every return must be valued at. A line that
+        never issued (a service line, or one whose item is gone) has no
+        entry — it is not an error to return nothing for it.
+        """
+        ids = [line_id for line_id in line_ids if line_id is not None]
+        if not ids:
+            return {}
+        rows = await db.execute(
+            select(StockMovement).where(
+                StockMovement.invoice_line_id.in_(ids),
+                StockMovement.movement_type.in_(("sale", "sale_return")),
+            )
+        )
+        state: dict[uuid.UUID, dict[str, object]] = {}
+        for movement in rows.scalars().all():
+            entry = state.setdefault(
+                movement.invoice_line_id,
+                {
+                    "issued": 0,
+                    "returned": 0,
+                    "returned_pence": 0,
+                    "sale": None,
+                },
+            )
+            if movement.movement_type == "sale":
+                entry["sale"] = movement
+                # A sale's delta is negative; the units it issued are its
+                # magnitude. If two sales somehow exist the partial UNIQUE
+                # index would have refused the second, so this is a sum only
+                # for the reader's sake.
+                entry["issued"] = int(entry["issued"]) - movement.quantity_delta
+            else:
+                entry["returned"] = int(entry["returned"]) + movement.quantity_delta
+                entry["returned_pence"] = (
+                    int(entry["returned_pence"]) + movement.cost_pence
+                )
+        return state
+
+    @staticmethod
+    async def restore_lines(
+        db: AsyncSession,
+        invoice,
+        quantities: dict[uuid.UUID, int],
+    ) -> int:
+        """Return a NAMED quantity of stock per invoice line (point 7).
+
+        This is what a line-named credit note calls: it returns exactly the
+        units the note says came back, not a pro-rata guess. The ceiling is
+        arithmetic — ``issued - returned`` per line — and asking for more than
+        remains is refused by name (``stock_return_exceeds_issued``) rather
+        than inventing stock. A line with no sale movement is refused when a
+        return is actually requested for it; zero quantities are skipped.
+
+        Each movement is LINKED to its invoice line (a return may share the
+        column with the sale since the uniqueness is a partial index on
+        sales), which is what lets a later call, or a closing credit, compute
+        what is still out. The cost is the sale's stored cost, not the item's
+        current average: the value that left is the value that comes back.
+
+        Returns the number of lines whose units were returned; 0 for an empty
+        request (a service-only or already fully returned credit).
+        """
+        wanted = {
+            line_id: quantity
+            for line_id, quantity in quantities.items()
+            if quantity and quantity > 0
+        }
+        if not wanted:
+            return 0
+
+        lines = {
+            line.id: line
+            for line in (getattr(invoice, "lines", None) or [])
+        }
+        state = await InventoryService._movement_state(db, list(wanted))
+
+        for line_id, quantity in wanted.items():
+            line = lines.get(line_id)
+            if line is None:
+                raise InventoryServiceError(
+                    f"invoice {getattr(invoice, 'id', '?')} has no line "
+                    f"{line_id} to return stock for",
+                    status_code=422,
+                    error_type="stock_return_line_unknown",
+                )
+            entry = state.get(line_id) or {}
+            sale = entry.get("sale")
+            if sale is None:
+                raise InventoryServiceError(
+                    f"invoice line {line_id} has issued no stock, so none "
+                    "can be returned for it",
+                    status_code=422,
+                    error_type="stock_return_not_issued",
+                )
+            issued = int(entry.get("issued") or 0)
+            returned = int(entry.get("returned") or 0)
+            remaining = issued - returned
+            if quantity > remaining:
+                raise InventoryServiceError(
+                    f"invoice line {getattr(line, 'description', line_id)!r} "
+                    f"has {remaining} unit(s) left to return; {quantity} "
+                    "requested.",
+                    status_code=422,
+                    error_type="stock_return_exceeds_issued",
+                )
+            cost = returned_cost(
+                sale.cost_pence,
+                issued,
+                returned,
+                quantity,
+                int(entry.get("returned_pence") or 0),
+            )
+            item = await db.get(InventoryItem, sale.item_id)
+            if item is None:
+                raise InventoryServiceError(
+                    f"stock return for invoice "
+                    f"{getattr(invoice, 'id', '?')}: item {sale.item_id} no "
+                    "longer exists",
+                    status_code=422,
+                    error_type="inventory_item_missing",
+                )
+            # Blend the average like a receipt, and stage the movement in the
+            # caller's transaction so a refused journal removes it.
+            new_quantity = item.quantity_on_hand + quantity
+            if new_quantity > 0:
+                item.unit_cost_pence = round_half_up(
+                    item.quantity_on_hand * item.unit_cost_pence + cost,
+                    new_quantity,
+                )
+            item.quantity_on_hand = new_quantity
+            db.add(
+                StockMovement(
+                    entity_id=item.entity_id,
+                    item_id=item.id,
+                    quantity_delta=quantity,
+                    cost_pence=cost,
+                    movement_type="sale_return",
+                    invoice_line_id=line_id,
+                    note=(
+                        f"Stock return for invoice "
+                        f"{getattr(invoice, 'id', '?')} line {line_id}"
+                    ),
+                )
+            )
+
+        await db.flush()
+        return len(wanted)
+
+    @staticmethod
     async def restore_for_invoice(db: AsyncSession, invoice) -> int:
-        """Return every issued line's stock for a FULL reversal.
+        """Return EVERY remaining unit of an invoice's issued lines.
 
         Only whole-invoice reversals call this (a credit that closes the
-        invoice, a cancellation, a rejection). Partial credits deliberately do
-        not: see the module docstring.
+        invoice, a cancellation, a rejection). It is the same arithmetic as
+        :meth:`restore_lines` with "everything that is left" as the request,
+        so a partial credit that already returned one batch does not stop the
+        closing one: the marker this used to rely on fired once per invoice
+        and could never restore the second batch.
 
         Each sale movement is returned at its own stored cost, not the item's
         current average — the value that left is the value that comes back.
@@ -448,7 +644,8 @@ class InventoryService:
         batches at different costs are on the shelf.
 
         Returns the number of lines restored; 0 for an invoice with no stock
-        or one already restored (the note marker is the idempotency key).
+        or one whose units are already all back (``issued - returned`` is the
+        idempotency key, not a note marker).
         """
         lines = getattr(invoice, "lines", None) or []
         line_ids = [
@@ -459,51 +656,15 @@ class InventoryService:
         if not line_ids:
             return 0
 
-        marker = f"stock return for invoice {invoice.id}"
-        already = await db.execute(
-            select(StockMovement.id).where(StockMovement.note == marker)
-        )
-        # ``first``, not ``scalar_one_or_none``: a multi-line invoice writes
-        # one return movement per line, all carrying the same marker.
-        if already.first() is not None:
-            return 0
-
-        rows = await db.execute(
-            select(StockMovement).where(
-                StockMovement.invoice_line_id.in_(line_ids),
-                StockMovement.movement_type == "sale",
+        state = await InventoryService._movement_state(db, line_ids)
+        quantities: dict[uuid.UUID, int] = {}
+        for line in lines:
+            if getattr(line, "inventory_item_id", None) is None:
+                continue
+            entry = state.get(line.id) or {}
+            remaining = int(entry.get("issued") or 0) - int(
+                entry.get("returned") or 0
             )
-        )
-        movements = list(rows.scalars().all())
-
-        for movement in movements:
-            item = await db.get(InventoryItem, movement.item_id)
-            if item is None:
-                raise InventoryServiceError(
-                    f"stock return for invoice {invoice.id}: item "
-                    f"{movement.item_id} no longer exists",
-                    status_code=422,
-                    error_type="inventory_item_missing",
-                )
-            quantity = -movement.quantity_delta
-            new_quantity = item.quantity_on_hand + quantity
-            if new_quantity > 0:
-                item.unit_cost_pence = round_half_up(
-                    item.quantity_on_hand * item.unit_cost_pence
-                    + movement.cost_pence,
-                    new_quantity,
-                )
-            item.quantity_on_hand = new_quantity
-            db.add(
-                StockMovement(
-                    entity_id=item.entity_id,
-                    item_id=item.id,
-                    quantity_delta=quantity,
-                    cost_pence=movement.cost_pence,
-                    movement_type="sale_return",
-                    note=marker,
-                )
-            )
-
-        await db.flush()
-        return len(movements)
+            if remaining > 0:
+                quantities[line.id] = remaining
+        return await InventoryService.restore_lines(db, invoice, quantities)

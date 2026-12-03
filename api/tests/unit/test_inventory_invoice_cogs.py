@@ -7,7 +7,8 @@ Two halves:
   own codes and account classes decide the accounts;
 * the INVOICE service over a real in-memory SQLite schema: a draft stores the
   cost without moving stock, a foreign-currency line is refused, and a credit
-  that closes the invoice returns the units while a partial credit does not.
+  that closes the invoice returns the units while a goodwill-only partial
+  credit (no named invoice line) does not.
 """
 
 from __future__ import annotations
@@ -126,6 +127,21 @@ _SQLITE_SCHEMA = [
     )
     """,
     """
+    CREATE TABLE IF NOT EXISTS credit_note_lines (
+        id CHAR(36) PRIMARY KEY NOT NULL DEFAULT (gen_random_uuid()),
+        credit_note_id CHAR(36) NOT NULL,
+        invoice_line_id CHAR(36), item_id CHAR(36),
+        description VARCHAR(500) NOT NULL,
+        quantity INTEGER NOT NULL,
+        unit_price INTEGER NOT NULL,
+        vat_rate VARCHAR(120) NOT NULL,
+        net_pence INTEGER NOT NULL,
+        vat_pence INTEGER NOT NULL,
+        cost_pence INTEGER NOT NULL DEFAULT 0,
+        created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+    )
+    """,
+    """
     CREATE TABLE IF NOT EXISTS inventory_items (
         id CHAR(36) PRIMARY KEY NOT NULL DEFAULT (gen_random_uuid()),
         entity_id CHAR(36), sku VARCHAR(64) NOT NULL, name VARCHAR(255) NOT NULL,
@@ -145,7 +161,7 @@ _SQLITE_SCHEMA = [
         quantity_delta INTEGER NOT NULL,
         cost_pence INTEGER NOT NULL DEFAULT 0,
         movement_type VARCHAR(20) NOT NULL,
-        invoice_line_id CHAR(36) UNIQUE, note TEXT,
+        invoice_line_id CHAR(36), note TEXT,
         created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
         created_by CHAR(36)
     )
@@ -578,8 +594,9 @@ async def test_a_partial_credit_does_not_return_the_units(monkeypatch) -> None:
             ],
         )
 
-        # The cost VALUE is reversed pro-rata in the journal, but the units
-        # stay sold: a monetary partial credit cannot say which units came back.
+        # Point 7 — this line names NO invoice line, so it is a goodwill
+        # line: value moves, stock does not. (A line that NAMES the invoice
+        # line returns its units; see test_credit_note_lines.py.)
         assert (await InventoryService.get_item(db, item.id)).quantity_on_hand == 8
         returns = (
             await db.execute(

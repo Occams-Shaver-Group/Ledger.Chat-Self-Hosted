@@ -248,6 +248,23 @@ _SQLITE_SCHEMA = [
     )
     """,
     """
+    CREATE TABLE IF NOT EXISTS credit_note_lines (
+        id CHAR(36) PRIMARY KEY NOT NULL DEFAULT (gen_random_uuid()),
+        credit_note_id CHAR(36) NOT NULL
+            REFERENCES credit_notes(id) ON DELETE CASCADE,
+        invoice_line_id CHAR(36) REFERENCES invoice_lines(id) ON DELETE RESTRICT,
+        item_id CHAR(36),
+        description VARCHAR(500) NOT NULL,
+        quantity INTEGER NOT NULL,
+        unit_price INTEGER NOT NULL,
+        vat_rate VARCHAR(120) NOT NULL,
+        net_pence INTEGER NOT NULL,
+        vat_pence INTEGER NOT NULL,
+        cost_pence INTEGER NOT NULL DEFAULT 0,
+        created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+    )
+    """,
+    """
     CREATE TABLE IF NOT EXISTS documents (
         id CHAR(36) PRIMARY KEY NOT NULL DEFAULT (gen_random_uuid()),
         entity_id CHAR(36),

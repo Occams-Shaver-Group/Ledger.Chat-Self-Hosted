@@ -262,7 +262,7 @@ async def test_a_normal_gbp_invoice_still_credits() -> None:
     db.execute = AsyncMock(return_value=_Result(rows=[]))
     created = SimpleNamespace(id=uuid.uuid4())
 
-    async def _refresh(obj):
+    async def _refresh(obj, attribute_names=None):
         obj.id = obj.id or uuid.uuid4()
         obj.created_at = NOW
 

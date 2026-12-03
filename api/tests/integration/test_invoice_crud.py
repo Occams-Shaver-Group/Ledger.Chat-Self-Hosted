@@ -56,7 +56,7 @@ def _mock_result(return_value, scalar_one_value=None):
 
 def _make_refresh():
     """Return an async refresh mock that populates server defaults."""
-    async def mock_refresh(obj: object) -> None:
+    async def mock_refresh(obj: object, attribute_names=None) -> None:
         if hasattr(obj, "id") and obj.id is None:
             obj.id = uuid.uuid4()
         if hasattr(obj, "created_at") and obj.created_at is None:

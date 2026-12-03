@@ -204,7 +204,7 @@ the sale path end to end.
 | 4. Clearing-account convention | **Done, as the existing design's own mechanism**: payout takes `bank_account_code`, so naming a clearing account (e.g. `1210`) models settlement lag without a flag. No template change was needed — every constructor already resolves codes from the caller's COA. Suggesting `1210 Undeposited Funds` in the shipped templates is still worth doing. |
 | 3. Partial settlement + partial credit | **Not started.** Needs schema + service work (`InvoiceSettlement` is one-per-invoice; credit notes are full-invoice). |
 | 5. Multi-asset postings | **Not started.** Now known feasible (live probe: two assets in one transaction → 200). Needs per-leg `asset`, a conversion leg, and changes to `Transaction`, the mirror and parity together. |
-| 6. COGS on sale | **Done for invoice sales.** Migration 060 adds `inventory_items` and `stock_movements`; a draft stores each stocked line's weighted-average cost, approval issues the units in the same transaction as the journal, and the ONE posting builder now adds Dr Cost of Sales / Cr Stock from the stored cost. **Named limitation:** a full credit or a cancellation returns the units (`restore_for_invoice`); a PARTIAL credit reverses the cost value pro-rata in the journal but does NOT return quantity — whole units cannot be attributed from a monetary partial credit, so quantity and value can diverge until the invoice is credited in full. Supplier bills do not receive stock; receipts go through `POST /inventory/items/{id}/receive`. |
+| 6. COGS on sale | **Done for invoice sales.** Migration 060 adds `inventory_items` and `stock_movements`; a draft stores each stocked line's weighted-average cost, approval issues the units in the same transaction as the journal, and the ONE posting builder now adds Dr Cost of Sales / Cr Stock from the stored cost. **Point 7 (migration 061):** a credit note can name the invoice lines and quantities it returns (`credit_note_lines`); the credited revenue/VAT is exactly those lines, the reversed cost is exactly those units' stored cost, and the quantity goes back on the shelf — "what may still come back" is `issued (sale) − returned (sale_return)` per line, not a note marker, so a second partial credit restores the second batch. **Named limitation:** a partial credit WITHOUT line detail does not return quantity (value-only pro-rata); name the invoice line and quantity to return it. Supplier bills do not receive stock; receipts go through `POST /inventory/items/{id}/receive`. |
 
 ### The payout immediately demonstrated F3 on a real ledger
 
@@ -239,7 +239,7 @@ pairing while the encoder pairs greedily. Any MCP wrapper that wants to answer
 | **Marketplace fee / commission** | partial | no account convention (F7); journal-accrual can post it |
 | **Sale in a foreign currency** | partial | posted at spot in base (F1); no position, no FX leg |
 | **Settlement in a second currency** | ❌ | F1 |
-| **COGS / stock relief on sale** | partial | invoice sales only (point 6); a partial credit reverses cost value but not quantity |
+| **COGS / stock relief on sale** | partial | invoice sales only (point 6); a partial credit returns quantity when it names the invoice line (point 7), otherwise value only |
 | Shipping income | partial | needs a revenue account; `Freight & Delivery` is an expense |
 | Gift card / customer deposit (liability) | partial | accounts creatable, no corrector |
 | Multi-entity / multi-company | ✅ | T6a/T6b work |

@@ -926,6 +926,32 @@ async def test_create_credit_note_success(client: TestClient) -> None:
 
 
 @pytest.mark.asyncio
+async def test_create_credit_note_body_names_the_returned_lines(
+    client: TestClient,
+) -> None:
+    """Point 7: the body's lines reach the service, with ids and quantities."""
+    line_id = uuid.uuid4()
+    with patch(
+        "src.routes.invoices.InvoiceService.create_credit_note",
+        new_callable=AsyncMock,
+    ) as mock_cn:
+        mock_cn.return_value = CreditNoteResponse(**SAMPLE_CREDIT_NOTE_RESPONSE)
+        response = client.post(
+            f"/api/v1/invoices/{INVOICE_ID}/credit-note",
+            json={
+                "reason": "one came back",
+                "lines": [{"invoice_line_id": str(line_id), "quantity": 1}],
+            },
+        )
+
+    assert response.status_code == 201
+    kwargs = mock_cn.await_args.kwargs
+    assert kwargs["reason"] == "one came back"
+    assert kwargs["lines"][0].invoice_line_id == line_id
+    assert kwargs["lines"][0].quantity == 1
+
+
+@pytest.mark.asyncio
 async def test_create_credit_note_not_found(client: TestClient) -> None:
     """Should return 404."""
     with patch(

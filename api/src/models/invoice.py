@@ -455,6 +455,15 @@ class CreditNote(EntityScoped, AttributedMixin, Base):
         "Invoice",
         back_populates="credit_notes",
     )
+    # Point 7 — the invoice lines this note returns and how many of each. Not
+    # eager: a report that walks ``Invoice.credit_notes`` needs the totals,
+    # not every returned unit, and the create path holds its rows in hand.
+    lines: Mapped[list["CreditNoteLine"]] = relationship(
+        "CreditNoteLine",
+        back_populates="credit_note",
+        cascade="all, delete-orphan",
+        order_by="CreditNoteLine.created_at",
+    )
 
     __table_args__ = (
         CheckConstraint("total < 0", name="ck_credit_notes_total_negative"),
@@ -467,6 +476,137 @@ class CreditNote(EntityScoped, AttributedMixin, Base):
         return (
             f"<CreditNote(id={self.id}, reference={self.reference!r}, "
             f"invoice_id={self.invoice_id}, total={self.total})>"
+        )
+
+
+class CreditNoteLine(Base):
+    """Point 7 — one returned invoice line on a credit note.
+
+    WHY THIS EXISTS
+    ---------------
+    A credit note total alone cannot say WHICH units came back: it can only
+    reverse value in proportion. A line here names the invoice line and the
+    quantity returned, so the revenue, the VAT, the exact stored cost and the
+    stock movement are all facts instead of a pro-rata guess.
+
+    The row stores the RESOLVED document figures (``net_pence``,
+    ``vat_pence``, ``vat_rate``), not a reference to be re-derived: a credit
+    note is its own document, and the rate it printed must not drift when the
+    invoice is later edited. ``cost_pence`` is the exact cost of the returned
+    units — the stored line cost, never the item's current average.
+
+    An ``invoice_line_id`` is optional: a goodwill line (a discount, a
+    gesture) credits revenue and VAT but returns no stock and names no
+    invoice line. ``item_id`` is likewise NULL for a service line.
+
+    WHY THE TABLE IS NOT ENTITY-SCOPED
+    ----------------------------------
+    It belongs to a credit note, which is already scoped; the line has no
+    life of its own to scope, exactly as ``invoice_lines`` was before T3b.
+    """
+
+    __tablename__ = "credit_note_lines"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        primary_key=True,
+        server_default=text("gen_random_uuid()"),
+    )
+    credit_note_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("credit_notes.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+        comment="The credit note this line belongs to",
+    )
+    invoice_line_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("invoice_lines.id", ondelete="RESTRICT"),
+        nullable=True,
+        index=True,
+        comment=(
+            "The invoice line being returned (point 7); NULL = a goodwill "
+            "line that credits value but names no invoice line"
+        ),
+    )
+    item_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("inventory_items.id", ondelete="RESTRICT"),
+        nullable=True,
+        comment="The stocked item returned; NULL = a service or goodwill line",
+    )
+    description: Mapped[str] = mapped_column(
+        String(500),
+        nullable=False,
+        comment="Description printed on the credit note",
+    )
+    quantity: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        comment="Whole units credited by this line",
+    )
+    unit_price: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        comment="Unit price in document minor units",
+    )
+    vat_rate: Mapped[str] = mapped_column(
+        String(120),
+        nullable=False,
+        comment="Rate label as printed ('20%', 'exempt', a US row's label)",
+    )
+    net_pence: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        comment="quantity × unit_price (document minor units)",
+    )
+    vat_pence: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        comment="Tax for this line (document minor units, floored like a sale)",
+    )
+    cost_pence: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=0,
+        server_default=text("0"),
+        comment="Exact stored cost of the returned units; 0 = no stock returned",
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=text("now()"),
+    )
+
+    # Relationships
+    credit_note: Mapped["CreditNote"] = relationship(
+        "CreditNote",
+        back_populates="lines",
+    )
+
+    __table_args__ = (
+        CheckConstraint(
+            "quantity > 0", name="ck_credit_note_lines_quantity_positive"
+        ),
+        CheckConstraint(
+            "unit_price >= 0",
+            name="ck_credit_note_lines_unit_price_non_negative",
+        ),
+        CheckConstraint(
+            "net_pence >= 0", name="ck_credit_note_lines_net_non_negative"
+        ),
+        CheckConstraint(
+            "vat_pence >= 0", name="ck_credit_note_lines_vat_non_negative"
+        ),
+        CheckConstraint(
+            "cost_pence >= 0", name="ck_credit_note_lines_cost_non_negative"
+        ),
+    )
+
+    def __repr__(self) -> str:
+        return (
+            f"<CreditNoteLine(id={self.id}, credit_note_id={self.credit_note_id}, "
+            f"invoice_line_id={self.invoice_line_id}, quantity={self.quantity})>"
         )
 
 
