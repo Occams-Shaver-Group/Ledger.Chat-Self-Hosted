@@ -18,14 +18,15 @@ WHAT THIS MODULE GUARANTEES
 from __future__ import annotations
 
 import logging
+import os
 import unicodedata
 import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -152,6 +153,12 @@ class CredentialUnavailable(CredentialError):
     status_code = 503
 
 
+class CredentialRateLimited(CredentialError):
+    """The actor has exhausted the hourly write budget (CONTRACT-KEYS-5)."""
+
+    status_code = 429
+
+
 #: Only metadata columns: ``list`` must never load ciphertext.
 _METADATA_COLUMNS = (
     IntegrationCredential.id,
@@ -222,6 +229,60 @@ def _load_cipher() -> CredentialCipher:
         return CredentialCipher.from_env()
     except CredentialCipherUnavailable:
         raise CredentialUnavailable("vault_unavailable") from None
+
+
+DEFAULT_WRITE_LIMIT_PER_HOUR = 30
+MAX_WRITE_LIMIT_PER_HOUR = 1000
+
+
+def _write_limit_per_hour() -> int:
+    """The per-actor write ceiling (CONTRACT-KEYS-5).
+
+    ``CREDENTIAL_WRITE_LIMIT_PER_HOUR`` defaults to 30 and is clamped to
+    ``1..1000``.  An unset, empty or unparseable value falls back to 30: a
+    typo must never fail open to unlimited, and 0 must not silently disable
+    the guard -- it is clamped to 1.
+    """
+    raw = os.environ.get("CREDENTIAL_WRITE_LIMIT_PER_HOUR", "").strip()
+    if not raw:
+        return DEFAULT_WRITE_LIMIT_PER_HOUR
+    try:
+        value = int(raw)
+    except ValueError:
+        return DEFAULT_WRITE_LIMIT_PER_HOUR
+    return max(1, min(MAX_WRITE_LIMIT_PER_HOUR, value))
+
+
+async def _enforce_write_rate_limit(
+    db: AsyncSession, *, actor_id: uuid.UUID | None
+) -> None:
+    """Refuse a write that would exceed the actor's hourly audit-row budget.
+
+    The counter is the existing audit table -- no new table, no Redis.  Every
+    lifecycle action (created/rotated/revoked) is a row, so a loop of any
+    write verb is bounded by the same budget.  The query is a read: a refused
+    write inserts neither a credential nor an audit row.
+
+    ``actor_id is None`` is a system/test caller and is not limited.  The
+    audit trail already records such a row with a NULL actor, so there is no
+    identity to count against.
+    """
+    if actor_id is None:
+        return
+    limit = _write_limit_per_hour()
+    now = datetime.now(UTC)
+    since = now - timedelta(hours=1)
+    count = await db.scalar(
+        select(func.count())
+        .select_from(IntegrationCredentialAudit)
+        .where(
+            IntegrationCredentialAudit.actor_user_id == actor_id,
+            IntegrationCredentialAudit.created_at >= since,
+            IntegrationCredentialAudit.created_at <= now,
+        )
+    )
+    if int(count or 0) >= limit:
+        raise CredentialRateLimited("rate_limited")
 
 
 def _audit_detail(
@@ -350,6 +411,9 @@ async def create_credential(
     clean_name = _normalize_name(name)
     validated = _validate_fields(provider, fields)
 
+    # The budget is spent before any work that could leave a row behind.
+    await _enforce_write_rate_limit(db, actor_id=actor_id)
+
     # Availability is checked before anything touches the database.
     cipher = _load_cipher()
 
@@ -460,6 +524,10 @@ async def rotate_credential(
     clean_name = row.name if name is None else _normalize_name(name)
     validated = _validate_fields(provider, fields)
 
+    # An active, owned row was found and the replacement validated; spend the
+    # budget before the encryption/update can change anything.
+    await _enforce_write_rate_limit(db, actor_id=actor_id)
+
     cipher = _load_cipher()
 
     if name is not None and clean_name != row.name:
@@ -528,7 +596,11 @@ async def revoke_credential(
         active_only=False,
     )
     if row.status == "revoked":
+        # Idempotent: the row is already revoked, so this writes nothing and
+        # must not consume a rate-limit slot.
         return CredentialMetadata.from_row(row)
+
+    await _enforce_write_rate_limit(db, actor_id=actor_id)
 
     now = datetime.now(UTC)
     row.status = "revoked"

@@ -16,6 +16,7 @@ import os
 import sys
 from pathlib import Path
 from contextvars import ContextVar
+from urllib.parse import urlsplit
 
 import httpx
 from fastapi import FastAPI, HTTPException, Request, Response
@@ -986,7 +987,60 @@ def _admin_passthrough(resp: httpx.Response) -> JSONResponse:
 CREDENTIAL_API_PREFIX = "/api/v1/admin/credentials"
 
 
+def _credential_allowed_origins() -> list[str]:
+    """The explicit allowlist, trimmed and without trailing slashes."""
+    raw = os.getenv("CHATUI_ALLOWED_ORIGINS", "")
+    return [
+        entry.strip().rstrip("/")
+        for entry in raw.split(",")
+        if entry.strip().rstrip("/")
+    ]
+
+
+def _credential_origin_allowed(request: Request) -> bool:
+    """Same-origin, or an explicit CHATUI_ALLOWED_ORIGINS entry.
+
+    Only ``Origin`` (or its ``Referer`` fallback) is inspected, and only the
+    ``scheme://netloc`` part of it: a path is not an origin and must not make
+    an otherwise-equal origin fail.  A request with neither header is a
+    non-browser client and is allowed -- there is no browser origin to forge.
+
+    Refused: ``Origin: null`` (a sandboxed iframe or a ``file://`` page), an
+    empty or malformed value, and any origin that is neither the request's
+    own nor an allowlist entry.  There is no wildcard.
+    """
+    origin = request.headers.get("origin")
+    if origin is None:
+        origin = request.headers.get("referer")
+        if origin is None:
+            return True
+    origin = origin.strip()
+    if not origin or origin.lower() == "null":
+        return False
+    try:
+        parts = urlsplit(origin)
+    except ValueError:
+        return False
+    if not parts.scheme or not parts.netloc:
+        return False
+    candidate = f"{parts.scheme}://{parts.netloc}".lower()
+    allowed = {
+        f"{request.url.scheme}://{request.url.netloc}".lower(),
+        *[entry.lower() for entry in _credential_allowed_origins()],
+    }
+    return candidate in allowed
+
+
+def _credential_origin_refused() -> JSONResponse:
+    """403 for a cross-origin write, before the sandbox or any upstream call."""
+    return JSONResponse(
+        status_code=403,
+        content={"status": "error", "type": "origin_refused"},
+    )
+
+
 async def _forward_credential(
+    request: Request,
     method: str,
     path: str,
     *,
@@ -994,8 +1048,13 @@ async def _forward_credential(
     params: dict | None = None,
 ) -> JSONResponse:
     """Forward one credential request; status and JSON pass through unchanged."""
-    if method != "GET" and _sandbox_mode():
-        return _sandbox_read_only()
+    if method != "GET":
+        # The origin guard runs first: a cross-origin write is refused even
+        # when sandbox mode would also refuse it, and nothing is forwarded.
+        if not _credential_origin_allowed(request):
+            return _credential_origin_refused()
+        if _sandbox_mode():
+            return _sandbox_read_only()
     headers = await _admin_auth_headers()
     url = f"{API_BASE_URL}{CREDENTIAL_API_PREFIX}{path}"
     try:
@@ -1009,42 +1068,44 @@ async def _forward_credential(
 
 
 @app.get("/api/admin/credentials/providers")
-async def credential_providers():
+async def credential_providers(request: Request):
     """GET -> /providers (the catalog; it holds no values)."""
-    return await _forward_credential("GET", "/providers")
+    return await _forward_credential(request, "GET", "/providers")
 
 
 @app.get("/api/admin/credentials/user")
-async def list_user_credentials_proxy():
+async def list_user_credentials_proxy(request: Request):
     """GET -> /user (the caller's own metadata only)."""
-    return await _forward_credential("GET", "/user")
+    return await _forward_credential(request, "GET", "/user")
 
 
 @app.post("/api/admin/credentials/user")
-async def create_user_credential_proxy(data: dict):
+async def create_user_credential_proxy(data: dict, request: Request):
     """POST -> /user (body forwarded verbatim, never read or logged here)."""
-    return await _forward_credential("POST", "/user", body=data)
+    return await _forward_credential(request, "POST", "/user", body=data)
 
 
 @app.put("/api/admin/credentials/user/{credential_id}")
-async def rotate_user_credential_proxy(credential_id: str, data: dict):
+async def rotate_user_credential_proxy(
+    credential_id: str, data: dict, request: Request
+):
     """PUT -> /user/{credential_id} (full field replacement)."""
     return await _forward_credential(
-        "PUT", f"/user/{credential_id}", body=data
+        request, "PUT", f"/user/{credential_id}", body=data
     )
 
 
 @app.delete("/api/admin/credentials/user/{credential_id}")
-async def revoke_user_credential_proxy(credential_id: str):
+async def revoke_user_credential_proxy(credential_id: str, request: Request):
     """DELETE -> /user/{credential_id} (soft revoke upstream)."""
-    return await _forward_credential("DELETE", f"/user/{credential_id}")
+    return await _forward_credential(request, "DELETE", f"/user/{credential_id}")
 
 
 @app.get("/api/admin/credentials/entity")
 async def list_entity_credentials_proxy(request: Request):
     """GET -> /entity (the selected company's metadata; owner/admin)."""
     return await _forward_credential(
-        "GET", "/entity", params=dict(request.query_params)
+        request, "GET", "/entity", params=dict(request.query_params)
     )
 
 
@@ -1052,7 +1113,7 @@ async def list_entity_credentials_proxy(request: Request):
 async def create_entity_credential_proxy(data: dict, request: Request):
     """POST -> /entity (body + the caller's entity query, untouched)."""
     return await _forward_credential(
-        "POST", "/entity", body=data, params=dict(request.query_params)
+        request, "POST", "/entity", body=data, params=dict(request.query_params)
     )
 
 
@@ -1062,6 +1123,7 @@ async def rotate_entity_credential_proxy(
 ):
     """PUT -> /entity/{credential_id} (query + body forwarded)."""
     return await _forward_credential(
+        request,
         "PUT",
         f"/entity/{credential_id}",
         body=data,
@@ -1075,7 +1137,10 @@ async def revoke_entity_credential_proxy(
 ):
     """DELETE -> /entity/{credential_id} (query forwarded)."""
     return await _forward_credential(
-        "DELETE", f"/entity/{credential_id}", params=dict(request.query_params)
+        request,
+        "DELETE",
+        f"/entity/{credential_id}",
+        params=dict(request.query_params),
     )
 
 

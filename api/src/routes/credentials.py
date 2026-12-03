@@ -82,7 +82,13 @@ _ERROR_MESSAGES: dict[str, str] = {
     "scope_not_allowed": "this provider does not allow that scope",
     "invalid_scope": "invalid credential scope",
     "invalid_name": "invalid credential name",
+    "rate_limited": "too many credential writes; try again later",
 }
+
+#: The hourly budget refills in at most one hour; a refused caller is told
+#: when to come back with the same fixed interval, never with a countdown
+#: derived from another actor's rows.
+_RETRY_AFTER_SECONDS = "3600"
 
 
 def _credential_error(exc: CredentialError) -> HTTPException:
@@ -90,9 +96,13 @@ def _credential_error(exc: CredentialError) -> HTTPException:
     message = _ERROR_MESSAGES.get(exc.code, "the credential request was refused")
     if exc.field:
         message = f"{message} (field: {exc.field})"
+    headers = (
+        {"Retry-After": _RETRY_AFTER_SECONDS} if exc.status_code == 429 else None
+    )
     return HTTPException(
         status_code=exc.status_code,
         detail={"type": exc.code, "message": message, "field": exc.field},
+        headers=headers,
     )
 
 

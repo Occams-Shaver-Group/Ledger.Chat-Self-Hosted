@@ -141,6 +141,14 @@ services:
       # F68: true forbids JEV, GitHub/email publication and the LLM vault;
       # LLM_API_URL must then be loopback/private/.local.
       DISABLE_EXTERNAL_EGRESS: ${DISABLE_EXTERNAL_EGRESS:-false}
+      # F5 credential vault: base64 of exactly 32 random bytes. Empty means
+      # the vault is unavailable for writes (metadata reads still work);
+      # generate with api/.venv/bin/python scripts/generate_credentials_key.py.
+      # Supply it through the deployment secret store, never a committed file.
+      CREDENTIALS_MASTER_KEY: ${CREDENTIALS_MASTER_KEY:-}
+      CREDENTIALS_MASTER_KEY_ID: ${CREDENTIALS_MASTER_KEY_ID:-v1}
+      # Per-actor credential writes per hour (default 30, clamp 1..1000).
+      CREDENTIAL_WRITE_LIMIT_PER_HOUR: ${CREDENTIAL_WRITE_LIMIT_PER_HOUR:-30}
       # Auth: generate with scripts/gen-jwt-keys.sh and paste the two
       # one-line values into .env (\n escapes are expanded by the app).
       JWT_PRIVATE_KEY: ${JWT_PRIVATE_KEY:?JWT_PRIVATE_KEY is required (run scripts/gen-jwt-keys.sh; see .env.example)}
@@ -317,6 +325,10 @@ services:
       LLM_API_URL: ${LLM_API_URL:-https://api.deepseek.com/v1/chat/completions}
       LLM_MODEL: ${LLM_MODEL:-deepseek-flash}
       DISABLE_EXTERNAL_EGRESS: ${DISABLE_EXTERNAL_EGRESS:-false}
+      # F5: extra origins allowed to make credential writes through this
+      # proxy, comma-separated (e.g. https://app.example.com). Empty means
+      # same-origin only; there is no wildcard.
+      CHATUI_ALLOWED_ORIGINS: ${CHATUI_ALLOWED_ORIGINS:-}
     volumes:
       - chat_ui_data:/app/data
     depends_on:
