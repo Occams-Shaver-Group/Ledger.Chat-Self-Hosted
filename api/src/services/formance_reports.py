@@ -9,10 +9,14 @@ returned silently.
 Data sources (exact F8/F2 conventions):
 
 - Balance-based reports (BS, TB) read ``formance_client.get_balances``: the
-  address balance equals debits − credits in integer pence. Credit-nature
-  accounts therefore carry NEGATIVE Formance balances and the recipes negate
-  them for presentation (BS liabilities/equity positive; TB two-column by
-  sign).
+  address balance equals debits − credits in integer pence (F9's ×100
+  convention), keyed PER ASSET.  Credit-nature accounts therefore carry
+  NEGATIVE Formance balances and the recipes negate them for presentation
+  (BS liabilities/equity positive; TB two-column by sign).  A code holding
+  a nonzero balance in two assets has no single figure: the engine refuses
+  it (``ReportEngineError`` naming the code and assets) rather than net
+  pence against cents.  Single-asset codes — every existing book — report
+  exactly as before.
 - Flow-based reports (P&L, CF, funds) read ``formance_client.list_transactions``
   following the cursor (page_size 500, same pagination as the F2 parity
   verifier), keep only transactions whose ``metadata.transaction_id`` belongs
@@ -76,9 +80,10 @@ from src.models.contact import Contact
 from src.models.transaction import Posting, Transaction
 from src.services.formance_client import formance_client
 from src.services.ledger_parity import (
+    DEFAULT_EXPECTED_ASSET,
     IN_SCOPE_STATUSES,
     _decimal_to_pence,
-    _parse_balances,
+    _parse_balances_by_asset,
 )
 
 __all__ = [
@@ -379,7 +384,7 @@ async def _period_flows(
     *,
     transactions: Optional[list[dict[str, Any]]] = None,
 ) -> tuple[dict[str, int], dict[str, int]]:
-    """Per-code (debit, credit) flows in pence for the scoped period.
+    """Per-code (debit, credit) flows in pence (F9's ×100) for the period.
 
     Scope: ``metadata.transaction_id`` in the Postgres posted/reversed set.
     Period: Python-side filter on the mirror ``timestamp`` (a missing or
@@ -387,9 +392,16 @@ async def _period_flows(
     ``destination`` account is debited and the ``source`` account credited.
     ``transactions`` lets a caller that already fetched the ledger hand the
     rows in instead of paying for a second full scan.
+
+    Flows accumulate PER ``(code, asset)`` and fold per code only at the
+    end.  A code flowing nonzero amounts in more than one asset has no
+    single figure — a P&L line cannot be pence plus cents — so it is
+    refused by name (``ReportEngineError``).  A single-asset book folds to
+    exactly the values this function has always returned, byte-identical.
+    A posting with no asset is the legacy two-decimal mirror row (``GBP/2``).
     """
-    debit: dict[str, int] = defaultdict(int)
-    credit: dict[str, int] = defaultdict(int)
+    debit_by_asset: dict[tuple[str, str], int] = defaultdict(int)
+    credit_by_asset: dict[tuple[str, str], int] = defaultdict(int)
     start, end = _period_window(period_start, period_end)
     rows = (
         transactions
@@ -418,13 +430,21 @@ async def _period_flows(
                 raise ReportEngineError(
                     f"unparseable posting amount {posting.get('amount')!r}: {exc}"
                 ) from exc
+            asset = str(posting.get("asset") or DEFAULT_EXPECTED_ASSET)
             source = str(posting.get("source") or "")
             destination = str(posting.get("destination") or "")
             if source:
-                credit[source] += amount
+                credit_by_asset[(source, asset)] += amount
             if destination:
-                debit[destination] += amount
-    return dict(debit), dict(credit)
+                debit_by_asset[(destination, asset)] += amount
+    _refuse_multi_asset(debit_by_asset, credit_by_asset)
+    debit: dict[str, int] = {}
+    for (code, _asset), amount in debit_by_asset.items():
+        debit[code] = debit.get(code, 0) + amount
+    credit: dict[str, int] = {}
+    for (code, _asset), amount in credit_by_asset.items():
+        credit[code] = credit.get(code, 0) + amount
+    return debit, credit
 
 
 def _check_flow_codes(
@@ -440,8 +460,8 @@ def _check_flow_codes(
 
 def _post_cutoff_flows(
     transactions: list[dict[str, Any]], cutoff: datetime
-) -> dict[str, int]:
-    """Net balance effect (debits − credits) of postings dated after ``cutoff``.
+) -> dict[tuple[str, str], int]:
+    """Net balance effect (debits − credits) after ``cutoff``, PER (code, asset).
 
     The mirror ``timestamp`` carries the transaction's effective date, and
     ``get_balances`` is the running sum of every posting, so subtracting
@@ -450,8 +470,14 @@ def _post_cutoff_flows(
     the cutoff (the same convention ``_period_flows`` uses for the period
     window): the posting stays in the as-at snapshot rather than being
     silently dropped.
+
+    The result is keyed by code AND asset: the adjustment is applied to the
+    balance of the SAME asset the posting moved.  Folding it to one number
+    per code first would subtract a USD flow from a GBP balance — the exact
+    cross-asset arithmetic this engine must refuse.  A posting with no
+    asset is the legacy two-decimal mirror row and books to ``GBP/2``.
     """
-    delta: dict[str, int] = defaultdict(int)
+    delta: dict[tuple[str, str], int] = defaultdict(int)
     for tx in transactions:
         if not isinstance(tx, dict):
             continue
@@ -467,13 +493,44 @@ def _post_cutoff_flows(
                 raise ReportEngineError(
                     f"unparseable posting amount {posting.get('amount')!r}: {exc}"
                 ) from exc
+            asset = str(posting.get("asset") or DEFAULT_EXPECTED_ASSET)
             source = str(posting.get("source") or "")
             destination = str(posting.get("destination") or "")
             if source:
-                delta[source] -= amount
+                delta[(source, asset)] -= amount
             if destination:
-                delta[destination] += amount
+                delta[(destination, asset)] += amount
     return dict(delta)
+
+
+def _refuse_multi_asset(*maps: dict[tuple[str, str], int]) -> None:
+    """Refuse a code whose money cannot be expressed as one figure.
+
+    Each map is keyed ``(code, asset)``; a code carrying a nonzero value in
+    more than one asset — across ALL the maps given — has no single amount:
+    adding pence to cents is not a total.  The error names the code and
+    every asset involved, because the fix is a decision (split the account,
+    or report per asset), never a silent sum.
+    """
+    assets_by_code: dict[str, set[str]] = defaultdict(set)
+    for amounts in maps:
+        for (code, asset), minor in amounts.items():
+            if minor != 0:
+                assets_by_code[code].add(asset)
+    offenders = {
+        code: assets
+        for code, assets in assets_by_code.items()
+        if len(assets) > 1
+    }
+    if offenders:
+        raise ReportEngineError(
+            "cannot express one figure for a code holding unlike assets: "
+            + "; ".join(
+                f"{code} holds {', '.join(sorted(assets))}"
+                for code, assets in sorted(offenders.items())
+            )
+            + " — refusing to sum minor units across assets"
+        )
 
 
 async def _ledger_balances(
@@ -490,8 +547,20 @@ async def _ledger_balances(
     after end-of-day ``as_at``. ``as_at=None`` keeps the raw current
     balance read. ``transactions`` lets a caller that already fetched the
     ledger hand the rows in instead of paying for a second full scan.
+
+    Balances are read and adjusted PER ``(code, asset)`` and never netted
+    across assets: if any code carries a nonzero balance (or a nonzero
+    post-cutoff flow) in more than one asset, there is no honest single
+    figure for it and the report is refused with
+    :class:`ReportEngineError` naming the code and the assets.  A code that
+    holds one asset — every existing book — folds to exactly the pence
+    figure this function has always returned, byte-identical: the same
+    tolerant parse, the same values, the same report output.
     """
-    balances = dict(_parse_balances(await formance_client.get_balances(ledger)))
+    per_asset = dict(
+        _parse_balances_by_asset(await formance_client.get_balances(ledger))
+    )
+    flows: dict[tuple[str, str], int] = {}
     if as_at is not None:
         cutoff = datetime.combine(
             as_at, time(23, 59, 59, 999999), tzinfo=timezone.utc
@@ -501,8 +570,14 @@ async def _ledger_balances(
             if transactions is not None
             else await _list_all_transactions(ledger)
         )
-        for code, delta in _post_cutoff_flows(rows, cutoff).items():
-            balances[code] = balances.get(code, 0) - delta
+        flows = _post_cutoff_flows(rows, cutoff)
+        for (code, asset), delta in flows.items():
+            key = (code, asset)
+            per_asset[key] = per_asset.get(key, 0) - delta
+    _refuse_multi_asset(per_asset, flows)
+    balances: dict[str, int] = {}
+    for (code, _asset), minor in per_asset.items():
+        balances[code] = balances.get(code, 0) + minor
     unknown = sorted(set(balances) - set(class_map))
     if unknown:
         raise ReportEngineError(

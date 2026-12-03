@@ -487,8 +487,18 @@ async def test_sabotage_foreign_address_flagged(monkeypatch) -> None:
 
         assert report.ok is False
         assert report.foreign_addresses == [
-            {"kind": "foreign_address", "address": "8888", "value": 100},
-            {"kind": "foreign_address", "address": "9999", "value": -100},
+            {
+                "kind": "foreign_address",
+                "address": "8888",
+                "assets": {GBP: 100},
+                "value": 100,
+            },
+            {
+                "kind": "foreign_address",
+                "address": "9999",
+                "assets": {GBP: -100},
+                "value": -100,
+            },
         ]
         assert len(report.orphans_in_formance) == 1
         assert report.balance_mismatches == []

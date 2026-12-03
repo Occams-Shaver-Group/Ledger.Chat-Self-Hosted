@@ -38,6 +38,7 @@ from src.models.contact import Contact
 from src.models.entity import Entity
 from src.models.transaction import Posting, Transaction
 from src.services import formance_reports as fr
+from src.services.ledger_parity import _parse_balances
 from src.services.formance_reports import (
     LINE_ITEM_CLASSES,
     LINE_ITEM_CODES,
@@ -283,12 +284,17 @@ class ScriptedFormance:
 
     async def get_balances(self, ledger, address=None):
         self.balance_calls.append({"ledger": ledger, "address": address})
-        return {
-            "data": [
-                {"address": addr, "balances": {"GBP/2": str(value)}}
-                for addr, value in self.balances.items()
-            ]
-        }
+        data = []
+        for addr, value in self.balances.items():
+            # A dict value scripts a multi-asset account (``{asset: amount}``);
+            # a bare value keeps the legacy single ``GBP/2`` shape.
+            balances = (
+                {asset: str(amount) for asset, amount in value.items()}
+                if isinstance(value, dict)
+                else {"GBP/2": str(value)}
+            )
+            data.append({"address": addr, "balances": balances})
+        return {"data": data}
 
 
 @dataclass
@@ -2533,3 +2539,308 @@ async def test_as_at_keeps_unparseable_timestamps_in_the_snapshot(monkeypatch) -
         assert report["totals"]["equity"] == 10000
     finally:
         await world.close()
+
+
+# ---------------------------------------------------------------------------
+# Unlike assets are never netted: balances are read PER (code, asset)
+# ---------------------------------------------------------------------------
+
+# The refactor keeps the single-asset arithmetic IDENTICAL: the result is the
+# same tolerant pence fold the engine always used. A code holding two assets
+# has no single figure, so the engine refuses it by name instead of inventing
+# a total (see Contract — parity and reports must not sum unlike assets).
+
+
+async def test_ledger_balances_single_asset_is_byte_identical(monkeypatch) -> None:
+    """Every existing book (one asset per code) reports exactly as before.
+
+    Locks the refactor to a pure fold: ``_ledger_balances`` must equal
+    ``dict(_parse_balances(raw))`` — the very expression the old
+    implementation returned — for a single-asset ledger.
+    """
+    raw = {
+        "data": [
+            {"address": "1000", "balances": {GBP: "100.00"}},
+            {"address": "3000", "balances": {GBP: "-100.00"}},
+        ]
+    }
+    fake = ScriptedFormance(balances={"1000": "100.00", "3000": "-100.00"})
+    monkeypatch.setattr("src.services.formance_reports.formance_client", fake)
+    class_map = {"1000": "Asset (Bank)", "3000": "Equity (Equity)"}
+
+    balances = await fr._ledger_balances("main", class_map)
+
+    assert balances == {"1000": 10000, "3000": -10000}
+    assert balances == dict(_parse_balances(raw))
+
+
+async def test_ledger_balances_as_at_single_asset_unchanged(monkeypatch) -> None:
+    """The as-at adjustment keeps the old per-code pence values exactly."""
+    fake = ScriptedFormance(
+        transactions=[
+            {
+                "txid": 1,
+                "timestamp": "2026-06-01T09:00:00+00:00",
+                "postings": [
+                    {
+                        "source": "4000",
+                        "destination": "1100",
+                        "amount": "50.00",
+                        "asset": GBP,
+                    }
+                ],
+            }
+        ],
+        balances={
+            "1000": "100.00",
+            "1100": "50.00",
+            "3000": "-100.00",
+            "4000": "-50.00",
+        },
+    )
+    monkeypatch.setattr("src.services.formance_reports.formance_client", fake)
+    class_map = {
+        "1000": "Asset (Bank)",
+        "1100": "Asset (CurrentAsset)",
+        "3000": "Equity (Equity)",
+        "4000": "Revenue (Revenue)",
+    }
+
+    balances = await fr._ledger_balances(
+        "main", class_map, as_at=date(2026, 3, 31)
+    )
+
+    # The June sale is subtracted from the March snapshot, per code pence —
+    # the same numbers generate_bs/generate_tb have always produced.
+    assert balances == {"1000": 10000, "1100": 0, "3000": -10000, "4000": 0}
+
+
+async def test_ledger_balances_refuses_a_code_holding_two_assets(
+    monkeypatch,
+) -> None:
+    """GBP pence and USD cents for one code: refuse, naming code + assets."""
+    fake = ScriptedFormance(
+        balances={"1000": {GBP: "100.00", "USD/2": "50.00"}}
+    )
+    monkeypatch.setattr("src.services.formance_reports.formance_client", fake)
+
+    with pytest.raises(ReportEngineError) as excinfo:
+        await fr._ledger_balances("main", {"1000": "Asset (Bank)"})
+
+    message = str(excinfo.value)
+    assert "1000" in message
+    assert GBP in message
+    assert "USD/2" in message
+
+
+async def test_ledger_balances_allows_two_assets_on_different_codes(
+    monkeypatch,
+) -> None:
+    """A multi-asset ledger is fine while each CODE holds one asset."""
+    fake = ScriptedFormance(
+        balances={"1000": {GBP: "100.00"}, "1100": {"USD/2": "50.00"}}
+    )
+    monkeypatch.setattr("src.services.formance_reports.formance_client", fake)
+    class_map = {"1000": "Asset (Bank)", "1100": "Asset (CurrentAsset)"}
+
+    balances = await fr._ledger_balances("main", class_map)
+
+    assert balances == {"1000": 10000, "1100": 5000}
+
+
+def test_post_cutoff_flows_are_keyed_per_code_and_asset() -> None:
+    """The as-at adjustment never folds a GBP flow with a USD flow."""
+    cutoff = datetime(2026, 3, 31, 23, 59, 59, 999999, tzinfo=UTC)
+    rows = [
+        {
+            "timestamp": "2026-06-01T09:00:00+00:00",
+            "postings": [
+                {
+                    "source": "3000",
+                    "destination": "1000",
+                    "amount": "10.00",
+                    "asset": GBP,
+                }
+            ],
+        },
+        {
+            "timestamp": "2026-06-01T09:00:00+00:00",
+            "postings": [
+                {
+                    "source": "3000",
+                    "destination": "1100",
+                    "amount": "5.00",
+                    "asset": "USD/2",
+                }
+            ],
+        },
+    ]
+
+    assert fr._post_cutoff_flows(rows, cutoff) == {
+        ("3000", GBP): -1000,
+        ("1000", GBP): 1000,
+        ("3000", "USD/2"): -500,
+        ("1100", "USD/2"): 500,
+    }
+
+
+async def test_ledger_balances_refuses_multi_asset_as_at_flows(
+    monkeypatch,
+) -> None:
+    """A post-cutoff FLOW in two assets for one code is unexpressible too.
+
+    The current balances here hold one asset per code; only the as-at
+    adjustment carries GBP and USD for 1000.  The refusal must come from
+    the flow, not the balance read.
+    """
+    fake = ScriptedFormance(
+        transactions=[
+            {
+                "txid": 1,
+                "timestamp": "2026-06-01T09:00:00+00:00",
+                "postings": [
+                    {
+                        "source": "3000",
+                        "destination": "1000",
+                        "amount": "10.00",
+                        "asset": GBP,
+                    }
+                ],
+            },
+            {
+                "txid": 2,
+                "timestamp": "2026-06-01T09:00:00+00:00",
+                "postings": [
+                    {
+                        "source": "4000",
+                        "destination": "1000",
+                        "amount": "5.00",
+                        "asset": "USD/2",
+                    }
+                ],
+            },
+        ],
+        balances={
+            "1000": {GBP: "100.00"},
+            "3000": {GBP: "-100.00"},
+            "4000": {"USD/2": "-500.00"},
+        },
+    )
+    monkeypatch.setattr("src.services.formance_reports.formance_client", fake)
+    class_map = {
+        "1000": "Asset (Bank)",
+        "3000": "Equity (Equity)",
+        "4000": "Revenue (Revenue)",
+    }
+
+    with pytest.raises(ReportEngineError) as excinfo:
+        await fr._ledger_balances("main", class_map, as_at=date(2026, 3, 31))
+
+    message = str(excinfo.value)
+    assert "1000" in message
+    assert GBP in message
+    assert "USD/2" in message
+
+
+async def test_period_flows_single_asset_values_unchanged() -> None:
+    """The P&L flow fold is byte-identical for a single-asset book."""
+    rows = [
+        {
+            "metadata": {"transaction_id": "t1"},
+            "timestamp": "2026-06-01T09:00:00+00:00",
+            "postings": [
+                {
+                    "source": "4000",
+                    "destination": "1000",
+                    "amount": "10.00",
+                    "asset": GBP,
+                }
+            ],
+        }
+    ]
+
+    debit, credit = await fr._period_flows(
+        "main", {"t1"}, None, None, transactions=rows
+    )
+
+    assert debit == {"1000": 1000}
+    assert credit == {"4000": 1000}
+
+
+async def test_period_flows_refuses_a_code_with_flows_in_two_assets() -> None:
+    """A P&L line cannot be pence plus cents: refuse, naming code + assets."""
+    rows = [
+        {
+            "metadata": {"transaction_id": "t1"},
+            "timestamp": "2026-06-01T09:00:00+00:00",
+            "postings": [
+                {
+                    "source": "4000",
+                    "destination": "1000",
+                    "amount": "10.00",
+                    "asset": GBP,
+                },
+                {
+                    "source": "4000",
+                    "destination": "1000",
+                    "amount": "5.00",
+                    "asset": "USD/2",
+                },
+            ],
+        }
+    ]
+
+    with pytest.raises(ReportEngineError) as excinfo:
+        await fr._period_flows("main", {"t1"}, None, None, transactions=rows)
+
+    message = str(excinfo.value)
+    assert "4000" in message
+    assert "1000" in message
+    assert GBP in message
+    assert "USD/2" in message
+
+
+async def test_ledger_balances_legacy_plain_amount_shape_unchanged(
+    monkeypatch,
+) -> None:
+    """The older plain-amount balance payload still reads as pence.
+
+    A plain amount has no asset key; it is the historical two-decimal mirror
+    row, so it books to ``GBP/2`` and an as-at GBP flow adjusts it (rather
+    than looking like a second asset and tripping the refusal).
+    """
+
+    class _LegacyFormance:
+        async def get_balances(self, ledger, address=None):
+            return {"data": {"1000": "1.00", "3000": "-1.00"}}
+
+        async def list_transactions(self, ledger, page_size=None, after=None):
+            return {
+                "cursor": {"hasMore": False},
+                "data": [
+                    {
+                        "txid": 1,
+                        "timestamp": "2026-06-01T09:00:00+00:00",
+                        "postings": [
+                            {
+                                "source": "3000",
+                                "destination": "1000",
+                                "amount": "0.50",
+                            }
+                        ],
+                    }
+                ],
+            }
+
+    monkeypatch.setattr(
+        "src.services.formance_reports.formance_client", _LegacyFormance()
+    )
+    class_map = {"1000": "Asset (Bank)", "3000": "Equity (Equity)"}
+
+    assert await fr._ledger_balances("main", class_map) == {
+        "1000": 100,
+        "3000": -100,
+    }
+    assert await fr._ledger_balances(
+        "main", class_map, as_at=date(2026, 3, 31)
+    ) == {"1000": 50, "3000": -50}

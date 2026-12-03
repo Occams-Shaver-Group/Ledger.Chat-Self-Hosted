@@ -19,7 +19,11 @@ Contract F13 hardening (the 7 F2 verifier gaps):
    row claiming an id yields a ``duplicate_rows`` entry (both txids listed)
    and EVERY candidate row is diffed — each mismatch gets its own entry.
 5. A Formance balance address not resolvable to a COA code is a
-   ``foreign_addresses`` entry with its value.
+   ``foreign_addresses`` entry carrying its per-asset balances in
+   ``assets``: ``{"kind": "foreign_address", "address", "assets":
+   {asset: minor}}``.  ``value`` is present ONLY when the address holds a
+   single asset (an address holding GBP and USD has no single figure, so a
+   cross-asset sum is never reported).
 6. Strict parsing rejects balance strings with more than 2 decimal places as
    ``parse_errors`` instead of truncating (1.005 no longer reads as 100).
 7. Balances are parsed per asset AT THAT ASSET'S OWN PRECISION and expected
@@ -87,7 +91,9 @@ class ParityReport:
       duplicate_rows:       {"kind": "duplicate", "transaction_id", "reference",
                              "txids": [<every claiming Formance txid>],
                              "indices": [<position of each row in the group>]}
-      foreign_addresses:    {"kind": "foreign_address", "address", "value"}
+      foreign_addresses:    {"kind": "foreign_address", "address",
+                             "assets": {asset: minor},  # nonzero assets only
+                             "value": <present ONLY for a single-asset address>}
       foreign_assets:       {"kind": "foreign_asset", "address", "asset", "value"}
       missing_balance_addresses: {"kind": "missing_balance", "address"}
     """
@@ -293,32 +299,28 @@ def _parse_balances_strict(
     return balances, parse_errors, foreign_assets
 
 
-def _parse_balances(
-    raw: Any,
-    strict: bool = False,
-    expected_assets: Optional[set[str]] = None,
-) -> dict[str, int] | tuple[dict[str, int], list[dict[str, Any]], list[dict[str, Any]]]:
-    """Extract ``address -> total pence`` from ``get_balances``.
+def _parse_balances_by_asset(raw: Any) -> dict[tuple[str, str], int]:
+    """Tolerant per-``(address, asset)`` parse of ``get_balances``.
 
-    Default (tolerant — F9's report engine and every existing caller): sums
-    every asset per address with :func:`_safe_pence`, garbage degrading to 0
-    and sub-penny values truncating; the behavior is unchanged.
+    Each value converts through :func:`_safe_pence` — F9's tolerant rule:
+    garbage degrades to 0 and a sub-penny value truncates — and is keyed by
+    its OWN asset.  A legacy plain amount (no asset key) is the two-decimal
+    shape the mirror always wrote, so it keys ``GBP/2`` — the same default
+    the posting path and ``_post_cutoff_flows`` use.  Nothing is summed
+    across assets here: the flat ``address -> pence`` view
+    (:func:`_parse_balances`) is a FOLD of this map, and a caller that must
+    not net unlike units (the report engine) reads the map instead of the
+    fold.
 
-    ``strict=True`` switches to the strict parse: only the expected
-    assets contribute to the returned balances (each value converted at its
-    own asset's precision) and the caller additionally receives the
-    ``parse_errors`` and ``foreign_assets`` findings as
-    ``(balances, parse_errors, foreign_assets)``.
+    Returns ``{(address, asset): minor units}``.
     """
-    if strict:
-        return _parse_balances_strict(raw, expected_assets or {DEFAULT_EXPECTED_ASSET})
     if not isinstance(raw, dict):
         return {}
     data = raw.get("data", raw)
     if isinstance(data, dict):
         data = data.get("balances", data)
 
-    out: dict[str, int] = {}
+    out: dict[tuple[str, str], int] = {}
     if isinstance(data, list):
         for item in data:
             if not isinstance(item, dict):
@@ -328,18 +330,50 @@ def _parse_balances(
                 continue
             key = str(address)
             if isinstance(item.get("balances"), dict):
-                for raw_value in item["balances"].values():
-                    out[key] = out.get(key, 0) + _safe_pence(raw_value)
+                for asset, raw_value in item["balances"].items():
+                    out_key = (key, str(asset))
+                    out[out_key] = out.get(out_key, 0) + _safe_pence(raw_value)
             elif "amount" in item:
-                out[key] = out.get(key, 0) + _safe_pence(item["amount"])
+                out_key = (key, DEFAULT_EXPECTED_ASSET)
+                out[out_key] = out.get(out_key, 0) + _safe_pence(item["amount"])
     elif isinstance(data, dict):
         for address, value in data.items():
             key = str(address)
             if isinstance(value, dict):
-                for raw_value in value.values():
-                    out[key] = out.get(key, 0) + _safe_pence(raw_value)
+                for asset, raw_value in value.items():
+                    out_key = (key, str(asset))
+                    out[out_key] = out.get(out_key, 0) + _safe_pence(raw_value)
             else:
-                out[key] = out.get(key, 0) + _safe_pence(value)
+                out_key = (key, DEFAULT_EXPECTED_ASSET)
+                out[out_key] = out.get(out_key, 0) + _safe_pence(value)
+    return out
+
+
+def _parse_balances(
+    raw: Any,
+    strict: bool = False,
+    expected_assets: Optional[set[str]] = None,
+) -> dict[str, int] | tuple[dict[str, int], list[dict[str, Any]], list[dict[str, Any]]]:
+    """Extract ``address -> total pence`` from ``get_balances``.
+
+    Default (tolerant — F9's report engine and every existing caller): every
+    asset per address is converted with :func:`_safe_pence` and folded into
+    one value — garbage degrades to 0, sub-penny values truncate, and a
+    single-asset address (every real book) is exactly that asset's pence.
+    The fold is literally :func:`_parse_balances_by_asset` summed per
+    address, so the tolerant values are unchanged from before.
+
+    ``strict=True`` switches to the strict parse: only the expected
+    assets contribute to the returned balances (each value converted at its
+    own asset's precision) and the caller additionally receives the
+    ``parse_errors`` and ``foreign_assets`` findings as
+    ``(balances, parse_errors, foreign_assets)``.
+    """
+    if strict:
+        return _parse_balances_strict(raw, expected_assets or {DEFAULT_EXPECTED_ASSET})
+    out: dict[str, int] = {}
+    for (address, _asset), minor in _parse_balances_by_asset(raw).items():
+        out[address] = out.get(address, 0) + minor
     return out
 
 
@@ -585,12 +619,10 @@ async def verify_parity(
     per_asset_balances, parse_errors, foreign_assets = (
         _parse_balances_per_asset(balances_response, expected_assets)
     )
-    # Flat address -> minor units, for the address-level checks below.
-    formance_balances: dict[str, int] = {}
-    for (address, _asset), minor in per_asset_balances.items():
-        formance_balances[address] = formance_balances.get(address, 0) + minor
-
-    seen_addresses = set(formance_balances)
+    # Addresses seen in the balance read come from the per-asset keys — the
+    # cross-asset sum is deliberately never computed, even just to test
+    # presence.
+    seen_addresses = {address for (address, _asset) in per_asset_balances}
     seen_addresses.update(f["address"] for f in foreign_assets)
     seen_addresses.update(e["address"] for e in parse_errors)
 
@@ -601,25 +633,57 @@ async def verify_parity(
             {"kind": "missing_balance", "address": address}
         )
 
-    def total_for(address: str) -> int:
-        return formance_balances.get(address, 0) + sum(
-            f["value"] for f in foreign_assets if f["address"] == address
-        )
+    def assets_at(address: str) -> dict[str, int]:
+        """Nonzero per-asset balances at ONE address, never their total.
+
+        An address holding GBP and USD has no single number: adding pence to
+        cents is not a total.  Every question below therefore asks "does ANY
+        asset hold a nonzero balance", which is the only question a
+        cross-asset sum cannot answer wrongly.  Foreign assets are included
+        because they are money at that address too.
+        """
+        out: dict[str, int] = {}
+        for (addr, asset), minor in per_asset_balances.items():
+            if addr == address and minor != 0:
+                out[asset] = out.get(asset, 0) + minor
+        for finding in foreign_assets:
+            if finding["address"] == address and finding["value"] != 0:
+                out[finding["asset"]] = (
+                    out.get(finding["asset"], 0) + finding["value"]
+                )
+        return out
 
     # Gap 5: every balance address not resolvable to a COA code is foreign.
+    # The entry carries the PER-ASSET balances plus, for an address holding
+    # exactly one asset, the legacy ``value`` key.  A multi-asset address
+    # OMITS ``value``: it has no single figure, and inventing a cross-asset
+    # sum would be a number in no currency at all.
     for address in sorted(seen_addresses):
         if address not in code_to_account:
-            foreign_addresses.append(
-                {
-                    "kind": "foreign_address",
-                    "address": address,
-                    "value": total_for(address),
-                }
-            )
+            present_assets = {
+                asset
+                for (addr, asset) in per_asset_balances
+                if addr == address
+            } | {
+                finding["asset"]
+                for finding in foreign_assets
+                if finding["address"] == address
+            }
+            assets = assets_at(address)
+            entry = {
+                "kind": "foreign_address",
+                "address": address,
+                "assets": assets,
+            }
+            if len(present_assets) == 1:
+                entry["value"] = assets.get(next(iter(present_assets)), 0)
+            foreign_addresses.append(entry)
 
     # Gap 2: the balance universe is every COA account with an in-scope
     # posting (posted+reversed), regardless of is_active, plus every COA
-    # account Formance holds a nonzero balance for.
+    # account Formance holds a nonzero balance for.  "Nonzero" is PER
+    # ASSET: an address of +100 GBP and -100 USD nets to zero but plainly
+    # holds money, so a sum-based test would silently drop its drift.
     universe: list[Account] = [
         a for a in accounts if a.id in expected_assets_by_account
     ]
@@ -628,7 +692,7 @@ async def verify_parity(
         account = code_to_account.get(address)
         if account is None or account.id in universe_ids:
             continue
-        if total_for(address) != 0:
+        if assets_at(address):
             universe.append(account)
             universe_ids.add(account.id)
 
@@ -647,19 +711,26 @@ async def verify_parity(
         }
         account_assets = expected_assets_by_account.get(account.id)
         if not account_assets:
-            # No in-scope postings: any expected-asset balance is drift
-            # (the pre-multi-asset behavior, byte-identical for GBP rows).
-            actual = sum(actuals.values())
-            if actual != 0:
-                balance_mismatches.append(
-                    {
-                        "kind": "balance",
-                        "account_id": str(account.id),
-                        "account_code": account.code,
-                        "expected": 0,
-                        "actual": actual,
-                    }
-                )
+            # No in-scope postings: a nonzero balance in ANY asset is drift
+            # (expected 0 in each).  Reported PER ASSET — a single nonzero
+            # asset keeps the legacy entry shape (no ``asset`` key), while
+            # several assets each get their own entry naming the asset.
+            # Summing first would let +100 GBP and -100 USD cancel into a
+            # "no drift" that is not true in either currency.
+            nonzero = {
+                asset: value for asset, value in actuals.items() if value != 0
+            }
+            for asset in sorted(nonzero):
+                entry = {
+                    "kind": "balance",
+                    "account_id": str(account.id),
+                    "account_code": account.code,
+                    "expected": 0,
+                    "actual": nonzero[asset],
+                }
+                if len(nonzero) > 1:
+                    entry["asset"] = asset
+                balance_mismatches.append(entry)
             continue
         multi = len(account_assets) > 1
         for asset in sorted(account_assets):

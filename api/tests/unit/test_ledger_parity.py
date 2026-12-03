@@ -1235,7 +1235,12 @@ async def test_foreign_balance_address_flagged() -> None:
 
     assert report.ok is False
     assert report.foreign_addresses == [
-        {"kind": "foreign_address", "address": "9999", "value": 100}
+        {
+            "kind": "foreign_address",
+            "address": "9999",
+            "assets": {GBP: 100},
+            "value": 100,
+        }
     ]
     assert report.balance_mismatches == []
     assert "foreign addresses" in report.summary
@@ -1273,7 +1278,12 @@ async def test_foreign_address_with_zero_value_still_flagged() -> None:
 
     assert report.ok is False
     assert report.foreign_addresses == [
-        {"kind": "foreign_address", "address": "9999", "value": 0}
+        {
+            "kind": "foreign_address",
+            "address": "9999",
+            "assets": {},
+            "value": 0,
+        }
     ]
 
 
@@ -1729,6 +1739,181 @@ async def test_expected_balances_are_compared_per_account_and_asset() -> None:
             "account_code": "4000",
             "expected": -10000,
             "actual": -15000,
+            "asset": "USD/2",
+        },
+    ]
+
+
+# ---------------------------------------------------------------------------
+# One account reused across entries with two different assets
+# ---------------------------------------------------------------------------
+
+
+def _two_asset_setup(
+    *extra_accounts: Account,
+) -> tuple[FakeSession, Account, Account, dict]:
+    """``1000`` used in a GBP entry AND a USD entry; ``4000`` is the other leg.
+
+    Two assets in one ENTRY are forbidden (``validate_one_asset_per_account``);
+    across entries they are legal, and the balance comparison must keep the
+    two per-asset balances apart.
+    """
+    bank = make_account("1000")
+    revenue = make_account("4000")
+    gbp_tx = make_transaction(
+        "JE-GBP-0001",
+        "posted",
+        [make_posting(bank, debit=10000), make_posting(revenue, credit=10000)],
+    )
+    usd_tx = make_transaction(
+        "JE-USD-0001",
+        "posted",
+        [make_posting(bank, debit=5000), make_posting(revenue, credit=5000)],
+        currency="USD",
+    )
+    for posting in usd_tx.postings:
+        posting.asset = "USD/2"
+    db = FakeSession(
+        transactions=[gbp_tx, usd_tx],
+        accounts=[bank, revenue, *extra_accounts],
+    )
+    mirrors = list_response(
+        f_tx(
+            1,
+            "JE-GBP-0001",
+            str(gbp_tx.id),
+            [{"source": "4000", "destination": "1000", "amount": "100.00", "asset": GBP}],
+        ),
+        f_tx(
+            2,
+            "JE-USD-0001",
+            str(usd_tx.id),
+            [
+                {
+                    "source": "4000",
+                    "destination": "1000",
+                    "amount": "50.00",
+                    "asset": "USD/2",
+                }
+            ],
+        ),
+    )
+    return db, bank, revenue, mirrors
+
+
+async def test_parity_two_assets_across_two_entries_reports_ok() -> None:
+    """Matching per-asset balances pass: GBP 100 for one entry, USD 50 for
+    the other, compared independently — no summed-total false result."""
+    db, _bank, _revenue, mirrors = _two_asset_setup()
+    balances = {
+        "data": [
+            {"address": "1000", "balances": {GBP: "100.00", "USD/2": "50.00"}},
+            {"address": "4000", "balances": {GBP: "-100.00", "USD/2": "-50.00"}},
+        ]
+    }
+
+    report = await run_verify(db, client_mock(mirrors, balances))
+
+    assert report.ok is True
+    assert report.balance_mismatches == []
+    assert report.foreign_assets == []
+    assert report.summary.startswith("Ledger parity OK")
+
+
+async def test_parity_two_asset_account_names_only_the_wrong_asset() -> None:
+    """Make ONE asset wrong: exactly one mismatch, naming USD/2.
+
+    GBP still matches, so the report must not blame it — and must not report
+    a single "total" mismatch either.
+    """
+    db, bank, _revenue, mirrors = _two_asset_setup()
+    balances = {
+        "data": [
+            # GBP is right; USD is 50.00 expected but 60.00 held.
+            {"address": "1000", "balances": {GBP: "100.00", "USD/2": "60.00"}},
+            {"address": "4000", "balances": {GBP: "-100.00", "USD/2": "-50.00"}},
+        ]
+    }
+
+    report = await run_verify(db, client_mock(mirrors, balances))
+
+    assert report.ok is False
+    assert report.balance_mismatches == [
+        {
+            "kind": "balance",
+            "account_id": str(bank.id),
+            "account_code": "1000",
+            "expected": 5000,
+            "actual": 6000,
+            "asset": "USD/2",
+        }
+    ]
+
+
+async def test_foreign_address_carries_per_asset_balances_not_a_sum() -> None:
+    """A multi-asset foreign address has NO ``value`` key — there is no
+    single number, and a cross-asset sum would be in no currency."""
+    db, _bank, _revenue, mirrors = _two_asset_setup()
+    balances = {
+        "data": [
+            {"address": "1000", "balances": {GBP: "100.00", "USD/2": "50.00"}},
+            {"address": "4000", "balances": {GBP: "-100.00", "USD/2": "-50.00"}},
+            {"address": "9999", "balances": {GBP: "1.00", "USD/2": "2.00"}},
+        ]
+    }
+
+    report = await run_verify(db, client_mock(mirrors, balances))
+
+    assert report.ok is False
+    assert report.foreign_addresses == [
+        {
+            "kind": "foreign_address",
+            "address": "9999",
+            "assets": {GBP: 100, "USD/2": 200},
+        }
+    ]
+    assert "value" not in report.foreign_addresses[0]
+    assert report.balance_mismatches == []
+    assert report.foreign_assets == []
+
+
+async def test_universe_keeps_an_account_whose_assets_cancel() -> None:
+    """+100 GBP and -100 USD nets to zero but is NOT a zero balance.
+
+    The account has no in-scope postings, so it enters the universe only via
+    its Formance balance.  A sum-based inclusion test would drop it and hide
+    that BOTH currencies hold money; the per-asset rule keeps it and reports
+    each asset's drift separately.
+    """
+    dormant = make_account("5210", is_active=False)
+    db, _bank, _revenue, mirrors = _two_asset_setup(dormant)
+    balances = {
+        "data": [
+            {"address": "1000", "balances": {GBP: "100.00", "USD/2": "50.00"}},
+            {"address": "4000", "balances": {GBP: "-100.00", "USD/2": "-50.00"}},
+            # The two assets at 5210 cancel if (wrongly) summed.
+            {"address": "5210", "balances": {GBP: "1.00", "USD/2": "-1.00"}},
+        ]
+    }
+
+    report = await run_verify(db, client_mock(mirrors, balances))
+
+    assert report.ok is False
+    assert report.balance_mismatches == [
+        {
+            "kind": "balance",
+            "account_id": str(dormant.id),
+            "account_code": "5210",
+            "expected": 0,
+            "actual": 100,
+            "asset": GBP,
+        },
+        {
+            "kind": "balance",
+            "account_id": str(dormant.id),
+            "account_code": "5210",
+            "expected": 0,
+            "actual": -100,
             "asset": "USD/2",
         },
     ]
