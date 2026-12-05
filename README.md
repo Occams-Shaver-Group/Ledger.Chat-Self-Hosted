@@ -516,15 +516,13 @@ method.
 
 ## License
 
-The Licensed Work is **Business Source License 1.1** (BSL 1.1) — see
-[`LICENSE`](LICENSE). It is **source-available, not open source**.
-Licensor: **Occams-Shaver**.
+This software is licensed under the **PolyForm Noncommercial License 1.0.0** —
+see [`LICENSE`](LICENSE). Licensor: **Occams-Shaver**.
 
-You may copy, modify and make non-production use. Production use is granted,
-provided you do not offer the Licensed Work to third parties on a hosted or
-embedded basis in order to compete with Occams-Shaver's paid version(s). On
-**2030-08-11** (or the fourth anniversary of the first publicly available
-distribution of a version, whichever is earlier) the license converts to
-**AGPL-3.0-or-later**.
+You may use, change and distribute it for any **noncommercial purpose**.
+Personal use, and use by charitable, educational, public research, public
+safety or health, environmental and government organisations, are permitted
+purposes regardless of funding. **Commercial use is not granted.** For a
+commercial licence, contact the Licensor.
 
-For an alternative commercial license, contact the Licensor.
+It is **source-available, not open source**.

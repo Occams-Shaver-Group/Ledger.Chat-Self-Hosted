@@ -330,13 +330,14 @@ fi
 - [`MCP_DOCUMENTATION.md`](../../../MCP_DOCUMENTATION.md) — MCP tools
 - [`docs/COMPLIANCE.md`](../../../docs/COMPLIANCE.md) — what may and may not be claimed
 - [`docs/operations/live-deployment.md`](../../../docs/operations/live-deployment.md) — the thebrick deployment
-- [`LICENSE`](../../../LICENSE) — Business Source License 1.1
+- [`LICENSE`](../../../LICENSE) — PolyForm Noncommercial License 1.0.0
 
 ## License note
 
-The Licensed Work is **BSL 1.1** (source-available, not open source). You may
-copy, modify and make non-production use; production use is granted except for
-offering the Licensed Work to third parties on a hosted or embedded basis in
-order to compete with Occams-Shaver's paid version(s). On 2030-08-11 (or the fourth
-anniversary of the first public distribution of a version, whichever is
-earlier) it converts to AGPL-3.0-or-later. See `LICENSE`.
+This software is licensed under the **PolyForm Noncommercial License 1.0.0**.
+It is source-available, not open source. You may use, change and distribute it
+for any noncommercial purpose; personal use and use by charitable,
+educational, public research, public safety or health, environmental and
+government organisations are permitted purposes regardless of funding.
+**Commercial use is not granted** — for a commercial licence, contact the
+Licensor (Occams-Shaver). See `LICENSE`.

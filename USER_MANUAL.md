@@ -2214,4 +2214,4 @@ added to the chart. Cash-basis reports ignore the unrealised pair entirely.
 
 *Agentic Accounting v0.2.0*  
 *For issues, feature requests, or contributions, visit the repository.*  
-*License: no LICENSE file is included in this repository; terms are undecided.*
+*License: PolyForm Noncommercial License 1.0.0 — noncommercial use only.*
