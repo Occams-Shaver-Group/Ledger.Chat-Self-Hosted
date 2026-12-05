@@ -516,13 +516,20 @@ method.
 
 ## License
 
-This software is licensed under the **PolyForm Noncommercial License 1.0.0** —
-see [`LICENSE`](LICENSE). Licensor: **Occams-Shaver**.
+This software is **source-available** under the **Business Source License 1.1**
+(BSL 1.1) — see [`LICENSE`](LICENSE). Licensor: **Occams-Shaver**.
 
-You may use, change and distribute it for any **noncommercial purpose**.
-Personal use, and use by charitable, educational, public research, public
-safety or health, environmental and government organisations, are permitted
-purposes regardless of funding. **Commercial use is not granted.** For a
-commercial licence, contact the Licensor.
+Businesses and individuals may use it in production for their **own internal
+purposes** — including running their own accounting — and may **modify and
+extend it** as they need.
 
-It is **source-available, not open source**.
+You may not sell it or commercialise it. In particular you may not resell it,
+offer it (or a wrapper, derivative or modification of it) to third parties as a
+hosted, managed or remotely accessible service, or embed it in another
+application, product or service that is sold or resold.
+
+On **2030-08-11** (or the fourth anniversary of the first publicly available
+distribution of a version, whichever is earlier) the licence converts to
+**AGPL-3.0-or-later**.
+
+For a commercial licence, contact the Licensor.
