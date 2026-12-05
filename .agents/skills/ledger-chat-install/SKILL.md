@@ -334,9 +334,11 @@ fi
 
 ## License note
 
-The Licensed Work is **BSL 1.1** (source-available, not open source). You may
-copy, modify and make non-production use; production use is granted except for
-offering the Licensed Work to third parties on a hosted or embedded basis in
-order to compete with Occams-Shaver's paid version(s). On 2030-08-11 (or the fourth
-anniversary of the first public distribution of a version, whichever is
-earlier) it converts to AGPL-3.0-or-later. See `LICENSE`.
+This software is **source-available** under the **Business Source License 1.1**
+(BSL 1.1). You may use it in production for your own internal purposes and may
+modify and extend it. You may not sell or commercialise it: no resale, no
+offering it or a wrapper/derivative of it to third parties as a hosted or
+managed service, and no embedding it in another application that is sold or
+resold. On 2030-08-11 (or the fourth anniversary of the first public
+distribution of a version, whichever is earlier) it converts to
+AGPL-3.0-or-later. See `LICENSE`.

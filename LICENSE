@@ -6,30 +6,30 @@ Licensor:             Occams-Shaver
 Licensed Work:        Ledger.Chat — LLM-native double-entry accounting
                       (github.com/Occams-Shaver-Group/Ledger.Chat-Self-Hosted)
                       The Licensed Work is (c) 2026 Occams-Shaver.
-Additional Use Grant: You may make production use of the Licensed Work,
-                      provided Your use does not include offering the Licensed
-                      Work to third parties on a hosted or embedded basis in
-                      order to compete with Occams-Shaver's paid version(s) of the
-                      Licensed Work. For purposes of this license:
+Additional Use Grant: You may make production use of the Licensed Work, and
+                      modify, extend and create derivative works from it, for
+                      Your own internal business purposes, including running
+                      Your own accounting on it, provided that You do not:
 
-                      A "competitive offering" is a product or service that is
-                      offered to third parties on a paid basis, including
-                      through paid support arrangements, that significantly
-                      overlaps with the capabilities of Occams-Shaver's paid
-                      version(s) of the Licensed Work. Products or services
-                      that are not offered to third parties, or that are
-                      offered free of charge, are not competitive.
+                      (a) sell, resell, sublicense or otherwise commercialise
+                          the Licensed Work or any derivative of it;
+                      (b) offer the Licensed Work, or any derivative, wrapper
+                          or modification of it, to third parties as a hosted,
+                          managed or remotely accessible service, including
+                          accounting-as-a-service or any other SaaS offering;
+                      (c) embed or bundle the Licensed Work, in source or
+                          executable form, in another application, product or
+                          service that is sold, resold or otherwise offered to
+                          third parties; or
+                      (d) otherwise make the Licensed Work available to third
+                          parties in a way that substitutes for a commercial
+                          licence from the Licensor.
 
-                      "Hosted basis" means making the capabilities of the
-                      Licensed Work available to third parties as a managed or
-                      remotely accessible service, such as
-                      accounting-as-a-service.
-
-                      "Embedded" means including the source code or executable
-                      code of the Licensed Work in a competitive offering, or
-                      packaging the competitive offering in such a way that
-                      the Licensed Work must be accessed or downloaded for the
-                      competitive offering to operate.
+                      "Internal business purposes" means use by You and Your
+                      employees, contractors and agents in the operation of
+                      Your own business. It does not include operating the
+                      Licensed Work for, or on behalf of, third parties as a
+                      service.
 Change Date:          2030-08-11
 Change License:       GNU Affero General Public License, Version 3.0 or later
 

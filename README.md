@@ -539,15 +539,20 @@ method.
 
 ## License
 
-The Licensed Work is **Business Source License 1.1** (BSL 1.1) — see
-[`LICENSE`](LICENSE). It is **source-available, not open source**.
-Licensor: **Occams-Shaver**.
+This software is **source-available** under the **Business Source License 1.1**
+(BSL 1.1) — see [`LICENSE`](LICENSE). Licensor: **Occams-Shaver**.
 
-You may copy, modify and make non-production use. Production use is granted,
-provided you do not offer the Licensed Work to third parties on a hosted or
-embedded basis in order to compete with Occams-Shaver's paid version(s). On
-**2030-08-11** (or the fourth anniversary of the first publicly available
-distribution of a version, whichever is earlier) the license converts to
+Businesses and individuals may use it in production for their **own internal
+purposes** — including running their own accounting — and may **modify and
+extend it** as they need.
+
+You may not sell it or commercialise it. In particular you may not resell it,
+offer it (or a wrapper, derivative or modification of it) to third parties as a
+hosted, managed or remotely accessible service, or embed it in another
+application, product or service that is sold or resold.
+
+On **2030-08-11** (or the fourth anniversary of the first publicly available
+distribution of a version, whichever is earlier) the licence converts to
 **AGPL-3.0-or-later**.
 
-For an alternative commercial license, contact the Licensor.
+For a commercial licence, contact the Licensor.
