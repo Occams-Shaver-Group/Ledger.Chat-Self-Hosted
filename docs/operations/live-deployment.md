@@ -75,13 +75,15 @@ Omitting it fails loudly — every required variable uses `${VAR:?…}`.
 
 ## Migrations
 
-The live schema head is **035** (`035_bug_reports`). The
-API runs from a systemd launcher, not the Docker entrypoint, so it does
-**not** migrate itself; run alembic by hand after an rsync that adds a
-revision.
+The live schema head is **051** (`051_opening_items_void_reuse`), verified
+2026-12-06. The API runs from a systemd launcher, not the Docker entrypoint,
+so it does **not** migrate itself; run alembic by hand after an rsync that
+adds a revision.
 
-`023` was the head when this document was first written. `024`–`035` have
-been added since:
+`023` was the head when this document was first written. `024`–`051` have
+been added since (the table below stops at `035`; `alembic history` is
+authoritative for `036`–`051`, which add jurisdiction/tax, FX, settlements,
+sandbox redemptions and the Mode A opening-item tables):
 
 | Revision | What it adds |
 |---|---|
@@ -267,3 +269,9 @@ labelled `needs-human`, which means "waiting on a person".
 - **AGMT binds loopback for customers** and the tailnet for the agent's own
   store. If a customer store ever binds off-host, `AGMT_TOKEN` must be set in
   both its `agmt.env` and `/etc/ledger-chat/api.env`.
+
+## Deploy log
+
+| Date | Build | Targets | Notes |
+|---|---|---|---|
+| 2026-12-06 | `9c8135a` | `~/aa-run`, `~/aa-run-mode-a` | Full `git archive origin/main` rsync into both trees (no `--delete`); both APIs and the UI/gateway units restarted. The DB was already at `051`, so `alembic upgrade head` was a no-op. Security: deployment settings now require an owner/admin resolved against the API, and the runtime API URL override is disabled unless `API_BASE_URL_ALLOWED_ORIGINS` names the target. Verified live: a forged cookie gets 401 on `POST /api/settings` and `GET/POST /api/llm-config`, and `api_base_url` is unchanged. Backup: `/home/johnpellew/aa-backups/pre-9c8135a-20261206T205848Z` (`code.tgz` + `db.dump`). |
