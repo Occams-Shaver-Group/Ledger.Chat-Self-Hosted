@@ -319,8 +319,18 @@ class OpeningItemService:
         batch: MigrationBatch,
         data: OpeningItemCreate,
         user_id: Optional[uuid.UUID] = None,
+        *,
+        commit: bool = True,
+        skip_approval: bool = False,
     ) -> OpeningItem:
-        """Post one opening item's clearing journal and record the item."""
+        """Post one opening item's clearing journal and record the item.
+
+        ``commit=False`` is the atomic-batch path (Contract F-MA-03): the
+        journal is created and posted with a flush only, then the item is
+        flushed and returned, so the batch service owns the single commit.
+        ``skip_approval=True`` lets a batch approval stand in for the
+        per-item threshold gate; both defaults preserve F-MA-01.
+        """
         kind = OpeningItemService._validate_item(data, batch)
 
         # ---- Idempotent replay: the same fact under the same batch ----
@@ -409,6 +419,7 @@ class OpeningItemService:
                 db,
                 tx_data,
                 entity_id=batch.entity_id,
+                commit=commit,
             )
         except IdempotencyConflictError as exc:
             return await OpeningItemService._resolve_idempotency_conflict(
@@ -425,27 +436,34 @@ class OpeningItemService:
         transaction.migration_batch_id = batch.id
 
         # ---- Approval gate (leaves the draft in place on refusal) ----
-        from src.services.orchestrator import (
-            ApprovalRequiredError,
-            ensure_approved,
-        )
+        # A batch commit is one approved act (Contract F-MA-03): the batch's
+        # named approval is the control, so it skips the per-item threshold.
+        if not skip_approval:
+            from src.services.orchestrator import (
+                ApprovalRequiredError,
+                ensure_approved,
+            )
 
-        try:
-            await ensure_approved(db, transaction.id, user_id)
-        except ApprovalRequiredError as exc:
-            raise OpeningItemError(
-                "approval_required",
-                f"opening item {data.external_id!r} needs approval before it "
-                f"can post; the draft transaction {transaction.id} is left "
-                "in place",
-                status_code=409,
-                transaction_id=transaction.id,
-            ) from exc
+            try:
+                await ensure_approved(db, transaction.id, user_id)
+            except ApprovalRequiredError as exc:
+                raise OpeningItemError(
+                    "approval_required",
+                    f"opening item {data.external_id!r} needs approval before "
+                    f"it can post; the draft transaction {transaction.id} is "
+                    "left in place",
+                    status_code=409,
+                    transaction_id=transaction.id,
+                ) from exc
 
         transaction = await TransactionService.post_transaction(
             db,
             transaction.id,
             entity_id=batch.entity_id,
+            commit=commit,
+            # The batch path must not mirror a row it has not committed yet;
+            # the batch service mirrors every journal after its single commit.
+            mirror=commit,
         )
 
         tax_basis = OpeningItemService._resolved_tax_basis(data, batch, kind)
@@ -473,6 +491,14 @@ class OpeningItemService:
             status="open",
         )
         db.add(item)
+        if not commit:
+            # Part of the caller's single transaction (Contract F-MA-03):
+            # flush so the row and its generated id exist, but do not commit
+            # or refresh. A duplicate surfaces at the batch's commit and
+            # rolls the whole batch back.
+            await db.flush()
+            return item
+
         try:
             await db.commit()
         except IntegrityError:

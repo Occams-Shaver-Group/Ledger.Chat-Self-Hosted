@@ -396,6 +396,7 @@ class TransactionService:
         postings_in_base: bool = False,
         rate_e8: Optional[int] = None,
         document_total: Optional[int] = None,
+        commit: bool = True,
     ) -> Transaction:
         """Create a new transaction in Draft status.
 
@@ -412,6 +413,10 @@ class TransactionService:
         penny. ``postings_in_base`` is the invoice path's flag: its builder
         already translated (the preview shows exactly those legs), so only
         the row's rate/currency metadata is set.
+
+        ``commit=False`` is the atomic-batch path (Contract F-MA-03): the row
+        and its postings are flushed and left pending so the caller owns the
+        single ``db.commit()``. The default keeps the historic commit here.
         """
         # ---- Idempotency check ----
         existing = await db.execute(
@@ -602,8 +607,14 @@ class TransactionService:
             )
             db.add(posting)
 
-        await db.commit()
-        await db.refresh(transaction, attribute_names=["postings"])
+        if commit:
+            await db.commit()
+            await db.refresh(transaction, attribute_names=["postings"])
+        else:
+            # The caller owns the transaction (Contract F-MA-03): make the
+            # draft and its postings visible to the next statement without
+            # committing or refreshing anything.
+            await db.flush()
         return transaction
 
     @staticmethod
@@ -613,6 +624,8 @@ class TransactionService:
         ledger: str | None = None,
         *,
         entity_id: Optional[uuid.UUID] = None,
+        commit: bool = True,
+        mirror: bool = True,
     ) -> Transaction:
         """Post a Draft transaction — validates, assigns JE ref, sets status.
 
@@ -622,6 +635,12 @@ class TransactionService:
         global guess.  An explicit ``ledger`` argument remains as an
         OVERRIDE only, for callers that resolve the ledger themselves
         (e.g. the orchestrator).
+
+        ``commit=False`` leaves the posted row and its JE reference pending
+        (Contract F-MA-03: the batch service owns the single commit). The
+        mirror is skipped then as well: ``mirror=False`` says so explicitly,
+        and a caller that owns the commit also owns the after-commit mirror —
+        mirroring an uncommitted row would prove nothing.
 
         Raises TransactionNotFoundError, TransactionNotDraftError,
         or UnbalancedTransactionError.
@@ -677,17 +696,22 @@ class TransactionService:
             # loss — keeps its own truth.
             transaction.total_amount = total_debits
 
-        await db.commit()
-        await db.refresh(transaction, attribute_names=["postings"])
+        if commit:
+            await db.commit()
+            await db.refresh(transaction, attribute_names=["postings"])
+        else:
+            # The caller owns the single commit; only flush the posting.
+            await db.flush()
 
-        # Post to Formance Ledger if available — the ledger follows the
-        # transaction's own entity (NULL entity -> "main"), unless the
-        # caller supplied an explicit override.
-        await TransactionService._post_to_formance(
-            db, transaction, ledger=ledger or await get_ledger_for_entity(
-                db, transaction.entity_id
+        if commit and mirror:
+            # Post to Formance Ledger if available — the ledger follows the
+            # transaction's own entity (NULL entity -> "main"), unless the
+            # caller supplied an explicit override.
+            await TransactionService._post_to_formance(
+                db, transaction, ledger=ledger or await get_ledger_for_entity(
+                    db, transaction.entity_id
+                )
             )
-        )
 
         return transaction
 
@@ -962,6 +986,9 @@ class TransactionService:
         ledger: str | None = None,
         *,
         entity_id: Optional[uuid.UUID] = None,
+        commit: bool = True,
+        mirror: bool = True,
+        migration_batch_id: Optional[uuid.UUID] = None,
     ) -> Transaction:
         """Create a reversing (compensating) entry for a Posted transaction.
 
@@ -971,6 +998,12 @@ class TransactionService:
         ``entity_id``, and mirrors to the ledger resolved from that entity
         (``"main"`` for NULL-scoped legacy rows) — an explicit ``ledger``
         argument remains an OVERRIDE only.
+
+        ``commit=False`` flushes the reversing row and the original's new
+        status, leaving the single commit to the caller (Contract F-MA-03).
+        ``migration_batch_id`` stamps the reversing row so a batch-scoped
+        verify can net the original and its reversal; the batch rollback
+        passes its own id here.
         """
         # ---- Load original ----
         stmt = (
@@ -1010,6 +1043,7 @@ class TransactionService:
         total = sum(pp.debit_amount for pp in reversed_postings)
         reversing_tx = Transaction(
             entity_id=original.entity_id,
+            migration_batch_id=migration_batch_id,
             description=f"Reversal of {original.reference or original.id}",
             contact_id=original.contact_id,
             currency=original.currency,
@@ -1052,17 +1086,22 @@ class TransactionService:
         # ---- Update original ----
         original.status = "reversed"
 
-        await db.commit()
-        await db.refresh(reversing_tx, attribute_names=["postings"])
+        if commit:
+            await db.commit()
+            await db.refresh(reversing_tx, attribute_names=["postings"])
+        else:
+            # The caller owns the single commit (Contract F-MA-03).
+            await db.flush()
 
-        # Mirror the reversing entry to Formance with the same pairing logic —
-        # the ledger follows the ORIGINAL transaction's entity (the reversal
-        # inherits it), unless an explicit override was supplied.
-        await TransactionService._post_to_formance(
-            db, reversing_tx, ledger=ledger or await get_ledger_for_entity(
-                db, reversing_tx.entity_id
+        if commit and mirror:
+            # Mirror the reversing entry to Formance with the same pairing
+            # logic — the ledger follows the ORIGINAL transaction's entity
+            # (the reversal inherits it), unless an override was supplied.
+            await TransactionService._post_to_formance(
+                db, reversing_tx, ledger=ledger or await get_ledger_for_entity(
+                    db, reversing_tx.entity_id
+                )
             )
-        )
 
         return reversing_tx
 

@@ -1,16 +1,25 @@
-"""Pydantic inputs for the Mode A cutover — Contract F-MA-01.
+"""Pydantic inputs for the Mode A cutover — Contracts F-MA-01 and F-MA-03.
 
 ``MigrationBatchCreate`` opens a cutover and names its equity clearing
 account.  ``OpeningItemCreate`` is one open AR/AP/bank fact: the structural
 requirements are enforced here (so a route gets a 422 before the service is
 reached), while the batch-dependent rules — tax-basis inheritance, the FX
 rate and account resolution — live in ``OpeningItemService``.
+
+``MigrationCommitRequest`` is the whole cutover payload (opening TB, opening
+items, future-dated schedules, approval and freeze proof) committed as one
+atomic batch; ``MigrationRollbackRequest`` asks for that batch's reversal.
+Everything structural — a balanced journal, 64-character lowercase hashes,
+a non-empty approval — is refused here; the rules that need the batch row
+(the cutover-date comparisons, the control-account ban, account resolution)
+live in ``MigrationBatchService``.
 """
 
 from __future__ import annotations
 
+import re
 import uuid
-from datetime import date
+from datetime import date, datetime, timezone
 from decimal import Decimal
 from enum import StrEnum
 from typing import Optional
@@ -330,3 +339,238 @@ class MigrationVerifyReport(BaseModel):
         description="Sum of the absolute residuals; 0 means the cutover verifies"
     )
     ok: bool = Field(description="True when variance is 0")
+
+
+# ---------------------------------------------------------------------------
+# F-MA-03 — atomic commit, rollback and the clearing lock
+# ---------------------------------------------------------------------------
+
+_HEX64 = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _normalise_hex64(value: Optional[str], field_name: str) -> Optional[str]:
+    """Return a stripped 64-char lowercase SHA-256, or refuse it."""
+    if value is None:
+        return None
+    cleaned = value.strip()
+    if not _HEX64.fullmatch(cleaned):
+        raise ValueError(
+            f"{field_name} must be 64 lowercase hexadecimal characters"
+        )
+    return cleaned
+
+
+def _require_balanced(postings: list["CutoverPostingInput"]) -> None:
+    """Refuse a journal whose debits and credits are not equal and non-zero."""
+    total_debits = sum(posting.debit_amount for posting in postings)
+    total_credits = sum(posting.credit_amount for posting in postings)
+    if total_debits != total_credits:
+        raise ValueError(
+            f"journal unbalanced: debits {total_debits} != credits "
+            f"{total_credits}"
+        )
+    if total_debits == 0:
+        raise ValueError("journal must carry at least one positive amount")
+
+
+class ApprovalInput(BaseModel):
+    """A named approval of one cutover batch.
+
+    The hash is evidence — 64 lowercase hex — not the payload; the batch
+    stores it so a verifier can compare it with the artefact it approved.
+    """
+
+    name: str = Field(..., min_length=1, max_length=255)
+    at: Optional[datetime] = Field(
+        default=None,
+        description="When the approval was given; defaults to commit time",
+    )
+    scope: str = Field(
+        ...,
+        min_length=1,
+        description="What the approval covers, e.g. 'entity + batch hash'",
+    )
+    hash: str = Field(
+        ...,
+        min_length=64,
+        max_length=64,
+        description="SHA-256 of the approval evidence (64 lowercase hex)",
+    )
+
+    @field_validator("name", "scope")
+    @classmethod
+    def _strip_required_text(cls, value: str) -> str:
+        cleaned = (value or "").strip()
+        if not cleaned:
+            raise ValueError("must not be blank")
+        return cleaned
+
+    @field_validator("hash")
+    @classmethod
+    def _hash_is_lowercase_hex(cls, value: str) -> str:
+        cleaned = _normalise_hex64(value, "hash")
+        if cleaned is None:  # a required field cannot be absent here
+            raise ValueError("hash must not be blank")
+        return cleaned
+
+    @field_validator("at")
+    @classmethod
+    def _at_is_aware(cls, value: Optional[datetime]) -> Optional[datetime]:
+        """A naive timestamp is UTC; a timestamptz column never guesses."""
+        if value is not None and value.tzinfo is None:
+            return value.replace(tzinfo=timezone.utc)
+        return value
+
+
+class CutoverPostingInput(BaseModel):
+    """One leg of the opening TB or a future-dated schedule journal."""
+
+    account_code: str = Field(..., min_length=1, max_length=10)
+    debit_amount: int = Field(default=0, ge=0)
+    credit_amount: int = Field(default=0, ge=0)
+    description: Optional[str] = Field(default=None, max_length=500)
+
+    @field_validator("account_code")
+    @classmethod
+    def _strip_account_code(cls, value: str) -> str:
+        cleaned = (value or "").strip()
+        if not cleaned:
+            raise ValueError("account_code must not be blank")
+        return cleaned
+
+    @model_validator(mode="after")
+    def _exactly_one_positive(self) -> "CutoverPostingInput":
+        if (self.debit_amount > 0) == (self.credit_amount > 0):
+            raise ValueError(
+                "each posting must have exactly one of debit_amount or "
+                "credit_amount greater than zero"
+            )
+        return self
+
+
+class OpeningTBInput(BaseModel):
+    """The opening trial balance posted at the cutover date."""
+
+    description: str = Field(..., min_length=1, max_length=500)
+    effective_date: date = Field(
+        ..., description="Must equal the batch's cutover date"
+    )
+    postings: list[CutoverPostingInput] = Field(..., min_length=2)
+
+    @field_validator("description")
+    @classmethod
+    def _strip_description(cls, value: str) -> str:
+        cleaned = (value or "").strip()
+        if not cleaned:
+            raise ValueError("description must not be blank")
+        return cleaned
+
+    @model_validator(mode="after")
+    def _balanced(self) -> "OpeningTBInput":
+        _require_balanced(self.postings)
+        return self
+
+
+class CutoverScheduleInput(BaseModel):
+    """One future-dated journal committed with the batch."""
+
+    description: str = Field(..., min_length=1, max_length=500)
+    effective_date: date = Field(
+        ..., description="Must be after the batch's cutover date"
+    )
+    postings: list[CutoverPostingInput] = Field(..., min_length=2)
+
+    @field_validator("description")
+    @classmethod
+    def _strip_description(cls, value: str) -> str:
+        cleaned = (value or "").strip()
+        if not cleaned:
+            raise ValueError("description must not be blank")
+        return cleaned
+
+    @model_validator(mode="after")
+    def _balanced(self) -> "CutoverScheduleInput":
+        _require_balanced(self.postings)
+        return self
+
+
+class MigrationCommitRequest(BaseModel):
+    """The complete Mode A cutover: TB, opening items, schedules and proof.
+
+    ``approval`` and ``freeze_proof_hash`` stay optional at the schema level
+    so the service can answer a stable typed 422 for their absence; a route
+    request without them is refused either way.
+    """
+
+    opening_tb: OpeningTBInput
+    opening_items: list[OpeningItemCreate] = Field(default_factory=list)
+    schedules: list[CutoverScheduleInput] = Field(default_factory=list)
+    approval: Optional[ApprovalInput] = Field(
+        default=None,
+        description="The named approval that covers this batch",
+    )
+    freeze_proof_hash: Optional[str] = Field(
+        default=None,
+        description="SHA-256 proving the source was frozen (64 lowercase hex)",
+    )
+    statement_balances: Optional[dict[str, int]] = Field(
+        default=None,
+        description=(
+            "Optional bank statement balances keyed by COA code, for the "
+            "bank-identity probe of the verify report"
+        ),
+    )
+
+    @field_validator("freeze_proof_hash")
+    @classmethod
+    def _freeze_hash_is_lowercase_hex(
+        cls, value: Optional[str]
+    ) -> Optional[str]:
+        return _normalise_hex64(value, "freeze_proof_hash")
+
+    @field_validator("statement_balances")
+    @classmethod
+    def _balance_codes_are_clean(
+        cls, value: Optional[dict[str, int]]
+    ) -> Optional[dict[str, int]]:
+        if value is None:
+            return None
+        cleaned: dict[str, int] = {}
+        for code, amount in value.items():
+            key = (code or "").strip()
+            if not key:
+                raise ValueError("statement_balances keys must not be blank")
+            cleaned[key] = int(amount)
+        return cleaned
+
+
+class MigrationRollbackRequest(BaseModel):
+    """Ask for a posted batch to be reversed and its items voided."""
+
+    reason: str = Field(..., min_length=1, max_length=1000)
+    approval: Optional[ApprovalInput] = Field(
+        default=None,
+        description="Optional approval of the rollback itself",
+    )
+
+    @field_validator("reason")
+    @classmethod
+    def _strip_reason(cls, value: str) -> str:
+        cleaned = (value or "").strip()
+        if not cleaned:
+            raise ValueError("reason must not be blank")
+        return cleaned
+
+
+class MigrationCommitResult(BaseModel):
+    """The typed answer to a batch commit or rollback.
+
+    ``counts`` is the batch's recorded shape (tb_lines, ar_items, ap_items,
+    bank_items, schedules); ``verify`` is the F-MA-02 proof recomputed over
+    the batch's own journals after the operation.
+    """
+
+    batch_id: uuid.UUID
+    status: str
+    counts: dict[str, int] = Field(default_factory=dict)
+    verify: MigrationVerifyReport

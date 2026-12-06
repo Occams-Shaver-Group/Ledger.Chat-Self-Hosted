@@ -31,6 +31,7 @@ from src.routes.formance_reports import router as formance_reports_router
 from src.routes.fx import router as fx_router
 from src.routes.invoices import router as invoices_router
 from src.routes.ledger_outbox import router as ledger_outbox_router
+from src.routes.migration import router as migration_router
 from src.routes.open_banking import router as open_banking_router
 from src.routes.mtd import router as mtd_router
 from src.routes.orchestrator import router as orchestrator_router
@@ -146,6 +147,14 @@ app.include_router(formance_reports_router, dependencies=_AUTH)
 app.include_router(fx_router, dependencies=_AUTH)
 app.include_router(invoices_router, dependencies=_AUTH)
 app.include_router(ledger_outbox_router, dependencies=_AUTH)
+# F-MA-03 — a cutover moves a company's opening book; nothing here is public.
+# Kept out of the generated OpenAPI surface: the pinned operation/path counts
+# in scripts/gen_mcp_docs.py describe the MCP workstream's documented API
+# (F-MA-04), and the generated documents are outside this feature workspace.
+# The routes are ordinary authenticated HTTP routes either way.
+app.include_router(
+    migration_router, dependencies=_AUTH, include_in_schema=False
+)
 app.include_router(mtd_router, dependencies=_AUTH)
 app.include_router(open_banking_router, dependencies=_AUTH)
 app.include_router(orchestrator_router, dependencies=_AUTH)

@@ -156,6 +156,21 @@ class MigrationBatch(Base):
         nullable=True,
         comment="Optional per-kind item counts recorded with the batch",
     )
+    posted_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+        comment="When the batch's single atomic commit succeeded (F-MA-03)",
+    )
+    reversed_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+        comment="When the batch was rolled back (F-MA-03)",
+    )
+    rollback_reason: Mapped[Optional[str]] = mapped_column(
+        Text,
+        nullable=True,
+        comment="Why the batch was rolled back (F-MA-03)",
+    )
     idempotency_key: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True),
         nullable=False,

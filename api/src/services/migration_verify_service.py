@@ -93,8 +93,10 @@ class MigrationVerifyService:
         by_code = {account.code: account for account in accounts}
 
         # One aggregate for every account the proof reads. Only the batch's
-        # posted journals count: a draft or a reversed entry is not part of
-        # the cutover.
+        # committed journals count: a draft is not part of the cutover. A
+        # reversal (F-MA-03) is committed too and must be summed, otherwise
+        # rolling a batch back would drop its originals' legs and the proof
+        # would not net to zero.
         wanted_account_ids = {account.id for account in accounts}
         wanted_account_ids.add(batch.clearing_account_id)
         posting_rows = (
@@ -107,7 +109,7 @@ class MigrationVerifyService:
                 .join(Transaction, Transaction.id == Posting.transaction_id)
                 .where(
                     Transaction.migration_batch_id == batch.id,
-                    Transaction.status == "posted",
+                    Transaction.status.in_(("posted", "reversed")),
                     Posting.account_id.in_(wanted_account_ids),
                 )
                 .group_by(Posting.account_id)
