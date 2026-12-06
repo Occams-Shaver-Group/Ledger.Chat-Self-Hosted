@@ -690,12 +690,18 @@ class OpeningItemService:
         source_system: str,
         external_id: str,
     ) -> Optional[OpeningItem]:
-        """Find the unique item this (entity, source, external id) names."""
+        """Find the active item this (entity, source, external id) names.
+
+        A voided item no longer owns its source key: a rollback voids the
+        batch's items, so a later cutover may carry the same document again.
+        The partial unique index enforces the same rule in the database.
+        """
         result = await db.execute(
             select(OpeningItem).where(
                 OpeningItem.entity_id == entity_id,
                 OpeningItem.source_system == source_system,
                 OpeningItem.external_id == external_id,
+                OpeningItem.status != "void",
             )
         )
         return result.scalars().first()

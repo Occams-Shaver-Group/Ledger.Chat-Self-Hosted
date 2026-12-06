@@ -36,6 +36,7 @@ from src.models.migration import (
 from src.models.transaction import Posting, Transaction, VATLine
 from src.models.user import User
 from src.services.opening_item_service import OpeningItemError, OpeningItemService
+from src.services.transaction_service import TransactionService
 from src.validators.migration import MigrationBatchCreate, OpeningItemCreate
 
 URL = os.environ.get("MODE_A_TEST_DATABASE_URL")
@@ -549,6 +550,54 @@ async def test_duplicate_external_id_is_refused_but_an_exact_retry_returns_it(
     other_batch = await _batch(db, seed)
     with pytest.raises(OpeningItemError) as raised:
         await _post(db, other_batch, data, seed)
+    assert raised.value.error_type == "duplicate"
+
+
+@pytest.mark.asyncio
+async def test_voided_item_allows_the_same_source_keys_but_an_open_duplicate_does_not(
+    db,
+) -> None:
+    """Contract F-MA-05: a void row frees its source key; an open row does not.
+
+    A rollback voids the batch's items, so re-committing the same source
+    document must be able to insert a fresh item. While that fresh item is
+    open, the key is taken again and a second attempt is a typed duplicate.
+    """
+    seed = await _seed(db)
+    batch = await _batch(db, seed)
+    data = _item(seed, "ar_invoice", external_id="EXT-VOID-REUSE-1")
+
+    first = await _post(db, batch, data, seed)
+    assert first.status == "open"
+
+    # Reverse the original journal and void its item exactly as a rollback
+    # does, then try the same source keys again.
+    await TransactionService.reverse_transaction(
+        db,
+        first.transaction_id,
+        entity_id=seed.entity.id,
+        mirror=False,
+    )
+    first.status = "void"
+    await db.commit()
+
+    reusing_batch = await _batch(db, seed)
+    reused = await _post(db, reusing_batch, data, seed)
+
+    assert reused.id != first.id
+    assert reused.status == "open"
+    assert reused.batch_id == reusing_batch.id
+    assert reused.entity_id == seed.entity.id
+    assert reused.source_system == first.source_system == "sage"
+    assert reused.external_id == first.external_id
+    assert reused.transaction_id is not None
+    assert reused.transaction_id != first.transaction_id
+
+    # The new item is open, so the source key is live again: another attempt
+    # (even from another batch) is refused as a duplicate.
+    second_reuse_batch = await _batch(db, seed)
+    with pytest.raises(OpeningItemError) as raised:
+        await _post(db, second_reuse_batch, data, seed)
     assert raised.value.error_type == "duplicate"
 
 

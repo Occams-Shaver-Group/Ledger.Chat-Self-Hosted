@@ -30,7 +30,6 @@ from sqlalchemy import (
     Integer,
     String,
     Text,
-    UniqueConstraint,
     text,
 )
 from sqlalchemy.dialects.postgresql import UUID
@@ -362,11 +361,17 @@ class OpeningItem(Base):
     )
 
     __table_args__ = (
-        UniqueConstraint(
+        # One *live* item per source key: a rollback voids the batch's items,
+        # and the same source document may then be carried again. An open or
+        # settled duplicate is still refused by the index, and the service
+        # checks it first so callers get the typed ``duplicate`` refusal.
+        Index(
+            "uq_opening_items_entity_source_external_active",
             "entity_id",
             "source_system",
             "external_id",
-            name="uq_opening_items_entity_source_external",
+            unique=True,
+            postgresql_where=text("status <> 'void'"),
         ),
         CheckConstraint(
             _in_clause("kind", VALID_OPENING_ITEM_KINDS),
