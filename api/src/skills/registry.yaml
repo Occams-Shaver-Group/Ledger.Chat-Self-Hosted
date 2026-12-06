@@ -615,3 +615,216 @@
     type: object
     properties: {}
   example: "Show me the trial balance"
+
+# F-MA-04 — the six Mode A cutover tools join the existing GL group: the
+# chat-registry category test pins the category set, so a new category would
+# break the surface it is meant to extend.
+- id: "migration.capabilities"
+  category: "GL"
+  name: "Migration Capabilities"
+  description: "Report what this build's Mode A cutover supports — the tool/CMIF versions, atomic commit, schedules and opening items — and, just as importantly, that dimensions and inventory are not supported. Use before planning a migration so the skill does not promise a capability the product lacks."
+  inputSchema:
+    type: object
+    properties: {}
+  example: "What migration capabilities does this build support?"
+
+- id: "migration.stage_bundle"
+  category: "GL"
+  name: "Stage Migration Bundle"
+  description: "Open a staged Mode A cutover batch for one entity and return its job id, which migration.validate, migration.commit, migration.verify and migration.rollback take. entity_id may be omitted only when exactly one active entity exists. Always supply a fresh idempotency_key: retrying the same key is refused, never a second batch."
+  inputSchema:
+    type: object
+    properties:
+      entity_id: {type: string, format: uuid, description: "The one entity this cutover belongs to; omit only when the deployment has a single active entity"}
+      source_platform: {type: string, description: "Source accounting platform, e.g. sage or xero"}
+      cutover_date: {type: string, format: date, description: "Date the opening balances are struck (YYYY-MM-DD)"}
+      currency: {type: string, description: "Entity base currency, ISO 4217"}
+      clearing_account_code: {type: string, default: "3200", description: "Equity clearing account code"}
+      tax_basis: {type: string, enum: ["accrual", "cash"], description: "Inherited by AR/AP opening items when an item does not state one"}
+      manifest_hash: {type: string, description: "SHA-256 of the source manifest (64 lowercase hex)"}
+      freeze_proof_hash: {type: string, description: "SHA-256 proving the source was frozen (64 lowercase hex)"}
+      idempotency_key: {type: string, format: uuid, description: "Client-generated UUID making batch creation safe to retry"}
+    required: [source_platform, cutover_date, currency, idempotency_key]
+  example: "Stage the Sage cutover for the single active company at 2026-06-30 in GBP"
+
+- id: "migration.validate"
+  category: "GL"
+  name: "Validate Migration Payload"
+  description: "Dry-run the financial checks on a staged cutover: the opening TB must balance and must not post to 1100/2000, the TB date must equal the cutover, schedules must be dated after it, every account must resolve, and opening items must satisfy their kind's rules. Nothing posts and no approval is required; the answer is {valid, errors, counts}."
+  inputSchema:
+    type: object
+    properties:
+      job_id: {type: string, format: uuid, description: "The staged batch id returned by migration.stage_bundle"}
+      opening_tb:
+        type: object
+        properties:
+          description: {type: string}
+          effective_date: {type: string, format: date}
+          postings:
+            type: array
+            items:
+              type: object
+              properties:
+                account_code: {type: string}
+                debit_amount: {type: integer, description: "Integer minor units (pence)"}
+                credit_amount: {type: integer, description: "Integer minor units (pence)"}
+                description: {type: string}
+              required: [account_code]
+        required: [description, effective_date, postings]
+      opening_items:
+        type: array
+        items:
+          type: object
+          properties:
+            kind: {type: string, enum: ["ar_invoice", "ar_credit", "ap_bill", "ap_credit", "bank_withdrawal", "bank_deposit"]}
+            source_system: {type: string}
+            external_id: {type: string}
+            entity_id: {type: string, format: uuid}
+            contact_id: {type: string, format: uuid, description: "Required for AR/AP kinds"}
+            document_reference: {type: string, description: "Required for AR/AP kinds"}
+            issue_date: {type: string, format: date}
+            due_date: {type: string, format: date, description: "Required for AR/AP kinds"}
+            currency: {type: string}
+            exchange_rate: {type: number, description: "Base minor per document minor when the currencies differ"}
+            amount_minor: {type: integer, description: "Gross document amount in integer minor units"}
+            tax_code: {type: string, description: "Required for AR/AP kinds; recorded, never posted"}
+            tax_amount_minor: {type: integer, description: "Required for AR/AP kinds (0 allowed)"}
+            tax_basis: {type: string, enum: ["accrual", "cash"]}
+            bank_account_code: {type: string, description: "Required for bank kinds"}
+          required: [kind, source_system, external_id, issue_date, currency, amount_minor]
+      schedules:
+        type: array
+        items:
+          type: object
+          properties:
+            description: {type: string}
+            effective_date: {type: string, format: date, description: "Must be after the cutover date"}
+            postings:
+              type: array
+              items:
+                type: object
+                properties:
+                  account_code: {type: string}
+                  debit_amount: {type: integer}
+                  credit_amount: {type: integer}
+                  description: {type: string}
+                required: [account_code]
+          required: [description, effective_date, postings]
+    required: [job_id, opening_tb]
+  example: "Validate the opening TB and open items for the staged cutover job"
+
+- id: "migration.commit"
+  category: "GL"
+  name: "Commit Migration Batch"
+  description: "Commit a staged Mode A cutover in one atomic transaction: the opening TB, every open AR/AP/bank item's clearing journal and every future-dated schedule are posted together, the clearing account is locked inactive, and the batch is verified. The payload's named approval and freeze proof are required; an authenticated user is required to call it. This posts to the ledger."
+  inputSchema:
+    type: object
+    properties:
+      job_id: {type: string, format: uuid, description: "The staged batch id returned by migration.stage_bundle"}
+      opening_tb:
+        type: object
+        properties:
+          description: {type: string}
+          effective_date: {type: string, format: date, description: "Must equal the batch cutover date"}
+          postings:
+            type: array
+            items:
+              type: object
+              properties:
+                account_code: {type: string}
+                debit_amount: {type: integer}
+                credit_amount: {type: integer}
+                description: {type: string}
+              required: [account_code]
+        required: [description, effective_date, postings]
+      opening_items:
+        type: array
+        items:
+          type: object
+          properties:
+            kind: {type: string, enum: ["ar_invoice", "ar_credit", "ap_bill", "ap_credit", "bank_withdrawal", "bank_deposit"]}
+            source_system: {type: string}
+            external_id: {type: string}
+            entity_id: {type: string, format: uuid}
+            contact_id: {type: string, format: uuid, description: "Required for AR/AP kinds"}
+            document_reference: {type: string, description: "Required for AR/AP kinds"}
+            issue_date: {type: string, format: date}
+            due_date: {type: string, format: date, description: "Required for AR/AP kinds"}
+            currency: {type: string}
+            exchange_rate: {type: number}
+            amount_minor: {type: integer}
+            tax_code: {type: string, description: "Required for AR/AP kinds; recorded, never posted"}
+            tax_amount_minor: {type: integer}
+            tax_basis: {type: string, enum: ["accrual", "cash"]}
+            bank_account_code: {type: string}
+          required: [kind, source_system, external_id, issue_date, currency, amount_minor]
+      schedules:
+        type: array
+        items:
+          type: object
+          properties:
+            description: {type: string}
+            effective_date: {type: string, format: date, description: "Must be after the cutover date"}
+            postings:
+              type: array
+              items:
+                type: object
+                properties:
+                  account_code: {type: string}
+                  debit_amount: {type: integer}
+                  credit_amount: {type: integer}
+                  description: {type: string}
+                required: [account_code]
+          required: [description, effective_date, postings]
+      approval:
+        type: object
+        description: "The named approval that covers this batch"
+        properties:
+          name: {type: string, description: "Who approved the cutover"}
+          at: {type: string, format: date-time}
+          scope: {type: string, description: "What the approval covers"}
+          hash: {type: string, description: "SHA-256 of the approval evidence (64 lowercase hex)"}
+        required: [name, scope, hash]
+      freeze_proof_hash: {type: string, description: "SHA-256 proving the source was frozen (64 lowercase hex)"}
+      statement_balances:
+        type: object
+        description: "Optional bank statement balances keyed by COA code, for the bank-identity proof"
+        additionalProperties: {type: integer}
+    required: [job_id, opening_tb, approval, freeze_proof_hash]
+  example: "Commit the validated cutover with the accountant's approval and the freeze proof"
+
+- id: "migration.verify"
+  category: "GL"
+  name: "Verify Migration Batch"
+  description: "Prove a cutover from the journals it posted: AR and AP control balances against the open items, a zero clearing balance, and — when statement_balances is supplied — the bank identity. Returns the variance and ok; a non-zero residual is reported, never rounded away."
+  inputSchema:
+    type: object
+    properties:
+      job_id: {type: string, format: uuid, description: "The cutover batch id"}
+      statement_balances:
+        type: object
+        description: "Optional bank statement balances keyed by COA code"
+        additionalProperties: {type: integer}
+    required: [job_id]
+  example: "Verify the cutover, including the bank statement balance on 1200"
+
+- id: "migration.rollback"
+  category: "GL"
+  name: "Roll Back Migration Batch"
+  description: "Reverse a posted Mode A cutover in one atomic transaction: every batch-stamped journal is reversed, the opening items are voided and the clearing account is reactivated. Requires an authenticated user and a reason; an approval of the rollback is optional. Repeating it on a reversed batch is safe."
+  inputSchema:
+    type: object
+    properties:
+      job_id: {type: string, format: uuid, description: "The posted cutover batch id"}
+      reason: {type: string, description: "Why the cutover is being reversed"}
+      approval:
+        type: object
+        description: "Optional approval of the rollback itself"
+        properties:
+          name: {type: string}
+          at: {type: string, format: date-time}
+          scope: {type: string}
+          hash: {type: string, description: "SHA-256 of the approval evidence (64 lowercase hex)"}
+        required: [name, scope, hash]
+    required: [job_id, reason]
+  example: "Roll back the cutover — the read-back did not match the source"

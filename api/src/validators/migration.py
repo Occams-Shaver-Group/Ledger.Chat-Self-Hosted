@@ -494,6 +494,67 @@ class CutoverScheduleInput(BaseModel):
         return self
 
 
+class MigrationValidateTBInput(BaseModel):
+    """The opening TB as a validation call receives it.
+
+    Deliberately no balance check here: ``migration.validate`` is the dry run
+    that must answer ``valid: false`` with the balance error, not refuse the
+    payload at the schema boundary. Every posting is still structurally one
+    debit or one credit.
+    """
+
+    description: str = Field(..., min_length=1, max_length=500)
+    effective_date: date = Field(
+        ..., description="Must equal the batch's cutover date"
+    )
+    postings: list[CutoverPostingInput] = Field(..., min_length=1)
+
+    @field_validator("description")
+    @classmethod
+    def _strip_description(cls, value: str) -> str:
+        cleaned = (value or "").strip()
+        if not cleaned:
+            raise ValueError("description must not be blank")
+        return cleaned
+
+
+class MigrationValidateScheduleInput(BaseModel):
+    """One future-dated schedule as a validation call receives it.
+
+    Like the TB, it is checked by the service so an unbalanced schedule is a
+    reported error rather than a schema refusal.
+    """
+
+    description: str = Field(..., min_length=1, max_length=500)
+    effective_date: date = Field(
+        ..., description="Must be after the batch's cutover date"
+    )
+    postings: list[CutoverPostingInput] = Field(..., min_length=1)
+
+    @field_validator("description")
+    @classmethod
+    def _strip_description(cls, value: str) -> str:
+        cleaned = (value or "").strip()
+        if not cleaned:
+            raise ValueError("description must not be blank")
+        return cleaned
+
+
+class MigrationValidateRequest(BaseModel):
+    """The financial dry run for a staged batch (Contract F-MA-04).
+
+    It carries what a commit would carry minus the approval and freeze proof:
+    validation proves the payload's arithmetic, dates, accounts and opening
+    item rules without posting or requiring the human controls.
+    """
+
+    opening_tb: MigrationValidateTBInput
+    opening_items: list[OpeningItemCreate] = Field(default_factory=list)
+    schedules: list[MigrationValidateScheduleInput] = Field(
+        default_factory=list
+    )
+
+
 class MigrationCommitRequest(BaseModel):
     """The complete Mode A cutover: TB, opening items, schedules and proof.
 

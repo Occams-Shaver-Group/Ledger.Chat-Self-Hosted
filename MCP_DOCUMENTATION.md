@@ -6,7 +6,7 @@
 
 ## At a glance
 
-- **44 tools in 9 categories.** The API exposes
+- **50 tools in 9 categories.** The API exposes
   154 operations over 127 paths, so the gateway is a
   curated subset — not a wrapper around the whole API. The gaps are listed
   below, deliberately.
@@ -121,6 +121,12 @@ or upstream outage is `-32000`.
 | `gl.list_transactions` | Use when the user wants to browse or search recent transactions. | — |
 | `gl.transaction_detail` | Use when the user asks to see a specific GL transaction, journal entry, or double-entry postings. Shows debits and credits per account. IMPORTANT: This is for GENERAL LEDGER transactions ONLY — NOT for invoices. If the user asks about 'invoices', use invoice.list instead. Invoices and GL transactions are DIFFERENT things. | `transaction_id` |
 | `gl.undo_transaction` | Use when the user wants to reverse or delete a previously recorded transaction. | `transaction_id` |
+| `migration.capabilities` | Report what this build's Mode A cutover supports — the tool/CMIF versions, atomic commit, schedules and opening items — and, just as importantly, that dimensions and inventory are not supported. Use before planning a migration so the skill does not promise a capability the product lacks. | — |
+| `migration.stage_bundle` | Open a staged Mode A cutover batch for one entity and return its job id, which migration.validate, migration.commit, migration.verify and migration.rollback take. entity_id may be omitted only when exactly one active entity exists. Always supply a fresh idempotency_key: retrying the same key is refused, never a second batch. | `source_platform`, `cutover_date`, `currency`, `idempotency_key` |
+| `migration.validate` | Dry-run the financial checks on a staged cutover: the opening TB must balance and must not post to 1100/2000, the TB date must equal the cutover, schedules must be dated after it, every account must resolve, and opening items must satisfy their kind's rules. Nothing posts and no approval is required; the answer is {valid, errors, counts}. | `job_id`, `opening_tb` |
+| `migration.commit` | Commit a staged Mode A cutover in one atomic transaction: the opening TB, every open AR/AP/bank item's clearing journal and every future-dated schedule are posted together, the clearing account is locked inactive, and the batch is verified. The payload's named approval and freeze proof are required; an authenticated user is required to call it. This posts to the ledger. | `job_id`, `opening_tb`, `approval`, `freeze_proof_hash` |
+| `migration.verify` | Prove a cutover from the journals it posted: AR and AP control balances against the open items, a zero clearing balance, and — when statement_balances is supplied — the bank identity. Returns the variance and ok; a non-zero residual is reported, never rounded away. | `job_id` |
+| `migration.rollback` | Reverse a posted Mode A cutover in one atomic transaction: every batch-stamped journal is reversed, the opening items are voided and the clearing account is reactivated. Requires an authenticated user and a reason; an approval of the rollback is optional. Repeating it on a reversed batch is safe. | `job_id`, `reason` |
 
 ### Bank
 

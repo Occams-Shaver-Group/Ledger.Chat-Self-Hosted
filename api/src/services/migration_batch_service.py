@@ -24,16 +24,19 @@ import re
 import uuid
 from collections.abc import Sequence
 from datetime import datetime, timezone
-from typing import Optional
+from typing import Any, Optional
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from src.models.account import Account
+from src.models.contact import Contact
 from src.models.migration import (
     AP_CONTROL_CODE,
+    AR_AP_KINDS,
     AR_CONTROL_CODE,
+    BANK_KINDS,
     MigrationBatch,
     OpeningItem,
 )
@@ -41,7 +44,7 @@ from src.models.transaction import Transaction
 from src.services.coa_service import CoaService
 from src.services.entity_service import get_ledger_for_entity
 from src.services.migration_verify_service import MigrationVerifyService
-from src.services.opening_item_service import OpeningItemService
+from src.services.opening_item_service import OpeningItemError, OpeningItemService
 from src.services.transaction_service import TransactionService
 from src.validators.migration import (
     ApprovalInput,
@@ -49,6 +52,7 @@ from src.validators.migration import (
     MigrationCommitRequest,
     MigrationCommitResult,
     MigrationRollbackRequest,
+    MigrationValidateRequest,
 )
 from src.validators.transaction import PostingCreate, TransactionCreate
 
@@ -139,6 +143,210 @@ def _approved_at(approval: ApprovalInput) -> datetime:
 
 class MigrationBatchService:
     """Stateless service for one cutover batch's commit and rollback."""
+
+    # ------------------------------------------------------------------
+    # Read / dry run (F-MA-04)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    async def get_batch(
+        db: AsyncSession, batch_id: uuid.UUID
+    ) -> MigrationBatch:
+        """Load one batch, or refuse it with the service's typed 404."""
+        batch = await db.get(MigrationBatch, batch_id)
+        if batch is None:
+            raise MigrationBatchError(
+                "not_found",
+                f"migration batch {batch_id} does not exist",
+                status_code=404,
+            )
+        return batch
+
+    @staticmethod
+    async def validate_payload(
+        db: AsyncSession,
+        batch: MigrationBatch,
+        data: MigrationValidateRequest,
+    ) -> dict[str, Any]:
+        """Run a commit's financial checks without posting or approving.
+
+        This is the safety net under the migration skill's local gates: an
+        unbalanced TB, a control-account line, a wrong cutover date, an
+        unusable account, an opening-item rule or a schedule date is reported
+        as ``valid: false`` with every error collected. Approval and freeze
+        proof are deliberately not required, and nothing is written.
+        """
+        errors: list[str] = []
+        opening_tb = data.opening_tb
+
+        # The TB's arithmetic (the validate schema is lenient on purpose).
+        total_debits = sum(p.debit_amount for p in opening_tb.postings)
+        total_credits = sum(p.credit_amount for p in opening_tb.postings)
+        if total_debits != total_credits:
+            errors.append(
+                f"opening TB is unbalanced: debits {total_debits} != "
+                f"credits {total_credits}"
+            )
+        if total_debits == 0:
+            errors.append(
+                "opening TB must carry at least one positive amount"
+            )
+
+        # The opening items carry AR/AP, never the TB.
+        for posting in opening_tb.postings:
+            if posting.account_code in _TB_FORBIDDEN_CODES:
+                errors.append(
+                    f"opening TB must not post to control account "
+                    f"{posting.account_code!r}; the opening items carry "
+                    "AR/AP through the clearing account"
+                )
+
+        if opening_tb.effective_date != batch.cutover_date:
+            errors.append(
+                f"opening TB effective date {opening_tb.effective_date} "
+                f"must equal the batch cutover date {batch.cutover_date}"
+            )
+
+        # Resolve each code the same way the commit preflight does.
+        resolved: dict[str, Account | None] = {}
+
+        async def resolve_code(code: str, where: str) -> Account | None:
+            if code not in resolved:
+                resolved[code] = await CoaService.get_account_by_code(
+                    db, code, entity_id=batch.entity_id
+                )
+            account = resolved[code]
+            if account is None or not account.is_active:
+                errors.append(
+                    f"{where} account {code!r} is missing, inactive, or "
+                    "belongs to another entity"
+                )
+            return account
+
+        for posting in opening_tb.postings:
+            await resolve_code(posting.account_code, "opening TB")
+
+        for index, schedule in enumerate(data.schedules):
+            label = schedule.description or f"schedule {index}"
+            debits = sum(p.debit_amount for p in schedule.postings)
+            credits = sum(p.credit_amount for p in schedule.postings)
+            if debits != credits:
+                errors.append(
+                    f"schedule {label!r} is unbalanced: debits {debits} != "
+                    f"credits {credits}"
+                )
+            if debits == 0:
+                errors.append(
+                    f"schedule {label!r} must carry at least one positive "
+                    "amount"
+                )
+            if schedule.effective_date <= batch.cutover_date:
+                errors.append(
+                    f"schedule {label!r} is dated {schedule.effective_date}; "
+                    "every schedule journal must be after the cutover date "
+                    f"{batch.cutover_date}"
+                )
+            for posting in schedule.postings:
+                await resolve_code(
+                    posting.account_code, f"schedule {label!r}"
+                )
+
+        # The clearing account is the batch's lock target.
+        clearing = await db.get(Account, batch.clearing_account_id)
+        if clearing is None or not clearing.is_active:
+            errors.append(
+                f"batch clearing account {batch.clearing_account_id} is "
+                "missing or inactive; it must be active when the batch starts"
+            )
+        elif clearing.category != "Equity":
+            errors.append(
+                f"batch clearing account {clearing.code!r} is a "
+                f"{clearing.category} account; it must be Equity"
+            )
+
+        # Opening items: structural rules, contacts and their own accounts.
+        seen_items: set[tuple[str, str]] = set()
+        for item in data.opening_items:
+            item_key = (item.source_system, item.external_id)
+            if item_key in seen_items:
+                errors.append(
+                    f"opening item {item.external_id!r} from "
+                    f"{item.source_system!r} appears more than once"
+                )
+            seen_items.add(item_key)
+
+            if item.issue_date > batch.cutover_date:
+                errors.append(
+                    f"opening item {item.external_id!r} is dated "
+                    f"{item.issue_date}, after the cutover date "
+                    f"{batch.cutover_date}"
+                )
+
+            try:
+                kind = OpeningItemService._validate_item(item, batch)
+            except OpeningItemError as exc:
+                errors.append(
+                    f"opening item {item.external_id!r}: {exc.message}"
+                )
+                continue
+
+            # The same translation the posting path performs: a foreign item
+            # without a rate (or with an impossible one) is refused here, not
+            # halfway through a commit.
+            try:
+                OpeningItemService.base_amount(
+                    item.amount_minor,
+                    item.currency,
+                    batch.currency,
+                    item.exchange_rate,
+                )
+            except OpeningItemError as exc:
+                errors.append(
+                    f"opening item {item.external_id!r}: {exc.message}"
+                )
+                continue
+
+            if (
+                item.contact_id is not None
+                and await db.get(Contact, item.contact_id) is None
+            ):
+                errors.append(
+                    f"opening item {item.external_id!r}: contact "
+                    f"{item.contact_id} does not exist"
+                )
+
+            if kind in AR_AP_KINDS:
+                code = (
+                    AR_CONTROL_CODE
+                    if kind in ("ar_invoice", "ar_credit")
+                    else AP_CONTROL_CODE
+                )
+                account = await resolve_code(
+                    code, f"opening item {item.external_id!r}"
+                )
+                expected_category = (
+                    "Asset" if code == AR_CONTROL_CODE else "Liability"
+                )
+                if (
+                    account is not None
+                    and account.category != expected_category
+                ):
+                    errors.append(
+                        f"opening item {item.external_id!r}: control account "
+                        f"{code!r} is a {account.category} account; it must "
+                        f"be {expected_category}"
+                    )
+            elif kind in BANK_KINDS and item.bank_account_code:
+                await resolve_code(
+                    item.bank_account_code,
+                    f"opening item {item.external_id!r}",
+                )
+
+        return {
+            "valid": not errors,
+            "errors": errors,
+            "counts": MigrationBatchService._counts(data),
+        }
 
     # ------------------------------------------------------------------
     # Commit

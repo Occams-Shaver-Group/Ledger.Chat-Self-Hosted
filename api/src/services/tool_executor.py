@@ -122,6 +122,8 @@ _USER_AWARE: set[str] = {
     "gl.record_income",
     "gl.record_transfer",
     "gl.journal_entry",
+    "migration.commit",
+    "migration.rollback",
 }
 
 
@@ -216,6 +218,9 @@ class ToolExecutor:
         "vat.audit_trail",
         "report.run", "report.list", "report.schedule",
         "report.trial_balance",
+        "migration.capabilities", "migration.stage_bundle",
+        "migration.validate", "migration.commit", "migration.verify",
+        "migration.rollback",
     }
 
     # ------------------------------------------------------------------
@@ -301,7 +306,17 @@ class ToolExecutor:
             if isinstance(exc, CashBasisReportUnavailableError):
                 return {"success": False, "error": exc.message}
             logger.exception("Tool %s failed: %s", skill_id, exc)
-            return {"success": False, "error": str(exc)}
+            failure: dict[str, Any] = {
+                "success": False,
+                "error": str(exc),
+            }
+            # A service refusal carries a stable type (``duplicate``,
+            # ``approval_required``, ...); keep it on the answer so the chat
+            # and the gateway can act on it instead of matching prose.
+            error_type = getattr(exc, "error_type", None)
+            if isinstance(error_type, str) and error_type:
+                failure["error_type"] = error_type
+            return failure
         finally:
             if token is not None:
                 _DISPLAY_CURRENCY.reset(token)
@@ -1619,6 +1634,156 @@ async def _report_schedule(db: AsyncSession, params: dict) -> Any:
     return created.model_dump()
 
 
+# ── Migration (F-MA-04) ─────────────────────────────────────────────
+
+#: What this build's Mode A cutover can do. Dimensions and inventory are
+#: deliberately absent: the product has no dimension or inventory posting
+#: path, and a capability probe must not promise one.
+_MIGRATION_CAPABILITIES: dict[str, Any] = {
+    "version": "0.1",
+    "cmif_version": "1",
+    "supports_atomic_commit": True,
+    "supports_schedules": True,
+    "supports_dimensions": False,
+    "supports_inventory": False,
+    "supports_opening_items": True,
+}
+
+
+async def _migration_capabilities(db: AsyncSession, params: dict) -> Any:
+    """Return the cutover capability flags without touching the book."""
+    return dict(_MIGRATION_CAPABILITIES)
+
+
+async def _migration_stage_bundle(db: AsyncSession, params: dict) -> Any:
+    """Open a staged cutover batch and commit the batch row.
+
+    ``entity_id`` is optional only when the deployment has exactly one active
+    entity: the scope helper collapses "none" and "several" to ``None``, and
+    guessing a company for a cutover is exactly what must not happen.
+    """
+    from src.services.opening_item_service import OpeningItemService
+    from src.validators.migration import MigrationBatchCreate
+
+    supplied_entity = params.get("entity_id")
+    if supplied_entity:
+        entity_id: uuid.UUID | None = uuid.UUID(str(supplied_entity))
+    else:
+        entity_id, _ = await _active_entity_scope(db)
+    if entity_id is None:
+        raise ToolExecutorError(
+            "migration.stage_bundle needs entity_id, or exactly one active "
+            "entity to resolve; this deployment has none or more than one"
+        )
+
+    data = MigrationBatchCreate(
+        entity_id=entity_id,
+        source_platform=str(params["source_platform"]),
+        cutover_date=params["cutover_date"],
+        currency=str(params["currency"]),
+        clearing_account_code=str(
+            params.get("clearing_account_code") or "3200"
+        ),
+        idempotency_key=params["idempotency_key"],
+        tax_basis=params.get("tax_basis"),
+        manifest_hash=params.get("manifest_hash"),
+        freeze_proof_hash=params.get("freeze_proof_hash"),
+    )
+    batch = await OpeningItemService.create_batch(db, data)
+    # A staged batch is a real job the skill can come back to: stage owns its
+    # batch row's commit. A duplicate idempotency key refuses above, so this
+    # never creates a second batch for one key.
+    await db.commit()
+    return {
+        "job_id": str(batch.id),
+        "status": batch.status,
+        "counts": {
+            str(key): int(value)
+            for key, value in (batch.counts or {}).items()
+        },
+    }
+
+
+async def _migration_validate(db: AsyncSession, params: dict) -> Any:
+    """Dry-run the financial checks on a staged batch, posting nothing."""
+    from pydantic import ValidationError
+
+    from src.services.migration_batch_service import MigrationBatchService
+    from src.validators.migration import MigrationValidateRequest
+
+    batch_id = uuid.UUID(str(params["job_id"]))
+    batch = await MigrationBatchService.get_batch(db, batch_id)
+    payload = {key: value for key, value in params.items() if key != "job_id"}
+    try:
+        data = MigrationValidateRequest(**payload)
+    except ValidationError as exc:
+        return {
+            "valid": False,
+            "errors": [
+                (
+                    f"{'.'.join(str(part) for part in error['loc'])}: "
+                    f"{error['msg']}"
+                    if error.get("loc")
+                    else str(error["msg"])
+                )
+                for error in exc.errors()
+            ],
+            "counts": {},
+        }
+    return await MigrationBatchService.validate_payload(db, batch, data)
+
+
+async def _migration_commit(
+    db: AsyncSession, params: dict, user_id: uuid.UUID | None = None,
+) -> Any:
+    """Commit a staged cutover through the F-MA-03 atomic service.
+
+    The payload's named approval and freeze proof are the controls; the
+    authenticated user is the caller's identity, never a substitute for the
+    payload's approval.
+    """
+    from src.services.migration_batch_service import MigrationBatchService
+    from src.validators.migration import MigrationCommitRequest
+
+    batch_id = uuid.UUID(str(params["job_id"]))
+    payload = {key: value for key, value in params.items() if key != "job_id"}
+    data = MigrationCommitRequest(**payload)
+    result = await MigrationBatchService.commit_batch(
+        db, batch_id, data, user_id
+    )
+    return result.model_dump(mode="json")
+
+
+async def _migration_verify(db: AsyncSession, params: dict) -> Any:
+    """Prove a cutover from its own batch-stamped journals."""
+    from src.services.migration_batch_service import MigrationBatchService
+    from src.services.migration_verify_service import MigrationVerifyService
+
+    batch = await MigrationBatchService.get_batch(
+        db, uuid.UUID(str(params["job_id"]))
+    )
+    report = await MigrationVerifyService.verify(
+        db, batch, statement_balances=params.get("statement_balances")
+    )
+    return report.model_dump(mode="json")
+
+
+async def _migration_rollback(
+    db: AsyncSession, params: dict, user_id: uuid.UUID | None = None,
+) -> Any:
+    """Reverse a posted batch and void its opening items atomically."""
+    from src.services.migration_batch_service import MigrationBatchService
+    from src.validators.migration import MigrationRollbackRequest
+
+    batch_id = uuid.UUID(str(params["job_id"]))
+    payload = {key: value for key, value in params.items() if key != "job_id"}
+    data = MigrationRollbackRequest(**payload)
+    result = await MigrationBatchService.rollback_batch(
+        db, batch_id, data, user_id
+    )
+    return result.model_dump(mode="json")
+
+
 # ---------------------------------------------------------------------------
 # Handler lookup table
 # ---------------------------------------------------------------------------
@@ -1669,4 +1834,10 @@ _HANDLERS: dict[str, Any] = {
     "report.schedule": _report_schedule,
     "business.set_profile": _business_set_profile,
     "memory.search": _memory_search,
+    "migration.capabilities": _migration_capabilities,
+    "migration.stage_bundle": _migration_stage_bundle,
+    "migration.validate": _migration_validate,
+    "migration.commit": _migration_commit,
+    "migration.verify": _migration_verify,
+    "migration.rollback": _migration_rollback,
 }
