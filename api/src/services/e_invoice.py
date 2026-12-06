@@ -21,6 +21,7 @@ from decimal import Decimal
 from typing import Any, Optional
 from xml.etree import ElementTree as ET
 
+from defusedxml import minidom as safe_minidom
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -870,9 +871,7 @@ class EInvoiceService:
 
     @staticmethod
     def _pretty(payload: bytes) -> bytes:
-        import xml.dom.minidom
-
-        dom = xml.dom.minidom.parseString(payload)
+        dom = safe_minidom.parseString(payload)
         return dom.toprettyxml(indent="  ", encoding="utf-8")
 
     @classmethod

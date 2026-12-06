@@ -43,6 +43,22 @@ def has_permission(user_role: str, required_role: str) -> bool:
     return user_level >= required_level
 
 
+def outranks(actor_role: str, subject_role: str) -> bool:
+    """Check if ``actor_role`` is *strictly* senior to ``subject_role``.
+
+    This is the one definition behind every "may this actor grant, or act on,
+    this role" question: the user-management guard in ``AuthService`` uses it,
+    so the two doors cannot disagree about who outranks whom.
+
+    Strictness is deliberate. "Not above me" would let an admin grant admin,
+    and two admins could then mint each other — a loop ``>=`` cannot see.
+
+    An unknown role ranks below every known one, so an unknown actor outranks
+    nobody and an unknown subject is outranked by everyone: both fail closed.
+    """
+    return ROLE_HIERARCHY.get(actor_role, -1) > ROLE_HIERARCHY.get(subject_role, -1)
+
+
 # ---------------------------------------------------------------------------
 # Permission mapping per module
 # ---------------------------------------------------------------------------
@@ -58,6 +74,7 @@ MODULE_PERMISSIONS: dict[str, dict[str, str]] = {
     "invoices":           {"read": "bookkeeper", "write": "bookkeeper"},  # no viewer read
     "vat":                {"read": "viewer",     "write": "accountant"},
     "reports":            {"read": "viewer",     "write": "viewer"},      # all can read
+    "tools":              {"read": "viewer",     "write": "accountant"},  # SEC-F5
     "admin":              {"read": "admin",      "write": "admin"},
 }
 

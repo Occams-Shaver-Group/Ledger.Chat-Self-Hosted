@@ -19,11 +19,12 @@ settings modal — all scoped and wired to the real endpoints.
 
 ### B. chat-ui server (`chat-ui/server.py`)
 
-2. Owner-token injection: env `OWNER_EMAIL`/`OWNER_PASSWORD` (defaults
-   `john@kolega.ai` / `TestAccounting123!`); the server logs in ONCE
-   (lazy, cached, `POST /api/v1/auth/login`) and exposes
-   `_admin_auth_headers()`; a failed login degrades to empty headers with
-   a logged warning (the UI shows the upstream 401).
+2. Owner-token injection: env `OWNER_EMAIL`/`OWNER_PASSWORD` — **no defaults
+   in the source** (SEC-F14); the server logs in ONCE (lazy, cached,
+   `POST /api/v1/auth/login`) and exposes `_admin_auth_headers()`; a failed
+   login degrades to empty headers with a logged warning (the UI shows the
+   upstream 401). An unset variable, or the retired default password, refuses
+   the fallback outright with a logged error.
 3. NEW proxies over the `_upstream_client` seam:
    - `POST /api/entities` → `POST /api/v1/entities/` (body + admin
      Authorization header; query string forwarded)

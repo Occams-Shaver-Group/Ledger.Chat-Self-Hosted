@@ -61,7 +61,12 @@ async def execute_tool(
         )
 
     result = await ToolExecutor.execute(
-        db, data.tool, data.arguments, user_id=current_user.id
+        db,
+        data.tool,
+        data.arguments,
+        user_id=current_user.id,
+        user_role=getattr(current_user, "role", None),
+        permission_path="/api/v1/tools/execute",
     )
     if not isinstance(result, dict):
         result = {"success": True, "result": result}

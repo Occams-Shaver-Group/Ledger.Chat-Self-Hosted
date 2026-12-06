@@ -154,6 +154,42 @@ async def test_dual_approval_and_three_users_require_two_levels() -> None:
 
 @pytest.mark.asyncio
 async def test_an_approved_request_lets_the_post_through() -> None:
-    db = _session(existing=MagicMock(status="approved"))
+    db = _session(existing=MagicMock(status="approved", threshold_amount=500_000))
     await _enforce_approval(db, _draft(500_000), uuid.uuid4())
     db.add.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# SEC-F1 (2026-12-04) — the gate must check that the approval COVERS the
+# amount being posted. Before this, any row with status="approved" released
+# any amount, and the row's threshold_amount was whatever the caller sent.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_an_approval_for_a_smaller_amount_cannot_release_a_large_post() -> None:
+    """A £500 approval must not release a £50,000 draft."""
+    # A book with a second approver, so create_request cannot self-authorise.
+    db = _session(
+        existing=MagicMock(status="approved", threshold_amount=50_000),
+        approvers=2,
+        dual=True,
+    )
+    with pytest.raises(ApprovalRequiredError):
+        await _enforce_approval(db, _draft(5_000_000), uuid.uuid4())
+
+
+@pytest.mark.asyncio
+async def test_an_approval_covering_the_amount_still_lets_the_post_through() -> None:
+    """The coverage rule must not break the legitimate case."""
+    db = _session(existing=MagicMock(status="approved", threshold_amount=500_000))
+    await _enforce_approval(db, _draft(500_000), uuid.uuid4())
+    db.add.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_a_negative_draft_still_needs_approval() -> None:
+    """A refund/reversal draft of -£50,000 is still a £50,000 movement."""
+    db = _session(existing=None, approvers=2, dual=True)
+    with pytest.raises(ApprovalRequiredError):
+        await _enforce_approval(db, _draft(-5_000_000), uuid.uuid4())

@@ -114,6 +114,67 @@ class ToolExecutorError(Exception):
     """A tool execution failed at the service layer."""
 
 
+# ---------------------------------------------------------------------------
+# SEC-F5 — what a tool REQUIRES, decided at the sink.
+#
+# The chat WebSocket authorises its connection once (``chat:read`` → viewer)
+# and then this executor runs whatever the model names; the REST tool route
+# runs the SAME executor behind ``tools:write`` (accountant). Two doors, one
+# room, different locks — so a viewer reached posting tools through chat that
+# the REST route refuses.
+#
+# The set below is the READ half. Everything else — including every tool added
+# later — requires ``tools:write``, so the default is CLOSED: a new tool is
+# gated until someone declares it read-only, and forgetting to classify
+# something cannot open a write.
+#
+# A tool belongs here only if its handler cannot change stored state. Reads
+# are checked against ``tools:read`` (viewer), which is what the socket
+# already required, so a viewer's chat keeps working for questions.
+# ---------------------------------------------------------------------------
+_READ_ONLY_TOOLS: frozenset[str] = frozenset(
+    {
+        "memory.search",
+        # Chart of accounts — reading the list and one account's detail.
+        "coa.list",
+        "coa.detail",
+        # Ledger reads.
+        "gl.list_transactions",
+        "gl.transaction_detail",
+        # Contacts.
+        "contact.list",
+        "contact.detail",
+        # Bank reads (importing or categorising is a write, below).
+        "bank.list_accounts",
+        "bank.transactions",
+        # Reconciliation reads: starting or matching is a write.
+        "recon.status",
+        "recon.report",
+        # Invoice reads; sending, paying and crediting are writes.
+        "invoice.list",
+        "invoice.overdue",
+        # VAT reads. ``vat.preview_return`` is NOT here: the handler stores
+        # the return ("Calculate (and store)").
+        "vat.transaction_detail",
+        "vat.audit_trail",
+        # Reports: running one computes and returns, it persists nothing.
+        "report.run",
+        "report.list",
+        "report.trial_balance",
+        # Mode A: capabilities/validate/verify compute without writing;
+        # staging, committing and rolling back are writes.
+        "migration.capabilities",
+        "migration.validate",
+        "migration.verify",
+    }
+)
+
+
+def tool_access(skill_id: str) -> str:
+    """``read`` or ``write`` for a tool; unknown tools are writes (SEC-F5)."""
+    return "read" if skill_id in _READ_ONLY_TOOLS else "write"
+
+
 # Tools whose handler takes the authenticated user as a third argument.
 # Everything that moves money is in here: the handler can then apply the
 # posting gate and attribute the draft (review finding 20).
@@ -227,22 +288,123 @@ class ToolExecutor:
     # public API
     # ------------------------------------------------------------------
     @staticmethod
+    async def _refuse_unauthorised(
+        db: AsyncSession,
+        skill_id: str,
+        *,
+        user_id: uuid.UUID | None,
+        user_role: str | None,
+        permission_path: str | None,
+    ) -> dict[str, Any] | None:
+        """The SEC-F5 gate: may this caller run this tool, here?
+
+        Returns a refusal dict, or ``None`` to proceed. Mirrors
+        ``PERMISSION_MODE`` exactly as the routes do — ``off`` adds nothing,
+        ``log`` records a would-be denial and allows, ``enforce`` refuses — so
+        one environment variable describes the whole deployment's posture.
+        """
+        from src.middleware.auth import check_module_permission
+        from src.middleware.permissions import permission_mode, record_would_be_denial
+
+        access = tool_access(skill_id)
+
+        # A READ passes. It cannot change the book, and both doors to this
+        # executor already required a session.
+        if access == "read":
+            return None
+
+        # A write with nobody behind it is not attributable, and every money
+        # tool already said so; this makes it true for the rest of the writes.
+        if user_id is None:
+            return {
+                "success": False,
+                "error": (
+                    f"{skill_id} writes to the book and needs an "
+                    "authenticated user; the chat path cannot post "
+                    "anonymously"
+                ),
+                "type": "unauthenticated_tool",
+            }
+
+        mode = permission_mode()
+        if mode == "off":
+            return None
+
+        role = user_role
+        if role is None and user_id is not None:
+            # Resolve it rather than trust the caller's silence. A caller
+            # that forgot to pass a role gets the truth, not a free pass.
+            from src.models.user import User
+
+            try:
+                user = await db.get(User, user_id)
+            except Exception:  # noqa: BLE001 — an unreadable user is not a role
+                logger.warning(
+                    "tool %s: user lookup failed", skill_id, exc_info=True
+                )
+                user = None
+            role = getattr(user, "role", None)
+            if isinstance(role, str):
+                role = role.lower()
+
+        # A role we cannot read as a string grants nothing.
+        if isinstance(role, str) and check_module_permission(role, "tools", access):
+            return None
+
+        if mode == "log":
+            record_would_be_denial(
+                module="tools",
+                access=access,
+                role=str(role),
+                path=permission_path or f"tool:{skill_id}",
+            )
+            return None
+
+        return {
+            "success": False,
+            "error": (
+                f"{skill_id} needs the {access} permission on tools, which "
+                f"role {role!r} does not hold"
+            ),
+            "type": "permission_denied",
+        }
+
+    @staticmethod
     async def execute(
         db: AsyncSession,
         skill_id: str,
         params: dict[str, Any],
         user_id: uuid.UUID | None = None,
+        user_role: str | None = None,
+        permission_path: str | None = None,
     ) -> dict[str, Any]:
         """Execute a tool by skill_id with the given params.
 
         ``user_id`` is the authenticated caller. Money-moving tools require
         it and route through the posting gate; read-only tools ignore it.
 
+        SEC-F5 — ``user_role`` is what the caller may do. A write tool needs
+        ``tools:write`` (accountant), checked HERE rather than at each door,
+        because this is the one place every door passes: the REST route, the
+        socket and the chat pipeline. The role is resolved from the database
+        when the caller did not supply it, so a caller cannot skip the check
+        by omitting it.
+
         Returns a dict with at least {"success": True, "result": ...}
         or {"success": False, "error": "..."}.
         """
         if skill_id not in ToolExecutor.SUPPORTED_TOOLS:
             return {"success": False, "error": f"Unknown tool: {skill_id}"}
+
+        refusal = await ToolExecutor._refuse_unauthorised(
+            db,
+            skill_id,
+            user_id=user_id,
+            user_role=user_role,
+            permission_path=permission_path,
+        )
+        if refusal is not None:
+            return refusal
 
         approval_required: dict[str, Any] | None = None
         token: contextvars.Token | None = None
@@ -251,17 +413,10 @@ class ToolExecutor:
             handler = _HANDLERS.get(skill_id)
             if handler is None:
                 return {"success": False, "error": f"No handler for tool: {skill_id}"}
-            # Refuse BEFORE the handler runs: a money tool with no identity
-            # used to create a draft and only then fail at the gate, leaving
-            # junk in the ledger (finding 20).
-            if skill_id in _USER_AWARE and user_id is None:
-                return {
-                    "success": False,
-                    "error": (
-                        f"{skill_id} moves money and needs an authenticated "
-                        "user; the chat path cannot post anonymously"
-                    ),
-                }
+            # The anonymous refusal for money tools moved into
+            # ``_refuse_unauthorised`` above: it now covers every WRITE tool
+            # rather than the money ones only, so there is one statement of
+            # "no identity, no write" instead of two that could drift.
             # One lookup per request: every money cell below formats in
             # the active entity's currency (F63-5), and every tax label in
             # its words (issue #17).

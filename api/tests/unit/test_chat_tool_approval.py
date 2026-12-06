@@ -111,6 +111,7 @@ async def test_execute_surfaces_approval_required_at_the_top_level() -> None:
             "gl.record_expense",
             {"amount": 60_000},
             user_id=uuid.uuid4(),
+            user_role="owner",
         )
 
     assert result["success"] is True
@@ -126,7 +127,9 @@ async def test_execute_passes_the_user_only_to_money_tools() -> None:
         tool_executor._HANDLERS,
         {"gl.record_expense": money, "coa.list": read_only},
     ):
-        await ToolExecutor.execute(_db(), "gl.record_expense", {}, user_id=user_id)
+        await ToolExecutor.execute(
+            _db(), "gl.record_expense", {}, user_id=user_id, user_role="owner"
+        )
         await ToolExecutor.execute(_db(), "coa.list", {}, user_id=user_id)
 
     assert money.await_args.args[2] == user_id

@@ -26,6 +26,17 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 ARTEFACTS = Path(__file__).resolve().parent.parent / "einvoice_validation"
 
+
+def _safe_xml_parser() -> etree.XMLParser:
+    """A parser for untrusted documents: no DTD, no entities, no network."""
+    return etree.XMLParser(
+        resolve_entities=False,
+        load_dtd=False,
+        no_network=True,
+        huge_tree=False,
+    )
+
+
 _SCHEMA_FILES = {
     "cii": ARTEFACTS
     / "cii/CII/uncefact/data/standard/CrossIndustryInvoice_100pD16B.xsd",
@@ -218,7 +229,7 @@ class EInvoiceValidationService:
     def _xsd(payload: bytes, syntax: str) -> dict[str, Any]:
         schema = _schema(syntax)
         try:
-            document = etree.fromstring(payload)
+            document = etree.fromstring(payload, parser=_safe_xml_parser())
         except etree.XMLSyntaxError as exc:
             return {
                 "status": "fail",
@@ -293,7 +304,7 @@ class EInvoiceValidationService:
                     }
                 ],
             }
-        root = etree.fromstring(svrl.encode("utf-8"))
+        root = etree.fromstring(svrl.encode("utf-8"), parser=_safe_xml_parser())
         violations = []
         for failed in root.findall(".//svrl:failed-assert", SVRL_NS):
             text = failed.findtext("svrl:text", namespaces=SVRL_NS) or ""

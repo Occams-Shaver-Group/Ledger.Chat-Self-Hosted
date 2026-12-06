@@ -11,6 +11,7 @@ status code and JSON straight through — with a 502 when upstream fails.
 
 from __future__ import annotations
 
+import ast
 import json
 import logging
 import shutil
@@ -844,6 +845,10 @@ def admin_upstream(monkeypatch):
 
     monkeypatch.setattr(server, "_admin_token", None)
     monkeypatch.setattr(server, "_admin_login_tried", False)
+    # SEC-F14: no credential ships in the source, so a test that exercises the
+    # owner fallback states the credential it uses.
+    monkeypatch.setattr(server, "OWNER_EMAIL", "owner@example.com")
+    monkeypatch.setattr(server, "OWNER_PASSWORD", "test-owner-password")
     monkeypatch.setattr(
         server,
         "_upstream_client",
@@ -857,10 +862,100 @@ def _reset_admin_login(monkeypatch) -> None:
     monkeypatch.setattr(server, "_admin_login_tried", False)
 
 
-def test_owner_login_uses_default_demo_credentials() -> None:
-    """The demo defaults are wired: john@kolega.ai / TestAccounting123!."""
-    assert server.OWNER_EMAIL == "john@kolega.ai"
-    assert server.OWNER_PASSWORD == "TestAccounting123!"
+# Retired: the value this file used to carry as OWNER_PASSWORD's default. It is
+# kept in the guard so the fallback REFUSES it; a password printed in the source
+# is a password every reader of the source has.
+RETIRED_OWNER_PASSWORD = "TestAccounting123!"
+
+
+def test_every_owner_env_read_has_an_empty_default() -> None:
+    """SEC-F14: no owner credential may have a non-empty default in the source.
+
+    A defaulted credential is a credential everybody who can read the repository
+    has, and it makes a missing .env look configured. Every OWNER_* env read in
+    this file must default to nothing — an empty string or no default at all.
+    """
+    source = Path(server.__file__).read_text()
+    offenders = []
+    for node in ast.walk(ast.parse(source)):
+        if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)):
+            continue
+        if node.func.attr != "getenv" or not node.args:
+            continue
+        name = node.args[0]
+        if not (isinstance(name, ast.Constant) and isinstance(name.value, str)):
+            continue
+        if not name.value.startswith("OWNER_"):
+            continue
+        default = node.args[1] if len(node.args) > 1 else None
+        if default is None:
+            continue
+        if not (isinstance(default, ast.Constant) and default.value in ("", None)):
+            offenders.append(f"{name.value} defaults to a non-empty value")
+
+    assert offenders == [], (
+        "an owner credential has a working default in the source: "
+        + "; ".join(offenders)
+    )
+
+
+def test_owner_fallback_refuses_a_missing_email() -> None:
+    assert server._owner_fallback_refusal("", "s3cret-pass") is not None
+
+
+def test_owner_fallback_refuses_a_missing_password() -> None:
+    assert server._owner_fallback_refusal("owner@example.com", "") is not None
+
+
+def test_owner_fallback_refuses_the_retired_default_password() -> None:
+    refusal = server._owner_fallback_refusal(
+        "owner@example.com", RETIRED_OWNER_PASSWORD
+    )
+    assert refusal is not None
+    assert "OWNER_PASSWORD" in refusal
+
+
+def test_owner_fallback_accepts_configured_credentials() -> None:
+    assert server._owner_fallback_refusal("owner@example.com", "s3cret-pass") is None
+
+
+def test_owner_fallback_refused_means_no_login_attempt(
+    client: TestClient, admin_upstream, monkeypatch
+) -> None:
+    """An unconfigured deployment never asks the API to log in as the owner."""
+    monkeypatch.setattr(server, "_session_auth_headers", lambda: {})
+    monkeypatch.setattr(server, "OWNER_EMAIL", "")
+    monkeypatch.setattr(server, "OWNER_PASSWORD", "")
+    _reset_admin_login(monkeypatch)
+
+    client.get("/api/users")
+
+    logins = [r for r in admin_upstream if r.url.path == "/api/v1/auth/login"]
+    assert logins == []
+    users = [r for r in admin_upstream if r.url.path == "/api/v1/auth/users"]
+    assert len(users) == 1
+    assert "authorization" not in users[0].headers
+
+
+def test_owner_fallback_refused_for_the_retired_password_logs_an_error(
+    client: TestClient, admin_upstream, caplog, monkeypatch
+) -> None:
+    """The refusal is loud, names the variable, and never logs the value."""
+    monkeypatch.setattr(server, "_session_auth_headers", lambda: {})
+    monkeypatch.setattr(server, "OWNER_EMAIL", "john@kolega.ai")
+    monkeypatch.setattr(server, "OWNER_PASSWORD", RETIRED_OWNER_PASSWORD)
+    _reset_admin_login(monkeypatch)
+
+    with caplog.at_level(logging.ERROR):
+        client.get("/api/users")
+
+    logins = [r for r in admin_upstream if r.url.path == "/api/v1/auth/login"]
+    assert logins == []
+    errors = [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR]
+    assert any("OWNER_PASSWORD" in message for message in errors)
+    assert not any(
+        RETIRED_OWNER_PASSWORD in message for message in errors
+    ), "the credential value must never reach a log line"
 
 
 def test_owner_login_uses_env_credentials(
@@ -1275,6 +1370,8 @@ def test_failed_owner_login_degrades_to_empty_headers(
     token — the upstream 401 passes through to the UI."""
     _reset_admin_login(monkeypatch)
     monkeypatch.setattr(server, "_session_auth_headers", lambda: {})
+    monkeypatch.setattr(server, "OWNER_EMAIL", "owner@example.com")
+    monkeypatch.setattr(server, "OWNER_PASSWORD", "test-owner-password")
     captured: list[httpx.Request] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -2734,6 +2831,43 @@ def test_login_rejects_bad_credentials(monkeypatch) -> None:
         "/api/login", json={"email": "owner@example.com", "password": "wrong"}
     )
     assert resp.status_code == 401
+    assert "aa_session" not in resp.cookies
+
+
+def test_login_passes_a_throttle_refusal_through(monkeypatch) -> None:
+    """The API's 429 is not flattened into "bad password".
+
+    A 401 would invite a retry that lengthens the lockout, so the status and
+    the wait must survive the proxy.
+    """
+    anon = TestClient(server.app)
+
+    class _FakeClient:
+        def __init__(self, *a, **k):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        async def post(self, url, json=None, **k):
+            import httpx
+
+            return httpx.Response(
+                429,
+                json={"detail": "Too many login attempts. Try again later."},
+                headers={"retry-after": "137"},
+            )
+
+    monkeypatch.setattr(server.httpx, "AsyncClient", _FakeClient)
+    resp = anon.post(
+        "/api/login", json={"email": "owner@example.com", "password": "x"}
+    )
+    assert resp.status_code == 429
+    assert resp.headers["retry-after"] == "137"
+    assert resp.json()["type"] == "login_throttled"
     assert "aa_session" not in resp.cookies
 
 

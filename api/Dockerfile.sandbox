@@ -21,7 +21,14 @@ RUN pip install --no-cache-dir -e ".[dev]" && pip install --no-cache-dir email-v
 
 COPY . .
 
-RUN chmod +x docker-entrypoint.sh
+# SEC-F8, deliberately extended to the sandbox image: it is a public demo, which
+# is the last image that should be handing a compromise root. Same reasoning as
+# the API image — no privileged operation at runtime — so the same fix, and the
+# decision is recorded rather than left as an omission.
+RUN chmod +x docker-entrypoint.sh \
+    && adduser --disabled-password --gecos "" --uid 10001 app \
+    && chown -R app:app /app
 
 EXPOSE 8000
+USER app
 CMD ["./docker-entrypoint.sh"]

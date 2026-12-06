@@ -81,6 +81,33 @@ def client() -> TestClient:
     return TestClient(app)
 
 
+@pytest.fixture
+def login_guard(monkeypatch):
+    """Admit and account for a login attempt; the throttle has its own tests.
+
+    The route now counts every attempt in Postgres before verifying the
+    password (CWE-307). These tests are about the route's response, so the
+    throttle seam is replaced; tests/test_login_throttle.py and
+    tests/test_login_rate_limit_routes.py pin the guard itself.
+    """
+    from src.models.login_attempt import LoginAttempt
+    from src.services import login_throttle
+
+    attempt = LoginAttempt(
+        email_hash="a" * 64, ip_hash="b" * 64, succeeded=False
+    )
+
+    async def _enforce(db, *, email, ip):
+        return attempt
+
+    async def _success(db, recorded):
+        return None
+
+    monkeypatch.setattr(login_throttle, "enforce", _enforce)
+    monkeypatch.setattr(login_throttle, "record_success", _success)
+    return attempt
+
+
 # ---------------------------------------------------------------------------
 # POST /api/v1/auth/register
 # ---------------------------------------------------------------------------
@@ -115,8 +142,11 @@ async def test_register_success(client: TestClient) -> None:
         mock_db.scalar = AsyncMock(return_value=0)  # first-user bootstrap
         app.dependency_overrides[get_db] = lambda: mock_db
 
-        with patch("src.routes.auth.AuthService.create_user", new_callable=AsyncMock) as mock_create:
-            mock_create.return_value = mock_user
+        with patch(
+            "src.routes.auth.AuthService.bootstrap_first_user",
+            new_callable=AsyncMock,
+        ) as mock_bootstrap:
+            mock_bootstrap.return_value = mock_user
             response = client.post("/api/v1/auth/register", json={
                 "email": "new@example.com",
                 "password": "password123",
@@ -173,7 +203,7 @@ async def test_register_duplicate_email(client: TestClient) -> None:
 # ---------------------------------------------------------------------------
 
 @pytest.mark.asyncio
-async def test_login_success(client: TestClient) -> None:
+async def test_login_success(client: TestClient, login_guard) -> None:
     """Should return JWT token on successful login."""
     mock_user = make_user_response(email="test@example.com", role="viewer")
     mock_orm_user = type("MockUser", (), {
@@ -199,7 +229,7 @@ async def test_login_success(client: TestClient) -> None:
 
 
 @pytest.mark.asyncio
-async def test_login_invalid_credentials(client: TestClient) -> None:
+async def test_login_invalid_credentials(client: TestClient, login_guard) -> None:
     """Should return 401 for invalid credentials."""
     with patch("src.routes.auth.AuthService.authenticate", new_callable=AsyncMock) as mock_auth:
         mock_auth.side_effect = InvalidCredentialsError()

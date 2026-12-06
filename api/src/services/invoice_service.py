@@ -211,16 +211,54 @@ def payment_terms_due_date(issue_date: date, payment_terms: Optional[str]) -> da
     return issue_date + timedelta(days=days)
 
 
+def _pdf_url_fetcher():
+    """A WeasyPrint fetcher that may resolve nothing but its own ``data:``.
+
+    SEC-F4 — WeasyPrint fetches what a stylesheet or a tag points at, and by
+    default that includes ``file://`` and ``http(s)://``. A fetched server
+    file is then embedded in a document the caller receives; an ``http``
+    target is blind SSRF from the API host. Nothing the invoice template
+    needs is external, so the policy is: ``data:`` URIs only, because they
+    carry their own bytes and can reach nothing.
+
+    WeasyPrint 70 exposes ``URLFetcher(allowed_protocols=...)`` rather than
+    the older ``default_url_fetcher``; a disallowed scheme raises
+    ``ValueError``, which ``weasyprint.urls.fetch`` turns into an
+    ``URLFetchingError`` that the resource code catches and logs, so the
+    document still renders. Only ``FatalURLFetchingError`` aborts a render,
+    and ``fail_on_errors`` stays False.
+    """
+    from weasyprint.urls import URLFetcher
+
+    class _DataOnlyFetcher(URLFetcher):
+        def __init__(self) -> None:
+            super().__init__(allowed_protocols={"data"})
+
+        def __call__(self, url):  # type: ignore[override]
+            if not str(url).startswith("data:"):
+                logger.warning(
+                    "invoice PDF: refused external resource %r", url
+                )
+            return super().__call__(url)
+
+    return _DataOnlyFetcher()
+
+
 def render_pdf_bytes(html: str) -> bytes:
     """Render HTML to PDF bytes (WeasyPrint).
 
     Kept as a module-level seam so ``render_invoice_html`` can be tested
     without a browser engine — WeasyPrint needs system libraries that are
     not present on every machine.
+
+    SEC-F4 — the fetcher is replaced, so a stylesheet or tag cannot make the
+    API read a local file or a URL on the caller's behalf.
     """
     from weasyprint import HTML
 
-    return HTML(string=html).write_pdf()
+    return HTML(
+        string=html, url_fetcher=_pdf_url_fetcher()
+    ).write_pdf()
 
 
 # ---------------------------------------------------------------------------
@@ -2840,12 +2878,22 @@ class InvoiceService:
         """
         from pathlib import Path
 
-        from jinja2 import Environment, FileSystemLoader
+        from jinja2 import Environment, FileSystemLoader, select_autoescape
 
         seller = await InvoiceService._resolve_invoice_seller(db, invoice)
 
         templates_dir = Path(__file__).resolve().parent.parent / "templates"
-        env = Environment(loader=FileSystemLoader(str(templates_dir)))
+        # SEC-F4 — autoescape. Every value below (a customer's name, a line
+        # description, the notes) is stored text from the book, and a PDF is
+        # handed back to whoever asked for it. Without this, a customer name
+        # of `<img src="file:///etc/passwd">` became live markup in that
+        # document. The template interpolates plain values only — there is no
+        # pre-rendered HTML anywhere in it — so escaping changes nothing a
+        # reader is meant to see.
+        env = Environment(
+            loader=FileSystemLoader(str(templates_dir)),
+            autoescape=select_autoescape(["html"]),
+        )
         template = env.get_template("invoice_template.html")
 
         # Convert monetary amounts for display. The thousands separator is

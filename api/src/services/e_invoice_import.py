@@ -20,6 +20,8 @@ from decimal import Decimal, InvalidOperation
 from typing import Optional
 from xml.etree import ElementTree as ET
 
+from defusedxml import ElementTree as SafeET
+from defusedxml.common import DefusedXmlException
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -556,8 +558,8 @@ class EInvoiceImportService:
                 "an e-invoice never needs a DOCTYPE; the document was refused"
             )
         try:
-            root = ET.fromstring(payload)
-        except ET.ParseError as exc:
+            root = SafeET.fromstring(payload)
+        except (ET.ParseError, DefusedXmlException) as exc:
             raise ImportUnsupportedError(f"the XML does not parse: {exc}") from exc
 
         tag = root.tag

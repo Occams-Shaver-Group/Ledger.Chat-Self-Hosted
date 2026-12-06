@@ -1956,7 +1956,11 @@ async def _enforce_approval(
         transaction.total_amount or 0,
         stored_rate if isinstance(stored_rate, int) else None,
     )
-    if amount < AUTO_APPROVE_THRESHOLD:
+    # A movement is a movement whatever its sign: a -£50,000 refund draft is
+    # as large as a +£50,000 purchase, and `amount < threshold` used to wave
+    # it straight through (SEC-F1).
+    magnitude = abs(amount)
+    if magnitude < AUTO_APPROVE_THRESHOLD:
         return
 
     result = await db.execute(
@@ -1965,22 +1969,42 @@ async def _enforce_approval(
         .order_by(ApprovalRequest.created_at.desc())
     )
     request = result.scalars().first()
-    if request is not None and request.status == "approved":
+    # The approval must COVER the amount being posted (SEC-F1). Checking only
+    # `status == "approved"` let any approved row release any amount, and the
+    # row's threshold_amount was whatever the caller sent.
+    if (
+        request is not None
+        and request.status == "approved"
+        and int(getattr(request, "threshold_amount", 0) or 0) >= magnitude
+    ):
         return
-    if request is None:
-        # One policy, one place. Building the row by hand here is what left
-        # the first live request with no approval_steps at all: no approver
-        # could ever decide it, whatever the thresholds said.
+    if user_id is None and request is None:
+        # No actor to attribute a new request to, and no approval exists:
+        # refusing is the only honest answer.
+        raise ApprovalRequiredError(transaction.id)
+    if request is None or request.status != "pending":
+        # Missing, rejected, cancelled, or approved for too little: ask again
+        # for the amount actually being posted. A request that cannot cover
+        # the posting must not be re-raised forever (SEC-F1/N5).
+        if user_id is None:
+            raise ApprovalRequiredError(
+                request.id,
+                levels=request.total_levels,
+                solo_approver=bool(request.solo_approver),
+            )
         created = await ApprovalService.create_request(
             db,
             ApprovalCreate(
                 transaction_id=transaction.id,
-                threshold_amount=amount,
+                threshold_amount=magnitude,
                 reason="Created at posting (threshold gate)",
             ),
             user_id,
         )
-        if created.status == "approved":
+        if (
+            created.status == "approved"
+            and int(getattr(created, "threshold_amount", 0) or 0) >= magnitude
+        ):
             return
         raise ApprovalRequiredError(
             created.id,

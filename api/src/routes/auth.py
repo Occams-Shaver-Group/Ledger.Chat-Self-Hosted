@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import uuid
 from typing import Optional
 
@@ -14,11 +15,15 @@ from src.middleware.auth import get_current_user, get_optional_user, require_rol
 from src.models.user import User
 from src.services.auth_service import (
     AuthService,
+    BootstrapClosedError,
     DuplicateEmailError,
     InvalidCredentialsError,
+    RoleEscalationError,
     UserNotFoundError,
 )
 from src.services.auth_service import create_access_token
+from src.services import login_throttle
+from src.services.login_throttle import LoginThrottled
 from src.validators.auth import (
     TokenResponse,
     UserCreate,
@@ -31,6 +36,7 @@ from src.validators.auth import (
 
 router = APIRouter(prefix="/api/v1/auth", tags=["Authentication"])
 _bearer_scheme = HTTPBearer(auto_error=False)
+logger = logging.getLogger(__name__)
 
 
 # ---------------------------------------------------------------------------
@@ -52,27 +58,29 @@ async def register(
     """Register a user.
 
     The FIRST user bootstraps an empty deployment and is always an owner;
-    every later registration requires an owner/admin token.
+    every later registration requires an owner/admin token *and* may grant
+    only a role strictly below the caller's own — the same rule the profile
+    PATCH applies, so an admin cannot register the owner they could not
+    promote to. Both checks live in ``AuthService``, not here.
     """
     from sqlalchemy import func, select
 
-    from src.middleware.auth import get_current_user, has_permission
+    from src.middleware.auth import has_permission
     from src.models.user import User as UserModel
 
     total = await db.scalar(select(func.count()).select_from(UserModel))
     if not total:
-        data = data.model_copy(update={"role": "owner"})
         try:
-            return await AuthService.create_user(db, data)
-        except DuplicateEmailError as exc:
+            return await AuthService.bootstrap_first_user(db, data)
+        except (BootstrapClosedError, DuplicateEmailError) as exc:
             raise HTTPException(status_code=exc.status_code, detail=exc.message)
 
     if current_user is None or not has_permission(current_user.role, "admin"):
         raise HTTPException(status_code=403, detail="Registration requires an owner or admin")
 
     try:
-        return await AuthService.create_user(db, data)
-    except DuplicateEmailError as exc:
+        return await AuthService.create_user(db, data, actor=current_user)
+    except (DuplicateEmailError, RoleEscalationError) as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message)
 
 
@@ -85,18 +93,50 @@ async def register(
     response_model=TokenResponse,
     summary="Login and receive JWT token",
     status_code=status.HTTP_200_OK,
-    responses={401: {"description": "Invalid credentials"}},
+    responses={
+        401: {"description": "Invalid credentials"},
+        429: {"description": "Too many login attempts"},
+    },
 )
 async def login(
     data: UserLogin,
+    request: Request,
     db: AsyncSession = Depends(get_db),
 ) -> TokenResponse:
-    """Authenticate with email and password. Returns a JWT access token."""
+    """Authenticate with email and password. Returns a JWT access token.
+
+    Every attempt is counted per submitted account and per caller BEFORE the
+    password is verified (CWE-307). A caller over its window gets 429 with
+    ``Retry-After`` and no bcrypt work; a failed verification leaves the
+    attempt row as a failure, and a success resets the account's window.
+    """
+    ip = login_throttle.client_bucket(request)
+    try:
+        attempt = await login_throttle.enforce(db, email=data.email, ip=ip)
+    except LoginThrottled as exc:
+        logger.warning(
+            "login_throttled email_hash=%s ip_hash=%s retry_after=%s",
+            login_throttle.email_hash(data.email)[:12],
+            (login_throttle.ip_hash(ip) or "-")[:12],
+            exc.retry_after,
+        )
+        raise HTTPException(
+            status_code=429,
+            detail="Too many login attempts. Try again later.",
+            headers={"Retry-After": str(exc.retry_after)},
+        ) from exc
+
     try:
         user = await AuthService.authenticate(db, data.email, data.password)
     except InvalidCredentialsError as exc:
-        raise HTTPException(status_code=exc.status_code, detail=exc.message)
+        logger.warning(
+            "login_failed email_hash=%s ip_hash=%s",
+            attempt.email_hash[:12],
+            (attempt.ip_hash or "-")[:12],
+        )
+        raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
 
+    await login_throttle.record_success(db, attempt)
     token = create_access_token(user.id, user.role)
     user_response = AuthService._user_to_response(user)
     return TokenResponse(access_token=token, user=user_response)
@@ -179,10 +219,18 @@ async def update_user(
     current_user: User = Depends(require_role("owner", "admin")),
     db: AsyncSession = Depends(get_db),
 ) -> UserResponse:
-    """Partially update a user. Requires Owner or Admin role."""
+    """Partially update a user. Requires Owner or Admin role.
+
+    The role gate above says the caller may administer accounts; it does not
+    say *which* accounts or *which* roles. ``AuthService.update_user`` adds
+    both: a user may be modified only by someone strictly senior to them (or
+    by themselves), and a role may be granted only below the caller's own.
+    """
     try:
-        return await AuthService.update_user(db, user_id, data)
-    except UserNotFoundError as exc:
+        return await AuthService.update_user(
+            db, user_id, data, actor=current_user
+        )
+    except (UserNotFoundError, RoleEscalationError) as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message)
 
 
@@ -202,8 +250,13 @@ async def deactivate_user(
     current_user: User = Depends(require_role("owner")),
     db: AsyncSession = Depends(get_db),
 ) -> UserResponse:
-    """Deactivate a user (Owner only). Admins cannot delete users."""
+    """Deactivate a user (Owner only). Admins cannot delete users.
+
+    Owner-only is a coarse gate: ``AuthService.deactivate_user`` also refuses
+    a subject at or above the caller's rank, so one owner cannot disable
+    another.
+    """
     try:
-        return await AuthService.deactivate_user(db, user_id)
-    except UserNotFoundError as exc:
+        return await AuthService.deactivate_user(db, user_id, actor=current_user)
+    except (UserNotFoundError, RoleEscalationError) as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message)

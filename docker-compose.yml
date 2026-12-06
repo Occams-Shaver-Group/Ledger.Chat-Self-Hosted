@@ -156,6 +156,18 @@ services:
       ADVICE_LLM_CONTEXT_CHARS: ${ADVICE_LLM_CONTEXT_CHARS:-60000}
       ADVICE_LLM_HISTORY_TURN_CHARS: ${ADVICE_LLM_HISTORY_TURN_CHARS:-20000}
       ADVICE_LLM_HISTORY_TOTAL_CHARS: ${ADVICE_LLM_HISTORY_TOTAL_CHARS:-40000}
+      # CWE-307 — login throttling. Attempts are counted per submitted account
+      # and per caller in Postgres, so both API processes share one budget.
+      LOGIN_MAX_ATTEMPTS_PER_ACCOUNT: ${LOGIN_MAX_ATTEMPTS_PER_ACCOUNT:-10}
+      LOGIN_MAX_ATTEMPTS_PER_IP: ${LOGIN_MAX_ATTEMPTS_PER_IP:-100}
+      LOGIN_ATTEMPT_WINDOW_SECONDS: ${LOGIN_ATTEMPT_WINDOW_SECONDS:-900}
+      LOGIN_ATTEMPT_RETENTION_DAYS: ${LOGIN_ATTEMPT_RETENTION_DAYS:-7}
+      # Only a proxy named here may set X-Forwarded-For (empty = trust nobody).
+      LOGIN_TRUSTED_PROXY_IPS: ${LOGIN_TRUSTED_PROXY_IPS:-}
+      # Optional deployment salt for the stored digests (recommended).
+      LOGIN_HASH_SALT: ${LOGIN_HASH_SALT:-}
+      # off / log / enforce — one switch for route and tool permissions.
+      PERMISSION_MODE: ${PERMISSION_MODE:-enforce}
     volumes:
       - ./api:/app
       - ./api/src/coa_templates:/app/coa_templates:ro
@@ -315,6 +327,13 @@ services:
       # URL decides where every user's password, bearer token and LLM key is
       # sent, so moving it is deployment configuration, not a UI preference.
       API_BASE_URL_ALLOWED_ORIGINS: ${API_BASE_URL_ALLOWED_ORIGINS:-}
+      # SEC-F14: the UI's owner service-account fallback has no default in the
+      # source. Set OWNER_EMAIL/OWNER_PASSWORD in .env to enable it for
+      # session-less callers (scripts, health probes); unset, it is refused
+      # with a logged error and those callers get the upstream 401. Logged-in
+      # browsers never use it — their own session token is forwarded.
+      OWNER_EMAIL: ${OWNER_EMAIL:-}
+      OWNER_PASSWORD: ${OWNER_PASSWORD:-}
       WS_URL: ws://accounting-api:8000/ws
       # The books explanation calls the LLM directly; keep it on the same
       # endpoint as the API so the air-gapped guard applies here too.

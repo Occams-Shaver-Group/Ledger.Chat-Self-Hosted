@@ -14,7 +14,7 @@ import logging
 logger = logging.getLogger("accounting-api.chat")
 from pydantic import BaseModel
 
-from src.middleware.auth import get_current_user
+from src.middleware.auth import get_current_user, require_module_access
 from src.models.user import User
 from src.services import llm_config as llm_cfg
 from src.services.chat_service import ChatService
@@ -335,14 +335,33 @@ def _masked_config() -> dict[str, Any]:
 
 
 @router.get("/chat/llm-config")
-async def get_llm_config() -> dict[str, Any]:
-    """Current LLM configuration (key masked)."""
+async def get_llm_config(
+    current_user: User = Depends(require_module_access("admin", "read")),
+) -> dict[str, Any]:
+    """Current LLM configuration (key masked to its first eight characters).
+
+    SEC-F3 — this is a DEPLOYMENT view, not a book view. The runtime config is
+    a process global shared by every request the process serves, and the
+    response names the provider, the model and eight characters of the key.
+    Declaring it under ``chat`` (read: viewer) asked the wrong question: "may
+    this person use the chat" is per-book, "which provider does this
+    deployment talk to" is per-process. Owner/admin only.
+    """
     return _masked_config()
 
 
 @router.post("/chat/llm-config")
-async def update_llm_config(body: LLMConfigUpdate) -> dict[str, Any]:
-    """Update the runtime LLM configuration; takes effect immediately."""
+async def update_llm_config(
+    body: LLMConfigUpdate,
+    current_user: User = Depends(require_module_access("admin", "write")),
+) -> dict[str, Any]:
+    """Update the runtime LLM configuration; takes effect immediately.
+
+    SEC-F3 — the same scope correction as the read, plus a WARNING when the
+    URL moves: every later LLM call now goes there and the deployment's
+    provider key rides along.
+    """
+    previous_url = llm_cfg.get_api_url()
     llm_cfg.update_config(
         {
             k: v
@@ -354,4 +373,12 @@ async def update_llm_config(body: LLMConfigUpdate) -> dict[str, Any]:
             if v
         }
     )
+    new_url = llm_cfg.get_api_url()
+    if new_url != previous_url:
+        logger.warning(
+            "LLM api_url changed by user %s: %s -> %s",
+            getattr(current_user, "id", None),
+            previous_url,
+            new_url,
+        )
     return {"status": "ok", "config": _masked_config()}

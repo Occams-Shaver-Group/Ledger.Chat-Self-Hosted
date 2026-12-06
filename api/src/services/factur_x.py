@@ -136,7 +136,9 @@ class FacturXService:
             embedded.associated_file_relationship = NameObject("/Alternative")
             embedded.description = TextStringObject("Factur-X invoice")
             embedded.size = NumberObject(len(cii))
-            embedded.checksum = ByteStringObject(hashlib.md5(cii).digest())
+            embedded.checksum = ByteStringObject(
+                hashlib.md5(cii, usedforsecurity=False).digest()
+            )
             embedded.modification_date = datetime.combine(
                 issue_date, time.min, tzinfo=timezone.utc
             )

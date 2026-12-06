@@ -14,6 +14,13 @@ RUN pip install --no-cache-dir -r requirements.txt
 # Copy source code
 COPY src/ ./src/
 
+# SEC-F9: uvicorn needs no privileged operation; a tool-call surface that can
+# read the ledger must not also own the container.
+RUN adduser --disabled-password --gecos "" --uid 10001 app \
+    && chown -R app:app /app
+
+USER app
+
 # Expose the MCP Gateway port (must match docker-compose's `${MCP_PORT:-3200}`
 # mapping and the SSE URL every document advertises)
 EXPOSE 3200

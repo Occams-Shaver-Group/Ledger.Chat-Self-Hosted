@@ -88,6 +88,9 @@ def test_credentials_are_never_hardcoded_in_services(compose: dict) -> None:
         "KATRA_API_KEY",
         "MCP_API_KEY",
         "MONGO_INITDB_ROOT_PASSWORD",
+        # SEC-F14: chat-ui's owner service-account fallback has no default in
+        # its source; the manifest must supply the operator's value or nothing.
+        "OWNER_PASSWORD",
     }
     for name, service in compose["services"].items():
         env = service.get("environment") or {}

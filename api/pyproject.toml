@@ -15,10 +15,21 @@ dependencies = [
     "pydantic-settings>=2.4.0",
     "redis>=5.0.0",
     "boto3>=1.35.0",
-    "python-jose[cryptography]>=3.3.0",
+    "pyjwt[crypto]>=2.10.0",
     "passlib[bcrypt]>=1.7.4",
     "bcrypt==4.0.1",
-    "cryptography<50",
+    # cryptography >=49 ships arm64-only macOS wheels; an Intel Mac cannot install
+    # it without a source build (no OpenSSL/Rust toolchain here). Deploy platforms
+    # take the fixed release; Intel macOS keeps the last wheel that exists.
+    "cryptography>=50.0.0; sys_platform != 'darwin' or platform_machine != 'x86_64'",
+    "cryptography>=48.0.1,<50; sys_platform == 'darwin' and platform_machine == 'x86_64'",
+    # Security floors — advisories recorded in the security scan.
+    "pillow>=13.0.0",
+    "certifi>=2026.10.18",
+    "brotli>=1.2.1",
+    "dnspython>=2.9.2",
+    "soupsieve>=4.0.0",
+    "opentelemetry-api>=1.45.2",
     "python-multipart>=0.0.9",
     "httpx>=0.27.0",
     "email-validator>=2.1.0",
@@ -37,6 +48,7 @@ dependencies = [
     # a build without the wheel reports "unavailable", never a pass.
     "lxml>=5.0.0",
     "saxonche>=12.0.0",
+    "defusedxml>=0.7.1",
 ]
 
 [project.optional-dependencies]

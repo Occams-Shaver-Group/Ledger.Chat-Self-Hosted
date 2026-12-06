@@ -234,6 +234,15 @@ async def login(data: dict, response: Response):
         payload = resp.json()
     except ValueError:
         pass
+    if resp.status_code == 429:
+        # The API's login throttle refused this attempt. Passing the 401 below
+        # would tell the person their password is wrong and invite a retry
+        # that makes the lockout longer; keep the status and the wait.
+        return JSONResponse(
+            status_code=429,
+            content={"status": "error", "type": "login_throttled"},
+            headers={"Retry-After": resp.headers.get("retry-after", "900")},
+        )
     token = payload.get("access_token") if resp.status_code == 200 else None
     if not token:
         return JSONResponse(
@@ -1071,13 +1080,46 @@ async def entity_tax_registrations(entity_id: str):
 # string untouched.  Status/JSON pass through untouched; an unreachable
 # upstream is 502 upstream_unreachable.  Same injectable _upstream_client
 # test seam as the F7 routes.
+#
+# SEC-F14: there is no default identity and no credential in this file.  This
+# used to default to john@kolega.ai / TestAccounting123! in the source, which
+# meant a deployment that forgot the variables logged in with a password every
+# reader of the repository has — and the standard docker-compose passed
+# neither variable, so that default WAS the deployment value.  Unset, or set to
+# the retired default, the fallback is refused with an error rather than used.
 # ---------------------------------------------------------------------------
 
-OWNER_EMAIL = os.getenv("OWNER_EMAIL", "john@kolega.ai")
-OWNER_PASSWORD = os.getenv("OWNER_PASSWORD", "TestAccounting123!")
+#: The password this file used to carry as its default.  Kept only so the guard
+#: can recognise and REFUSE it: a password printed in the source is a password
+#: every reader of the source has.
+_RETIRED_OWNER_PASSWORD = "TestAccounting123!"
+
+#: Read once at import; empty string means "not configured".
+OWNER_EMAIL = os.getenv("OWNER_EMAIL", "").strip()
+OWNER_PASSWORD = os.getenv("OWNER_PASSWORD", "").strip()
 
 _admin_token: str | None = None
 _admin_login_tried: bool = False
+
+
+def _owner_fallback_refusal(email: str, password: str) -> str | None:
+    """Why the owner service-account fallback cannot be used, or None if it can.
+
+    The fallback is optional — a deployment whose callers all hold sessions
+    never needs it — but it must never run on a credential that ships in the
+    source.  The message names the VARIABLE and never its value, so it can be
+    logged verbatim.
+    """
+    if not email:
+        return "OWNER_EMAIL is not set"
+    if not password:
+        return "OWNER_PASSWORD is not set"
+    if password == _RETIRED_OWNER_PASSWORD:
+        return (
+            "OWNER_PASSWORD is the retired default published in this "
+            "repository; set the owner's real password"
+        )
+    return None
 
 
 async def _admin_login() -> str | None:
@@ -1085,12 +1127,22 @@ async def _admin_login() -> str | None:
 
     The first call performs POST /api/v1/auth/login; every later call
     returns the cached token (or None).  A failed login logs a warning and
-    returns None — no further attempts are made.
+    returns None — no further attempts are made.  A refused fallback
+    (unconfigured, or the retired default) logs an error at the one moment it
+    matters — when a caller actually needs it — and makes no request at all.
     """
     global _admin_token, _admin_login_tried
     if _admin_token is not None or _admin_login_tried:
         return _admin_token
     _admin_login_tried = True
+    refusal = _owner_fallback_refusal(OWNER_EMAIL, OWNER_PASSWORD)
+    if refusal is not None:
+        logger.error(
+            "Owner service-account fallback refused (%s); admin-proxied "
+            "routes will answer 401 for callers without a session",
+            refusal,
+        )
+        return None
     try:
         client = _get_upstream_client()
         resp = await client.post(

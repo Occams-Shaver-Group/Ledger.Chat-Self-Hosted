@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import uuid
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -46,6 +47,12 @@ def mock_db() -> AsyncMock:
 
     db.refresh = _refresh
     return db
+
+
+@pytest.fixture
+def actor() -> SimpleNamespace:
+    """An owner performing the operation; SEC-F6 requires an actor."""
+    return SimpleNamespace(id=uuid.uuid4(), role="owner")
 
 
 @pytest.fixture
@@ -155,9 +162,9 @@ def test_decode_expired_token(jwt_keys: str) -> None:
         "iat": datetime(2020, 1, 1, tzinfo=timezone.utc),
         "exp": datetime(2020, 1, 1, tzinfo=timezone.utc),
     }
-    from jose import jwt as jose_jwt
+    import jwt as pyjwt
 
-    token = jose_jwt.encode(payload, jwt_keys, algorithm="RS256")
+    token = pyjwt.encode(payload, jwt_keys, algorithm="RS256")
     result = decode_access_token(token)
     assert result is None
 
@@ -219,7 +226,7 @@ async def test_authenticate_inactive_user(mock_db: AsyncMock, sample_user: User)
 # ---------------------------------------------------------------------------
 
 @pytest.mark.asyncio
-async def test_create_user_success(mock_db: AsyncMock) -> None:
+async def test_create_user_success(mock_db: AsyncMock, actor) -> None:
     """Should create a user and return UserResponse."""
     data = UserCreate(
         email="new@example.com",
@@ -232,7 +239,7 @@ async def test_create_user_success(mock_db: AsyncMock) -> None:
     mock_result.scalar_one_or_none.return_value = None
     mock_db.execute.return_value = mock_result
 
-    result = await AuthService.create_user(mock_db, data)
+    result = await AuthService.create_user(mock_db, data, actor=actor)
     assert result.email == "new@example.com"
     assert result.role == "bookkeeper"
     assert result.display_name == "New User"
@@ -240,7 +247,9 @@ async def test_create_user_success(mock_db: AsyncMock) -> None:
 
 
 @pytest.mark.asyncio
-async def test_create_user_duplicate_email(mock_db: AsyncMock, sample_user: User) -> None:
+async def test_create_user_duplicate_email(
+    mock_db: AsyncMock, sample_user: User, actor
+) -> None:
     """Should raise DuplicateEmailError for duplicate email."""
     data = UserCreate(
         email="test@example.com",
@@ -254,7 +263,7 @@ async def test_create_user_duplicate_email(mock_db: AsyncMock, sample_user: User
     mock_db.execute.return_value = mock_result
 
     with pytest.raises(DuplicateEmailError) as exc:
-        await AuthService.create_user(mock_db, data)
+        await AuthService.create_user(mock_db, data, actor=actor)
     assert exc.value.status_code == 409
 
 
@@ -320,7 +329,9 @@ async def test_get_user_not_found(mock_db: AsyncMock) -> None:
 # ---------------------------------------------------------------------------
 
 @pytest.mark.asyncio
-async def test_update_user_success(mock_db: AsyncMock, sample_user: User) -> None:
+async def test_update_user_success(
+    mock_db: AsyncMock, sample_user: User, actor
+) -> None:
     """Should update user fields."""
     data = UserUpdate(display_name="Updated Name", role="admin")
 
@@ -328,13 +339,15 @@ async def test_update_user_success(mock_db: AsyncMock, sample_user: User) -> Non
     mock_result.scalar_one_or_none.return_value = sample_user
     mock_db.execute.return_value = mock_result
 
-    result = await AuthService.update_user(mock_db, sample_user.id, data)
+    result = await AuthService.update_user(
+        mock_db, sample_user.id, data, actor=actor
+    )
     assert result.display_name == "Updated Name"
     assert result.role == "admin"
 
 
 @pytest.mark.asyncio
-async def test_update_user_not_found(mock_db: AsyncMock) -> None:
+async def test_update_user_not_found(mock_db: AsyncMock, actor) -> None:
     """Should raise UserNotFoundError."""
     data = UserUpdate(display_name="Ghost")
 
@@ -343,7 +356,9 @@ async def test_update_user_not_found(mock_db: AsyncMock) -> None:
     mock_db.execute.return_value = mock_result
 
     with pytest.raises(UserNotFoundError) as exc:
-        await AuthService.update_user(mock_db, uuid.uuid4(), data)
+        await AuthService.update_user(
+            mock_db, uuid.uuid4(), data, actor=actor
+        )
     assert exc.value.status_code == 404
 
 
@@ -352,25 +367,31 @@ async def test_update_user_not_found(mock_db: AsyncMock) -> None:
 # ---------------------------------------------------------------------------
 
 @pytest.mark.asyncio
-async def test_deactivate_user_success(mock_db: AsyncMock, sample_user: User) -> None:
+async def test_deactivate_user_success(
+    mock_db: AsyncMock, sample_user: User, actor
+) -> None:
     """Should set is_active=False."""
     mock_result = MagicMock()
     mock_result.scalar_one_or_none.return_value = sample_user
     mock_db.execute.return_value = mock_result
 
-    result = await AuthService.deactivate_user(mock_db, sample_user.id)
+    result = await AuthService.deactivate_user(
+        mock_db, sample_user.id, actor=actor
+    )
     assert result.is_active is False
 
 
 @pytest.mark.asyncio
-async def test_deactivate_user_not_found(mock_db: AsyncMock) -> None:
+async def test_deactivate_user_not_found(mock_db: AsyncMock, actor) -> None:
     """Should raise UserNotFoundError."""
     mock_result = MagicMock()
     mock_result.scalar_one_or_none.return_value = None
     mock_db.execute.return_value = mock_result
 
     with pytest.raises(UserNotFoundError):
-        await AuthService.deactivate_user(mock_db, uuid.uuid4())
+        await AuthService.deactivate_user(
+            mock_db, uuid.uuid4(), actor=actor
+        )
 
 
 # ---------------------------------------------------------------------------

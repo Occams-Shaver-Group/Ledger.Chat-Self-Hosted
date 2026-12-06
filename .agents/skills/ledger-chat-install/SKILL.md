@@ -97,7 +97,7 @@ python3 -c "import secrets; print(secrets.token_urlsafe(24))"
 | Variable | Why |
 |---|---|
 | `LLM_API_KEY` | Chat and `/api/books` return 401 without a model key. The default provider is DeepSeek; set `LLM_API_URL` / `LLM_MODEL` to change it. Prefer `LLM_VAULT_*` over a plaintext key when you have a vault. |
-| `OWNER_EMAIL` / `OWNER_PASSWORD` | The gateway's API login fallback. Use the **same credentials you register as the owner** in step 5. These do not create the user. |
+| `OWNER_EMAIL` / `OWNER_PASSWORD` | The gateway's **and the chat UI's** API login fallback. Use the **same credentials you register as the owner** in step 5. These do not create the user. Neither has a default in the source: unset, both fallbacks are disabled (the UI logs an error) and logged-in browsers are unaffected. |
 | `MEMORY_BACKEND` | `postgres` is the default and needs no extra service. |
 | `KATRA_ENABLED` | Leave `false` for a clean install. |
 
@@ -170,10 +170,10 @@ Copy `access_token` from the JSON. Use it as
 <http://127.0.0.1:3002> with the same credentials.
 
 If you set `OWNER_EMAIL` / `OWNER_PASSWORD` in `.env`, make them match this
-owner and restart the gateway so it can log in:
+owner and restart the gateway and the chat UI so both can log in:
 
 ```sh
-docker compose restart mcp-gateway
+docker compose restart mcp-gateway chat-ui
 ```
 
 ## 6. Verify

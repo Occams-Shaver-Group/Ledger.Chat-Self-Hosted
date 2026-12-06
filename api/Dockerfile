@@ -17,12 +17,24 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 COPY pyproject.toml .
 RUN pip install --no-cache-dir -e ".[dev]" && pip install --no-cache-dir email-validator>=2.1.0
+# The browser bundle lives outside $HOME so the non-root runtime user can still
+# run the browser suite inside the image.
+ENV PLAYWRIGHT_BROWSERS_PATH=/app/.playwright
 RUN python -m playwright install chromium --with-deps
 
 COPY . .
 
-RUN chmod +x docker-entrypoint.sh
+# SEC-F8: the server needs no privileged operation at runtime — it reads the
+# code, talks to Postgres/MinIO over the network, and writes nothing under
+# /app. A process compromise (a deserialisation bug, a crafted document in the
+# WeasyPrint path) therefore gets an unprivileged user, not root in the
+# container. The entrypoint runs alembic as this same user: migrations need the
+# database, not the filesystem.
+RUN chmod +x docker-entrypoint.sh \
+    && adduser --disabled-password --gecos "" --uid 10001 app \
+    && chown -R app:app /app
 
 EXPOSE 8000
 
+USER app
 CMD ["./docker-entrypoint.sh"]

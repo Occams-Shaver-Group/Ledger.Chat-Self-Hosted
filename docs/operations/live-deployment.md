@@ -260,10 +260,14 @@ labelled `needs-human`, which means "waiting on a person".
 - **Vault mode is a single env var.** Without `LLM_VAULT_URL` the app calls
   DeepSeek directly with no key and surfaces a 401. It is not a secret; it
   belongs with the vault block anyway.
-- **The `OWNER_PASSWORD` default is still in the source**
-  (`chat-ui/server.py`, `TestAccounting123!`, asserted by
-  `chat-ui/tests/test_server.py`). The deployment supplies the value from
-  `ui.env`; the fallback should be removed in a later change.
+- **The owner fallback has no credential in the source.** `chat-ui/server.py`
+  used to default to `john@kolega.ai` / `TestAccounting123!`; it now refuses
+  the owner service-account fallback unless `OWNER_EMAIL` and `OWNER_PASSWORD`
+  are both set in `ui.env` *and* the password is not the retired default
+  (`SEC-F14`). A refusal is logged at ERROR the first time a session-less
+  caller needs the fallback; logged-in browsers never use it. The standard
+  `docker-compose.yml` now passes both variables through to the chat-ui
+  service, so a lab deployment gets the fallback only if its `.env` sets them.
 - **`aa-run` is a checkout**: `git status` there is not the source of truth for
   what runs — the launchers and the databases are outside git.
 - **AGMT binds loopback for customers** and the tailnet for the agent's own
