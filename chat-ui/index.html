@@ -3612,21 +3612,44 @@ window.openSettings = async function() {
     var dot = document.getElementById('settings-dot');
     dot.className = dot.className.replace(' off', '');
     if (!data.backend_configured) dot.className += ' off';
-    document.getElementById('settings-api-url').value = data.api_base_url || '';
+    var apiInput = document.getElementById('settings-api-url');
+    apiInput.value = data.api_base_url || '';
+    // The backend URL is deployment configuration. Unless the operator has
+    // allow-listed an origin, the server refuses to change it at runtime.
+    apiInput.disabled = !data.runtime_api_url_override;
+    apiInput.placeholder = data.runtime_api_url_override
+      ? 'http://accounting-api:8000'
+      : 'Set API_BASE_URL in the deployment configuration';
     try {
       var llmResp = await fetch('/api/llm-config');
-      var llmData = await llmResp.json();
-      document.getElementById('settings-llm-url').value = llmData.api_url || '';
-      document.getElementById('settings-llm-model').value = llmData.model || '';
+      var llmUrlInput = document.getElementById('settings-llm-url');
+      var llmModelInput = document.getElementById('settings-llm-model');
       var keyInput = document.getElementById('settings-llm-key');
-      if (llmData.key_source === 'katra-vault') {
+      if (!llmResp.ok) {
+        // Owner/admin view: say so rather than showing an empty form that
+        // looks like an unconfigured deployment.
+        llmUrlInput.value = '';
+        llmUrlInput.disabled = true;
+        llmModelInput.value = '';
+        llmModelInput.disabled = true;
         keyInput.value = '';
-        keyInput.placeholder = 'managed by Katra Vault';
+        keyInput.placeholder = 'managed by an owner or administrator';
         keyInput.disabled = true;
       } else {
-        keyInput.disabled = false;
-        keyInput.placeholder = 'sk-...';
-        keyInput.value = llmData.has_key ? '••••••••' : '';
+        llmUrlInput.disabled = false;
+        llmModelInput.disabled = false;
+        var llmData = await llmResp.json();
+        document.getElementById('settings-llm-url').value = llmData.api_url || '';
+        document.getElementById('settings-llm-model').value = llmData.model || '';
+        if (llmData.key_source === 'katra-vault') {
+          keyInput.value = '';
+          keyInput.placeholder = 'managed by Katra Vault';
+          keyInput.disabled = true;
+        } else {
+          keyInput.disabled = false;
+          keyInput.placeholder = 'sk-...';
+          keyInput.value = llmData.has_key ? '••••••••' : '';
+        }
       }
     } catch(e) {}
     try {
@@ -3701,7 +3724,8 @@ window.saveSettings = async function() {
   savedMsg.textContent = 'Saving…';
   savedMsg.style.display = 'block';
 
-  var apiUrl = document.getElementById('settings-api-url').value.trim();
+  var apiInput = document.getElementById('settings-api-url');
+  var apiUrl = apiInput.value.trim();
   var llmUrl = document.getElementById('settings-llm-url').value.trim();
   var llmModel = document.getElementById('settings-llm-model').value.trim();
   var llmKey = document.getElementById('settings-llm-key').value.trim();
@@ -3710,7 +3734,7 @@ window.saveSettings = async function() {
   saveBtn.textContent = 'Saving...';
   saveBtn.disabled = true;
   try {
-    if (apiUrl) {
+    if (apiUrl && !apiInput.disabled) {
       var resp = await fetch('/api/settings', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },

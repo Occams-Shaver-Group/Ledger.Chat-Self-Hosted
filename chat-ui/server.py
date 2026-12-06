@@ -109,6 +109,89 @@ def _sandbox_login_closed() -> JSONResponse:
     )
 
 
+#: Roles allowed to change deployment-wide settings. The same pair the API
+#: uses for its own admin routes (``require_role("owner", "admin")``).
+_ADMIN_ROLES = {"owner", "admin"}
+
+
+async def _session_identity() -> tuple[str, dict | None]:
+    """Resolve this request's cookie to a user, using the API as authority.
+
+    Returns ``(state, user)`` where state is one of:
+
+    * ``"anonymous"`` — no cookie at all;
+    * ``"invalid"``   — the API rejected the token (expired, forged, revoked);
+    * ``"down"``      — the API could not be reached, so the token is neither
+                        confirmed nor denied;
+    * ``"ok"``        — ``user`` is who the token belongs to.
+
+    The middleware proves only that a cookie was PRESENT. For a proxied call
+    that is enough, because the API validates the token again on the other
+    side. For an endpoint chat-ui answers itself there is no other side, so
+    "a cookie exists" is not an authorisation and this is.
+    """
+    headers = _session_auth_headers()
+    if not headers:
+        return "anonymous", None
+    try:
+        client = _get_upstream_client()
+        resp = await client.get(f"{API_BASE_URL}/api/v1/auth/me", headers=headers)
+    except httpx.HTTPError:
+        return "down", None
+    if resp.status_code == 401:
+        return "invalid", None
+    if resp.status_code != 200:
+        return "down", None
+    try:
+        user = resp.json()
+    except ValueError:
+        return "down", None
+    return "ok", user if isinstance(user, dict) else None
+
+
+async def _require_admin() -> JSONResponse | None:
+    """None when the caller is a signed-in owner/admin, else the refusal.
+
+    Applied to the endpoints that change PROCESS STATE (the API backend URL,
+    the LLM credentials) rather than one deployment's data. Before this guard
+    those endpoints took any non-empty ``aa_session`` cookie as proof of a
+    session and mutated globals that every later request obeys — so anyone
+    who could set a cookie could point the deployment at their own server and
+    collect the next login's plaintext password and bearer token.
+    """
+    state, user = await _session_identity()
+    if state == "anonymous":
+        return JSONResponse(
+            status_code=401,
+            content={"status": "error", "type": "unauthenticated"},
+        )
+    if state == "down":
+        return JSONResponse(
+            status_code=503,
+            content={"status": "error", "type": "upstream_unreachable"},
+        )
+    if state == "invalid" or user is None:
+        expired = JSONResponse(
+            status_code=401,
+            content={"status": "error", "type": "session_expired"},
+        )
+        expired.delete_cookie("aa_session", path="/")
+        return expired
+    if str(user.get("role", "")).lower() not in _ADMIN_ROLES:
+        return JSONResponse(
+            status_code=403,
+            content={
+                "status": "error",
+                "type": "forbidden",
+                "message": (
+                    "Deployment settings can only be changed by an owner or "
+                    "an administrator."
+                ),
+            },
+        )
+    return None
+
+
 def _sandbox_read_only() -> JSONResponse:
     """The answer to every admin write while the sandbox is on (F2).
 
@@ -477,9 +560,14 @@ async def account():
             return {
                 "backend_configured": resp.status_code == 200,
                 "api_base_url": API_BASE_URL,
+                "runtime_api_url_override": bool(_configured_api_origins()),
             }
     except Exception:
-        return {"backend_configured": False, "api_base_url": API_BASE_URL}
+        return {
+            "backend_configured": False,
+            "api_base_url": API_BASE_URL,
+            "runtime_api_url_override": bool(_configured_api_origins()),
+        }
 
 
 # ---------------------------------------------------------------------------
@@ -494,7 +582,18 @@ LLM_CONFIG = {
 
 @app.get("/api/llm-config")
 async def get_llm_config():
-    """Return current LLM configuration (key masked, never the key itself)."""
+    """Return current LLM configuration (key masked, never the key itself).
+
+    Owner/admin only. The masked key is still eight characters of a credential
+    and the response names the provider and model, so this is an
+    administrator's view. In sandbox mode it is not served at all: a visitor
+    has no business reading the deployment's LLM configuration.
+    """
+    if _sandbox_mode():
+        return _sandbox_read_only()
+    refusal = await _require_admin()
+    if refusal is not None:
+        return refusal
     source = llm_vault.key_source()
     key = LLM_CONFIG["api_key"] if source != "katra-vault" else ""
     return {
@@ -512,6 +611,9 @@ async def update_llm_config(data: dict):
     if _sandbox_mode():
         # F2 — global credentials are administration, not a demo action.
         return _sandbox_read_only()
+    refusal = await _require_admin()
+    if refusal is not None:
+        return refusal
     global LLM_CONFIG
     source = llm_vault.key_source()
     ignored: list[str] = []
@@ -535,6 +637,9 @@ async def update_llm_config(data: dict):
                         "model": LLM_CONFIG["model"],
                         "api_key": LLM_CONFIG["api_key"],
                     },
+                    # The API route requires a signed-in user; without this the
+                    # push is a 401 and the config never reaches the chat.
+                    headers=_session_auth_headers(),
                 )
         except Exception:
             pass
@@ -545,28 +650,130 @@ async def update_llm_config(data: dict):
     return {"status": "ok", "config": config}
 
 
+#: Hosts refused even when an operator allow-lists them: cloud metadata
+#: services hand out credentials for the host itself, never an accounting API.
+_ALWAYS_BLOCKED_HOSTS = {"169.254.169.254", "metadata.google.internal"}
+
+
+def _invalid_api_url(message: str) -> dict:
+    return {"status": "error", "type": "invalid_api_url", "message": message}
+
+
+def _normalise_origin(raw: str) -> tuple[str | None, dict | None]:
+    """Parse ``raw`` as an absolute http(s) origin, or explain the refusal.
+
+    Strict by construction: a scheme and a host, and nothing else. Userinfo is
+    rejected (``https://good.test@evil.test`` reads as good.test), as are a
+    query, a fragment and any path — the base URL is concatenated with API
+    paths, so a path prefix would be silently rewritten on every forward.
+    """
+    if not raw:
+        return None, _invalid_api_url("api_base_url must be an http(s) origin")
+    try:
+        parsed = httpx.URL(raw)
+        port = parsed.port
+        host = parsed.host
+    except (httpx.InvalidURL, ValueError):
+        return None, _invalid_api_url("api_base_url must be an http(s) origin")
+    if parsed.scheme not in ("http", "https") or not host:
+        return None, _invalid_api_url("api_base_url must be an http(s) origin")
+    if parsed.userinfo:
+        return None, _invalid_api_url("api_base_url must not carry credentials")
+    if parsed.query or parsed.fragment:
+        return None, _invalid_api_url(
+            "api_base_url must not carry a query or fragment"
+        )
+    if parsed.path not in ("", "/"):
+        return None, _invalid_api_url(
+            "api_base_url must be an origin; set a path prefix in API_BASE_URL"
+        )
+    if host.lower() in _ALWAYS_BLOCKED_HOSTS:
+        return None, _invalid_api_url(
+            "api_base_url must not target a metadata service"
+        )
+    bracketed = f"[{host}]" if ":" in host else host
+    origin = f"{parsed.scheme}://{bracketed}"
+    if port is not None:
+        origin += f":{port}"
+    return origin, None
+
+
+def _configured_api_origins() -> set[str]:
+    """The origins an administrator may repoint this process at.
+
+    Read from ``API_BASE_URL_ALLOWED_ORIGINS`` (comma-separated absolute
+    origins) at call time, like every other deployment value here. Unset — the
+    default — means the runtime override is DISABLED: the backend is whatever
+    ``API_BASE_URL`` said at start-up and no session can move it.
+
+    Allow-list entries are deployment configuration, not user input, so they
+    are the only targets this process will ever attach a user's bearer token
+    to. A host that is merely reachable is not thereby trusted.
+    """
+    origins: set[str] = set()
+    for item in os.getenv("API_BASE_URL_ALLOWED_ORIGINS", "").split(","):
+        origin, _ = _normalise_origin(item.strip())
+        if origin is not None:
+            origins.add(origin)
+    return origins
+
+
 @app.post("/api/settings")
 async def update_settings(data: dict):
-    """Update API backend URL (runtime override)."""
+    """Point the process at a different API backend.
+
+    Deployment configuration, not a per-session preference: this URL decides
+    where every user's plaintext password, bearer token and LLM provider key
+    is sent. It is owner/admin-only (the cookie is resolved against the API,
+    not merely present), it is refused outright unless the deployment names
+    the target in ``API_BASE_URL_ALLOWED_ORIGINS``, and the change is logged.
+    """
     if _sandbox_mode():
         # F2 — a visitor must not be able to point the deployment elsewhere.
         return _sandbox_read_only()
+    refusal = await _require_admin()
+    if refusal is not None:
+        return refusal
     global API_BASE_URL
     new_url = (data.get("api_base_url") or "").strip()
-    if new_url:
-        parsed = httpx.URL(new_url)
-        if parsed.scheme not in ("http", "https") or not parsed.host:
-            return JSONResponse(
-                status_code=400,
-                content={
-                    "status": "error",
-                    "type": "invalid_api_url",
-                    "message": "api_base_url must be an http(s) URL",
-                },
-            )
-        API_BASE_URL = new_url
-        return {"status": "ok", "updated": ["api_base_url"], "message": "Settings saved. Reconnect to use new URL."}
-    return {"status": "ok", "updated": [], "message": "No settings changed."}
+    if not new_url:
+        return {"status": "ok", "updated": [], "message": "No settings changed."}
+    origin, error = _normalise_origin(new_url)
+    if error is not None:
+        return JSONResponse(status_code=400, content=error)
+    allowed = _configured_api_origins()
+    if not allowed:
+        return JSONResponse(
+            status_code=403,
+            content={
+                "status": "error",
+                "type": "runtime_override_disabled",
+                "message": (
+                    "The API base URL is deployment configuration. Set "
+                    "API_BASE_URL and restart, or allow-list the target in "
+                    "API_BASE_URL_ALLOWED_ORIGINS."
+                ),
+            },
+        )
+    if origin not in allowed:
+        return JSONResponse(
+            status_code=403,
+            content={
+                "status": "error",
+                "type": "api_url_not_allowed",
+                "message": "api_base_url is not in API_BASE_URL_ALLOWED_ORIGINS.",
+            },
+        )
+    previous = API_BASE_URL
+    API_BASE_URL = origin
+    logger.warning(
+        "API backend URL changed by an owner/admin: %s -> %s", previous, origin
+    )
+    return {
+        "status": "ok",
+        "updated": ["api_base_url"],
+        "message": "Settings saved. Reconnect to use new URL.",
+    }
 
 
 # ---------------------------------------------------------------------------

@@ -311,6 +311,10 @@ services:
       - "127.0.0.1:${UI_PORT:-3002}:3000"
     environment:
       API_BASE_URL: http://accounting-api:8000
+      # Empty = the settings modal cannot repoint the backend at runtime; the
+      # URL decides where every user's password, bearer token and LLM key is
+      # sent, so moving it is deployment configuration, not a UI preference.
+      API_BASE_URL_ALLOWED_ORIGINS: ${API_BASE_URL_ALLOWED_ORIGINS:-}
       WS_URL: ws://accounting-api:8000/ws
       # The books explanation calls the LLM directly; keep it on the same
       # endpoint as the API so the air-gapped guard applies here too.

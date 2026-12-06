@@ -30,6 +30,22 @@ import server
 
 CHATUI_INDEX = Path(__file__).resolve().parents[1] / "index.html"
 
+
+@pytest.fixture
+def admin_ok(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Admit the caller past the SEC-F2 deployment-settings guard.
+
+    These tests are about what the settings endpoints DO, not who may call
+    them; the guard itself is asserted in tests/test_admin_settings_guard.py
+    against a real identity lookup.
+    """
+
+    async def _admit() -> None:
+        return None
+
+    monkeypatch.setattr(server, "_require_admin", _admit)
+
+
 ENTITY_ID = "5b2f8f7e-0000-4000-8000-000000000002"
 READ_ONLY = {"status": "error", "type": "sandbox_read_only"}
 
@@ -104,14 +120,19 @@ def test_the_admin_writes_are_refused_locally(
     assert upstream == []
 
 
-def test_the_llm_config_read_stays_available(
-    client: TestClient, sandbox_on: None
+def test_the_llm_config_read_is_not_a_visitors_view(
+    client: TestClient, sandbox_on: None, upstream: list[httpx.Request]
 ) -> None:
-    """GET masks the key and is how the settings modal renders; POST is not."""
+    """SEC-F2: the deployment's provider/model is an administrator's view.
+
+    It is refused locally, before the guard could ask the API who the visitor
+    is — a sandbox user's role cannot make a deployment-wide read legitimate.
+    """
     resp = client.get("/api/llm-config")
 
-    assert resp.status_code == 200
-    assert "api_key" in resp.json()
+    assert resp.status_code == 403
+    assert resp.json() == READ_ONLY
+    assert upstream == []
 
 
 def test_the_admin_writes_forward_outside_sandbox_mode(
@@ -119,6 +140,7 @@ def test_the_admin_writes_forward_outside_sandbox_mode(
     sandbox_off: None,
     upstream: list[httpx.Request],
     monkeypatch: pytest.MonkeyPatch,
+    admin_ok: None,
 ) -> None:
     """Normal mode: the same five routes reach the accounting API as today."""
     # Empty bodies keep these two handlers from rewriting global config; the

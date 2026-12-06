@@ -75,6 +75,21 @@ def _set_transport(monkeypatch, handler) -> None:
     monkeypatch.setattr(server, "_llm_upstream_client", client)
 
 
+@pytest.fixture
+def admin(monkeypatch) -> None:
+    """Admit the caller past the deployment-settings guard (SEC-F2).
+
+    These tests are about what the settings endpoints DO, not who may call
+    them; the guard itself is pinned in tests/test_admin_settings_guard.py
+    against a real identity lookup.
+    """
+
+    async def _admit() -> None:
+        return None
+
+    monkeypatch.setattr(server, "_require_admin", _admit)
+
+
 # ---------------------------------------------------------------------------
 # Forwarding — path / method / body / status / JSON pass-through
 # ---------------------------------------------------------------------------
@@ -1454,7 +1469,7 @@ async def test_cold_boot_retry_skips_non_connect_errors() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_llm_config_get_returns_masked_key(client: TestClient) -> None:
+def test_llm_config_get_returns_masked_key(client: TestClient, admin) -> None:
     server.LLM_CONFIG["api_key"] = "sk-test-1234567890"
     server.LLM_CONFIG["model"] = "deepseek-flash"
     resp = client.get("/api/llm-config")
@@ -1464,7 +1479,9 @@ def test_llm_config_get_returns_masked_key(client: TestClient) -> None:
     assert "1234567890" not in data["api_key"]
 
 
-def test_llm_config_post_updates_runtime_config(client: TestClient, monkeypatch) -> None:
+def test_llm_config_post_updates_runtime_config(
+    client: TestClient, monkeypatch, admin
+) -> None:
     saved = []
 
     async def fake_push(url: str, json: dict) -> None:
@@ -1485,7 +1502,7 @@ def test_llm_config_post_updates_runtime_config(client: TestClient, monkeypatch)
             return False
 
         async def post(self, url, json=None, **k):
-            saved.append((url, json))
+            saved.append((url, json, k))
             return _httpx.Response(200, json={"status": "ok"})
 
     monkeypatch.setattr(server.httpx, "AsyncClient", _FakeClient)
@@ -1495,12 +1512,14 @@ def test_llm_config_post_updates_runtime_config(client: TestClient, monkeypatch)
     assert data["config"]["model"] == "deepseek-flash"
     assert server.LLM_CONFIG["model"] == "deepseek-flash"
     assert saved and saved[0][1]["model"] == "deepseek-flash"
-    # The push targets the accounting API's config route.
+    # The push targets the accounting API's config route, as the signed-in
+    # administrator: the API rejects the push without a bearer token (SEC-F3).
     assert saved[0][0].endswith("/api/v1/chat/llm-config")
+    assert saved[0][2]["headers"] == {"Authorization": "Bearer test-token"}
 
 
 def test_llm_config_vault_mode_hides_key_and_refuses_one(
-    client: TestClient, monkeypatch
+    client: TestClient, monkeypatch, admin
 ) -> None:
     """Vault mode: the key exists in Katra only; the UI may not set one."""
     monkeypatch.setenv("LLM_VAULT_URL", "http://127.0.0.1:9012")
@@ -2718,7 +2737,7 @@ def test_login_rejects_bad_credentials(monkeypatch) -> None:
     assert "aa_session" not in resp.cookies
 
 
-def test_settings_rejects_a_non_http_url(client: TestClient) -> None:
+def test_settings_rejects_a_non_http_url(client: TestClient, admin) -> None:
     resp = client.post("/api/settings", json={"api_base_url": "file:///etc/passwd"})
     assert resp.status_code == 400
     assert resp.json()["type"] == "invalid_api_url"
