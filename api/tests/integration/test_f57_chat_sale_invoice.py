@@ -144,6 +144,7 @@ _SQLITE_SCHEMA = [
     CREATE TABLE IF NOT EXISTS transactions (
         id CHAR(36) PRIMARY KEY NOT NULL DEFAULT (gen_random_uuid()),
         entity_id CHAR(36) REFERENCES entities(id) ON DELETE SET NULL,
+        migration_batch_id CHAR(36),
         reference VARCHAR(14) UNIQUE,
         description TEXT,
         contact_id CHAR(36),

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import uuid
 from datetime import datetime, date
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
 from sqlalchemy import (
     BigInteger,
@@ -23,6 +23,9 @@ from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from src.config.database import Base
+
+if TYPE_CHECKING:  # pragma: no cover - import for static typing only
+    from src.models.migration import MigrationBatch
 
 VALID_STATUSES = ("draft", "posted", "reversed")
 VALID_VAT_RATES = ("20%", "5%", "0%", "exempt")
@@ -49,6 +52,16 @@ class Transaction(Base):
         nullable=True,
         index=True,
         comment="Owning accounting entity; NULL = legacy/global scope",
+    )
+    migration_batch_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("migration_batches.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+        comment=(
+            "Mode A cutover batch that produced this opening journal "
+            "(F-MA-01); NULL for ordinary entries"
+        ),
     )
     reference: Mapped[Optional[str]] = mapped_column(
         String(14),
@@ -156,6 +169,9 @@ class Transaction(Base):
         back_populates="transaction",
         cascade="all, delete-orphan",
         lazy="selectin",
+    )
+    migration_batch: Mapped[Optional["MigrationBatch"]] = relationship(
+        "MigrationBatch",
     )
 
     __table_args__ = (

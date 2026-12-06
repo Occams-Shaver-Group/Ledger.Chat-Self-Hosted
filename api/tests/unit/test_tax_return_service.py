@@ -648,6 +648,7 @@ _SQLITE_LEDGER_SCHEMA = [
         description TEXT,
         contact_id CHAR(36),
         entity_id CHAR(36),
+        migration_batch_id CHAR(36),
         total_amount INTEGER,
         currency VARCHAR(3) NOT NULL DEFAULT 'GBP',
         exchange_rate_e8 BIGINT,

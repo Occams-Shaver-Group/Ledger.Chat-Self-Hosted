@@ -96,6 +96,7 @@ _SQLITE_SCHEMA = [
         description TEXT,
         contact_id CHAR(36),
         entity_id CHAR(36),
+        migration_batch_id CHAR(36),
         document_reference VARCHAR(64),
         counterparty_required BOOLEAN NOT NULL DEFAULT 0,
         total_amount INTEGER,
