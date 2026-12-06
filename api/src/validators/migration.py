@@ -18,6 +18,7 @@ from typing import Optional
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 from src.models.migration import AR_AP_KINDS, BANK_KINDS, VALID_TAX_BASES
+from src.validators.report import TrialBalanceReport
 
 
 class TaxBasis(StrEnum):
@@ -260,3 +261,72 @@ class OpeningItemCreate(BaseModel):
                     "bank opening items require bank_account_code"
                 )
         return self
+
+
+class MigrationVerifyReport(BaseModel):
+    """Proof that a cutover's own postings reproduce its opening position.
+
+    Contract F-MA-02. Every amount is integer pence. The two parities compare
+    a control-account balance built from the batch's **posted** journals with
+    the open items that claim the same balance; both must be zero, as must
+    the clearing account and — when statement balances were supplied — the
+    bank identity. ``target_tb`` is the entity's full trial balance as at the
+    batch's cutover date, so the verifier can see the target book itself.
+
+    ``bank_book_balance`` / ``bank_uncleared_net`` / ``bank_identity`` are
+    ``None`` when no statement balances were supplied and the bank is then
+    not part of ``ok``.
+    """
+
+    batch_id: uuid.UUID = Field(description="The cutover batch being verified")
+    entity_id: uuid.UUID = Field(description="The batch's single entity")
+    as_of_date: date = Field(description="The batch's cutover date")
+    target_tb: TrialBalanceReport = Field(
+        description="The entity's trial balance from 1900-01-01 to the cutover"
+    )
+    ar_control_balance: int = Field(
+        description="Debit − credit on 1100 across the batch's posted journals"
+    )
+    ar_opening_net: int = Field(
+        description="Open ar_invoice outstanding − open ar_credit outstanding"
+    )
+    ar_parity: int = Field(
+        description="ar_control_balance − ar_opening_net; must be 0"
+    )
+    ap_control_balance: int = Field(
+        description="Credit − debit on 2000 across the batch's posted journals"
+    )
+    ap_opening_net: int = Field(
+        description="Open ap_bill outstanding − open ap_credit outstanding"
+    )
+    ap_parity: int = Field(
+        description="ap_control_balance − ap_opening_net; must be 0"
+    )
+    clearing_balance: int = Field(
+        description="Debit − credit on the batch's clearing account; must be 0"
+    )
+    bank_book_balance: Optional[int] = Field(
+        default=None,
+        description=(
+            "Sum of debit − credit on the supplied bank codes across the "
+            "batch's posted journals; None when no statements were supplied"
+        ),
+    )
+    bank_uncleared_net: Optional[int] = Field(
+        default=None,
+        description=(
+            "Sum of bank_deposit − bank_withdrawal outstanding on the "
+            "supplied codes"
+        ),
+    )
+    bank_identity: Optional[int] = Field(
+        default=None,
+        description=(
+            "Sum of book − (statement + deposits − withdrawals) over the "
+            "supplied codes; must be 0"
+        ),
+    )
+    variance: int = Field(
+        description="Sum of the absolute residuals; 0 means the cutover verifies"
+    )
+    ok: bool = Field(description="True when variance is 0")

@@ -396,15 +396,35 @@ class AgingBucket(BaseModel):
 
 
 class AgedARLine(BaseModel):
-    """A single outstanding invoice line in the Aged AR report."""
+    """A single outstanding AR line — an invoice or a cutover opening item.
 
-    invoice_id: uuid.UUID
+    ``source`` tells the reader where the line came from (Contract F-MA-02):
+    ``invoice`` keeps the historical invoice behaviour, ``opening_item`` is a
+    Mode A cutover item and names its row in ``opening_item_id``. An opening
+    item has no invoice, so ``invoice_id`` is optional — the field existed
+    required before F-MA-02 and stays present for invoice lines.
+    """
+
+    invoice_id: Optional[uuid.UUID] = Field(
+        default=None,
+        description="invoices.id when the line is an invoice; NULL for an opening item",
+    )
     invoice_reference: Optional[str] = None
     contact_name: str
     due_date: date
     days_overdue: int = Field(description="Number of days past due")
     bucket: str = Field(description="Aging bucket: 0-30|31-60|61-90|90+")
-    outstanding: int = Field(description="Outstanding amount in pence")
+    outstanding: int = Field(
+        description="Outstanding amount in pence; negative for an AR credit"
+    )
+    source: str = Field(
+        "invoice",
+        description="Where the line came from: invoice | opening_item",
+    )
+    opening_item_id: Optional[uuid.UUID] = Field(
+        default=None,
+        description="opening_items.id when source is 'opening_item'",
+    )
 
 
 class AgedARReport(BaseModel):
@@ -432,7 +452,14 @@ class AgedARReport(BaseModel):
 
 
 class AgedAPLine(BaseModel):
-    """A single outstanding bill in the Aged AP report."""
+    """A single outstanding AP line — a trade-creditor bill or an opening item.
+
+    ``source`` distinguishes the legacy 2000-derived bills
+    (``transaction``) from Mode A cutover items (``opening_item``, Contract
+    F-MA-02). Legacy bills carry no due date of their own, so ``due_date``
+    mirrors ``effective_date`` for them; an opening item carries the source
+    document's due date and ages from it.
+    """
 
     transaction_id: uuid.UUID
     transaction_reference: Optional[str] = None
@@ -440,7 +467,25 @@ class AgedAPLine(BaseModel):
     effective_date: date
     days_overdue: int = Field(description="Number of days past due")
     bucket: str = Field(description="Aging bucket: 0-30|31-60|61-90|90+")
-    outstanding: int = Field(description="Outstanding amount in pence")
+    outstanding: int = Field(
+        description="Outstanding amount in pence; negative for an AP credit"
+    )
+    source: str = Field(
+        "transaction",
+        description="Where the line came from: transaction | opening_item",
+    )
+    opening_item_id: Optional[uuid.UUID] = Field(
+        default=None,
+        description="opening_items.id when source is 'opening_item'",
+    )
+    contact_name: Optional[str] = Field(
+        default=None,
+        description="Supplier name from the bill's contact; NULL when none",
+    )
+    due_date: Optional[date] = Field(
+        default=None,
+        description="Due date the line ages from; legacy bills use effective_date",
+    )
 
 
 class AgedAPReport(BaseModel):

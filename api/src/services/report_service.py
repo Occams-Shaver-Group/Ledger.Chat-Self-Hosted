@@ -26,8 +26,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from src.models.account import Account
+from src.models.contact import Contact
 from src.models.entity import Entity, VALID_ACCOUNTING_BASES, VALID_FRAMEWORKS
 from src.models.invoice import Invoice
+from src.models.migration import OpeningItem
 from src.models.report import ReportTemplate, ScheduledReport
 from src.models.transaction import Posting, Transaction
 from src.services.report_presentation import labels_for
@@ -1004,13 +1006,20 @@ class ReportService:
         data: ReportRunRequest,
         entity_id: Optional[uuid.UUID] = None,
     ) -> AgedARReport:
-        """Generate an Aged Accounts Receivable report from unpaid invoices.
+        """Generate an Aged Accounts Receivable report from unpaid invoices
+        and the entity's open cutover opening items.
 
         Buckets: 0-30, 31-60, 61-90, 90+ days past due.
 
         F63-6: an AR aging is an accrual view (unpaid invoices), so a cash
         entity is refused with 409 — the same refusal as P&L and the balance
         sheet, and for the same reason.
+
+        F-MA-02: when the report is entity-scoped, each open ``ar_invoice`` /
+        ``ar_credit`` opening item is a line of its own. It ages from the
+        item's due date and an ``ar_credit`` is negative outstanding — the
+        invoice lines are untouched. An unscoped report keeps its historical
+        behaviour (there is no entity whose items it could read).
         """
         # Stage 1: validate
         ReportService._validate_params(data)
@@ -1086,10 +1095,61 @@ class ReportService:
                 days_overdue=days_overdue,
                 bucket=bucket,
                 outstanding=outstanding,
+                source="invoice",
             ))
             buckets_data[bucket]["count"] += 1
             buckets_data[bucket]["total"] += outstanding
             total_outstanding += outstanding
+
+        # Opening items (Contract F-MA-02): one line per open AR item. The
+        # item carries its own contact and due date; an ar_credit is a
+        # negative line, never a payment. Scoped to the report's entity — an
+        # unscoped legacy report has no entity whose items it could read.
+        if entity_id is not None:
+            opening_stmt = (
+                select(OpeningItem, Contact.name)
+                .outerjoin(Contact, Contact.id == OpeningItem.contact_id)
+                .where(
+                    OpeningItem.entity_id == entity_id,
+                    OpeningItem.status == "open",
+                    OpeningItem.kind.in_(("ar_invoice", "ar_credit")),
+                )
+                .order_by(OpeningItem.due_date, OpeningItem.id)
+            )
+            opening_rows = (await db.execute(opening_stmt)).all()
+            for item, item_contact_name in opening_rows:
+                # AR items require a due date at posting; fall back to the
+                # issue date only for a row that predates that rule.
+                due_date = item.due_date or item.issue_date
+                days_overdue = (as_of_date - due_date).days
+                if days_overdue <= 30:
+                    bucket = "0-30"
+                elif days_overdue <= 60:
+                    bucket = "31-60"
+                elif days_overdue <= 90:
+                    bucket = "61-90"
+                else:
+                    bucket = "90+"
+
+                outstanding = (
+                    item.outstanding_minor
+                    if item.kind == "ar_invoice"
+                    else -item.outstanding_minor
+                )
+                lines.append(AgedARLine(
+                    invoice_id=None,
+                    invoice_reference=item.document_reference,
+                    contact_name=item_contact_name or "Unknown",
+                    due_date=due_date,
+                    days_overdue=days_overdue,
+                    bucket=bucket,
+                    outstanding=outstanding,
+                    source="opening_item",
+                    opening_item_id=item.id,
+                ))
+                buckets_data[bucket]["count"] += 1
+                buckets_data[bucket]["total"] += outstanding
+                total_outstanding += outstanding
 
         # Stage 4: buckets summary
         buckets = [
@@ -1119,13 +1179,22 @@ class ReportService:
         data: ReportRunRequest,
         entity_id: Optional[uuid.UUID] = None,
     ) -> AgedAPReport:
-        """Aged accounts payable derived from the Trade Creditors account.
+        """Aged accounts payable derived from the Trade Creditors account
+        plus the entity's open cutover opening items.
 
         Every credit movement on 2000 is a bill; every debit movement is a
         payment/offset. Payments are applied FIFO to the oldest bills. This
         replaces the old "sum every expense posting forever" logic, which
         never reduced on payment and counted other entities (review
         findings 2/2b and the AP overstatement finding).
+
+        F-MA-02: journals stamped with a cutover batch are excluded from the
+        legacy query — their opening items are the only representation of
+        that balance, so nothing is counted twice. Each open ``ap_bill`` /
+        ``ap_credit`` item is then a line of its own, aging from its due
+        date; an ``ap_credit`` is negative and never enters the FIFO payments
+        pool. Both additions need the report's entity, so an unscoped report
+        keeps its historical behaviour.
         """
         # Stage 1: validate
         ReportService._validate_params(data)
@@ -1145,6 +1214,10 @@ class ReportService:
             )
             .where(
                 Transaction.status.in_(("posted", "reversed")),
+                # F-MA-02: a cutover journal's AP is carried by its opening
+                # item. Counting the stamped journal here as well would show
+                # the same balance twice.
+                Transaction.migration_batch_id.is_(None),
                 func.coalesce(
                     Transaction.effective_date, func.date(Transaction.recorded_at)
                 ) <= as_of_date,
@@ -1155,6 +1228,22 @@ class ReportService:
             stmt = stmt.where(Transaction.entity_id == entity_id)
         result = await db.execute(stmt)
         transactions = list(result.scalars().all())
+
+        # Legacy bills name a contact but Transaction has no relationship for
+        # it; load every name in one query instead of one per bill.
+        contact_ids = {
+            txn.contact_id for txn in transactions if txn.contact_id is not None
+        }
+        contact_names: dict[uuid.UUID, str] = {}
+        if contact_ids:
+            contact_rows = (
+                await db.execute(
+                    select(Contact.id, Contact.name).where(
+                        Contact.id.in_(contact_ids)
+                    )
+                )
+            ).all()
+            contact_names = {row[0]: row[1] for row in contact_rows}
 
         # Stage 3: bills (credits on 2000) and payments (debits on 2000)
         bills: list[list] = []  # [effective_date, txn, outstanding]
@@ -1212,10 +1301,71 @@ class ReportService:
                 days_overdue=days_overdue,
                 bucket=bucket,
                 outstanding=outstanding,
+                source="transaction",
+                contact_name=contact_names.get(txn.contact_id),
+                due_date=effective_date,
             ))
             buckets_data[bucket]["count"] += 1
             buckets_data[bucket]["total"] += outstanding
             total_outstanding += outstanding
+
+        # Opening items (Contract F-MA-02): the open AP sub-ledger carried
+        # across a Mode A cutover. The legacy query above excluded every
+        # batch-stamped journal, so these lines are the only representation
+        # of the cutover's 2000 credits. An ap_credit is a negative line and
+        # never joins the FIFO payments pool.
+        if entity_id is not None:
+            opening_stmt = (
+                select(OpeningItem, Contact.name, Transaction.reference)
+                .outerjoin(Contact, Contact.id == OpeningItem.contact_id)
+                .outerjoin(
+                    Transaction, Transaction.id == OpeningItem.transaction_id
+                )
+                .where(
+                    OpeningItem.entity_id == entity_id,
+                    OpeningItem.status == "open",
+                    OpeningItem.kind.in_(("ap_bill", "ap_credit")),
+                )
+                .order_by(OpeningItem.due_date, OpeningItem.id)
+            )
+            opening_rows = (await db.execute(opening_stmt)).all()
+            for item, item_contact_name, linked_reference in opening_rows:
+                effective_date = item.issue_date
+                due_date = item.due_date or effective_date
+                days_overdue = (as_of_date - due_date).days
+                if days_overdue <= 30:
+                    bucket = "0-30"
+                elif days_overdue <= 60:
+                    bucket = "31-60"
+                elif days_overdue <= 90:
+                    bucket = "61-90"
+                else:
+                    bucket = "90+"
+
+                outstanding = (
+                    item.outstanding_minor
+                    if item.kind == "ap_bill"
+                    else -item.outstanding_minor
+                )
+                lines.append(AgedAPLine(
+                    transaction_id=item.transaction_id,
+                    transaction_reference=(
+                        linked_reference
+                        or f"MIG-{item.kind}-{item.external_id}"
+                    ),
+                    account_name="Trade Creditors",
+                    effective_date=effective_date,
+                    days_overdue=days_overdue,
+                    bucket=bucket,
+                    outstanding=outstanding,
+                    source="opening_item",
+                    opening_item_id=item.id,
+                    contact_name=item_contact_name,
+                    due_date=due_date,
+                ))
+                buckets_data[bucket]["count"] += 1
+                buckets_data[bucket]["total"] += outstanding
+                total_outstanding += outstanding
 
         # Stage 4: buckets summary
         buckets = [
