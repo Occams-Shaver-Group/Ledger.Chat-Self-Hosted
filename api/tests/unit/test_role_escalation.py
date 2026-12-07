@@ -145,7 +145,7 @@ async def test_an_admin_cannot_register_an_owner() -> None:
     admin = _actor("admin")
     data = UserCreate(
         email="new@example.com",
-        password="password123",
+        password="Correct-Horse-Battery-9!",
         display_name="New",
         role="owner",
     )
@@ -165,7 +165,7 @@ async def test_an_admin_may_register_a_bookkeeper(monkeypatch) -> None:
     monkeypatch.setattr(AuthService, "_insert_user", _insert)
     data = UserCreate(
         email="new@example.com",
-        password="password123",
+        password="Correct-Horse-Battery-9!",
         display_name="New",
         role="bookkeeper",
     )
@@ -189,7 +189,7 @@ async def test_bootstrap_is_closed_once_a_user_exists() -> None:
     db.scalar = AsyncMock(return_value=1)
     data = UserCreate(
         email="owner@example.com",
-        password="password123",
+        password="Correct-Horse-Battery-9!",
         display_name="Owner",
         role="viewer",
     )
@@ -211,7 +211,7 @@ async def test_bootstrap_forces_the_owner_role(monkeypatch) -> None:
     db.scalar = AsyncMock(return_value=0)
     data = UserCreate(
         email="owner@example.com",
-        password="password123",
+        password="Correct-Horse-Battery-9!",
         display_name="Owner",
         role="viewer",
     )
@@ -275,7 +275,7 @@ async def test_bootstrap_takes_the_lock_before_counting(monkeypatch) -> None:
     db = _LockedBootstrapSession(total=0)
     data = UserCreate(
         email="owner@example.com",
-        password="password123",
+        password="Correct-Horse-Battery-9!",
         display_name="Owner",
         role="viewer",
     )
@@ -292,7 +292,7 @@ async def test_bootstrap_closes_under_the_lock_when_a_user_appeared() -> None:
     db = _LockedBootstrapSession(total=1)
     data = UserCreate(
         email="owner@example.com",
-        password="password123",
+        password="Correct-Horse-Battery-9!",
         display_name="Owner",
         role="viewer",
     )

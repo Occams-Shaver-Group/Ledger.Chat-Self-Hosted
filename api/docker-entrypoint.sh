@@ -6,4 +6,5 @@ if [ -f /app/alembic.ini ]; then
   alembic upgrade head
 fi
 exec uvicorn src.index:app --host 0.0.0.0 --port 8000 \
-  --ws-ping-interval 20 --ws-ping-timeout 20
+  --ws-ping-interval 20 --ws-ping-timeout 20 \
+  --ws-max-size "${WS_MAX_FRAME_BYTES:-1048576}"

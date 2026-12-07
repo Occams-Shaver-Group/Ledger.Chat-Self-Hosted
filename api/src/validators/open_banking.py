@@ -4,9 +4,32 @@ from __future__ import annotations
 
 import uuid
 from datetime import date, datetime
-from typing import Optional
+from typing import Literal, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
+
+OpenBankingProvider = Literal[
+    "truelayer", "plaid", "saltedge", "yodlee", "test"
+]
+
+#: Credential keys a provider connection may carry. A free-form dictionary
+#: let a caller persist arbitrary nested objects and oversized values; the
+#: service never interprets them today, so the schema can be strict without
+#: reducing a working flow.
+_ALLOWED_CREDENTIAL_KEYS = frozenset(
+    {
+        "client_id",
+        "client_secret",
+        "access_token",
+        "refresh_token",
+        "consent_id",
+        "api_key",
+        "token",
+        "environment",
+        "redirect_uri",
+    }
+)
+_CREDENTIAL_VALUE_MAX = 4096
 
 
 class ConnectAccountRequest(BaseModel):
@@ -16,17 +39,38 @@ class ConnectAccountRequest(BaseModel):
         ...,
         description="UUID of the bank account to connect",
     )
-    provider: str = Field(
+    provider: OpenBankingProvider = Field(
         ...,
-        min_length=1,
-        max_length=50,
         description="Open Banking provider name (truelayer, plaid, saltedge, yodlee, test)",
         examples=["truelayer"],
     )
-    credentials: dict = Field(
+    credentials: dict[str, str] = Field(
         default_factory=dict,
+        max_length=16,
+        repr=False,
         description="Provider-specific credentials (API keys, tokens, consent IDs)",
     )
+
+    @field_validator("credentials")
+    @classmethod
+    def _credentials_are_bounded(
+        cls, value: dict[str, str]
+    ) -> dict[str, str]:
+        unknown = sorted(set(value) - _ALLOWED_CREDENTIAL_KEYS)
+        if unknown:
+            raise ValueError(
+                "unsupported credential field(s): " + ", ".join(unknown)
+            )
+        for key, item in value.items():
+            if not isinstance(item, str):
+                raise ValueError(f"credential {key!r} must be a string")
+            if len(item) > _CREDENTIAL_VALUE_MAX:
+                raise ValueError(
+                    f"credential {key!r} exceeds {_CREDENTIAL_VALUE_MAX} characters"
+                )
+        return value
+
+    model_config = {"extra": "forbid"}
 
 
 class ConnectionResponse(BaseModel):

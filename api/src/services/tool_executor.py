@@ -699,48 +699,110 @@ async def _coa_add_account(db: AsyncSession, params: dict) -> Any:
     return account.model_dump()
 
 
+#: Fields the chat/MCP account-edit tool may write. ``is_active`` is a
+#: separate delete/restore action, and ``entity_id``/``id``/``code`` are
+#: identity, never model-controlled data. An unknown key is refused rather
+#: than silently dropped by Pydantic.
+_COA_EDITABLE_FIELDS = frozenset(
+    {"name", "category", "type", "vat_rate", "parent_id"}
+)
+
+
+async def _scoped_account(
+    db: AsyncSession,
+    *,
+    account_id: Optional[uuid.UUID] = None,
+    code: Optional[str] = None,
+    entity_id: Optional[uuid.UUID] = None,
+) -> "Any":
+    """Load an account in the resolved book, or None.
+
+    The account lookup and the update both carry the entity predicate. A code
+    repeated in two companies therefore resolves to the caller's own account;
+    an id copied from another book is simply not found.
+    """
+    from src.models.account import Account
+    from sqlalchemy import select
+
+    stmt = select(Account)
+    if account_id is not None:
+        stmt = stmt.where(Account.id == account_id)
+    elif code is not None:
+        stmt = stmt.where(Account.code == code)
+    else:
+        return None
+    if entity_id is not None:
+        stmt = stmt.where(Account.entity_id == entity_id)
+    else:
+        # Legacy/NULL book, not "any book": an entity-owned account is out of
+        # reach when the request has no company scope.
+        stmt = stmt.where(Account.entity_id.is_(None))
+    result = await db.execute(stmt)
+    return result.scalar_one_or_none()
+
+
 async def _coa_edit_account(db: AsyncSession, params: dict) -> Any:
     """Edit an account — accepts either account_id (UUID) or code (string)."""
     from src.services.coa_service import CoaService
     from src.validators.account import AccountUpdate
-    from src.models.account import Account
-    from sqlalchemy import select
 
-    # Resolve account by code if account_id not provided
+    scope = await _scoped_entity(db, params)
+    unknown = sorted(
+        set(params) - _COA_EDITABLE_FIELDS - {"account_id", "code", "entity_id"}
+    )
+    if unknown:
+        return {
+            "edited": False,
+            "reason": f"Unsupported account fields: {', '.join(unknown)}",
+        }
+
     account_id = params.get("account_id")
-    if not account_id and "code" in params:
-        code = str(params["code"])
-        stmt = select(Account).where(Account.code == code)
-        result = await db.execute(stmt)
-        acct = result.scalar_one_or_none()
-        if acct is None:
-            return {"edited": False, "reason": f"No account with code {code}"}
-        account_id = str(acct.id)
-    if not account_id:
-        return {"edited": False, "reason": "Provide account_id (UUID) or code"}
+    parsed_id: Optional[uuid.UUID] = None
+    if account_id:
+        try:
+            parsed_id = uuid.UUID(str(account_id))
+        except (TypeError, ValueError):
+            return {"edited": False, "reason": "account_id must be a UUID"}
 
-    update_fields = {k: v for k, v in params.items()
-                     if k not in ("account_id", "code") and v is not None}
+    acct = await _scoped_account(
+        db,
+        account_id=parsed_id,
+        code=str(params["code"]) if not parsed_id and "code" in params else None,
+        entity_id=scope,
+    )
+    if acct is None:
+        return {
+            "edited": False,
+            "reason": "No account in this book for the supplied id/code",
+        }
+
+    update_fields = {
+        k: v
+        for k, v in params.items()
+        if k in _COA_EDITABLE_FIELDS and v is not None
+    }
     data = AccountUpdate(**update_fields)
-    account = await CoaService.update_account(db, uuid.UUID(account_id), data)
+    account = await CoaService.update_account(
+        db, acct.id, data, entity_id=scope
+    )
     return account.model_dump()
 
 
 async def _coa_delete_account(db: AsyncSession, params: dict) -> Any:
     """Soft-delete an account by code — only allowed for accounts with no transactions."""
     from src.services.coa_service import CoaService
-    from src.models.account import Account
     from src.models.transaction import Posting
     from sqlalchemy import select, func
 
+    scope = await _scoped_entity(db, params)
     code = str(params["code"])
-    stmt = select(Account).where(Account.code == code)
-    result = await db.execute(stmt)
-    account = result.scalar_one_or_none()
+    account = await _scoped_account(db, code=code, entity_id=scope)
     if account is None:
         return {"deleted": False, "reason": f"No account with code {code}"}
 
-    # Guard: refuse deletion if any postings reference this account
+    # Guard: refuse deletion if any postings reference this account. The
+    # service repeats this check with the account's own entity; this count is
+    # the explanatory number returned to the caller.
     tx_count = await db.scalar(
         select(func.count()).where(Posting.account_id == account.id)
     )
@@ -756,7 +818,9 @@ async def _coa_delete_account(db: AsyncSession, params: dict) -> Any:
             "posting_count": tx_count,
         }
 
-    deleted = await CoaService.soft_delete_account(db, account.id)
+    deleted = await CoaService.soft_delete_account(
+        db, account.id, entity_id=scope
+    )
     return {"deleted": True, "code": code, "name": deleted.name}
 
 
@@ -773,13 +837,18 @@ async def _coa_load_template(db: AsyncSession, params: dict) -> Any:
 async def _coa_detail(db: AsyncSession, params: dict) -> Any:
     from src.services.coa_service import CoaService
     from src.services.transaction_service import TransactionService
+    scope = await _scoped_entity(db, params)
     code = str(params["code"])
-    account = await CoaService.get_account_by_code(db, code)
+    account = await CoaService.get_account_by_code(
+        db, code, entity_id=scope
+    )
     if not account:
-        return {"error": f"Account {code} not found"}
+        return {"error": f"Account {code} not found in this book"}
     acct_data = account.model_dump()
-    # Also get recent transactions for this account
-    transactions, total = await TransactionService.list_transactions(db, limit=10)
+    # Also get recent transactions for this account, never another book's.
+    transactions, total = await TransactionService.list_transactions(
+        db, limit=10, entity_id=scope
+    )
     recent = []
     for tx in transactions:
         txd = TransactionService._transaction_to_response(tx).model_dump()
@@ -1214,7 +1283,22 @@ async def _contact_create(db: AsyncSession, params: dict) -> Any:
 async def _contact_edit(db: AsyncSession, params: dict) -> Any:
     from src.services.contact_service import ContactService
     from src.validators.contact import ContactUpdate
-    data = ContactUpdate(**{k: v for k, v in params.items() if k != "contact_id" and v is not None})
+
+    unknown = sorted(
+        set(params) - ContactService.UPDATABLE_FIELDS - {"contact_id"}
+    )
+    if unknown:
+        return {
+            "edited": False,
+            "reason": f"Unsupported contact fields: {', '.join(unknown)}",
+        }
+    data = ContactUpdate(
+        **{
+            k: v
+            for k, v in params.items()
+            if k in ContactService.UPDATABLE_FIELDS and v is not None
+        }
+    )
     contact = await ContactService.update_contact(
         db,
         uuid.UUID(params["contact_id"]),

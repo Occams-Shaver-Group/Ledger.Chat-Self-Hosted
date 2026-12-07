@@ -44,7 +44,7 @@ GOOD = "https://api2.example.test"
 
 def _client() -> TestClient:
     """A browser holding a cookie the API has never vouched for."""
-    return TestClient(server.app, cookies={"aa_session": "forged-token"})
+    return TestClient(server.app, cookies={"aa_session": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIwMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDEiLCJyb2xlIjoib3duZXIiLCJleHAiOjQxMDI0NDQ4MDB9.test-signature"})
 
 
 def _me(role: str) -> httpx.MockTransport:
@@ -105,6 +105,15 @@ def _settings(client: TestClient, url: str):
 # ---------------------------------------------------------------------------
 # Who may call it
 # ---------------------------------------------------------------------------
+
+
+def test_an_opaque_cookie_is_refused_before_identity_resolution() -> None:
+    """A cookie is not a credential: arbitrary text never reaches a route."""
+    client = TestClient(server.app, cookies={"aa_session": "not-a-jwt"})
+    resp = client.get("/api/llm-config")
+
+    assert resp.status_code == 401
+    assert resp.json()["type"] == "unauthenticated"
 
 
 @pytest.mark.parametrize("method,path,body", GUARDED)

@@ -145,6 +145,9 @@ services:
       # one-line values into .env (\n escapes are expanded by the app).
       JWT_PRIVATE_KEY: ${JWT_PRIVATE_KEY:?JWT_PRIVATE_KEY is required (run scripts/gen-jwt-keys.sh; see .env.example)}
       JWT_PUBLIC_KEY: ${JWT_PUBLIC_KEY:?JWT_PUBLIC_KEY is required (run scripts/gen-jwt-keys.sh; see .env.example)}
+      # First-user bootstrap secret. Unset closes bootstrap (503); set it
+      # before the first registration and send X-Setup-Token.
+      SETUP_TOKEN: ${SETUP_TOKEN:-}
       # Read access for the fix worker (X-Bugfix-Worker-Token). Unset closes it.
       BUGFIX_WORKER_TOKEN: ${BUGFIX_WORKER_TOKEN:-}
       LLM_TIMEOUT: ${LLM_TIMEOUT:-60}
@@ -217,6 +220,13 @@ services:
       # defaults to MCP_HOST=127.0.0.1 and refuses a networked bind without
       # it.
       MCP_AUTH_TOKEN: ${MCP_AUTH_TOKEN:?MCP_AUTH_TOKEN is required (openssl rand -hex 32; see .env.example)}
+      # Least privilege for the single shared MCP token: read-only unless
+      # writes are explicitly enabled. MCP_WRITE_TOOLS names a subset.
+      MCP_ALLOW_WRITES: ${MCP_ALLOW_WRITES:-0}
+      MCP_WRITE_TOOLS: ${MCP_WRITE_TOOLS:-}
+      # Optional per-client scopes, name:token:read|write (replaces the
+      # single token when set).
+      MCP_CLIENT_TOKENS: ${MCP_CLIENT_TOKENS:-}
       # Service credential for the protected accounting API. Prefer API_TOKEN
       # (a pre-minted JWT for the owner's user id); the login pair is the
       # fallback. Empty = unauthenticated upstream calls.

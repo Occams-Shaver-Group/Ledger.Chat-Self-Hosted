@@ -494,16 +494,21 @@ def test_a_fence_run_in_a_captured_header_cannot_close_the_metadata_block() -> N
 
 
 def _worker_module():
-    """Import the standalone worker (it is not on the api package path)."""
+    """Load the standalone worker by path; ``api/scripts`` is a different package."""
+    import importlib.util
     import sys
     from pathlib import Path
 
+    if "bugfix_worker" in sys.modules:
+        return sys.modules["bugfix_worker"]
     root = Path(__file__).resolve().parents[3]
-    if str(root) not in sys.path:
-        sys.path.insert(0, str(root))
-    from scripts import bugfix_worker
-
-    return bugfix_worker
+    spec = importlib.util.spec_from_file_location(
+        "bugfix_worker", root / "scripts" / "bugfix_worker.py"
+    )
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["bugfix_worker"] = module
+    spec.loader.exec_module(module)
+    return module
 
 
 def _worker_body(forged_notes: str) -> str:

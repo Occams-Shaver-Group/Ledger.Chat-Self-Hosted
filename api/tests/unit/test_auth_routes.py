@@ -113,9 +113,12 @@ def login_guard(monkeypatch):
 # ---------------------------------------------------------------------------
 
 @pytest.mark.asyncio
-async def test_register_success(client: TestClient) -> None:
+async def test_register_success(
+    client: TestClient, monkeypatch
+) -> None:
     """Should create a new user and return UserResponse."""
     mock_user = make_user_response(email="new@example.com", role="bookkeeper")
+    monkeypatch.setenv("SETUP_TOKEN", "test-setup-token")
 
     with (
         patch.object(
@@ -147,12 +150,16 @@ async def test_register_success(client: TestClient) -> None:
             new_callable=AsyncMock,
         ) as mock_bootstrap:
             mock_bootstrap.return_value = mock_user
-            response = client.post("/api/v1/auth/register", json={
-                "email": "new@example.com",
-                "password": "password123",
-                "display_name": "New User",
-                "role": "bookkeeper",
-            })
+            response = client.post(
+                "/api/v1/auth/register",
+                headers={"X-Setup-Token": "test-setup-token"},
+                json={
+                    "email": "new@example.com",
+                    "password": "Correct-Horse-Battery-9!",
+                    "display_name": "New User",
+                    "role": "bookkeeper",
+                },
+            )
 
         app.dependency_overrides.clear()
 
@@ -189,7 +196,7 @@ async def test_register_duplicate_email(client: TestClient) -> None:
         mock_create.side_effect = DuplicateEmailError("test@example.com")
         response = client.post("/api/v1/auth/register", json={
             "email": "test@example.com",
-            "password": "password123",
+            "password": "Correct-Horse-Battery-9!",
             "display_name": "Test",
             "role": "viewer",
         })
@@ -218,7 +225,7 @@ async def test_login_success(client: TestClient, login_guard) -> None:
         with patch("src.routes.auth.create_access_token", return_value=SAMPLE_TOKEN):
             response = client.post("/api/v1/auth/login", json={
                 "email": "test@example.com",
-                "password": "password123",
+                "password": "Correct-Horse-Battery-9!",
             })
 
     assert response.status_code == 200

@@ -210,11 +210,22 @@ class ReconciliationService:
     async def _get_bank_transaction(
         db: AsyncSession,
         bank_transaction_id: uuid.UUID,
+        *,
+        for_update: bool = False,
     ) -> BankTransaction:
-        """Load a bank transaction, raising if not found or already reconciled."""
+        """Load a bank transaction, raising if not found or already reconciled.
+
+        ``for_update`` serialises the match path: two concurrent matches both
+        read ``status != reconciled`` without it. The conditional update in
+        :meth:`_mark_reconciled` is the second, commit-safe backstop (the
+        approval gate inside ``create_and_match`` can commit and release the
+        row lock before the match is inserted).
+        """
         stmt = select(BankTransaction).where(
             BankTransaction.id == bank_transaction_id
         )
+        if for_update:
+            stmt = stmt.with_for_update()
         result = await db.execute(stmt)
         bt = result.scalar_one_or_none()
         if bt is None:
@@ -222,6 +233,36 @@ class ReconciliationService:
         if bt.status == "reconciled":
             raise BankTransactionAlreadyMatchedError(bank_transaction_id)
         return bt
+
+    @staticmethod
+    async def _mark_reconciled(
+        db: AsyncSession,
+        bt: BankTransaction,
+        transaction_id: Optional[uuid.UUID],
+    ) -> None:
+        """Atomically claim the bank line, refusing a concurrent second match.
+
+        ``UPDATE ... WHERE status <> 'reconciled'`` is the compare-and-swap:
+        the database, not a read-then-write in Python, decides which caller
+        wins. ``rowcount == 0`` means another request already reconciled the
+        line, so this caller must roll back rather than insert a second match.
+        """
+        result = await db.execute(
+            update(BankTransaction)
+            .where(
+                BankTransaction.id == bt.id,
+                BankTransaction.status != "reconciled",
+            )
+            .values(
+                status="reconciled",
+                matched_transaction_id=transaction_id,
+            )
+        )
+        rowcount = getattr(result, "rowcount", None)
+        if isinstance(rowcount, int) and rowcount != 1:
+            raise BankTransactionAlreadyMatchedError(bt.id)
+        bt.status = "reconciled"
+        bt.matched_transaction_id = transaction_id
 
     @staticmethod
     def _assert_line_in_session(
@@ -321,7 +362,9 @@ class ReconciliationService:
         bank transaction as reconciled.
         """
         session = await ReconciliationService._get_open_session(db, session_id)
-        bt = await ReconciliationService._get_bank_transaction(db, bank_transaction_id)
+        bt = await ReconciliationService._get_bank_transaction(
+            db, bank_transaction_id, for_update=True
+        )
         ReconciliationService._assert_line_in_session(session, bt)
         session_entity = await ReconciliationService._session_entity_id(db, session)
 
@@ -351,7 +394,8 @@ class ReconciliationService:
         )
         db.add(match)
 
-        # Mark bank transaction as reconciled
+        # The row is held FOR UPDATE from the read above; the lock, not a
+        # second statement, is what makes a concurrent second match wait.
         bt.status = "reconciled"
         bt.matched_transaction_id = transaction_id
 
@@ -376,7 +420,9 @@ class ReconciliationService:
         total amount difference.
         """
         session = await ReconciliationService._get_open_session(db, session_id)
-        bt = await ReconciliationService._get_bank_transaction(db, bank_transaction_id)
+        bt = await ReconciliationService._get_bank_transaction(
+            db, bank_transaction_id, for_update=True
+        )
         ReconciliationService._assert_line_in_session(session, bt)
         session_entity = await ReconciliationService._session_entity_id(db, session)
 
@@ -417,7 +463,7 @@ class ReconciliationService:
             db.add(match)
             matches.append(match)
 
-        # Mark bank transaction as reconciled
+        # Row lock held from the read; see match_one_to_one.
         bt.status = "reconciled"
         bt.matched_transaction_id = transaction_ids[0] if transaction_ids else None
 
@@ -453,7 +499,9 @@ class ReconciliationService:
         a 404, never a cross-book reconciliation.
         """
         session = await ReconciliationService._get_open_session(db, session_id)
-        bt = await ReconciliationService._get_bank_transaction(db, data.bank_transaction_id)
+        bt = await ReconciliationService._get_bank_transaction(
+            db, data.bank_transaction_id, for_update=True
+        )
         ReconciliationService._assert_line_in_session(session, bt)
 
         session_entity = await ReconciliationService._session_entity_id(db, session)
@@ -605,9 +653,10 @@ class ReconciliationService:
         )
         db.add(match)
 
-        # Mark bank transaction as reconciled
-        bt.status = "reconciled"
-        bt.matched_transaction_id = transaction.id
+        # Mark bank transaction as reconciled. The approval gate above may
+        # have committed and released the row lock, so this conditional UPDATE
+        # is the authoritative claim, not the earlier status read.
+        await ReconciliationService._mark_reconciled(db, bt, transaction.id)
 
         await db.commit()
         await db.refresh(match)

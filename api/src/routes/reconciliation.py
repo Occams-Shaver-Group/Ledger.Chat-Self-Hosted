@@ -46,6 +46,11 @@ router = APIRouter(prefix="/api/v1/reconciliation", tags=["Reconciliation"])
 #: in the request path).
 _FINANCIAL_WRITE = require_role("owner", "admin", "accountant", "bookkeeper")
 
+#: Creating the ledger side of a match is a transaction write, not merely a
+#: reconciliation action. A bookkeeper may match an existing draft; minting a
+#: new journal entry needs the transaction floor (accountant and above).
+_TRANSACTION_WRITE = require_role("owner", "admin", "accountant")
+
 
 async def _resolve_scope(
     db: AsyncSession,
@@ -284,14 +289,16 @@ async def create_and_match(
             "company's bank account answers 404."
         ),
     ),
-    current_user: User = Depends(_FINANCIAL_WRITE),
+    current_user: User = Depends(_TRANSACTION_WRITE),
     db: AsyncSession = Depends(get_db),
 ) -> ReconciliationMatchResponse:
     """Create a new double-entry transaction and immediately match it to a bank line.
 
-    The bank transaction must not already be reconciled. The created entry is
-    a ledger posting: the authenticated actor is passed through and the same
-    approval threshold applies before it may post.
+    This path mints a journal entry, so it requires the transactions write
+    floor (accountant), not the reconciliation floor (bookkeeper). The bank
+    transaction must not already be reconciled. The created entry is a ledger
+    posting: the authenticated actor is passed through and the same approval
+    threshold applies before it may post.
     """
     scope = await _resolve_scope(db, entity_id)
     try:

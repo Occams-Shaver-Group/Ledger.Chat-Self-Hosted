@@ -672,6 +672,10 @@ class MigrationBatchService:
                         commit=False,
                         mirror=False,
                         migration_batch_id=batch.id,
+                        # A batch rollback is an administrative inverse of
+                        # the rows the batch itself posted, not a generic
+                        # draft action; it owns those journals by batch id.
+                        allow_invoice_owned=True,
                     )
                 )
 

@@ -32,6 +32,9 @@ async def client(monkeypatch) -> AsyncClient:
 
     monkeypatch.setattr(server, "MCP_AUTH_TOKEN", TEST_TOKEN)
     monkeypatch.setattr(server, "MCP_ALLOW_UNAUTHENTICATED", False)
+    # The suite exercises the existing write tools through the executor;
+    # the read-only default has dedicated tests below.
+    monkeypatch.setattr(server, "MCP_ALLOW_WRITES", True)
     transport = ASGITransport(app=app)
     async with AsyncClient(
         transport=transport,
@@ -319,6 +322,7 @@ async def test_a_tool_refusal_is_marked_as_an_mcp_error(monkeypatch) -> None:
         return {"success": False, "error": "No counterparty given."}
 
     monkeypatch.setattr(server, "proxy_to_api", fake_proxy)
+    monkeypatch.setattr(server, "MCP_ALLOW_WRITES", True)
     response = await server.handle_tools_call(
         1, {"name": "gl.record_expense", "arguments": {}}
     )
@@ -501,3 +505,87 @@ async def test_a_pre_minted_api_token_is_used_without_a_login(monkeypatch) -> No
     monkeypatch.delenv("API_AUTH_PASSWORD", raising=False)
 
     assert await server._api_auth_headers() == {"Authorization": "Bearer service-jwt"}
+
+
+@pytest.mark.asyncio
+async def test_write_tools_are_refused_unless_explicitly_enabled(monkeypatch) -> None:
+    """The single shared MCP token is read-only by default."""
+    from src import server
+
+    monkeypatch.setattr(server, "MCP_ALLOW_WRITES", False)
+    monkeypatch.setattr(server, "MCP_WRITE_TOOLS", set())
+
+    response = await server.handle_tools_call(
+        1, {"name": "gl.record_expense", "arguments": {}}
+    )
+
+    assert response["error"]["code"] == -32003
+    assert "read-only" in response["error"]["message"]
+
+
+@pytest.mark.asyncio
+async def test_a_read_tool_still_works_in_read_only_mode(monkeypatch) -> None:
+    from src import server
+
+    monkeypatch.setattr(server, "MCP_ALLOW_WRITES", False)
+    monkeypatch.setattr(server, "MCP_WRITE_TOOLS", set())
+
+    async def fake_proxy(tool_name, endpoint_info, arguments):
+        return {"success": True, "result": []}
+
+    monkeypatch.setattr(server, "proxy_to_api", fake_proxy)
+    response = await server.handle_tools_call(
+        1, {"name": "coa.list", "arguments": {}}
+    )
+
+    assert "result" in response
+    assert response["result"]["content"][0]["text"]
+
+
+@pytest.mark.asyncio
+async def test_upstream_error_bodies_are_not_returned(monkeypatch) -> None:
+    from src import server
+
+    class _FakeClient:
+        def __init__(self, *a, **k):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        async def post(self, *a, **k):
+            import httpx
+
+            return httpx.Response(
+                500, text="secret upstream detail token=abc123"
+            )
+
+    monkeypatch.setattr(server.httpx, "AsyncClient", _FakeClient)
+    monkeypatch.setattr(server, "_api_auth_headers", AsyncMock(return_value={}))
+
+    with pytest.raises(RuntimeError) as excinfo:
+        await server._execute_tool("coa.list", {})
+
+    assert "secret upstream detail" not in str(excinfo.value)
+    assert "abc123" not in str(excinfo.value)
+
+
+def test_per_client_scopes_separate_read_from_write() -> None:
+    from src import server
+
+    assert server.tool_is_enabled("coa.list", "read") is True
+    assert server.tool_is_enabled("gl.record_expense", "read") is False
+    assert server.tool_is_enabled("gl.record_expense", "write") is True
+    assert server.tool_is_enabled("gl.record_expense", "owner") is True
+
+
+def test_malformed_client_tokens_fail_startup() -> None:
+    from src import server
+
+    with pytest.raises(RuntimeError, match="name:token"):
+        server._parse_client_tokens("reporting:only-two-parts")
+    with pytest.raises(RuntimeError, match="duplicate"):
+        server._parse_client_tokens("a:tok:read,b:tok:write")

@@ -6,6 +6,7 @@ a decision in code with a name, not a hope about a prompt.
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import sys
 from pathlib import Path
@@ -13,10 +14,26 @@ from pathlib import Path
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
-if str(REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT))
 
-from scripts import bugfix_worker as worker  # noqa: E402
+
+def _load_worker():
+    """Load the standalone worker by path.
+
+    ``scripts`` also exists under ``api/``, and pytest puts that directory on
+    sys.path first; a normal ``from scripts import`` picks the wrong package.
+    """
+    if "bugfix_worker" in sys.modules:
+        return sys.modules["bugfix_worker"]
+    spec = importlib.util.spec_from_file_location(
+        "bugfix_worker", REPO_ROOT / "scripts" / "bugfix_worker.py"
+    )
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["bugfix_worker"] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+worker = _load_worker()
 
 BODY = "\n".join(
     [
@@ -384,3 +401,55 @@ def test_the_brief_keeps_the_reason_recorded_with_a_failed_request() -> None:
     brief = worker.build_brief(issue(), worker.parse_report(BODY), detail=detail)
 
     assert "GET /api/invoices/9/pdf → 422 — the seller has no address" in brief
+
+
+# ---------------------------------------------------------------------------
+# Diff guard: a reporter-influenced agent may not change controls or leak keys
+# ---------------------------------------------------------------------------
+
+
+def _repo(tmp_path: Path) -> Path:
+    worker.git("init", cwd=tmp_path)
+    worker.git("config", "user.email", "test@example.com", cwd=tmp_path)
+    worker.git("config", "user.name", "Test", cwd=tmp_path)
+    (tmp_path / "README.md").write_text("hello\n")
+    worker.git("add", "-A", cwd=tmp_path)
+    worker.git("commit", "-m", "initial", cwd=tmp_path)
+    return tmp_path
+
+
+def test_a_diff_touching_an_auth_control_is_refused(tmp_path) -> None:
+    root = _repo(tmp_path)
+    target = root / "api" / "src" / "middleware"
+    target.mkdir(parents=True)
+    (target / "auth.py").write_text("# weakened\n")
+    worker.git("add", "-A", cwd=root)
+
+    with pytest.raises(worker.AgentDiffRefused) as excinfo:
+        worker.guard_agent_diff(root)
+
+    assert "auth.py" in str(excinfo.value)
+    assert worker.git("diff", "--cached", "--name-only", cwd=root) == ""
+
+
+def test_an_ordinary_source_diff_is_allowed(tmp_path) -> None:
+    root = _repo(tmp_path)
+    (root / "api").mkdir()
+    (root / "api" / "fix.py").write_text("fixed = True\n")
+    worker.git("add", "-A", cwd=root)
+
+    worker.guard_agent_diff(root)
+
+
+def test_a_live_model_key_in_the_diff_is_refused(tmp_path, monkeypatch) -> None:
+    root = _repo(tmp_path)
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-live-model-key-123456")
+    (root / "README.md").write_text(
+        "hello\nsk-live-model-key-123456\n"
+    )
+    worker.git("add", "-A", cwd=root)
+
+    with pytest.raises(worker.AgentDiffRefused) as excinfo:
+        worker.guard_agent_diff(root)
+
+    assert "DEEPSEEK_API_KEY" in str(excinfo.value)

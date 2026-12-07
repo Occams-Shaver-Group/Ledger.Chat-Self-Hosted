@@ -400,7 +400,7 @@ async def test_the_create_and_match_route_passes_actor_and_entity() -> None:
         created_at=NOW,
     )
     app.dependency_overrides[get_current_user] = lambda: SimpleNamespace(
-        id=USER_ID, role="bookkeeper", is_active=True
+        id=USER_ID, role="accountant", is_active=True
     )
     app.dependency_overrides[get_db] = lambda: SimpleNamespace()
     try:

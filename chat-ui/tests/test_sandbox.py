@@ -152,7 +152,7 @@ def test_the_cookie_carries_every_sandbox_flag(
     assert "aa_session=jwt-from-api" in header
     assert "httponly" in header
     assert "secure" in header
-    assert "samesite=lax" in header
+    assert "samesite=strict" in header
     assert "path=/" in header
     assert "max-age=28800" in header
 

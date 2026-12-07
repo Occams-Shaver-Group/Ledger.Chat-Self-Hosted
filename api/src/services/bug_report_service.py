@@ -75,6 +75,49 @@ _REDACTIONS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"(?i)\b(password|passwd|secret|api[_-]?key|access[_-]?token|private[_-]?key)\b\s*[:=]\s*[^\s\"',;]{4,}"), r"\1=<redacted>"),
     (re.compile(r"\bsk-[A-Za-z0-9]{16,}\b"), "<redacted-key>"),
     (re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}\b"), "<redacted-github-token>"),
+    # Financial identifiers: a bug report can capture a bank panel, an
+    # invoice form or a failed request body. These are keyed assignments
+    # (JSON or console output) plus the IBAN shape that survives unkeyed.
+    (
+        re.compile(
+            r"(?i)\b(iban|account[_-]?number|sort[_-]?code|card[_-]?number|"
+            r"vat[_-]?number|routing[_-]?number|swift|bic|cvv|"
+            r"national[_-]?insurance|ni[_-]?number)\b[\"']?\s*[:=]\s*"
+            r"[\"']?[^\s\"',;]{4,64}"
+        ),
+        r"\1=<redacted-financial>",
+    ),
+    (
+        re.compile(r"\b[A-Z]{2}\d{2}(?:[ ]?[A-Z0-9]){11,30}\b"),
+        "<redacted-iban>",
+    ),
+)
+
+#: Context keys whose values are financial identifiers by definition. The
+#: regexes above catch key-shaped strings, but a browser may send the value
+#: under a key the regex did not anticipate; the key itself is the signal.
+_SENSITIVE_CONTEXT_KEYS = frozenset(
+    {
+        "iban",
+        "account_number",
+        "accountnumber",
+        "sort_code",
+        "sortcode",
+        "card_number",
+        "cardnumber",
+        "cvv",
+        "cvc",
+        "vat_number",
+        "vatnumber",
+        "routing_number",
+        "swift",
+        "bic",
+        "national_insurance",
+        "ni_number",
+        "tax_id",
+        "bank_account",
+        "payment_details",
+    }
 )
 
 
@@ -201,7 +244,15 @@ def redact_context(value: Any) -> Any:
     if isinstance(value, list):
         return [redact_context(item) for item in value]
     if isinstance(value, dict):
-        return {str(key): redact_context(item) for key, item in value.items()}
+        redacted: dict[str, Any] = {}
+        for key, item in value.items():
+            normalized = str(key).strip().lower().replace("-", "_").replace(" ", "_")
+            redacted[str(key)] = (
+                "<redacted-financial>"
+                if normalized in _SENSITIVE_CONTEXT_KEYS
+                else redact_context(item)
+            )
+        return redacted
     return value
 
 

@@ -106,8 +106,67 @@ _PUBLIC_PATHS = {"/", "/api/login", "/api/logout", "/api/health", "/favicon.ico"
 
 #: A bug report is JSON with a bounded screenshot; the API caps the fields,
 #: but FastAPI would have parsed the whole body first. Refuse a declared
-#: oversize body before that parse (the per-route field caps still apply).
+#: oversize body before that parse (the per-route streaming cap is the
+#: authority when Content-Length is absent).
 _BUG_REPORT_MAX_BYTES = 4 * 1024 * 1024 + 64 * 1024
+
+
+def _looks_like_session_jwt(token: str) -> bool:
+    """Whether ``token`` is a structurally valid, unexpired JWT.
+
+    This is a cheap gateway check, not the authority: the API still verifies
+    the signature on every forward. It replaces "a cookie exists" with "a
+    JWT-shaped, unexpired credential exists", so an arbitrary string such as
+    ``aa_session=x`` cannot pass the middleware and reach a proxy route.
+    """
+    if not isinstance(token, str) or token.count(".") != 2:
+        return False
+    header_b64, payload_b64, _signature = token.split(".")
+    if not header_b64 or not payload_b64:
+        return False
+    try:
+        header_b64 += "=" * (-len(header_b64) % 4)
+        payload_b64 += "=" * (-len(payload_b64) % 4)
+        header = json.loads(base64.urlsafe_b64decode(header_b64))
+        claims = json.loads(base64.urlsafe_b64decode(payload_b64))
+    except (ValueError, TypeError, json.JSONDecodeError):
+        return False
+    if not isinstance(header, dict) or not isinstance(claims, dict):
+        return False
+    if not header.get("alg"):
+        return False
+    if not claims.get("sub"):
+        return False
+    exp = claims.get("exp")
+    if not isinstance(exp, (int, float)):
+        return False
+    try:
+        if float(exp) <= time.time():
+            return False
+    except (TypeError, ValueError):
+        return False
+    return True
+
+
+class _BugReportTooLarge(ValueError):
+    """The request body exceeded the bug-report cap while streaming."""
+
+
+async def _read_capped_json(request: Request, limit: int) -> object:
+    """Read and parse a JSON body without buffering more than ``limit``.
+
+    ``Content-Length`` is advisory and absent on a chunked request, so the
+    only reliable cap is the one applied while reading. The parser is not
+    called until the byte count is known to be inside the limit.
+    """
+    chunks: list[bytes] = []
+    total = 0
+    async for chunk in request.stream():
+        total += len(chunk)
+        if total > limit:
+            raise _BugReportTooLarge
+        chunks.append(chunk)
+    return json.loads(b"".join(chunks))
 
 
 @app.middleware("http")
@@ -131,7 +190,7 @@ async def _require_session(request: Request, call_next):
                 )
     if path.startswith("/api/") and path not in _PUBLIC_PATHS:
         token = request.cookies.get("aa_session", "")
-        if not token:
+        if not token or not _looks_like_session_jwt(token):
             return JSONResponse(
                 status_code=401,
                 content={"status": "error", "type": "unauthenticated"},
@@ -306,7 +365,9 @@ async def login(data: dict, response: Response):
         # sandbox redemption already did, so a plaintext-HTTP hop could leak
         # it. Both doors now use the same switch.
         secure=_cookie_secure(),
-        samesite="lax",
+        # CSWSH defence in depth: the socket also checks Origin, but a
+        # Strict cookie is never attached to a cross-site handshake at all.
+        samesite="strict",
         path="/",
     )
     return {"status": "ok", "user": payload.get("user")}
@@ -467,7 +528,9 @@ async def sandbox_redeem(data: dict, request: Request):
         max_age=max_age,
         httponly=True,
         secure=_cookie_secure(),
-        samesite="lax",
+        # CSWSH defence in depth: the socket also checks Origin, but a
+        # Strict cookie is never attached to a cross-site handshake at all.
+        samesite="strict",
         path="/",
     )
     return redirect
@@ -1385,26 +1448,16 @@ async def _admin_login() -> str | None:
 
 
 async def _admin_auth_headers() -> dict[str, str]:
-    """Authorization for forwards.
+    """Authorization for forwards: the caller's session, never a fallback.
 
-    A session cookie wins. The owner service account is a fallback for callers
-    with no session at all (scripts, tests) — never for a cookie that was
-    presented and rejected. Silently upgrading an expired or forged token to
-    the owner identity is how a read route kept answering 200 for a session
-    that had ended, which is what hid the login form.
-
-    F2: in sandbox mode there is no owner fallback at all. A visitor's session
-    is the only identity a sandbox request may carry; with no session the
-    headers are empty and the API answers 401 rather than a demonstration
-    being quietly performed as the deployment's owner.
+    SEC-F14 removed the published owner credential; this removes the fallback
+    shape itself. A request that reaches a proxy route without a session is a
+    request the middleware already refused, so there is no legitimate
+    "no cookie means a script" case on an HTTP-reachable route. Returning an
+    empty mapping lets the API answer 401 rather than silently upgrading a
+    caller to the deployment owner (Kolega finding 19).
     """
-    session = _session_auth_headers()
-    if session:
-        return session
-    if _sandbox_mode():
-        return {}
-    token = await _admin_login()
-    return {"Authorization": f"Bearer {token}"} if token else {}
+    return _session_auth_headers()
 
 
 #: Anything that reads as an endpoint or host:port.  The client gets a reason,
@@ -1537,15 +1590,20 @@ async def delete_entity(entity_id: str):
 
 @app.get("/api/contacts")
 async def list_contacts(request: Request):
-    """GET → /api/v1/contacts/ (unauthenticated — no token).
+    """GET → /api/v1/contacts/ with the caller's session.
 
     ``?entity_id=`` is forwarded: the list is the SELECTED company's own
-    contact book (issue #6).
+    contact book (issue #6). The API route is authenticated, so the session
+    token must travel with the read.
     """
     url = f"{API_BASE_URL}/api/v1/contacts/"
     try:
         client = _get_upstream_client()
-        resp = await client.get(url, params=dict(request.query_params))
+        resp = await client.get(
+            url,
+            headers=_session_auth_headers(),
+            params=dict(request.query_params),
+        )
     except httpx.HTTPError as exc:
         return _admin_unreachable(exc)
     return _admin_passthrough(resp)
@@ -1569,17 +1627,22 @@ def _contact_scope(request: Request, data: dict) -> dict[str, str]:
 
 @app.post("/api/contacts")
 async def create_contact(request: Request, data: dict):
-    """POST → /api/v1/contacts/ (unauthenticated — no token).
+    """POST → /api/v1/contacts/ with the caller's session.
 
-    The selected company is forwarded BOTH ways: ``entity_id`` stays in the
-    body (the page's payload) and is also sent as ``?entity_id=``, which is
-    the only place the contacts API reads scope from (issue #6, H8).
+    The contacts API is mounted behind ``get_current_user``; forwarding no
+    Authorization header made this proxy answer 401 for every browser. The
+    selected company is forwarded BOTH ways: ``entity_id`` stays in the body
+    (the page's payload) and is also sent as ``?entity_id=``, which is the
+    only place the contacts API reads scope from (issue #6, H8).
     """
     url = f"{API_BASE_URL}/api/v1/contacts/"
     try:
         client = _get_upstream_client()
         resp = await client.post(
-            url, params=_contact_scope(request, data), json=data
+            url,
+            headers=_session_auth_headers(),
+            params=_contact_scope(request, data),
+            json=data,
         )
     except httpx.HTTPError as exc:
         return _admin_unreachable(exc)
@@ -1588,17 +1651,20 @@ async def create_contact(request: Request, data: dict):
 
 @app.patch("/api/contacts/{contact_id}")
 async def patch_contact(contact_id: str, request: Request, data: dict):
-    """PATCH → /api/v1/contacts/{contact_id} (Contract F42 — same
-    unauthenticated contact resource as GET/POST /api/contacts; no token).
+    """PATCH → /api/v1/contacts/{contact_id} with the caller's session.
 
     ``?entity_id=`` is forwarded so the API refuses a card from another
-    company (issue #6).
+    company (issue #6). The API route requires authentication, so the
+    browser's token must travel with the write.
     """
     url = f"{API_BASE_URL}/api/v1/contacts/{contact_id}"
     try:
         client = _get_upstream_client()
         resp = await client.patch(
-            url, params=dict(request.query_params), json=data
+            url,
+            headers=_session_auth_headers(),
+            params=dict(request.query_params),
+            json=data,
         )
     except httpx.HTTPError as exc:
         return _admin_unreachable(exc)
@@ -1668,17 +1734,49 @@ async def vendor_html2canvas():
 
 
 @app.post("/api/bug-reports")
-async def create_bug_report(data: dict):
+async def create_bug_report(request: Request):
     """POST → /api/v1/bug-reports (F62).
 
+    The body is read through a streaming byte counter, not FastAPI's
+    ``dict`` parameter: a chunked request has no Content-Length, and the
+    parser must never buffer an unbounded JSON body before the cap runs.
     The session token rides along, so the report is attributed to the account
     that filed it; the API triages and decides whether anything is published.
     """
+    try:
+        data = await _read_capped_json(request, _BUG_REPORT_MAX_BYTES)
+    except _BugReportTooLarge:
+        return JSONResponse(
+            status_code=413,
+            content={
+                "status": "error",
+                "type": "request_too_large",
+                "message": "bug report is too large",
+            },
+        )
+    except (json.JSONDecodeError, UnicodeDecodeError, ValueError):
+        return JSONResponse(
+            status_code=400,
+            content={
+                "status": "error",
+                "type": "invalid_json",
+                "message": "bug report body is not valid JSON",
+            },
+        )
+    if not isinstance(data, dict):
+        return JSONResponse(
+            status_code=422,
+            content={
+                "status": "error",
+                "type": "invalid_bug_report",
+                "message": "bug report body must be a JSON object",
+            },
+        )
     url = f"{API_BASE_URL}/api/v1/bug-reports"
     headers = await _admin_auth_headers()
     try:
         client = _get_upstream_client()
-        resp = await client.post(url, headers=headers, json=dict(data or {}))
+        resp = await client.post(url, headers=headers, json=data)
     except httpx.HTTPError as exc:
         return _admin_unreachable(exc)
     return _admin_passthrough(resp)

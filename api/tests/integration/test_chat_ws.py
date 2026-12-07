@@ -136,9 +136,18 @@ class TestWebSocketChat:
     def _ws_identity(self):
         from types import SimpleNamespace
 
-        with patch(
-            "src.routes.chat._authenticate_websocket",
-            AsyncMock(return_value=SimpleNamespace(id=uuid.uuid4(), role="owner")),
+        with (
+            patch(
+                "src.routes.chat._authenticate_websocket",
+                AsyncMock(return_value=SimpleNamespace(id=uuid.uuid4(), role="owner")),
+            ),
+            # A live Redis can retain a fixed session id from an earlier run
+            # under a different random user; ownership is covered in
+            # test_ws_auth, not in these routing tests.
+            patch(
+                "src.routes.chat._chat_service.claim_session",
+                AsyncMock(),
+            ),
         ):
             yield
 

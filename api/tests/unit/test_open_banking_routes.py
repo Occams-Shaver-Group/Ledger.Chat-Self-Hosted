@@ -188,12 +188,11 @@ async def test_connect_account_success(client: TestClient) -> None:
 
 @pytest.mark.asyncio
 async def test_connect_account_provider_not_found(client: TestClient) -> None:
-    """Should return 404 for unknown provider."""
+    """An unknown provider is refused by the schema, before the service."""
     with patch(
         "src.routes.open_banking.OpenBankingService.connect_account",
         new_callable=AsyncMock,
     ) as mock_connect:
-        mock_connect.side_effect = ProviderNotFoundError("nonexistent")
         response = client.post(
             "/api/v1/bank/feeds/connect",
             json={
@@ -203,7 +202,8 @@ async def test_connect_account_provider_not_found(client: TestClient) -> None:
             },
         )
 
-    assert response.status_code == 404
+    assert response.status_code == 422
+    mock_connect.assert_not_called()
 
 
 @pytest.mark.asyncio

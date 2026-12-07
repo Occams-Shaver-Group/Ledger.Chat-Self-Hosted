@@ -34,7 +34,7 @@ SOURCE_ID = "3f2a1b4c-0000-4a2b-9c3d-0000000000a3"
 
 @pytest.fixture
 def client() -> TestClient:
-    return TestClient(server.app, cookies={"aa_session": "test-token"})
+    return TestClient(server.app, cookies={"aa_session": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIwMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDEiLCJyb2xlIjoib3duZXIiLCJleHAiOjQxMDI0NDQ4MDB9.test-signature"})
 
 
 @pytest.fixture
@@ -47,7 +47,7 @@ def upstream(monkeypatch) -> list[httpx.Request]:
         return httpx.Response(200, json={"ok": True})
 
     async def _admin_headers() -> dict[str, str]:
-        return {"Authorization": "Bearer test-token"}
+        return {"Authorization": "Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIwMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDEiLCJyb2xlIjoib3duZXIiLCJleHAiOjQxMDI0NDQ4MDB9.test-signature"}
 
     transport = httpx.MockTransport(handler)
     monkeypatch.setattr(server, "_upstream_client", httpx.AsyncClient(transport=transport))
@@ -335,7 +335,7 @@ def test_a_transport_failure_returns_a_url_free_reason(
         )
 
     async def _admin_headers() -> dict[str, str]:
-        return {"Authorization": "Bearer test-token"}
+        return {"Authorization": "Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIwMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDEiLCJyb2xlIjoib3duZXIiLCJleHAiOjQxMDI0NDQ4MDB9.test-signature"}
 
     monkeypatch.setattr(
         server,
@@ -372,7 +372,7 @@ def test_a_non_default_api_base_is_not_published_in_a_502(
         )
 
     async def _admin_headers() -> dict[str, str]:
-        return {"Authorization": "Bearer test-token"}
+        return {"Authorization": "Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIwMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDEiLCJyb2xlIjoib3duZXIiLCJleHAiOjQxMDI0NDQ4MDB9.test-signature"}
 
     monkeypatch.setattr(
         server,

@@ -79,7 +79,7 @@ def sandbox_off(monkeypatch: pytest.MonkeyPatch) -> None:
 @pytest.fixture
 def client() -> TestClient:
     """A visitor's browser: the session cookie the middleware requires."""
-    return TestClient(server.app, cookies={"aa_session": "visitor-jwt"})
+    return TestClient(server.app, cookies={"aa_session": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIwMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDEiLCJyb2xlIjoib3duZXIiLCJleHAiOjQxMDI0NDQ4MDB9.test-signature"})
 
 
 @pytest.fixture
@@ -187,17 +187,19 @@ async def test_no_session_means_no_identity_in_sandbox_mode(
 
 
 @pytest.mark.anyio
-async def test_the_owner_fallback_still_works_outside_sandbox_mode(
+async def test_the_owner_fallback_is_never_used_by_http_routes(
     sandbox_off: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    calls: list[str] = []
+
     async def _owner_login() -> str:
+        calls.append("called")
         return "owner-token"
 
     monkeypatch.setattr(server, "_admin_login", _owner_login)
 
-    assert await server._admin_auth_headers() == {
-        "Authorization": "Bearer owner-token"
-    }
+    assert await server._admin_auth_headers() == {}
+    assert calls == []
 
 
 @pytest.mark.anyio
@@ -209,13 +211,13 @@ async def test_a_session_always_wins(
         raise AssertionError("owner login attempted in the sandbox")
 
     monkeypatch.setattr(server, "_admin_login", _owner_login)
-    marker = server._session_token_var.set("visitor-jwt")
+    marker = server._session_token_var.set("eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIwMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDEiLCJyb2xlIjoib3duZXIiLCJleHAiOjQxMDI0NDQ4MDB9.test-signature")
     try:
         headers = await server._admin_auth_headers()
     finally:
         server._session_token_var.reset(marker)
 
-    assert headers == {"Authorization": "Bearer visitor-jwt"}
+    assert headers == {"Authorization": "Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIwMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDEiLCJyb2xlIjoib3duZXIiLCJleHAiOjQxMDI0NDQ4MDB9.test-signature"}
 
 
 def test_a_forwarded_read_carries_the_visitors_token_in_sandbox_mode(
@@ -226,7 +228,7 @@ def test_a_forwarded_read_carries_the_visitors_token_in_sandbox_mode(
     )
 
     assert resp.status_code == 200
-    assert upstream[0].headers["authorization"] == "Bearer visitor-jwt"
+    assert upstream[0].headers["authorization"] == "Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIwMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDEiLCJyb2xlIjoib3duZXIiLCJleHAiOjQxMDI0NDQ4MDB9.test-signature"
 
 
 # ---------------------------------------------------------------------------

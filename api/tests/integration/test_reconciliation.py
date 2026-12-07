@@ -319,6 +319,7 @@ async def test_full_reconciliation_workflow() -> None:
             db.execute.side_effect = [
                 _mock_result(session),
                 _mock_result(bank_tx3),
+                _mock_result(None),  # conditional UPDATE; mock rowcount ignored
                 _mock_count_result(4),
                 _mock_count_result(4),
             ]

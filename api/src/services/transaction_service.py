@@ -1058,6 +1058,7 @@ class TransactionService:
         commit: bool = True,
         mirror: bool = True,
         migration_batch_id: Optional[uuid.UUID] = None,
+        allow_invoice_owned: bool = False,
     ) -> Transaction:
         """Create a reversing (compensating) entry for a Posted transaction.
 
@@ -1095,6 +1096,17 @@ class TransactionService:
 
         if entity_id is not None and original.entity_id != entity_id:
             raise EntityScopeMismatchError(transaction_id)
+
+        # F55: an invoice owns its posted journal. A generic reversal used to
+        # be the remaining door around the invoice lifecycle: the ledger row
+        # became ``reversed`` while the invoice still showed as open AR. The
+        # invoice flow is the only caller allowed to reverse its journal.
+        if not allow_invoice_owned:
+            owner_id = await TransactionService._invoice_owner_id(
+                db, transaction_id
+            )
+            if owner_id is not None:
+                raise TransactionOwnedByInvoiceError(transaction_id, owner_id)
 
         # ---- Build compensating postings ----
         reversed_postings: list[PostingCreate] = []

@@ -340,6 +340,11 @@ class RecurringService:
                 selectinload(RecurringTemplate.recurring_invoice),
             )
             .order_by(RecurringTemplate.next_run_date)
+            # The scheduler and POST /recurring/process can run at the same
+            # time. Locking the due rows makes the second pass skip a series
+            # another pass already owns instead of drafting the same period
+            # twice. The lock lasts until this pass commits.
+            .with_for_update(skip_locked=True)
         )
         if entity_id is not _ALL_ENTITIES:
             if entity_id is None:

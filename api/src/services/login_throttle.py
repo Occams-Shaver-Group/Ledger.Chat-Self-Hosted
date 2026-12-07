@@ -59,7 +59,15 @@ DEFAULT_MAX_PER_ACCOUNT = 10
 DEFAULT_MAX_PER_IP = 100
 DEFAULT_WINDOW_SECONDS = 900
 DEFAULT_RETENTION_DAYS = 7
-DEFAULT_HASH_SALT = "ledger-chat-login-attempts"
+
+#: A deployment that sets neither LOGIN_HASH_SALT nor the JWT private key
+#: still gets a secret salt, but only for this process. A random fallback is
+#: strictly better than a source-code constant: a leaked login_attempts table
+#: cannot be brute-forced with a value every reader of the repository knows.
+#: Production deployments should set LOGIN_HASH_SALT (or the JWT key, which
+#: is already required by docker-compose) so the digest survives a restart.
+_EPHEMERAL_SALT = os.urandom(32)
+_EPHEMERAL_SALT_WARNED = False
 
 IPAddress = ipaddress.IPv4Address | ipaddress.IPv6Address
 
@@ -105,7 +113,28 @@ def retention_days() -> int:
 
 
 def _hash_salt() -> bytes:
-    return os.getenv("LOGIN_HASH_SALT", DEFAULT_HASH_SALT).encode("utf-8")
+    """The deployment's HMAC key, never a publicly known constant.
+
+    Precedence: explicit LOGIN_HASH_SALT, then the JWT private key (already a
+    required deployment secret in the container stack), then a per-process
+    random key. The last case trades cross-restart counter continuity for
+    privacy; it warns once so an operator can fix the configuration.
+    """
+    configured = os.getenv("LOGIN_HASH_SALT", "").strip()
+    if configured:
+        return configured.encode("utf-8")
+    jwt_private = os.getenv("JWT_PRIVATE_KEY", "").strip()
+    if jwt_private:
+        return hashlib.sha256(jwt_private.encode("utf-8")).digest()
+    global _EPHEMERAL_SALT_WARNED
+    if not _EPHEMERAL_SALT_WARNED:
+        _EPHEMERAL_SALT_WARNED = True
+        logger.warning(
+            "LOGIN_HASH_SALT and JWT_PRIVATE_KEY are both unset; login "
+            "throttle digests use a random per-process key (windows reset "
+            "on restart). Set LOGIN_HASH_SALT in production."
+        )
+    return _EPHEMERAL_SALT
 
 
 # ---------------------------------------------------------------------------

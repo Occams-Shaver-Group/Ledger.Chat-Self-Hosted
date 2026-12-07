@@ -9,8 +9,8 @@ from __future__ import annotations
 import json
 import logging
 import os
-import uuid
 from contextlib import asynccontextmanager
+from contextvars import ContextVar
 from datetime import datetime, timezone
 from typing import Any, AsyncGenerator, Dict, List, Optional, Union
 
@@ -86,6 +86,38 @@ MCP_ALLOW_UNAUTHENTICATED = os.getenv(
     "MCP_ALLOW_UNAUTHENTICATED", ""
 ).strip().lower() in {"1", "true", "yes", "on"}
 
+#: Per-client scopes: ``name:token:read|write``. When configured, the single
+#: ``MCP_AUTH_TOKEN`` is no longer the only identity and a read client cannot
+#: call a write tool even if write tools are otherwise enabled.
+MCP_CLIENT_TOKENS_ENV = "MCP_CLIENT_TOKENS"
+_MCP_SCOPE: ContextVar[str] = ContextVar("mcp_scope", default="")
+
+
+def _parse_client_tokens(raw: str) -> Dict[str, str]:
+    """Map token -> scope, refusing malformed or duplicate entries."""
+    tokens: Dict[str, str] = {}
+    for entry in (item.strip() for item in raw.split(",")):
+        if not entry:
+            continue
+        parts = entry.split(":", 2)
+        if len(parts) != 3 or parts[2] not in {"read", "write", "owner"}:
+            raise RuntimeError(
+                f"{MCP_CLIENT_TOKENS_ENV} entry {entry!r} must be "
+                "name:token:read|write|owner"
+            )
+        _name, token, scope = parts
+        if not token or token in tokens:
+            raise RuntimeError(
+                f"{MCP_CLIENT_TOKENS_ENV} has an empty or duplicate token"
+            )
+        tokens[token] = scope
+    return tokens
+
+
+MCP_CLIENT_TOKENS = _parse_client_tokens(
+    os.getenv(MCP_CLIENT_TOKENS_ENV, "")
+)
+
 
 def auth_mode() -> str:
     """What the gateway will do with client credentials (reported by /health)."""
@@ -103,6 +135,15 @@ def _check_auth(authorization: Optional[str]) -> None:
     means the request is refused, so a forgotten secret cannot silently turn
     the gateway into an open proxy for postings and ledger reads.
     """
+    if MCP_CLIENT_TOKENS:
+        if not authorization or not authorization.startswith("Bearer "):
+            raise HTTPException(status_code=401, detail="unauthorized")
+        presented = authorization[7:].strip()
+        for token, scope in MCP_CLIENT_TOKENS.items():
+            if secrets.compare_digest(presented, token):
+                _MCP_SCOPE.set(scope)
+                return
+        raise HTTPException(status_code=401, detail="unauthorized")
     if not MCP_AUTH_TOKEN:
         if MCP_ALLOW_UNAUTHENTICATED:
             return
@@ -116,6 +157,55 @@ def _check_auth(authorization: Optional[str]) -> None:
     expected = f"Bearer {MCP_AUTH_TOKEN}"
     if not authorization or not secrets.compare_digest(authorization, expected):
         raise HTTPException(status_code=401, detail="unauthorized")
+
+
+#: Write tools are a deliberate opt-in. A single shared MCP token previously
+#: carried the full capability set of the gateway's service account, so a
+#: read-only client could post journals. The default is now read-only;
+#: ``MCP_ALLOW_WRITES=1`` restores the old surface, and ``MCP_WRITE_TOOLS``
+#: can name an explicit subset without opening everything.
+MCP_ALLOW_WRITES = os.getenv("MCP_ALLOW_WRITES", "0").strip().lower() in {
+    "1",
+    "true",
+    "yes",
+    "on",
+}
+MCP_WRITE_TOOLS = {
+    item.strip()
+    for item in os.getenv("MCP_WRITE_TOOLS", "").split(",")
+    if item.strip()
+}
+_READ_TOOL_SUFFIXES = (
+    ".list",
+    ".detail",
+    ".preview",
+    ".preview_return",
+    ".status",
+    ".accounts",
+    ".settings",
+    ".run",
+    ".get",
+)
+
+
+def tool_requires_write(tool_name: str) -> bool:
+    """Whether a tool can mutate the ledger or master data.
+
+    Read-shaped names are allow-listed; every other tool is treated as a
+    write. That direction fails closed: a new tool is not silently exposed
+    just because nobody classified it.
+    """
+    return not tool_name.endswith(_READ_TOOL_SUFFIXES)
+
+
+def tool_is_enabled(tool_name: str, scope: str = "") -> bool:
+    if not tool_requires_write(tool_name):
+        return True
+    if scope in {"write", "owner"}:
+        return True
+    if scope == "read":
+        return False
+    return MCP_ALLOW_WRITES or tool_name in MCP_WRITE_TOOLS
 
 
 # ── Models ─────────────────────────────────────────────────────────────────
@@ -237,6 +327,17 @@ async def handle_tools_call(
 
     if not tool_name:
         return jsonrpc_error(request_id, -32602, "Missing tool name")
+
+    if not tool_is_enabled(tool_name, _MCP_SCOPE.get()):
+        return jsonrpc_error(
+            request_id,
+            -32003,
+            (
+                f"Tool {tool_name!r} can modify the ledger, but this gateway "
+                "is read-only. Set MCP_ALLOW_WRITES=1 (or name the tool in "
+                "MCP_WRITE_TOOLS) to enable write tools."
+            ),
+        )
 
     registry = get_registry()
     endpoint_info = registry.get_endpoint(tool_name)
@@ -397,8 +498,12 @@ async def proxy_to_api(
             resp = await client.post(url, json=body if body else None, params=query_dict if query_dict else None)
 
         if resp.status_code >= 400:
-            detail = resp.text[:500]
-            raise RuntimeError(f"API returned {resp.status_code}: {detail}")
+            # The body can echo an upstream token, URL or record; log the
+            # status only and return a stable refusal to the MCP client.
+            logger.warning(
+                "API tool call failed with HTTP %s", resp.status_code
+            )
+            raise RuntimeError(f"API returned HTTP {resp.status_code}")
 
         try:
             return resp.json()
@@ -443,8 +548,12 @@ async def _proxy_file_upload(
         )
 
         if resp.status_code >= 400:
-            detail = resp.text[:500]
-            raise RuntimeError(f"File import API returned {resp.status_code}: {detail}")
+            logger.warning(
+                "File import failed with HTTP %s", resp.status_code
+            )
+            raise RuntimeError(
+                f"File import API returned HTTP {resp.status_code}"
+            )
 
         try:
             return resp.json()
@@ -467,7 +576,8 @@ async def _execute_tool(tool_name: str, arguments: Dict[str, Any]) -> Any:
             headers=await _api_auth_headers(),
         )
     if resp.status_code >= 400:
-        raise RuntimeError(f"API returned {resp.status_code}: {resp.text[:500]}")
+        logger.warning("API tool call failed with HTTP %s", resp.status_code)
+        raise RuntimeError(f"API returned HTTP {resp.status_code}")
     try:
         return resp.json()
     except Exception:

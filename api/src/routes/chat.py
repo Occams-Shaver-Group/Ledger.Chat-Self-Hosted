@@ -9,6 +9,7 @@ import time
 import uuid
 from collections import deque
 from typing import Any, Optional
+from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Depends, HTTPException, WebSocket, WebSocketDisconnect
 import logging
@@ -61,6 +62,94 @@ def _query_token_allowed() -> bool:
 #: possibly a tool run. The window is a sliding one; ``0`` disables the cap.
 WS_RATE_LIMIT_MESSAGES = int(os.getenv("WS_RATE_LIMIT_MESSAGES", "20"))
 WS_RATE_LIMIT_WINDOW_SECONDS = float(os.getenv("WS_RATE_LIMIT_WINDOW_SECONDS", "60"))
+
+#: A chat frame is JSON around one bounded message. Uvicorn's own default is
+#: 16 MiB, which is far more than this endpoint can ever need; the application
+#: also refuses an oversized frame immediately after receiving it and before
+#: ``json.loads``. Keep the values aligned (the Docker entrypoint passes
+#: ``--ws-max-size``) so the protocol layer drops the frame before it is
+#: buffered, and this check catches any deployment that starts uvicorn
+#: without the flag.
+WS_MAX_FRAME_BYTES = max(
+    1024, int(os.getenv("WS_MAX_FRAME_BYTES", str(1024 * 1024)))
+)
+WS_MAX_CONNECTIONS_PER_USER = max(
+    1, int(os.getenv("WS_MAX_CONNECTIONS_PER_USER", "5"))
+)
+_ws_connections: dict[uuid.UUID, int] = {}
+
+
+def _acquire_ws_slot(user_id: uuid.UUID) -> bool:
+    """Take one per-user socket slot, or refuse when the ceiling is reached.
+
+    The counter is process-local: a multi-worker deployment gets N times the
+    nominal cap, which is still a bound and is enough to stop one account
+    holding every socket in a worker. It is released in the handler's
+    ``finally`` so a disconnect cannot leak a slot.
+    """
+    current = _ws_connections.get(user_id, 0)
+    if current >= WS_MAX_CONNECTIONS_PER_USER:
+        return False
+    _ws_connections[user_id] = current + 1
+    return True
+
+
+def _release_ws_slot(user_id: uuid.UUID) -> None:
+    current = _ws_connections.get(user_id, 0)
+    if current <= 1:
+        _ws_connections.pop(user_id, None)
+    else:
+        _ws_connections[user_id] = current - 1
+
+
+def _origin_allowed(websocket: WebSocket) -> bool:
+    """Whether a browser handshake comes from an origin we trust (CSWSH).
+
+    WebSockets are not protected by the same-origin policy, so a cookie the
+    browser attaches to a cross-site handshake would authenticate the
+    attacker's page. ``CHAT_UI_ORIGIN`` is an explicit comma-separated
+    allow-list; otherwise ``CORS_ALLOW_ORIGINS`` is reused; otherwise the
+    handshake must be same-origin with the ``Host`` the client addressed.
+    A missing ``Origin`` is allowed for non-browser clients — a browser cannot
+    omit it on a WebSocket handshake, so this does not reopen the attack.
+    """
+    raw = (websocket.headers.get("origin") or "").strip()
+    if not raw:
+        return True
+    if raw == "null":
+        return False
+
+    configured = [
+        item.strip().rstrip("/")
+        for item in os.getenv("CHAT_UI_ORIGIN", "").split(",")
+        if item.strip()
+    ]
+    if not configured:
+        configured = [
+            item.strip().rstrip("/")
+            for item in os.getenv("CORS_ALLOW_ORIGINS", "").split(",")
+            if item.strip()
+        ]
+    if configured:
+        if "*" in configured:
+            # A wildcard CORS policy must not become a wildcard WebSocket
+            # policy: cookies are attached to cross-site handshakes. Fall
+            # through to the same-origin check instead.
+            configured = []
+        else:
+            return raw.rstrip("/") in configured
+
+    parsed = urlsplit(raw)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        return False
+    host = (websocket.headers.get("host") or "").strip()
+    if not host:
+        return False
+    forwarded = (websocket.headers.get("x-forwarded-proto") or "").split(",", 1)[0]
+    scheme = forwarded.strip().lower() or (
+        "https" if websocket.url.scheme in ("wss", "https") else "http"
+    )
+    return f"{parsed.scheme}://{parsed.netloc}" == f"{scheme}://{host}"
 
 
 def _rate_limited(recent: "deque[float]") -> bool:
@@ -132,6 +221,17 @@ async def _authenticate_websocket(websocket: WebSocket) -> "User | None":
 @ws_router.websocket("/ws/chat/{session_id}")
 async def chat_websocket(websocket: WebSocket, session_id: str) -> None:
     """WebSocket endpoint for multi-turn LLM chat."""
+    if not _origin_allowed(websocket):
+        # Refuse before authentication and before accept: a cross-site page
+        # never gets a usable socket, even if the victim's cookie is attached.
+        logger.warning(
+            "WebSocket origin refused (session %s, origin %r, host %r)",
+            session_id,
+            websocket.headers.get("origin"),
+            websocket.headers.get("host"),
+        )
+        await websocket.close(code=4403)
+        return
     user = await _authenticate_websocket(websocket)
     if user is None:
         await websocket.close(code=4401)
@@ -141,18 +241,38 @@ async def chat_websocket(websocket: WebSocket, session_id: str) -> None:
     try:
         await _chat_service.claim_session(session_id, user.id)
     except ChatSessionOwnershipError:
+        logger.warning(
+            "WebSocket session ownership refused (session %s, user %s)",
+            session_id,
+            user.id,
+        )
         await websocket.close(code=4403)
         return
-    await websocket.accept()
+    if not _acquire_ws_slot(user.id):
+        await websocket.close(code=4429)
+        return
     PROCESSING_TIMEOUT = float(os.getenv("WS_PROCESSING_TIMEOUT", "120"))
     _cancel_current = False  # flag for stop requests
 
     try:
+        await websocket.accept()
         cancel_event: "asyncio.Event | None" = None
         recent_messages: "deque[float]" = deque()
 
         while True:
             raw = await websocket.receive_text()
+            # Enforce the frame cap BEFORE parsing. Uvicorn's --ws-max-size
+            # drops a larger frame at the protocol layer; this check covers
+            # deployments started without it and keeps the JSON parser away
+            # from a payload the endpoint can never accept.
+            if len(raw.encode("utf-8")) > WS_MAX_FRAME_BYTES:
+                logger.warning(
+                    "WebSocket frame over cap (%s bytes, session %s); closing",
+                    len(raw.encode("utf-8")),
+                    session_id,
+                )
+                await websocket.close(code=1009)
+                return
             try:
                 data = json.loads(raw)
             except json.JSONDecodeError:
@@ -308,6 +428,8 @@ async def chat_websocket(websocket: WebSocket, session_id: str) -> None:
 
     except WebSocketDisconnect:
         logger.info("WebSocket client disconnected (session %s)", session_id)
+    finally:
+        _release_ws_slot(user.id)
 
 
 # ---------------------------------------------------------------------------

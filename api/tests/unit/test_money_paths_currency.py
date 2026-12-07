@@ -118,6 +118,7 @@ async def _create_and_match(
     db.execute.side_effect = [
         _result([session]),   # _get_open_session
         _result([bt]),        # _get_bank_transaction
+        _result(),            # conditional UPDATE (rowcount ignored by mock)
         _result(scalar=1),    # _update_session_counts: matched
         _result(scalar=0),    # _update_session_counts: unmatched
     ]

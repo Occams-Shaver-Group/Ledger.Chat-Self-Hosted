@@ -898,3 +898,17 @@ async def test_update_naming_an_entity_sets_it(
 
     assert template.entity_id == entity.id
     assert result.entity_id == entity.id
+
+
+@pytest.mark.asyncio
+async def test_due_templates_are_locked_so_a_parallel_pass_skips_them(
+    mock_db: AsyncMock,
+) -> None:
+    """The scheduler and POST /recurring/process must not draft one period twice."""
+    mock_db.execute = AsyncMock(return_value=_mock_result([]))
+
+    await RecurringService.process_due_templates(mock_db)
+
+    statement = mock_db.execute.await_args.args[0]
+    assert statement._for_update_arg is not None
+    assert statement._for_update_arg.skip_locked is True

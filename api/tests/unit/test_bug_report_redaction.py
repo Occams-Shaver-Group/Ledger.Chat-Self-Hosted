@@ -159,3 +159,36 @@ async def test_submit_publishes_a_hashed_reporter_not_the_email(monkeypatch) -> 
     body = captured[0]["body"]
     assert "owner@example.com" not in body
     assert _meta(body)["reported_by"] is not None
+
+
+def test_financial_identifiers_are_redacted_from_notes_and_console() -> None:
+    text = (
+        "IBAN GB33BUKB20201555555555\n"
+        "account_number=12345678 sort_code: 20-00-00\n"
+        "vat_number: GB123456789 card_number=4111111111111111"
+    )
+    cleaned = svc.redact(text)
+
+    for raw in (
+        "GB33BUKB20201555555555",
+        "12345678",
+        "20-00-00",
+        "GB123456789",
+        "4111111111111111",
+    ):
+        assert raw not in cleaned
+    assert "<redacted-financial>" in cleaned
+
+
+def test_financial_context_keys_are_redacted_even_without_a_pattern() -> None:
+    cleaned = svc.redact_context(
+        {
+            "route": "/bank",
+            "account_number": "12345678",
+            "nested": {"sort_code": "20-00-00", "note": "visible"},
+        }
+    )
+
+    assert cleaned["account_number"] == "<redacted-financial>"
+    assert cleaned["nested"]["sort_code"] == "<redacted-financial>"
+    assert cleaned["nested"]["note"] == "visible"

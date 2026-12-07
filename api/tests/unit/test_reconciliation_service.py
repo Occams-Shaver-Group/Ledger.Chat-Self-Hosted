@@ -578,6 +578,7 @@ async def test_create_and_match_success(
             mock_db.execute.side_effect = [
                 _mock_result(sample_session),
                 _mock_result(sample_bank_transaction_debit),
+                _mock_result(None),  # conditional UPDATE (rowcount ignored)
                 _mock_count_result(1),
                 _mock_count_result(0),
             ]

@@ -61,7 +61,7 @@ def sample_user() -> User:
     return User(
         id=uuid.uuid4(),
         email="test@example.com",
-        hashed_password=hash_password("password123"),
+        hashed_password=hash_password("Correct-Horse-Battery-9!"),
         display_name="Test User",
         role="viewer",
         is_active=True,
@@ -180,7 +180,7 @@ async def test_authenticate_success(mock_db: AsyncMock, sample_user: User) -> No
     mock_result.scalar_one_or_none.return_value = sample_user
     mock_db.execute.return_value = mock_result
 
-    user = await AuthService.authenticate(mock_db, "test@example.com", "password123")
+    user = await AuthService.authenticate(mock_db, "test@example.com", "Correct-Horse-Battery-9!")
     assert user is not None
     assert user.email == "test@example.com"
 
@@ -218,7 +218,7 @@ async def test_authenticate_inactive_user(mock_db: AsyncMock, sample_user: User)
     mock_db.execute.return_value = mock_result
 
     with pytest.raises(InvalidCredentialsError):
-        await AuthService.authenticate(mock_db, "test@example.com", "password123")
+        await AuthService.authenticate(mock_db, "test@example.com", "Correct-Horse-Battery-9!")
 
 
 # ---------------------------------------------------------------------------
@@ -230,7 +230,7 @@ async def test_create_user_success(mock_db: AsyncMock, actor) -> None:
     """Should create a user and return UserResponse."""
     data = UserCreate(
         email="new@example.com",
-        password="newpassword",
+        password="Correct-Horse-Battery-9!",
         display_name="New User",
         role="bookkeeper",
     )
@@ -253,7 +253,7 @@ async def test_create_user_duplicate_email(
     """Should raise DuplicateEmailError for duplicate email."""
     data = UserCreate(
         email="test@example.com",
-        password="password123",
+        password="Correct-Horse-Battery-9!",
         display_name="Test User",
         role="viewer",
     )

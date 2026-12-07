@@ -75,6 +75,7 @@ class CreateAndMatchRequest(BaseModel):
     )
     vat_rate: Optional[str] = Field(
         default=None,
+        pattern=r"^(20%|5%|0%|exempt)$",
         description="Optional VAT rate: 20%, 5%, 0%, or exempt",
     )
 

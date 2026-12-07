@@ -9,6 +9,7 @@ pin the two controls: eligibility and the agent's environment/allow-list.
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import subprocess
 import sys
@@ -18,10 +19,22 @@ from pathlib import Path
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
-if str(REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT))
 
-from scripts import bugfix_worker as worker  # noqa: E402
+
+def _load_worker():
+    """Load the standalone worker by path; ``api/scripts`` is a different package."""
+    if "bugfix_worker" in sys.modules:
+        return sys.modules["bugfix_worker"]
+    spec = importlib.util.spec_from_file_location(
+        "bugfix_worker", REPO_ROOT / "scripts" / "bugfix_worker.py"
+    )
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["bugfix_worker"] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+worker = _load_worker()
 
 BODY = "\n".join(
     [

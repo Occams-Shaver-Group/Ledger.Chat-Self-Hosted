@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import hmac
 import logging
+import os
+import time
 import uuid
+from collections import deque
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
@@ -38,6 +42,60 @@ router = APIRouter(prefix="/api/v1/auth", tags=["Authentication"])
 _bearer_scheme = HTTPBearer(auto_error=False)
 logger = logging.getLogger(__name__)
 
+#: The header an operator presents to create the FIRST user. This is a
+#: deployment bootstrap secret, not an account password: without it, whoever
+#: reaches a fresh internet-facing instance first becomes its owner.
+SETUP_TOKEN_HEADER = "x-setup-token"
+
+
+def _require_bootstrap_token(request: Request) -> None:
+    """Fail closed unless the one-time setup token is configured and matched.
+
+    The comparison is constant-time. An unset variable closes bootstrap
+    rather than reverting to the old first-caller-wins behaviour; an operator
+    sets ``SETUP_TOKEN`` in the environment (and may unset it after setup).
+    """
+    expected = os.getenv("SETUP_TOKEN", "").strip()
+    if not expected:
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                "First-user bootstrap is closed: set SETUP_TOKEN in the "
+                "deployment environment and present it in the "
+                f"{SETUP_TOKEN_HEADER} header"
+            ),
+        )
+    supplied = request.headers.get(SETUP_TOKEN_HEADER, "")
+    if not hmac.compare_digest(supplied, expected):
+        raise HTTPException(
+            status_code=403,
+            detail="A valid setup token is required to create the first user",
+        )
+
+
+#: Bootstrap attempts are also braked per caller. This is process-local (a
+#: multi-worker deployment gets N windows), but it is enough to stop a script
+#: hammering the unauthenticated door; the SETUP_TOKEN is the real gate.
+_BOOTSTRAP_WINDOW_SECONDS = 900
+_BOOTSTRAP_MAX_ATTEMPTS = 10
+_bootstrap_attempts: dict[str, deque[float]] = {}
+
+
+def _bootstrap_rate_limit(request: Request) -> None:
+    client = getattr(request, "client", None)
+    key = getattr(client, "host", None) or "unknown"
+    now = time.monotonic()
+    recent = _bootstrap_attempts.setdefault(key, deque())
+    while recent and now - recent[0] >= _BOOTSTRAP_WINDOW_SECONDS:
+        recent.popleft()
+    if len(recent) >= _BOOTSTRAP_MAX_ATTEMPTS:
+        raise HTTPException(
+            status_code=429,
+            detail="Too many bootstrap attempts; try again later.",
+            headers={"Retry-After": str(_BOOTSTRAP_WINDOW_SECONDS)},
+        )
+    recent.append(now)
+
 
 # ---------------------------------------------------------------------------
 # POST /register — Create a new user (Admin/Owner only)
@@ -52,6 +110,7 @@ logger = logging.getLogger(__name__)
 )
 async def register(
     data: UserCreate,
+    request: Request,
     current_user: Optional[User] = Depends(get_optional_user),
     db: AsyncSession = Depends(get_db),
 ) -> UserResponse:
@@ -70,6 +129,8 @@ async def register(
 
     total = await db.scalar(select(func.count()).select_from(UserModel))
     if not total:
+        _bootstrap_rate_limit(request)
+        _require_bootstrap_token(request)
         try:
             return await AuthService.bootstrap_first_user(db, data)
         except (BootstrapClosedError, DuplicateEmailError) as exc:

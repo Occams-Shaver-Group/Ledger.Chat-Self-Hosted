@@ -106,6 +106,11 @@ def test_query_string_token_can_be_enabled_for_development(monkeypatch, jwt_keys
     monkeypatch.setenv("WS_ALLOW_QUERY_TOKEN", "1")
     user_id = uuid.uuid4()
     _patch_user(monkeypatch, SimpleNamespace(id=user_id, is_active=True))
+    # A real Redis can retain this fixed session id from an earlier run with
+    # a different random user; ownership is not what this test exercises.
+    monkeypatch.setattr(
+        chat_routes._chat_service, "claim_session", AsyncMock()
+    )
     token = _token(user_id)
 
     with _connect(f"/api/v1/ws/chat/dev-only?token={token}"):
@@ -117,6 +122,9 @@ def test_the_session_cookie_authenticates_the_socket(monkeypatch, jwt_keys) -> N
     without putting the token anywhere a URL can leak it."""
     user_id = uuid.uuid4()
     _patch_user(monkeypatch, SimpleNamespace(id=user_id, is_active=True))
+    monkeypatch.setattr(
+        chat_routes._chat_service, "claim_session", AsyncMock()
+    )
     token = _token(user_id)
 
     with _connect("/api/v1/ws/chat/cookie", cookies={"aa_session": token}):
@@ -126,6 +134,9 @@ def test_the_session_cookie_authenticates_the_socket(monkeypatch, jwt_keys) -> N
 def test_the_authorization_header_authenticates_the_socket(monkeypatch, jwt_keys) -> None:
     user_id = uuid.uuid4()
     _patch_user(monkeypatch, SimpleNamespace(id=user_id, is_active=True))
+    monkeypatch.setattr(
+        chat_routes._chat_service, "claim_session", AsyncMock()
+    )
     token = _token(user_id)
 
     with _connect(
@@ -279,3 +290,93 @@ def test_the_socket_does_not_leak_internal_exception_detail(monkeypatch) -> None
     assert reply["code"] == "chat_processing_failed"
     assert "secret" not in raw
     assert "db.internal" not in raw
+
+
+# ---------------------------------------------------------------------------
+# CSWSH and frame/connection bounds (third remediation round)
+# ---------------------------------------------------------------------------
+
+
+def test_a_cross_site_origin_is_refused_before_authentication() -> None:
+    with pytest.raises(WebSocketDisconnect) as excinfo:
+        with _connect(
+            "/api/v1/ws/chat/cross-site",
+            headers={"Origin": "https://evil.example"},
+        ):
+            pass
+
+    assert excinfo.value.code == 4403
+
+
+def test_a_same_origin_browser_handshake_is_allowed(monkeypatch, jwt_keys) -> None:
+    user_id = uuid.uuid4()
+    _patch_user(monkeypatch, SimpleNamespace(id=user_id, is_active=True))
+    monkeypatch.setattr(
+        chat_routes._chat_service, "claim_session", AsyncMock()
+    )
+
+    with _connect(
+        "/api/v1/ws/chat/same-origin",
+        headers={
+            "Origin": "http://testserver",
+            "Authorization": f"Bearer {_token(user_id)}",
+        },
+    ):
+        pass
+
+
+def test_an_oversized_frame_closes_the_socket_before_parsing(
+    monkeypatch, jwt_keys
+) -> None:
+    user_id = uuid.uuid4()
+    _patch_user(monkeypatch, SimpleNamespace(id=user_id, is_active=True))
+    monkeypatch.setattr(
+        chat_routes._chat_service, "claim_session", AsyncMock()
+    )
+    monkeypatch.setattr(chat_routes, "WS_MAX_FRAME_BYTES", 64)
+
+    with _connect(
+        "/api/v1/ws/chat/frame",
+        headers={"Authorization": f"Bearer {_token(user_id)}"},
+    ) as ws:
+        ws.send_text("x" * 65)
+        with pytest.raises(WebSocketDisconnect) as excinfo:
+            ws.receive_text()
+    assert excinfo.value.code == 1009
+
+
+def test_one_user_cannot_hold_more_than_the_connection_cap(
+    monkeypatch, jwt_keys
+) -> None:
+    user_id = uuid.uuid4()
+    _patch_user(monkeypatch, SimpleNamespace(id=user_id, is_active=True))
+    monkeypatch.setattr(
+        chat_routes._chat_service, "claim_session", AsyncMock()
+    )
+    monkeypatch.setattr(chat_routes, "WS_MAX_CONNECTIONS_PER_USER", 1)
+    token = _token(user_id)
+
+    with _connect(
+        "/api/v1/ws/chat/cap-one",
+        headers={"Authorization": f"Bearer {token}"},
+    ):
+        with pytest.raises(WebSocketDisconnect) as excinfo:
+            with _connect(
+                "/api/v1/ws/chat/cap-two",
+                headers={"Authorization": f"Bearer {token}"},
+            ):
+                pass
+    assert excinfo.value.code == 4429
+
+
+def test_a_cors_wildcard_does_not_open_a_websocket_wildcard(monkeypatch) -> None:
+    monkeypatch.setenv("CORS_ALLOW_ORIGINS", "*")
+
+    with pytest.raises(WebSocketDisconnect) as excinfo:
+        with _connect(
+            "/api/v1/ws/chat/cors-wildcard",
+            headers={"Origin": "https://evil.example"},
+        ):
+            pass
+
+    assert excinfo.value.code == 4403

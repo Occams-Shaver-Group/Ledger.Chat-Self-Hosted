@@ -41,7 +41,7 @@ def client() -> TestClient:
     Every /api route requires a session; the suite-wide cookie stands in for
     a logged-in user (the API validates the token itself).
     """
-    return TestClient(server.app, cookies={"aa_session": "test-token"})
+    return TestClient(server.app, cookies={"aa_session": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIwMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDEiLCJyb2xlIjoib3duZXIiLCJleHAiOjQxMDI0NDQ4MDB9.test-signature"})
 
 
 @pytest.fixture
@@ -938,42 +938,35 @@ def test_owner_fallback_refused_means_no_login_attempt(
     assert "authorization" not in users[0].headers
 
 
-def test_owner_fallback_refused_for_the_retired_password_logs_an_error(
-    client: TestClient, admin_upstream, caplog, monkeypatch
+def test_owner_fallback_is_not_used_by_an_http_proxy_route(
+    client: TestClient, admin_upstream, monkeypatch
 ) -> None:
-    """The refusal is loud, names the variable, and never logs the value."""
+    """No cookie means no forward; the owner service account is never minted."""
     monkeypatch.setattr(server, "_session_auth_headers", lambda: {})
     monkeypatch.setattr(server, "OWNER_EMAIL", "john@kolega.ai")
     monkeypatch.setattr(server, "OWNER_PASSWORD", RETIRED_OWNER_PASSWORD)
     _reset_admin_login(monkeypatch)
 
-    with caplog.at_level(logging.ERROR):
-        client.get("/api/users")
+    client.get("/api/users")
 
     logins = [r for r in admin_upstream if r.url.path == "/api/v1/auth/login"]
     assert logins == []
-    errors = [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR]
-    assert any("OWNER_PASSWORD" in message for message in errors)
-    assert not any(
-        RETIRED_OWNER_PASSWORD in message for message in errors
-    ), "the credential value must never reach a log line"
+    users = [r for r in admin_upstream if r.url.path == "/api/v1/auth/users"]
+    assert len(users) == 1
+    assert "authorization" not in users[0].headers
 
 
-def test_owner_login_uses_env_credentials(
+def test_owner_credentials_do_not_create_a_proxy_identity(
     client: TestClient, admin_upstream, monkeypatch
 ) -> None:
-    """The login call carries OWNER_EMAIL/OWNER_PASSWORD from env."""
+    """Even configured owner credentials are not used as a network fallback."""
     monkeypatch.setattr(server, "_session_auth_headers", lambda: {})
     monkeypatch.setattr(server, "OWNER_EMAIL", "owner@example.com")
     monkeypatch.setattr(server, "OWNER_PASSWORD", "s3cret-pass")
     client.get("/api/users")
 
     logins = [r for r in admin_upstream if r.url.path == "/api/v1/auth/login"]
-    assert len(logins) == 1
-    assert json.loads(logins[0].content) == {
-        "email": "owner@example.com",
-        "password": "s3cret-pass",
-    }
+    assert logins == []
 
 
 def test_post_entities_forwards_body_and_admin_header(
@@ -987,7 +980,7 @@ def test_post_entities_forwards_body_and_admin_header(
     req = reqs[0]
     assert req.method == "POST"
     assert json.loads(req.content) == ADMIN_ENTITY_BODY
-    assert req.headers.get("authorization") == "Bearer test-token"
+    assert req.headers.get("authorization") == "Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIwMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDEiLCJyb2xlIjoib3duZXIiLCJleHAiOjQxMDI0NDQ4MDB9.test-signature"
 
 
 def test_patch_entities_forwards_body_and_admin_header(
@@ -1006,7 +999,7 @@ def test_patch_entities_forwards_body_and_admin_header(
     req = reqs[0]
     assert req.method == "PATCH"
     assert json.loads(req.content) == patch_body
-    assert req.headers.get("authorization") == "Bearer test-token"
+    assert req.headers.get("authorization") == "Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIwMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDEiLCJyb2xlIjoib3duZXIiLCJleHAiOjQxMDI0NDQ4MDB9.test-signature"
 
 
 def test_delete_entities_forwards_id_and_admin_header(
@@ -1025,7 +1018,7 @@ def test_delete_entities_forwards_id_and_admin_header(
     req = reqs[0]
     assert req.method == "DELETE"
     assert req.content == b""
-    assert req.headers.get("authorization") == "Bearer test-token"
+    assert req.headers.get("authorization") == "Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIwMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDEiLCJyb2xlIjoib3duZXIiLCJleHAiOjQxMDI0NDQ4MDB9.test-signature"
 
 
 def test_delete_entities_conflict_passthrough(
@@ -1087,7 +1080,7 @@ def test_tax_registrations_forwards_with_the_session_token(
     ]
     assert len(reqs) == 1
     assert reqs[0].method == "GET"
-    assert reqs[0].headers.get("authorization") == "Bearer test-token"
+    assert reqs[0].headers.get("authorization") == "Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIwMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDEiLCJyb2xlIjoib3duZXIiLCJleHAiOjQxMDI0NDQ4MDB9.test-signature"
 
 
 def test_post_entities_forwards_query_string(
@@ -1103,7 +1096,7 @@ def test_post_entities_forwards_query_string(
     assert reqs[0].url.params.get("dry_run") == "1"
 
 
-def test_get_contacts_forwards_without_token(
+def test_get_contacts_forwards_the_session_token(
     client: TestClient, admin_upstream
 ) -> None:
     resp = client.get("/api/contacts")
@@ -1112,8 +1105,8 @@ def test_get_contacts_forwards_without_token(
     reqs = [r for r in admin_upstream if r.url.path == "/api/v1/contacts/"]
     assert len(reqs) == 1
     assert reqs[0].method == "GET"
-    assert "authorization" not in reqs[0].headers
-    # No owner login happens for the unauthenticated contacts proxy.
+    assert reqs[0].headers.get("authorization", "").startswith("Bearer ")
+    # No owner login happens for the contacts proxy.
     logins = [r for r in admin_upstream if r.url.path == "/api/v1/auth/login"]
     assert logins == []
 
@@ -1163,7 +1156,7 @@ def test_post_contacts_forwards_body_without_token(
     assert len(reqs) == 1
     assert reqs[0].method == "POST"
     assert json.loads(reqs[0].content) == body
-    assert "authorization" not in reqs[0].headers
+    assert reqs[0].headers.get("authorization", "").startswith("Bearer ")
 
 
 def test_patch_contacts_forwards_body_without_token(
@@ -1184,7 +1177,7 @@ def test_patch_contacts_forwards_body_without_token(
     assert len(reqs) == 1
     assert reqs[0].method == "PATCH"
     assert json.loads(reqs[0].content) == body
-    assert "authorization" not in reqs[0].headers
+    assert reqs[0].headers.get("authorization", "").startswith("Bearer ")
     # No owner login happens for the unauthenticated contacts proxy.
     logins = [r for r in admin_upstream if r.url.path == "/api/v1/auth/login"]
     assert logins == []
@@ -1272,7 +1265,7 @@ def test_contact_merge_forwards_target_path_source_body_and_session(
     assert len(reqs) == 1
     assert reqs[0].method == "POST"
     assert json.loads(reqs[0].content) == {"source_id": source_id}
-    assert reqs[0].headers.get("authorization") == "Bearer test-token"
+    assert reqs[0].headers.get("authorization") == "Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIwMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDEiLCJyb2xlIjoib3duZXIiLCJleHAiOjQxMDI0NDQ4MDB9.test-signature"
 
 
 def test_contact_merge_forwards_the_company_scope(
@@ -1348,27 +1341,26 @@ def test_get_users_forwards_admin_header(client: TestClient, admin_upstream) -> 
     reqs = [r for r in admin_upstream if r.url.path == "/api/v1/auth/users"]
     assert len(reqs) == 1
     assert reqs[0].method == "GET"
-    assert reqs[0].headers.get("authorization") == "Bearer test-token"
+    assert reqs[0].headers.get("authorization") == "Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIwMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDEiLCJyb2xlIjoib3duZXIiLCJleHAiOjQxMDI0NDQ4MDB9.test-signature"
 
 
-def test_owner_login_called_once_across_requests(
+def test_owner_login_is_never_attempted_across_admin_calls(
     client: TestClient, admin_upstream, monkeypatch
 ) -> None:
-    """F27: the fallback token is fetched ONCE and cached across admin calls."""
+    """With no session, every proxy forwards without minting an owner token."""
     monkeypatch.setattr(server, "_session_auth_headers", lambda: {})
     client.post("/api/entities", json=ADMIN_ENTITY_BODY)
     client.get("/api/users")
     client.patch(f"/api/entities/{ENTITY_PATCH_ID}", json={"name": "X Ltd"})
 
     logins = [r for r in admin_upstream if r.url.path == "/api/v1/auth/login"]
-    assert len(logins) == 1
+    assert logins == []
 
 
-def test_failed_owner_login_degrades_to_empty_headers(
-    client: TestClient, monkeypatch, caplog
+def test_a_missing_session_forwards_without_owner_credentials(
+    client: TestClient, monkeypatch
 ) -> None:
-    """A failed login logs a warning and the admin call forwards WITHOUT a
-    token — the upstream 401 passes through to the UI."""
+    """The upstream sees an unauthenticated request, not a service account."""
     _reset_admin_login(monkeypatch)
     monkeypatch.setattr(server, "_session_auth_headers", lambda: {})
     monkeypatch.setattr(server, "OWNER_EMAIL", "owner@example.com")
@@ -1377,20 +1369,17 @@ def test_failed_owner_login_degrades_to_empty_headers(
 
     def handler(request: httpx.Request) -> httpx.Response:
         captured.append(request)
-        if request.url.path == "/api/v1/auth/login":
-            return httpx.Response(401, json={"detail": "Invalid credentials"})
         return httpx.Response(401, json={"detail": "Not authenticated"})
 
     _set_transport(monkeypatch, handler)
-    with caplog.at_level(logging.WARNING):
-        resp = client.post("/api/entities", json=ADMIN_ENTITY_BODY)
+    resp = client.post("/api/entities", json=ADMIN_ENTITY_BODY)
 
     assert resp.status_code == 401
     assert resp.json() == {"detail": "Not authenticated"}
     entity_reqs = [r for r in captured if r.url.path == "/api/v1/entities/"]
     assert len(entity_reqs) == 1
     assert "authorization" not in entity_reqs[0].headers
-    assert any("Owner login failed" in r.message for r in caplog.records)
+    assert not [r for r in captured if r.url.path == "/api/v1/auth/login"]
 
 
 def test_admin_proxy_upstream_unreachable_returns_502(
@@ -1613,7 +1602,7 @@ def test_llm_config_post_updates_runtime_config(
     # The push targets the accounting API's config route, as the signed-in
     # administrator: the API rejects the push without a bearer token (SEC-F3).
     assert saved[0][0].endswith("/api/v1/chat/llm-config")
-    assert saved[0][2]["headers"] == {"Authorization": "Bearer test-token"}
+    assert saved[0][2]["headers"] == {"Authorization": "Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIwMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDEiLCJyb2xlIjoib3duZXIiLCJleHAiOjQxMDI0NDQ4MDB9.test-signature"}
 
 
 def test_llm_config_vault_mode_hides_key_and_refuses_one(
@@ -2031,7 +2020,7 @@ def test_f54_invoice_list_proxy_forwards_query_and_caller_token(
     assert req.url.params.get("status") == "draft"
     assert req.url.params.get("limit") == "10"
     assert req.url.params.get("entity_id") == entity_id
-    assert req.headers.get("authorization") == "Bearer test-token"
+    assert req.headers.get("authorization") == "Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIwMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDEiLCJyb2xlIjoib3duZXIiLCJleHAiOjQxMDI0NDQ4MDB9.test-signature"
 
 
 def test_f54_invoice_create_proxy_forwards_pence_body(
@@ -2050,7 +2039,7 @@ def test_f54_invoice_create_proxy_forwards_pence_body(
     assert sent == INVOICE_CREATE_BODY
     assert isinstance(sent["lines"][0]["unit_price"], int)
     assert sent["lines"][0]["unit_price"] == 8550
-    assert req.headers.get("authorization") == "Bearer test-token"
+    assert req.headers.get("authorization") == "Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIwMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDEiLCJyb2xlIjoib3duZXIiLCJleHAiOjQxMDI0NDQ4MDB9.test-signature"
 
 
 def test_f57_invoice_create_proxy_forwards_the_switched_entity(
@@ -2132,7 +2121,7 @@ def test_f54_invoice_send_proxy_passes_seller_identity_422(
     ]
     assert len(reqs) == 1
     assert reqs[0].method == "POST"
-    assert reqs[0].headers.get("authorization") == "Bearer test-token"
+    assert reqs[0].headers.get("authorization") == "Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIwMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDEiLCJyb2xlIjoib3duZXIiLCJleHAiOjQxMDI0NDQ4MDB9.test-signature"
 
 
 def test_f54_invoice_send_proxy_passes_success_through(
@@ -2148,7 +2137,7 @@ def test_f54_invoice_send_proxy_passes_success_through(
     ]
     assert len(reqs) == 1
     assert reqs[0].method == "POST"
-    assert reqs[0].headers.get("authorization") == "Bearer test-token"
+    assert reqs[0].headers.get("authorization") == "Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIwMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDEiLCJyb2xlIjoib3duZXIiLCJleHAiOjQxMDI0NDQ4MDB9.test-signature"
 
 
 @pytest.mark.parametrize("source", ["archived", "rendered"])
@@ -2185,7 +2174,7 @@ def test_f54_invoice_pdf_proxy_streams_bytes_and_source_header(
     ]
     assert len(reqs) == 1
     assert reqs[0].method == "GET"
-    assert reqs[0].headers.get("authorization") == "Bearer test-token"
+    assert reqs[0].headers.get("authorization") == "Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIwMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDEiLCJyb2xlIjoib3duZXIiLCJleHAiOjQxMDI0NDQ4MDB9.test-signature"
 
 
 def test_f54_invoice_pdf_proxy_passes_error_json_through(
@@ -2281,7 +2270,7 @@ def test_f56_invoice_preview_proxy_forwards_path_and_caller_token(
     ]
     assert len(reqs) == 1
     assert reqs[0].method == "GET"
-    assert reqs[0].headers.get("authorization") == "Bearer test-token"
+    assert reqs[0].headers.get("authorization") == "Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIwMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDEiLCJyb2xlIjoib3duZXIiLCJleHAiOjQxMDI0NDQ4MDB9.test-signature"
 
 
 def test_f56_invoice_approve_proxy_passes_200_pending_through(
@@ -2316,7 +2305,7 @@ def test_f56_invoice_approve_proxy_passes_200_pending_through(
     ]
     assert len(reqs) == 1
     assert reqs[0].method == "POST"
-    assert reqs[0].headers.get("authorization") == "Bearer test-token"
+    assert reqs[0].headers.get("authorization") == "Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIwMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDEiLCJyb2xlIjoib3duZXIiLCJleHAiOjQxMDI0NDQ4MDB9.test-signature"
 
 
 def test_f56_invoice_approve_proxy_passes_typed_422_through(
@@ -2361,7 +2350,7 @@ def test_f56_invoice_reject_proxy_passes_204_through(
     ]
     assert len(reqs) == 1
     assert reqs[0].method == "POST"
-    assert reqs[0].headers.get("authorization") == "Bearer test-token"
+    assert reqs[0].headers.get("authorization") == "Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIwMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDEiLCJyb2xlIjoib3duZXIiLCJleHAiOjQxMDI0NDQ4MDB9.test-signature"
 
 
 def test_f56_invoice_reject_proxy_passes_already_posted_422(
@@ -2871,7 +2860,7 @@ def test_login_cookie_is_secure_and_expires_with_the_token(monkeypatch) -> None:
     header = resp.headers["set-cookie"].lower()
     assert "secure" in header
     assert "httponly" in header
-    assert "samesite=lax" in header
+    assert "samesite=strict" in header
     match = re.search(r"max-age=(\d+)", header)
     assert match is not None
     # The cookie now dies with the access token instead of living as a
@@ -3043,7 +3032,7 @@ def test_session_calls_the_api_with_the_callers_own_token(
 ) -> None:
     client.get("/api/session")
 
-    assert upstream[0].headers["authorization"] == "Bearer test-token"
+    assert upstream[0].headers["authorization"] == "Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIwMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDEiLCJyb2xlIjoib3duZXIiLCJleHAiOjQxMDI0NDQ4MDB9.test-signature"
 
 
 def test_session_rejects_an_expired_cookie_and_clears_it(
@@ -3382,7 +3371,7 @@ def test_f58_invoice_patch_proxy_forwards_body_and_caller_token(
     ]
     assert len(reqs) == 1
     assert reqs[0].method == "PATCH"
-    assert reqs[0].headers.get("authorization") == "Bearer test-token"
+    assert reqs[0].headers.get("authorization") == "Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIwMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDEiLCJyb2xlIjoib3duZXIiLCJleHAiOjQxMDI0NDQ4MDB9.test-signature"
     assert json.loads(reqs[0].content) == body
 
 
@@ -3982,3 +3971,26 @@ def test_issue15_the_company_tab_never_stamps_a_us_company_as_uk() -> None:
     assert "e.fiscal_year_start" in fiscal_year
     assert "'04-06'" not in fiscal_year
     assert "country:" in save
+
+
+def test_a_chunked_bug_report_is_capped_before_json_parsing(
+    client: TestClient, admin_upstream, monkeypatch
+) -> None:
+    """Content-Length is optional; the streaming counter is the real cap."""
+    monkeypatch.setattr(server, "_BUG_REPORT_MAX_BYTES", 512)
+
+    def chunked_body():
+        yield b'{"notes":"'
+        for _ in range(8):
+            yield b"a" * 100
+        yield b'"}'
+
+    resp = client.post(
+        "/api/bug-reports",
+        content=chunked_body(),
+        headers={"Content-Type": "application/json"},
+    )
+
+    assert resp.status_code == 413
+    assert resp.json()["type"] == "request_too_large"
+    assert not [r for r in admin_upstream if r.url.path == "/api/v1/bug-reports"]

@@ -199,6 +199,14 @@ NEEDS_HUMAN = "needs-human"
 ATTEMPT_RE = re.compile(r"^attempt-(\d+)$")
 
 
+class AgentDiffRefused(RuntimeError):
+    """The agent's diff touches a control the worker must not let it change.
+
+    This is a refusal, not an infrastructure failure: the issue stays
+    eligible for a human, and no branch is pushed.
+    """
+
+
 def _env(name: str, default: str = "") -> str:
     return (os.getenv(name) or default).strip()
 
@@ -797,16 +805,102 @@ def prepare_checkout(root: Path, branch: str) -> None:
     git("checkout", "-B", branch, "origin/main", cwd=root)
 
 
+#: Files a reporter-influenced agent may not change on its own. The worker's
+#: output is a PR a human reviews, but review is not the only control: an
+#: injected instruction that weakens the auth gate, the throttle, the money
+#: path or the worker itself must stop before a branch exists. A human can
+#: still make the change deliberately in their own editor.
+_CONTROL_PATHS = frozenset(
+    {
+        "api/src/middleware/auth.py",
+        "api/src/middleware/module_permission.py",
+        "api/src/middleware/approval.py",
+        "api/src/routes/auth.py",
+        "api/src/validators/auth.py",
+        "api/src/services/auth_service.py",
+        "api/src/services/login_throttle.py",
+        "api/src/services/tool_executor.py",
+        "api/src/services/transaction_service.py",
+        "api/src/services/reconciliation_service.py",
+        "api/src/services/recurring_service.py",
+        "gateway/src/server.py",
+        "scripts/bugfix_worker.py",
+        "docker-compose.yml",
+        "docker-compose.yaml",
+        ".env",
+        ".env.example",
+    }
+)
+_CONTROL_PREFIXES = (".github/", "alembic/versions/")
+_PRIVATE_KEY_RE = re.compile(
+    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"
+)
+
+
+def _is_control_path(path: str) -> bool:
+    return path in _CONTROL_PATHS or any(
+        path.startswith(prefix) for prefix in _CONTROL_PREFIXES
+    )
+
+
+def guard_agent_diff(root: Path) -> None:
+    """Refuse a diff that touches a security control or carries a live key.
+
+    Called after the agent has written its tree and before the commit is
+    created. The index is reset on refusal so the next attempt starts from
+    ``origin/main`` again.
+    """
+    paths = [
+        line.strip()
+        for line in git("diff", "--cached", "--name-only", cwd=root).splitlines()
+        if line.strip()
+    ]
+    blocked = sorted(path for path in paths if _is_control_path(path))
+    if blocked:
+        git("reset", cwd=root)
+        raise AgentDiffRefused(
+            "the agent changed security-control file(s): " + ", ".join(blocked)
+        )
+
+    diff = git("diff", "--cached", cwd=root)
+    if _PRIVATE_KEY_RE.search(diff):
+        git("reset", cwd=root)
+        raise AgentDiffRefused(
+            "the agent's diff contains a private-key block"
+        )
+    leaked: list[str] = []
+    for name in (
+        "DEEPSEEK_API_KEY",
+        "OPENAI_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "OPENROUTER_API_KEY",
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
+    ):
+        value = (os.getenv(name) or "").strip()
+        if len(value) >= 12 and value in diff:
+            leaked.append(name)
+    if leaked:
+        git("reset", cwd=root)
+        raise AgentDiffRefused(
+            "the agent's diff contains a live model-provider key: "
+            + ", ".join(leaked)
+        )
+
+
 def commit_work(root: Path, issue_number: int, attempt: int) -> int:
     """Commit whatever the agent left in the tree. Returns the commit count.
 
     The first real run produced a correct fix with a test and NO commit: the
     goal said "do not push" and the agent read that as "do not commit". The
     worker owns the git state, so it commits (a human reviews the PR anyway).
+    The control-path guard runs after staging and before the commit, so a
+    refused diff leaves no commit and no branch.
     """
     dirty = git("status", "--porcelain", cwd=root)
     if dirty:
         git("add", "-A", cwd=root)
+        guard_agent_diff(root)
         git(
             "commit", "-m",
             f"fix: address bug report #{issue_number} (attempt {attempt})\n\n"
@@ -1006,7 +1100,18 @@ async def handle(issue: dict, *, dry_run: bool) -> None:
         except Exception as exc:  # noqa: BLE001 — the clone, not the issue, is broken
             raise WorkerError(str(exc)) from exc
         code, tail = run_agent(workdir(), build_goal(issue, brief, branch))
-        ahead = commit_work(workdir(), number, attempt)
+        try:
+            ahead = commit_work(workdir(), number, attempt)
+        except AgentDiffRefused as exc:
+            # A reporter-influenced diff reached a security control or a
+            # live key. Nothing is committed or pushed; a human owns it now.
+            await broker.comment(
+                number,
+                "Bug-fix worker: refused the agent's diff and did not open a "
+                f"PR. {redact_public(str(exc))}",
+            )
+            await broker.add_label(number, NEEDS_HUMAN)
+            return
         if ahead == 0:
             await broker.comment(
                 number,
