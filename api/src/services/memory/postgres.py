@@ -7,7 +7,9 @@ operations; the database that holds the ledger can hold them.
 
 Scope: every row carries `user_id`, and reads filter on it when it is known.
 A session id alone is not an authorisation — two customers may both have a
-session called `default`.
+session called `default`. A read with no `user_id` is NOT unscoped: it only
+sees ownerless rows, so a future caller that forgets the argument cannot read
+another user's turns (M24).
 """
 
 from __future__ import annotations
@@ -76,6 +78,16 @@ class PostgresMemory:
         )
         if user_id is not None:
             stmt = stmt.where(ChatMemoryTurn.user_id == user_id)
+        else:
+            # M24 — fail closed.  A missing user_id must never widen the read
+            # to every user's rows for that session id; it can only see turns
+            # that were themselves stored without an owner.
+            logger.warning(
+                "Postgres memory read without user_id for session %r; "
+                "scoping to ownerless rows",
+                session_id,
+            )
+            stmt = stmt.where(ChatMemoryTurn.user_id.is_(None))
         stmt = stmt.order_by(ChatMemoryTurn.created_at.desc()).limit(limit)
 
         rows: list[Any] = []

@@ -7,6 +7,7 @@ import decimal
 import hashlib
 import io
 import json
+import re
 import uuid
 from collections.abc import Sequence
 from datetime import date, datetime
@@ -59,12 +60,46 @@ class BankTransactionNotFoundError(BankServiceError):
 # Template helpers
 # ---------------------------------------------------------------------------
 
+#: The templates directory is a module constant so the containment rule
+#: below can be tested with a directory that holds an escaping symlink.
+_BANK_TEMPLATES_DIR = Path(__file__).parent.parent / "bank_templates"
+
+#: A template name is one file NAME, never a path (Kolega M36). The route
+#: accepts an unrestricted query string, so without this ``template=../../x``
+#: read and parsed any ``.json`` file outside ``bank_templates``. The length
+#: cap keeps a pathological name from reaching the filesystem at all (an
+#: over-long component raises OSError, which would be a 500, not a 422).
+_TEMPLATE_NAME_RE = re.compile(r"^[a-z0-9_]{1,64}$")
+
 
 def _load_template(name: str) -> dict:
-    """Load a named bank template from the templates directory."""
-    templates_dir = Path(__file__).parent.parent / "bank_templates"
-    path = templates_dir / f"{name.lower()}.json"
-    if not path.exists():
+    """Load a named bank template from the templates directory.
+
+    Kolega M36: the name must be a safe file stem AND the resolved path must
+    stay inside ``bank_templates``. The second check is what stops a symlink
+    planted inside the directory from pointing the read elsewhere; the
+    first stops path traversal before the filesystem is touched at all.
+    """
+    templates_dir = _BANK_TEMPLATES_DIR.resolve()
+    candidate = (name or "").strip().lower()
+    if not _TEMPLATE_NAME_RE.fullmatch(candidate):
+        raise BankServiceError(
+            f"Invalid template name '{name}': expected lower-case letters, "
+            "digits and '_'",
+            status_code=422,
+        )
+
+    path = (templates_dir / f"{candidate}.json").resolve()
+    # ``is_relative_to`` is the containment test: after resolve(), ``..``
+    # and symlink hops are gone, so anything outside the directory is
+    # refused — including a sibling whose name merely starts with the
+    # directory's prefix.
+    if not path.is_relative_to(templates_dir) or path.parent != templates_dir:
+        raise BankServiceError(
+            f"Invalid template name '{name}': it escapes the template directory",
+            status_code=422,
+        )
+    if not path.is_file():
         raise BankServiceError(f"Template '{name}' not found", status_code=404)
     with open(path, "r") as f:
         return json.load(f)
@@ -72,7 +107,7 @@ def _load_template(name: str) -> dict:
 
 def _list_available_templates() -> list[str]:
     """List all available bank template names."""
-    templates_dir = Path(__file__).parent.parent / "bank_templates"
+    templates_dir = _BANK_TEMPLATES_DIR
     return sorted([p.stem for p in templates_dir.glob("*.json")])
 
 

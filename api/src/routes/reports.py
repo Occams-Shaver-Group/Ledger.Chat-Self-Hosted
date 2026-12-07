@@ -9,13 +9,16 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.config.database import get_db
+from src.middleware.auth import require_role
 from src.models.report import ScheduledReport
+from src.models.user import User
 from src.services.report_service import (
     InvalidReportParameterError,
     ReportService,
     ReportServiceError,
     ReportTemplateNotFoundError,
     ScheduledReportNotFoundError,
+    validate_report_recipient,
 )
 from src.validators.report import (
     ReportRunRequest,
@@ -159,6 +162,9 @@ async def run_report(
     response_model=ScheduledReportListResponse,
     summary="List scheduled reports",
     status_code=status.HTTP_200_OK,
+    responses={
+        403: {"description": "Schedule delivery is owner/admin only"},
+    },
 )
 async def list_schedules(
     is_active: Optional[bool] = Query(
@@ -168,8 +174,15 @@ async def list_schedules(
     limit: int = Query(50, ge=1, le=200),
     offset: int = Query(0, ge=0),
     db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(require_role("owner", "admin")),
 ) -> ScheduledReportListResponse:
-    """Return all scheduled reports with optional active filter."""
+    """Return all scheduled reports with optional active filter.
+
+    M23 — every row carries ``recipient_email``: the address the books are
+    mailed to. A viewer has no business reading (or collecting) those
+    addresses, and the row is only useful to the owner/admin who manages
+    delivery, so the read carries the same gate as create/run/delete.
+    """
     items, total = await ReportService.list_schedules(
         db,
         is_active=is_active,
@@ -194,11 +207,17 @@ async def list_schedules(
 async def create_schedule(
     data: ScheduleReportCreate,
     db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(require_role("owner", "admin")),
 ) -> ScheduledReportResponse:
     """Schedule a report for recurring generation.
 
     Supported schedules: daily, weekly, monthly, quarterly.
     The report will be generated and sent to recipient_email at each scheduled run.
+
+    M23 — a schedule is a standing order to mail P&L or balance-sheet data to
+    an address of the caller's choosing. ``reports`` write access is open to
+    every role (including ``viewer``), so the module matrix cannot be the
+    gate; the same owner/admin pair the deployment's admin routes use is.
     """
     try:
         return await ReportService.create_schedule(db, data)
@@ -218,13 +237,21 @@ async def create_schedule(
     response_model=ScheduledReportResponse,
     summary="Get a scheduled report by ID",
     status_code=status.HTTP_200_OK,
-    responses={404: {"description": "Schedule not found"}},
+    responses={
+        403: {"description": "Schedule delivery is owner/admin only"},
+        404: {"description": "Schedule not found"},
+    },
 )
 async def get_schedule(
     schedule_id: uuid.UUID,
     db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(require_role("owner", "admin")),
 ) -> ScheduledReportResponse:
-    """Return a single scheduled report by ID."""
+    """Return a single scheduled report by ID.
+
+    M23 — the response includes the delivery address, so the read is gated
+    like the list and the write endpoints.
+    """
     sched = await ReportService.get_schedule(db, schedule_id)
     if sched is None:
         raise HTTPException(
@@ -251,6 +278,7 @@ async def get_schedule(
 async def run_schedule(
     schedule_id: uuid.UUID,
     db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(require_role("owner", "admin")),
 ) -> dict[str, Any]:
     """Generate and (when SMTP is configured) mail one schedule immediately.
 
@@ -258,6 +286,11 @@ async def run_schedule(
     message, ``no_mailer`` when a recipient exists but SMTP is not set,
     ``generated`` when there is no recipient, ``failed`` when something
     raised (``error`` says what).
+
+    M23 — running a schedule mails the report now, so it carries the same
+    owner/admin gate as creating one. The recipient is re-validated here as
+    well: a row created before the gate existed must not become a way to
+    mail an outside address.
     """
     from src.scheduler.service import SchedulerService
 
@@ -269,6 +302,10 @@ async def run_schedule(
         )
     if not schedule.is_active:
         raise HTTPException(status_code=422, detail="Schedule is not active")
+    try:
+        validate_report_recipient(schedule.recipient_email)
+    except InvalidReportParameterError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message)
     return await SchedulerService.run_schedule(db, schedule)
 
 
@@ -286,8 +323,13 @@ async def run_schedule(
 async def delete_schedule(
     schedule_id: uuid.UUID,
     db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(require_role("owner", "admin")),
 ) -> None:
-    """Delete a scheduled report configuration."""
+    """Delete a scheduled report configuration.
+
+    M23 — a viewer must not be able to remove (or, before the gate, create
+    and run) a standing delivery of financial statements.
+    """
     deleted = await ReportService.delete_schedule(db, schedule_id)
     if not deleted:
         raise HTTPException(

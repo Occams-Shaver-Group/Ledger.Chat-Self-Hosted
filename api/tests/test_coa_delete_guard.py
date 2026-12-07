@@ -130,7 +130,9 @@ async def test_soft_delete_used_by_formance_only_raises_account_in_use(
     ):
         ledger.return_value = "acme-ledger"
         with pytest.raises(AccountInUseError) as exc_info:
-            await CoaService.soft_delete_account(mock_db, account.id)
+            await CoaService.soft_delete_account(
+                mock_db, account.id, entity_id=entity_id
+            )
 
     assert exc_info.value.status_code == 409
     ledger.assert_awaited_once()

@@ -33,6 +33,26 @@ REDIS_URL: str = os.getenv("REDIS_URL", "redis://localhost:6379/0")
 SESSION_TTL: int = 3600
 MAX_HISTORY: int = 50
 
+#: Key namespace for callers that have no authenticated user (tests, internal
+#: jobs). It is a namespace of its own, never the absence of one: an anonymous
+#: reader must not fall onto the same key as a real user.
+_ANONYMOUS_OWNER = "anonymous"
+
+
+class ChatSessionOwnershipError(Exception):
+    """A session id is already bound to a different user.
+
+    H1 — ``session_id`` is client-supplied. Two customers may both have a
+    conversation called ``default``; the second one must be refused, not
+    handed the first one's history.
+    """
+
+    def __init__(self, session_id: str) -> None:
+        self.session_id = session_id
+        super().__init__(
+            f"Chat session '{session_id}' belongs to another user"
+        )
+
 
 class ChatService:
     """100% LLM-generated chat service.  Nothing is hardcoded."""
@@ -69,17 +89,86 @@ class ChatService:
         return self._redis
 
     @staticmethod
-    def _state_key(session_id: str) -> str:
-        return f"chat:state:{session_id}"
+    def _state_key(session_id: str, user_id: uuid.UUID | None = None) -> str:
+        """Return the Redis key for one user's view of a conversation.
+
+        H1 — the key used to be ``chat:state:{session_id}``, and the client
+        chooses ``session_id``. A hit was returned before the durable-memory
+        backend (which does filter by ``user_id``) was consulted, so an
+        authenticated second user who reused or guessed a session id read
+        and overwrote the first user's history. The owner is part of the key
+        now, so an unscoped lookup is impossible rather than merely avoided.
+        """
+        owner = str(user_id) if user_id is not None else _ANONYMOUS_OWNER
+        return f"chat:state:{owner}:{session_id}"
+
+    @staticmethod
+    def _owner_key(session_id: str) -> str:
+        """The first-user marker for a client-supplied session id (H1)."""
+        return f"chat:session-owner:{session_id}"
+
+    @staticmethod
+    def _check_state_owner(
+        state: dict[str, Any], session_id: str, user_id: uuid.UUID | None,
+    ) -> None:
+        """Refuse a state object stamped with a different owner (H1)."""
+        if user_id is None:
+            return
+        stored_owner = state.get("owner_id")
+        if stored_owner is not None and stored_owner != str(user_id):
+            raise ChatSessionOwnershipError(session_id)
+
+    async def claim_session(
+        self, session_id: str, user_id: uuid.UUID | None,
+    ) -> None:
+        """Bind a session id to its first authenticated user (H1).
+
+        The state key is already user-scoped, so a second user can no longer
+        read the first one's turns. This marker additionally refuses to let
+        them continue a conversation under an id that was someone else's:
+        otherwise the durable-memory trail for that id would mix two users
+        once the Redis entry expired. Anonymous callers cannot claim (there
+        is no identity to bind) and are never refused.
+        """
+        if user_id is None:
+            return
+        r = await self._get_redis()
+        if r is None:
+            return
+        owner_key = self._owner_key(session_id)
+        try:
+            claimed = await r.set(owner_key, str(user_id), nx=True, ex=SESSION_TTL)
+            if claimed:
+                return
+            owner = await r.get(owner_key)
+            if owner is None:
+                # Lost the race to an entry that has since expired; claim it now.
+                await r.set(owner_key, str(user_id), ex=SESSION_TTL)
+                return
+            if owner != str(user_id):
+                raise ChatSessionOwnershipError(session_id)
+            # Our own conversation: keep the marker alive for as long as the
+            # state it guards.
+            await r.expire(owner_key, SESSION_TTL)
+        except ChatSessionOwnershipError:
+            raise
+        except Exception:  # noqa: BLE001 — Redis is optional infrastructure
+            # An unreachable Redis must not close the chat door. The state
+            # key is still user-scoped, so failing here cannot expose
+            # another user's history; it only skips the extra marker.
+            logger.debug("Session ownership marker unavailable", exc_info=True)
 
     async def get_conversation_state(
         self, session_id: str, user_id: uuid.UUID | None = None,
     ) -> dict[str, Any]:
         r = await self._get_redis()
         if r is not None:
-            raw = await r.get(self._state_key(session_id))
+            await self.claim_session(session_id, user_id)
+            raw = await r.get(self._state_key(session_id, user_id))
             if raw:
-                return json.loads(raw)
+                state = json.loads(raw)
+                self._check_state_owner(state, session_id, user_id)
+                return state
         memory = self._get_memory()
         if memory.enabled:
             try:
@@ -99,9 +188,18 @@ class ChatService:
                         })
                     state = {"session_id": session_id, "persona": "professional",
                              "history": history[-MAX_HISTORY:], "context": {}}
+                    if user_id is not None:
+                        state["owner_id"] = str(user_id)
                     if r is not None:
-                        await r.set(self._state_key(session_id), json.dumps(state, default=str), ex=SESSION_TTL)
+                        await r.set(
+                            self._state_key(session_id, user_id),
+                            json.dumps(state, default=str),
+                            ex=SESSION_TTL,
+                        )
                     return state
+            except ChatSessionOwnershipError:
+                # An ownership refusal is not a memory outage — never swallow it.
+                raise
             except Exception:
                 logger.debug("Memory recall failed", exc_info=True)
         return {"session_id": session_id, "persona": "professional", "history": [], "context": {}}
@@ -110,9 +208,19 @@ class ChatService:
         self, session_id: str, state: dict[str, Any],
         user_id: uuid.UUID | None = None,
     ) -> None:
+        await self.claim_session(session_id, user_id)
+        if user_id is not None:
+            # Stamp the owner so a state object passed between users (or
+            # read back under a future key scheme) can be verified, not
+            # trusted.
+            state = {**state, "owner_id": str(user_id)}
         r = await self._get_redis()
         if r is not None:
-            await r.set(self._state_key(session_id), json.dumps(state, default=str), ex=SESSION_TTL)
+            await r.set(
+                self._state_key(session_id, user_id),
+                json.dumps(state, default=str),
+                ex=SESSION_TTL,
+            )
         memory = self._get_memory()
         if memory.enabled:
             try:

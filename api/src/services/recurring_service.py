@@ -10,12 +10,14 @@ from datetime import timedelta
 from typing import Optional
 
 from dateutil.relativedelta import relativedelta
+from fastapi import HTTPException
 from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from src.models.account import Account
 from src.models.contact import Contact
+from src.models.entity import Entity
 from src.models.invoice import Invoice, InvoiceLine
 from src.models.recurring import (
     RecurringInvoice,
@@ -149,6 +151,7 @@ def _template_to_response(template: RecurringTemplate) -> RecurringTemplateRespo
         "end_after_count": template.end_after_count,
         "end_until_date": template.end_until_date,
         "is_active": template.is_active,
+        "entity_id": template.entity_id,
         "last_run_date": template.last_run_date,
         "run_count": template.run_count,
         "created_at": template.created_at,
@@ -201,8 +204,12 @@ class RecurringService:
     ) -> RecurringTemplateResponse:
         """Create a new recurring template with its detail record.
 
-        Validates referenced accounts and contacts exist and are active.
+        Validates the named entity, referenced accounts and contacts exist and
+        are active.
         """
+        # ---- Validate the named company (M26) ----
+        await RecurringService._require_active_entity(db, data.entity_id)
+
         # ---- Validate detail references ----
         if data.template_type == "transaction" and data.transaction_detail:
             detail = data.transaction_detail
@@ -220,7 +227,12 @@ class RecurringService:
             await RecurringService._validate_contact(db, detail.contact_id)
 
         # ---- Create template ----
+        # M26 — an explicit entity from the request is stored on the row
+        # (migration 055). An omitted field leaves it NULL and the run path
+        # keeps the single-active-entity fallback; migration 055 backfilled
+        # the existing rows it could attribute unambiguously.
         template = RecurringTemplate(
+            entity_id=data.entity_id,
             name=data.name,
             template_type=data.template_type,
             frequency=data.frequency,
@@ -273,7 +285,7 @@ class RecurringService:
         """Process all active templates whose next_run_date <= today.
 
         For each due template:
-          1. Create the transaction or invoice
+          1. Create the DRAFT transaction or invoice (a human posts it)
           2. Update next_run_date based on frequency
           3. Update run_count and last_run_date
           4. Handle end conditions (deactivate if expired)
@@ -570,6 +582,12 @@ class RecurringService:
         if template is None:
             raise TemplateNotFoundError(str(template_id))
 
+        # M26 — validate before mutating anything: an update that names a
+        # missing or retired company is refused whole, not half-applied.
+        entity_named = "entity_id" in data.model_fields_set
+        if entity_named:
+            await RecurringService._require_active_entity(db, data.entity_id)
+
         # Update template fields
         template.name = data.name
         template.template_type = data.template_type
@@ -579,6 +597,10 @@ class RecurringService:
         template.end_after_count = data.end_after_count
         template.end_until_date = data.end_until_date
         template.is_active = data.is_active
+        # M26 — only an explicitly sent entity changes the scope; a PATCH that
+        # omits it must not wipe the company the template already names.
+        if entity_named:
+            template.entity_id = data.entity_id
         template.updated_at = datetime.now(timezone.utc)
 
         # Update transaction detail
@@ -634,6 +656,35 @@ class RecurringService:
     # ------------------------------------------------------------------
 
     @staticmethod
+    async def _require_active_entity(
+        db: AsyncSession,
+        entity_id: Optional[uuid.UUID],
+    ) -> None:
+        """Refuse a named template entity that is missing or inactive (M26).
+
+        The column has a foreign key, but an unknown id reaching the insert
+        would surface as a driver-level FK violation and a 500. The gate makes
+        it a 404 (unknown) or 409 (retired) before any row is written.
+
+        Raises :class:`HTTPException` because ``routes/recurring.py`` maps only
+        its own error tuple for create/update; the alternative would be a 500.
+        """
+        if entity_id is None:
+            return
+
+        entity = await db.get(Entity, entity_id)
+        if entity is None:
+            raise HTTPException(
+                status_code=404,
+                detail=f"Entity '{entity_id}' not found",
+            )
+        if not entity.is_active:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Entity '{entity_id}' is not active",
+            )
+
+    @staticmethod
     async def _validate_account(
         db: AsyncSession,
         account_id: uuid.UUID,
@@ -654,32 +705,81 @@ class RecurringService:
             raise ContactNotFoundError(contact_id)
 
     @staticmethod
-    async def _create_transaction_from_template(
+    async def _resolve_template_entity(
         db: AsyncSession,
         template: RecurringTemplate,
-        rt: RecurringTransaction,
-    ) -> None:
-        """Create a posted transaction from a recurring template.
+    ) -> Optional[Entity]:
+        """The company a template books to (M26).
 
-        The entry belongs to the single active entity, in that entity's
-        currency — the same resolution the invoice branch below makes. No
-        active entity keeps the legacy GBP, unscoped row exactly as before,
-        and several (ambiguous) is refused rather than guessed.
+        A template whose ``entity_id`` is set names its entity explicitly and
+        that wins; the single-active-entity lookup is only the legacy
+        fallback for rows the 055 backfill could not attribute. A named
+        entity that no longer exists is refused rather than guessed around:
+        booking the series into a different company's book is worse than
+        leaving it due.
         """
         from src.services.entity_service import (
             AmbiguousEntityError,
             get_active_entity,
         )
 
+        if getattr(template, "entity_id", None) is not None:
+            entity = await db.get(Entity, template.entity_id)
+            if entity is None:
+                raise RecurringServiceError(
+                    f"Recurring template '{template.id}' names entity "
+                    f"'{template.entity_id}', which does not exist",
+                    status_code=409,
+                )
+            if not entity.is_active:
+                raise RecurringServiceError(
+                    f"Recurring template '{template.id}' names entity "
+                    f"'{template.entity_id}', which is inactive",
+                    status_code=409,
+                )
+            return entity
+
         try:
-            entity = await get_active_entity(db)
+            return await get_active_entity(db)
         except AmbiguousEntityError as exc:
             raise RecurringServiceError(exc.message, status_code=409) from exc
+
+    @staticmethod
+    async def _create_transaction_from_template(
+        db: AsyncSession,
+        template: RecurringTemplate,
+        rt: RecurringTransaction,
+    ) -> Transaction:
+        """Create the DRAFT entry a recurring template owes for this run.
+
+        Kolega M26: this path used to write its own Transaction/Posting rows
+        and then flip ``status = 'posted'`` itself. ``process_due_templates``
+        runs from the scheduler and from ``POST /recurring/process`` with NO
+        user and NO approval context, so that status flip was an unapproved
+        journal entry every period — it bypassed ``TransactionService``'s
+        validation, the approval gate and the Formance mirror.
+
+        The scheduler may PROPOSE, but a human posts: the entry is left in
+        DRAFT, with no JE reference and no ``recorded_at`` (both are posting
+        facts). Posting goes through ``POST /transactions/{id}/post``, which
+        applies ``ensure_approved`` (the threshold and counterparty gates),
+        validates the balance, assigns the reference and mirrors to the
+        entity's Formance ledger — the same path every other journal takes.
+        This matches the invoice branch below, which has always created a
+        draft.
+
+        The entry belongs to the entity the template names (M26, migration
+        055), in that entity's currency. A legacy template with no
+        ``entity_id`` falls back to the single active entity; no active
+        entity keeps the legacy GBP, unscoped draft exactly as before, and
+        several (ambiguous) is refused rather than guessed.
+        """
+        entity = await RecurringService._resolve_template_entity(db, template)
 
         entity_id = entity.id if entity is not None else None
         currency = (entity.currency if entity is not None else None) or "GBP"
 
-        # Create transaction
+        # Create the draft transaction
         transaction = Transaction(
             description=rt.description,
             contact_id=rt.contact_id,
@@ -711,16 +811,7 @@ class RecurringService:
         )
         db.add(credit_posting)
 
-        # Post the transaction
-        from src.services.transaction_service import TransactionService
-
-        # Generate reference
-        effective = transaction.effective_date or date.today()
-        reference = await TransactionService._generate_je_reference(db, effective)
-
-        transaction.reference = reference
-        transaction.status = "posted"
-        transaction.recorded_at = datetime.now(timezone.utc)
+        return transaction
 
     @staticmethod
     async def _create_invoice_from_template(
@@ -738,14 +829,11 @@ class RecurringService:
         arithmetic and the rule table are what must not differ.
 
         No active entity keeps the legacy behaviour exactly — a GBP book
-        under the VAT system, unscoped and unnumbered. Guessing an entity
-        would be worse than the legacy row: the company a recurring invoice
-        books to has to be a fact, not a default.
+        under the VAT system, unscoped and unnumbered. The template's own
+        ``entity_id`` (M26, migration 055) wins when it names one; a legacy
+        NULL falls back to the single active entity, and an ambiguous
+        deployment is still refused rather than guessed.
         """
-        from src.services.entity_service import (
-            AmbiguousEntityError,
-            get_active_entity,
-        )
         from src.services.invoice_service import InvoiceService
         from src.services.vat_math import vat_from_net, vat_from_net_bp
         from src.validators.invoice import InvoiceLineCreate
@@ -764,11 +852,8 @@ class RecurringService:
 
         due_date = today + timedelta(days=due_days)
 
-        # ── Which entity, and therefore which tax rules (F63-4) ──
-        try:
-            entity = await get_active_entity(db)
-        except AmbiguousEntityError as exc:
-            raise RecurringServiceError(exc.message, status_code=409) from exc
+        # ── Which entity, and therefore which tax rules (F63-4, M26) ──
+        entity = await RecurringService._resolve_template_entity(db, template)
 
         entity_id = None
         currency = "GBP"

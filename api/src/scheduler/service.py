@@ -41,6 +41,10 @@ from src.scheduler.mailer import (
     send_email,
     utcnow,
 )
+from src.services.report_service import (
+    InvalidReportParameterError,
+    validate_report_recipient,
+)
 from src.validators.report import ReportRunRequest
 
 logger = logging.getLogger(__name__)
@@ -112,6 +116,33 @@ class SchedulerService:
         """Run one schedule, recording the outcome. Never raises."""
         moment = now or utcnow()
         schedule_id = schedule.id
+
+        # M23 — validate the recipient BEFORE the claim. A row created before
+        # the owner/admin gate existed (or edited straight in the database)
+        # must not become a way to mail P&L/balance-sheet data to an outside
+        # address.
+        #
+        # A refused recipient is not a transient delivery failure: waiting
+        # for the next period cannot make the address deliverable, so leaving
+        # the row active and due made run_due re-select it on EVERY tick. The
+        # row is deactivated — the same treatment a bogus ``schedule`` value
+        # gets below — and the refusal is recorded where an operator looks.
+        # An operator fixes the address and re-activates the schedule.
+        try:
+            recipient = validate_report_recipient(schedule.recipient_email)
+        except InvalidReportParameterError as exc:
+            error = f"refused recipient: {exc.message}"[:2000]
+            schedule.is_active = False
+            schedule.last_run = moment
+            schedule.last_status = STATUS_FAILED
+            schedule.last_error = error
+            await db.commit()
+            return {
+                "schedule_id": str(schedule_id),
+                "status": STATUS_FAILED,
+                "error": error,
+            }
+
         template = await db.get(ReportTemplate, schedule.template_id)
         template_name = template.name if template is not None else None
 
@@ -164,7 +195,7 @@ class SchedulerService:
             )
             body_html = render_html(payload)
 
-            if not schedule.recipient_email:
+            if not recipient:
                 status = STATUS_GENERATED
             elif not mailer_configured():
                 status = STATUS_NO_MAILER
@@ -174,7 +205,7 @@ class SchedulerService:
                 )
             else:
                 await send_email(
-                    schedule.recipient_email,
+                    recipient,
                     subject=email_title,
                     body=body_text,
                     html=body_html,

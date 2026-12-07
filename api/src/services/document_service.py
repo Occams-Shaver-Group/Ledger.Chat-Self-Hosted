@@ -10,7 +10,7 @@ import hashlib
 import random
 import uuid
 from datetime import date, datetime, timedelta, timezone
-from typing import Optional
+from typing import Any, Optional
 
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -87,6 +87,91 @@ class DocumentContentUnavailableError(DocumentServiceError):
         )
 
 
+async def _require_entity(
+    db: AsyncSession, entity_id: Optional[uuid.UUID]
+) -> None:
+    """Refuse a document scope that names no company (Kolega H8, 404).
+
+    The FK would reject an unknown id as an IntegrityError; naming the
+    problem up front is the difference between a clean 404 and a 500.
+    """
+    if entity_id is None:
+        return
+
+    from src.models.entity import Entity
+
+    entity = await db.get(Entity, entity_id)
+    if entity is None:
+        raise DocumentServiceError(
+            f"entity '{entity_id}' not found", status_code=404
+        )
+
+
+def _book_scope(entity_id: Optional[uuid.UUID]) -> Any:
+    """The company's OWN book as a SQL predicate (Kolega H8).
+
+    ``None`` is the legacy NULL scope, not "every company".  An unscoped
+    read must not fall back to the whole table: a request that resolved no
+    company can only see rows that belong to no company, exactly as the
+    contact book behaves (issue #6).
+    """
+    if entity_id is None:
+        return Document.entity_id.is_(None)
+    return Document.entity_id == entity_id
+
+
+def _owned_by(document: Document, entity_id: Optional[uuid.UUID]) -> bool:
+    """True when the row belongs to the resolved book.
+
+    Checked in Python as well as in SQL: a session double or a driver that
+    ignores the predicate must still never hand another book's document back.
+    """
+    return document.entity_id == entity_id
+
+
+async def _linked_row(
+    db: AsyncSession,
+    model: Any,
+    link_id: uuid.UUID,
+    label: str,
+) -> Any:
+    """Load the row a document would be attached to.
+
+    ``store_document`` now verifies a supplied link rather than trusting it
+    (Kolega H8): a missing row is a 404 like ``link_document``'s, never a
+    silently unattached document that still names another book.
+    """
+    result = await db.execute(select(model).where(model.id == link_id))
+    row = result.scalar_one_or_none()
+    if row is None:
+        raise DocumentServiceError(
+            f"{label} '{link_id}' not found", status_code=404
+        )
+    return row
+
+
+def _row_entity(row: Any) -> Optional[uuid.UUID]:
+    """The company that owns a linked row, or None for a legacy row."""
+    raw = getattr(row, "entity_id", None)
+    return raw if isinstance(raw, uuid.UUID) else None
+
+
+def _link_scope_error(
+    entity_id: uuid.UUID, label: str, linked_entity: Optional[uuid.UUID]
+) -> DocumentServiceError:
+    """The 409 ``link_document`` raises, reused by ``store_document``.
+
+    Worded the same way on purpose: one rule, two doors.  A legacy (NULL)
+    link is not "the same entity" either — attaching a company's document to
+    an unscoped row would still leave the evidence outside its book.
+    """
+    return DocumentServiceError(
+        "document entity_id does not match the "
+        f"{label}'s entity ('{entity_id}' != '{linked_entity}')",
+        status_code=409,
+    )
+
+
 # ---------------------------------------------------------------------------
 # DocumentService
 # ---------------------------------------------------------------------------
@@ -140,6 +225,8 @@ class DocumentService:
         file_content: bytes,
         filename: str,
         content_type: str,
+        *,
+        entity_id: Optional[uuid.UUID] = None,
     ) -> DocumentUploadResponse:
         """Save a document, store its bytes, and trigger extraction.
 
@@ -148,9 +235,15 @@ class DocumentService:
         download returns exactly what was uploaded (Finding 29). Files
         larger than :data:`MAX_DOCUMENT_BYTES` are refused rather than
         truncated.
+
+        ``entity_id`` is the company whose book receives the document
+        (Kolega H8).  Without it the row is the legacy/global scope, as
+        before; a scoped listing must not be able to read it.
         """
         if content_type not in DocumentService.SUPPORTED_TYPES:
             raise InvalidDocumentTypeError(content_type)
+
+        await _require_entity(db, entity_id)
 
         file_size = len(file_content)
         if file_size > DocumentService.MAX_DOCUMENT_BYTES:
@@ -160,6 +253,7 @@ class DocumentService:
         minio_key = f"documents/{digest}"
 
         document = Document(
+            entity_id=entity_id,
             filename=filename,
             content_type=content_type,
             file_size=file_size,
@@ -173,7 +267,9 @@ class DocumentService:
         await db.refresh(document)
 
         # Trigger extraction immediately (MVP: synchronous call)
-        doc_response = await DocumentService.extract_data(db, document.id)
+        doc_response = await DocumentService.extract_data(
+            db, document.id, entity_id=entity_id
+        )
 
         return DocumentUploadResponse(
             document=doc_response,
@@ -189,18 +285,31 @@ class DocumentService:
         transaction_id: Optional[uuid.UUID] = None,
         *,
         invoice_id: Optional[uuid.UUID] = None,
+        entity_id: Optional[uuid.UUID] = None,
         commit: bool = True,
     ) -> Document:
         """Store an upload content-addressed without running OCR (F47).
 
         This is the attachment path's entry point: the caller has already
         extracted the text, so only the bytes need keeping. Identical bytes
-        are stored once — the digest is the address, so a second upload
-        reuses the existing row/object instead of double-storing the blob.
+        are stored once PER COMPANY — the digest is the address, so a second
+        upload to the same book reuses the existing row/object instead of
+        double-storing the blob (Kolega H8: a company must never be handed
+        another company's row just because the bytes match).
 
         ``transaction_id`` links the row to the draft it justifies when it
         is known; ``invoice_id`` links it to the invoice whose sent copy it
-        is (F53). Both are NULL when not known.
+        is (F53). Both are NULL when not known. ``entity_id`` is the owner's
+        book; when omitted it is inherited from the linked transaction or
+        invoice, and the row stays legacy/NULL when neither names a company.
+
+        A supplied link is VERIFIED, not trusted (Kolega H8): each row is
+        loaded and its company compared with the document's book.  A
+        mismatch — or a missing row — is refused with the same 404/409
+        ``link_document`` answers, so a document can never be stored in one
+        company's book while pointing at another company's entry.  When both
+        links are supplied they must share one company, because one document
+        cannot justify two books.
 
         ``commit=False`` lets a caller own the transaction (F53's
         ``send_invoice`` commits the reference, the status and the archived
@@ -212,6 +321,39 @@ class DocumentService:
         if content_type not in DocumentService.SUPPORTED_TYPES:
             raise InvalidDocumentTypeError(content_type)
 
+        linked: list[tuple[str, Optional[uuid.UUID]]] = []
+        if transaction_id is not None:
+            from src.models.transaction import Transaction
+
+            transaction = await _linked_row(
+                db, Transaction, transaction_id, "Transaction"
+            )
+            linked.append(("transaction", _row_entity(transaction)))
+        if invoice_id is not None:
+            from src.models.invoice import Invoice
+
+            invoice = await _linked_row(db, Invoice, invoice_id, "Invoice")
+            linked.append(("invoice", _row_entity(invoice)))
+
+        if len(linked) == 2 and linked[0][1] != linked[1][1]:
+            raise DocumentServiceError(
+                "transaction and invoice belong to different companies "
+                f"('{linked[0][1]}' != '{linked[1][1]}'); a document cannot "
+                "justify both",
+                status_code=409,
+            )
+
+        if entity_id is None:
+            # The link is evidence: the document belongs to the book that
+            # owns the row it justifies.  Legacy (NULL) owners keep NULL.
+            if linked:
+                entity_id = linked[0][1]
+        else:
+            for label, linked_entity in linked:
+                if linked_entity != entity_id:
+                    raise _link_scope_error(entity_id, label, linked_entity)
+        await _require_entity(db, entity_id)
+
         file_size = len(file_content)
         if file_size > DocumentService.MAX_DOCUMENT_BYTES:
             raise DocumentTooLargeError(file_size, DocumentService.MAX_DOCUMENT_BYTES)
@@ -220,13 +362,23 @@ class DocumentService:
         stmt = (
             select(Document)
             .where(Document.content_sha256 == digest)
+            .where(
+                Document.entity_id == entity_id
+                if entity_id is not None
+                else Document.entity_id.is_(None)
+            )
             .limit(1)
         )
         result = await db.execute(stmt)
         document = result.scalar_one_or_none()
+        # A session double that ignores the predicate still must not hand
+        # another company's row back: the scope is re-checked in Python.
+        if document is not None and document.entity_id != entity_id:
+            document = None
 
         if document is None:
             document = Document(
+                entity_id=entity_id,
                 filename=filename,
                 content_type=content_type,
                 file_size=file_size,
@@ -267,9 +419,53 @@ class DocumentService:
     async def link_document(
         db: AsyncSession,
         document: Document,
-        transaction_id: uuid.UUID,
+        transaction_id: Optional[uuid.UUID],
+        *,
+        entity_id: Optional[uuid.UUID] = None,
     ) -> None:
-        """Point an already-stored document at the entry it justifies (F47)."""
+        """Point an already-stored document at the entry it justifies (F47).
+
+        The link is also an entity assertion (Kolega H8): a document owned by
+        one company must never be attached to another company's transaction,
+        or its download endpoint would serve the wrong book.  A legacy
+        (unscoped) document is claimed by the transaction's company here —
+        the link is the evidence that backfills the upload.
+        """
+        from src.models.transaction import Transaction
+
+        if transaction_id is None:
+            # A preview that produced an INVOICE draft has no journal row yet
+            # (F57); the document stays unattached, exactly as before, rather
+            # than looking up a NULL key.
+            await db.commit()
+            return
+
+        transaction = await db.get(Transaction, transaction_id)
+        if transaction is None:
+            raise DocumentServiceError(
+                f"Transaction '{transaction_id}' not found", status_code=404
+            )
+
+        raw_entity = getattr(transaction, "entity_id", None)
+        transaction_entity = raw_entity if isinstance(raw_entity, uuid.UUID) else None
+
+        if entity_id is not None and transaction_entity != entity_id:
+            raise DocumentServiceError(
+                "document entity_id does not match the transaction's "
+                f"entity ('{entity_id}' != '{transaction_entity}')",
+                status_code=409,
+            )
+
+        if document.entity_id is not None:
+            if document.entity_id != transaction_entity:
+                raise DocumentServiceError(
+                    "document belongs to another company than the "
+                    "transaction it would be linked to",
+                    status_code=409,
+                )
+        elif transaction_entity is not None:
+            document.entity_id = transaction_entity
+
         document.transaction_id = transaction_id
         await db.commit()
 
@@ -281,17 +477,24 @@ class DocumentService:
     async def extract_data(
         db: AsyncSession,
         document_id: uuid.UUID,
+        *,
+        entity_id: Optional[uuid.UUID] = None,
     ) -> DocumentResponse:
         """Run simulated OCR extraction on a document.
 
         For MVP, uses _simulate_extraction which generates realistic mock
         data based on filename patterns. Updates the document with extracted
         fields and confidence score.
+
+        ``entity_id`` scopes the trigger to one company (Kolega H8): another
+        book's id is a 404, never a document — or its extracted data.
         """
-        stmt = select(Document).where(Document.id == document_id)
+        stmt = select(Document).where(
+            Document.id == document_id, _book_scope(entity_id)
+        )
         result = await db.execute(stmt)
         document = result.scalar_one_or_none()
-        if document is None:
+        if document is None or not _owned_by(document, entity_id):
             raise DocumentNotFoundError(str(document_id))
 
         # Transition to extracting
@@ -321,11 +524,23 @@ class DocumentService:
     async def get_document(
         db: AsyncSession,
         document_id: uuid.UUID,
+        *,
+        entity_id: Optional[uuid.UUID] = None,
     ) -> Optional[DocumentResponse]:
-        """Return a single document by ID, or None."""
-        stmt = select(Document).where(Document.id == document_id)
+        """Return a single document by ID, or None.
+
+        ``entity_id`` scopes the read to one company (Kolega H8): an id
+        copied from another book answers 404, never that book's document.
+        ``None`` reads the legacy NULL book only — an unscoped caller is
+        never shown an entity-stamped row.
+        """
+        stmt = select(Document).where(
+            Document.id == document_id, _book_scope(entity_id)
+        )
         result = await db.execute(stmt)
         document = result.scalar_one_or_none()
+        if document is not None and not _owned_by(document, entity_id):
+            return None
         return (
             DocumentService._document_to_response(document) if document else None
         )
@@ -336,8 +551,16 @@ class DocumentService:
         status_filter: Optional[str] = None,
         limit: int = 50,
         offset: int = 0,
+        *,
+        entity_id: Optional[uuid.UUID] = None,
     ) -> tuple[list[DocumentResponse], int]:
-        """List documents with optional status filter."""
+        """List documents with optional status filter.
+
+        ``entity_id`` scopes the listing to one company (Kolega H8); ``None``
+        lists the legacy NULL book only, never every company's documents.
+        The count is filtered the same way, or pagination would advertise
+        rows the caller may not read.
+        """
         # Build query
         stmt = select(Document)
         count_stmt = select(func.count(Document.id))
@@ -345,6 +568,8 @@ class DocumentService:
         if status_filter:
             stmt = stmt.where(Document.status == status_filter)
             count_stmt = count_stmt.where(Document.status == status_filter)
+        stmt = stmt.where(_book_scope(entity_id))
+        count_stmt = count_stmt.where(_book_scope(entity_id))
 
         # Get total count
         count_result = await db.execute(count_stmt)
@@ -359,6 +584,16 @@ class DocumentService:
         result = await db.execute(stmt)
         documents = list(result.scalars().all())
 
+        # A session double (or driver) that ignores the SQL predicate must
+        # still never list another book's rows: the scope is re-checked in
+        # Python, exactly as get_document does for a single id.
+        scoped = [d for d in documents if _owned_by(d, entity_id)]
+        if len(scoped) != len(documents):
+            # The count ran through the same predicate; when the page was
+            # clipped, the advertised total is no longer the caller's book.
+            total = min(total, len(scoped))
+        documents = scoped
+
         items = [DocumentService._document_to_response(d) for d in documents]
         return items, total
 
@@ -366,11 +601,23 @@ class DocumentService:
     async def get_document_raw(
         db: AsyncSession,
         document_id: uuid.UUID,
+        *,
+        entity_id: Optional[uuid.UUID] = None,
     ) -> Optional[Document]:
-        """Return a raw Document ORM instance (used for file download metadata)."""
-        stmt = select(Document).where(Document.id == document_id)
+        """Return a raw Document ORM instance (used for file download metadata).
+
+        ``entity_id`` scopes the lookup to one company (Kolega H8); a
+        cross-book id is indistinguishable from a missing one.  ``None``
+        reads the legacy NULL book only.
+        """
+        stmt = select(Document).where(
+            Document.id == document_id, _book_scope(entity_id)
+        )
         result = await db.execute(stmt)
-        return result.scalar_one_or_none()
+        document = result.scalar_one_or_none()
+        if document is not None and not _owned_by(document, entity_id):
+            return None
+        return document
 
     # ------------------------------------------------------------------
     # Confirm / Review
@@ -381,16 +628,23 @@ class DocumentService:
         db: AsyncSession,
         document_id: uuid.UUID,
         corrected_data: Optional[ExtractionResult] = None,
+        *,
+        entity_id: Optional[uuid.UUID] = None,
     ) -> DocumentResponse:
         """Mark an extraction as reviewed by a human.
 
         Optionally applies corrected data, which replaces the original
         extraction_data and sets confidence_score to 1.0 (human-verified).
+
+        ``entity_id`` scopes the review to one company (Kolega H8): another
+        book's id is a 404 and its document is left untouched.
         """
-        stmt = select(Document).where(Document.id == document_id)
+        stmt = select(Document).where(
+            Document.id == document_id, _book_scope(entity_id)
+        )
         result = await db.execute(stmt)
         document = result.scalar_one_or_none()
-        if document is None:
+        if document is None or not _owned_by(document, entity_id):
             raise DocumentNotFoundError(str(document_id))
 
         if document.status == "reviewed":

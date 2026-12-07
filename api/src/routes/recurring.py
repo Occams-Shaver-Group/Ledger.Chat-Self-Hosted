@@ -10,9 +10,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.config.database import get_db
 from src.services.recurring_service import (
-    AccountNotFoundError,
-    ContactNotFoundError,
     RecurringService,
+    RecurringServiceError,
     TemplateNotFoundError,
     TemplateNotActiveError,
 )
@@ -51,7 +50,7 @@ async def create_template(
     """
     try:
         return await RecurringService.create_template(db, data)
-    except (AccountNotFoundError, ContactNotFoundError) as exc:
+    except RecurringServiceError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message)
 
 
@@ -140,7 +139,7 @@ async def update_template(
     """Update a recurring template and its detail record."""
     try:
         return await RecurringService.update_template(db, template_id, data)
-    except TemplateNotFoundError as exc:
+    except RecurringServiceError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message)
 
 

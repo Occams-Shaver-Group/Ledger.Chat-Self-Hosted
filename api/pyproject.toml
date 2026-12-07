@@ -49,6 +49,10 @@ dependencies = [
     "lxml>=5.0.0",
     "saxonche>=12.0.0",
     "defusedxml>=0.7.1",
+    # M22 — the bank-rule matcher runs user-supplied patterns against every
+    # imported transaction. The stdlib engine has no timeout; ``regex`` does,
+    # so one pathological pattern is a non-match instead of a stalled import.
+    "regex>=2024.11.6",
 ]
 
 [project.optional-dependencies]

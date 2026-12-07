@@ -90,6 +90,13 @@ class RecurringTemplateBase(BaseModel):
         default=True,
         description="Whether the template is active",
     )
+    entity_id: Optional[uuid.UUID] = Field(
+        default=None,
+        description=(
+            "Company the template books to (M26). Omitted keeps the legacy "
+            "single-active-entity resolution; named, it must exist and be active."
+        ),
+    )
 
     @model_validator(mode="after")
     def validate_end_conditions(self) -> "RecurringTemplateBase":
@@ -255,6 +262,7 @@ class RecurringTemplateResponse(BaseModel):
     end_after_count: Optional[int] = None
     end_until_date: Optional[date] = None
     is_active: bool
+    entity_id: Optional[uuid.UUID] = None
     last_run_date: Optional[date] = None
     run_count: int
     created_at: datetime

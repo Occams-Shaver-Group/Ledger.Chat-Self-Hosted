@@ -73,12 +73,35 @@ sudo docker compose --env-file /etc/ledger-chat/compose.env -f /home/johnpellew/
 
 Omitting it fails loudly — every required variable uses `${VAR:?…}`.
 
+## Exposure boundaries (M-series)
+
+Five settings decide what the API and the MCP surfaces publish. All are read
+from the process environment, so on thebrick they belong in
+`/etc/ledger-chat/api.env` for the systemd API (or `compose.env` for the
+compose stack); a value exported only in a shell profile is not seen by the
+unit.
+
+| Variable | Safe default | Effect |
+|---|---|---|
+| `CORS_ALLOW_ORIGINS` | empty | Browser origins the API answers, comma-separated. Empty means none — the UI proxies server-side. `*` is public, token-only, and drops credentialed CORS. |
+| `REPORT_RECIPIENT_ALLOWLIST` | empty | Exact addresses and/or domains a scheduled report may be mailed to. Empty accepts any valid address. |
+| `WS_ALLOW_QUERY_TOKEN` | `0` | `1` re-opens the deprecated WebSocket `?token=` handshake. Keep `0`: a bearer token in a URL lands in proxy logs, browser history and `Referer`. |
+| `CHAT_SESSION_COOKIE` | `aa_session` | Cookie the API reads for the chat WebSocket handshake **only**. HTTP requests authenticate with a bearer token; there is no cookie path for HTTP auth. chat-ui currently hardcodes the same name, so change both together. |
+| `MCP_AUTH_TOKEN` | required | The MCP gateway refuses to start without it. `formance-mcp` refuses a non-loopback `MCP_HOST` without it: its image now defaults to `MCP_HOST=127.0.0.1`, and a networked deployment overrides the host **and** sets this token. |
+
+Restart `aa-api` after editing `api.env` (and `aa-ui` if the cookie name
+changes). The compose stack passes the first four through with the same
+defaults; see `.env.example`.
+
 ## Migrations
 
 The live schema head is **052** (`052_login_attempts`), verified
-2026-12-06. The API runs from a systemd launcher, not the Docker entrypoint,
-so it does **not** migrate itself; run alembic by hand after an rsync that
-adds a revision.
+2026-12-06. The checkout also carries `053_documents_entity_scope`,
+`054_vat_entity_scope` and `055_recurring_entity` (the documents, VAT-period
+and recurring-template entity scopes); `alembic upgrade head` applies them on
+the next deploy. The API runs from a systemd launcher, not the Docker
+entrypoint, so it does **not** migrate itself; run alembic by hand after an
+rsync that adds a revision.
 
 `023` was the head when this document was first written. `024`–`052` have
 been added since (the table below stops at `035`; `alembic history` is

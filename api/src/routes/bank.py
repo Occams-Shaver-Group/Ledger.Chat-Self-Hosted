@@ -123,7 +123,14 @@ async def import_csv(
     account_id: uuid.UUID = Query(..., description="Bank account UUID"),
     template: Optional[str] = Query(
         None,
-        description="Bank template name (barclays, hsbc, lloyds, natwest, monzo, starling, revolut)",
+        pattern=r"^[a-z0-9_]+$",
+        description=(
+            "Bank template name (barclays, hsbc, lloyds, natwest, monzo, "
+            "starling, revolut). Lower-case letters, digits and underscores "
+            "only — a bare file stem, never a path. BankService also resolves "
+            "and confines the name to bank_templates; this refuses a "
+            "path-shaped value at the edge (M36)."
+        ),
     ),
     db: AsyncSession = Depends(get_db),
 ) -> BankImportResult:

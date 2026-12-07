@@ -17,10 +17,12 @@ Reports:
 
 from __future__ import annotations
 
+import os
 import uuid
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Optional
 
+from pydantic import EmailStr, TypeAdapter, ValidationError
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -130,6 +132,49 @@ def _template_to_response(tmpl: ReportTemplate) -> ReportTemplateResponse:
 def _schedule_to_response(sched: ScheduledReport) -> ScheduledReportResponse:
     """Map an ORM ScheduledReport to a ScheduledReportResponse."""
     return ScheduledReportResponse.model_validate(sched)
+
+
+#: One parsed address, using the same ``EmailStr`` the auth validators use so
+#: the report door and the login door cannot disagree about what an address
+#: is.
+_EMAIL_ADDRESS = TypeAdapter(EmailStr)
+
+
+def validate_report_recipient(recipient_email: Optional[str]) -> Optional[str]:
+    """Validate and canonicalise a scheduled report's recipient (M23).
+
+    The recipient was a free string that ``SchedulerService`` handed straight
+    to the mailer, so any authenticated user could have P&L or balance-sheet
+    data sent to an outside mailbox. Parse it as an address, then apply the
+    deployment's optional allowlist: ``REPORT_RECIPIENT_ALLOWLIST`` is a
+    comma-separated list of exact addresses and/or domains (a bare domain
+    matches every address at that domain). With no allowlist configured any
+    valid address is accepted, which keeps existing self-hosted setups
+    working.
+
+    Returns the canonical address (or None for "no recipient"); raises
+    :class:`InvalidReportParameterError` otherwise.
+    """
+    if recipient_email is None or not str(recipient_email).strip():
+        return None
+    try:
+        address = str(_EMAIL_ADDRESS.validate_python(str(recipient_email).strip()))
+    except ValidationError:
+        raise InvalidReportParameterError(
+            "recipient_email must be a valid email address"
+        )
+
+    allowlist = os.getenv("REPORT_RECIPIENT_ALLOWLIST", "").strip()
+    if not allowlist:
+        return address
+
+    entries = {entry.strip().lower() for entry in allowlist.split(",") if entry.strip()}
+    domain = address.rsplit("@", 1)[-1].lower()
+    if address.lower() not in entries and domain not in entries:
+        raise InvalidReportParameterError(
+            "recipient_email is outside REPORT_RECIPIENT_ALLOWLIST"
+        )
+    return address
 
 
 def _now() -> datetime:
@@ -1473,6 +1518,11 @@ class ReportService:
         data: ScheduleReportCreate,
     ) -> ScheduledReportResponse:
         """Create a new scheduled report."""
+        # M23 — the address a standing delivery mails to is validated before
+        # anything is stored, so a bad or disallowed recipient never becomes
+        # a scheduled send.
+        recipient_email = validate_report_recipient(data.recipient_email)
+
         # Verify template exists
         tmpl = await db.get(ReportTemplate, data.template_id)
         if tmpl is None:
@@ -1484,7 +1534,7 @@ class ReportService:
             template_id=data.template_id,
             schedule=data.schedule,
             next_run=data.next_run,
-            recipient_email=data.recipient_email,
+            recipient_email=recipient_email,
             format=data.format,
         )
         db.add(schedule)

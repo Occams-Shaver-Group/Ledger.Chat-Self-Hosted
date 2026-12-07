@@ -43,6 +43,15 @@ class RecurringTemplate(Base):
         primary_key=True,
         server_default=text("gen_random_uuid()"),
     )
+    entity_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("entities.id", ondelete="SET NULL"),
+        nullable=True,
+        comment=(
+            "Entity this template books to (M26); NULL on legacy rows, "
+            "resolved from the single active entity"
+        ),
+    )
     name: Mapped[str] = mapped_column(
         String(255),
         nullable=False,
@@ -141,6 +150,7 @@ class RecurringTemplate(Base):
             name="ck_templates_end_type",
         ),
         CheckConstraint("run_count >= 0", name="ck_templates_run_count"),
+        Index("ix_templates_entity_id", "entity_id"),
         Index("ix_templates_template_type", "template_type"),
         Index("ix_templates_is_active", "is_active"),
         Index("ix_templates_next_run_date", "next_run_date"),

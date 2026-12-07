@@ -55,6 +55,19 @@ class _FakeSession:
             obj.id = uuid.uuid4()
         self.documents.append(obj)
 
+    async def get(self, model: object, pk: object, **kwargs: object) -> object:
+        """Answer the entity-scope link lookup (H8) for the draft row."""
+        name = getattr(model, "__name__", "")
+        if name == "Transaction":
+            return type(
+                "LinkedTransaction",
+                (),
+                {"id": pk, "entity_id": None, "invoice_id": None},
+            )()
+        if name == "Invoice":
+            return type("LinkedInvoice", (), {"id": pk, "entity_id": None})()
+        return None
+
     async def commit(self) -> None:
         self.commits += 1
 

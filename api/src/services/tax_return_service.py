@@ -82,8 +82,38 @@ class TaxReturnServiceError(Exception):
 # ---------------------------------------------------------------------------
 
 
-def validate_period(period_start: Optional[date], period_end: Optional[date]) -> None:
-    """Both dates are required and ``start <= end``; else 422."""
+#: The longest span one return may cover (Kolega M25). A UK VAT quarter is
+#: ~92 days and a year-plus-a-day is the widest legal reporting period
+#: (366 covers a leap year); anything larger is a caller mistake, and the
+#: queries behind these endpoints would scan every invoice and posting in
+#: the span. Policy constant: change it here, not per caller.
+MAX_RETURN_PERIOD_DAYS = 366
+
+
+def validate_period(
+    period_start: Optional[date],
+    period_end: Optional[date],
+    *,
+    entity: Any = None,
+) -> None:
+    """Both dates are required, ordered, bounded and inside the entity's life.
+
+    Kolega M25: this used to check only presence and order, so a
+    ``0001-01-01..9999-12-31`` request was accepted and every invoice and
+    posting in that span was scanned. The rules, all 422:
+
+    * both dates present and ``start <= end`` (unchanged);
+    * the span is at most :data:`MAX_RETURN_PERIOD_DAYS` days, inclusive;
+    * when ``entity`` carries a real ``created_at``, the period must not END
+      before the entity existed. A period that straddles the creation date
+      is allowed — a company formed mid-quarter files that quarter — but a
+      return entirely before the company existed cannot be right.
+
+    Registrations carry no effective dates (only ``created_at``, the
+    data-entry timestamp), so the entity's own ``created_at`` is the only
+    life boundary the schema can prove; a missing/unreadable value (an
+    older row, a test double) skips the life check rather than guessing.
+    """
     if period_start is None or period_end is None:
         raise TaxReturnServiceError(
             "period_start and period_end are required", status_code=422
@@ -91,6 +121,23 @@ def validate_period(period_start: Optional[date], period_end: Optional[date]) ->
     if period_start > period_end:
         raise TaxReturnServiceError(
             "period_start must be on or before period_end", status_code=422
+        )
+
+    span_days = (period_end - period_start).days + 1
+    if span_days > MAX_RETURN_PERIOD_DAYS:
+        raise TaxReturnServiceError(
+            f"period spans {span_days} days; a return may cover at most "
+            f"{MAX_RETURN_PERIOD_DAYS} days",
+            status_code=422,
+        )
+
+    created_at = getattr(entity, "created_at", None) if entity is not None else None
+    if isinstance(created_at, datetime) and period_end < created_at.date():
+        name = getattr(entity, "name", None) or str(getattr(entity, "id", ""))
+        raise TaxReturnServiceError(
+            f"period {period_start.isoformat()}..{period_end.isoformat()} ends "
+            f"before {name} existed ({created_at.date().isoformat()})",
+            status_code=422,
         )
 
 
@@ -458,7 +505,7 @@ class TaxReturnService:
         period_end: date,
     ) -> SalesTaxReturnResponse:
         """What this ``sales_tax`` entity collected, by jurisdiction."""
-        validate_period(period_start, period_end)
+        validate_period(period_start, period_end, entity=entity)
         require_tax_system(entity, "sales_tax")
 
         lines = await _load_invoice_lines(db, entity.id, period_start, period_end)
@@ -521,7 +568,7 @@ class TaxReturnService:
         period_end: date,
     ) -> VatSummaryResponse:
         """Output tax by rate and recoverable input tax, for a ``vat`` entity."""
-        validate_period(period_start, period_end)
+        validate_period(period_start, period_end, entity=entity)
         require_tax_system(entity, "vat")
 
         lines = await _load_invoice_lines(db, entity.id, period_start, period_end)
@@ -613,7 +660,7 @@ class TaxReturnService:
         The return is recomputed here — a client-supplied total is never
         trusted. Nothing is posted: the draft is the proposal.
         """
-        validate_period(period_start, period_end)
+        validate_period(period_start, period_end, entity=entity)
         require_tax_system(entity, "sales_tax")
 
         sales_return = await TaxReturnService.sales_tax_return(

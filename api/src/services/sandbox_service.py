@@ -9,9 +9,12 @@ the link is real.
 Two rules shape the code:
 
 * The visitor's plaintext email never enters ``users``. The synthetic address
-  is ``sandbox+<sha256(lower(email))[:16]>@sandbox.invalid``, so a repeat
-  visitor with the same address maps to the same account, and the redemption
-  row keeps only ``email_hash``.
+  is ``sandbox+<hash prefix>@sandbox.invalid``, derived from an HMAC of the
+  lower-cased address keyed by a per-deployment secret (M7; a bare sha256 is
+  enumerable from a leaked table). A repeat visitor with the same address maps
+  to the same account; the pre-M7 sha256 form is dual-read so accounts created
+  before the change are reused, and the redemption row keeps only
+  ``email_hash``.
 * A sandbox user is never an administrator. ``SANDBOX_USER_ROLE`` is clamped
   to the two operational roles, and an existing row whose role is anything
   else is not reused — a suffixed synthetic address gets the visitor in
@@ -26,6 +29,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import ipaddress
 import logging
 import os
 import secrets
@@ -173,15 +177,70 @@ def sandbox_role() -> str:
 # Naming — deterministic, and never the visitor's address
 # ---------------------------------------------------------------------------
 
+#: M7 — a plain sha256 of a lower-cased email is enumerable from a leaked
+#: table.  The persisted identifier is therefore an HMAC keyed by a
+#: per-deployment secret; the version prefix makes the old form recognisable
+#: so existing sandbox accounts keep matching.
+EMAIL_HASH_KEY_ENV = "SANDBOX_EMAIL_HASH_KEY"
+EMAIL_HASH_VERSION_PREFIX = "v2:"
+#: Up to 64 hex characters in the column; the prefix costs three of them.
+_EMAIL_HASH_DIGEST_CHARS = 61
+
+
+def _email_hash_key() -> str:
+    """The per-deployment key.  Explicit override, else the redeem secret.
+
+    ``SANDBOX_REDEEM_SECRET`` is already required for the sandbox to work at
+    all, so a deployment cannot accidentally run the weak form by forgetting a
+    new variable.  Tests that exercise the legacy form simply configure
+    neither.
+    """
+    return (os.getenv(EMAIL_HASH_KEY_ENV) or "").strip() or redeem_secret()
+
+
+def legacy_email_hash(email: str) -> str:
+    """The pre-M7 digest.  Kept for DUAL-READ of accounts created before it."""
+    return hashlib.sha256(email.strip().lower().encode("utf-8")).hexdigest()
+
 
 def email_hash(email: str) -> str:
-    """sha256 hex of the lower-cased address — the only form we store."""
-    return hashlib.sha256(email.strip().lower().encode("utf-8")).hexdigest()
+    """The persisted visitor identifier — salted, versioned, deterministic.
+
+    With no key configured (a legacy/unit-test deployment) this returns the
+    historical sha256 so existing callers and fixtures keep working; a real
+    sandbox deployment always has :func:`redeem_secret`.
+    """
+    normalised = email.strip().lower()
+    key = _email_hash_key()
+    if not key:
+        return legacy_email_hash(email)
+    digest = hmac.new(
+        key.encode("utf-8"), normalised.encode("utf-8"), hashlib.sha256
+    ).hexdigest()
+    return f"{EMAIL_HASH_VERSION_PREFIX}{digest}"[:_EMAIL_HASH_DIGEST_CHARS]
+
+
+def _digest_text(value: str) -> str:
+    """The hex part of a persisted hash, version prefix removed."""
+    if value.startswith(EMAIL_HASH_VERSION_PREFIX):
+        return value[len(EMAIL_HASH_VERSION_PREFIX):]
+    return value
+
+
+def _synthetic_local_part(digest: str) -> str:
+    return f"sandbox+{digest[:16]}"
 
 
 def synthetic_local_part(email: str) -> str:
     """``sandbox+<first 16 hex of the address hash>``."""
-    return f"sandbox+{email_hash(email)[:16]}"
+    return _synthetic_local_part(_digest_text(email_hash(email)))
+
+
+def _synthetic_email_for_digest(digest: str, attempt: int) -> str:
+    local = _synthetic_local_part(digest)
+    if attempt > 1:
+        local = f"{local}-{attempt}"
+    return f"{local}@{SANDBOX_EMAIL_DOMAIN}"
 
 
 def synthetic_email(email: str, attempt: int = 1) -> str:
@@ -190,15 +249,31 @@ def synthetic_email(email: str, attempt: int = 1) -> str:
     ``attempt > 1`` appends ``-2``, ``-3`` … — used only when the unsuffixed
     address already exists with a role a sandbox user must not hold.
     """
-    local = synthetic_local_part(email)
-    if attempt > 1:
-        local = f"{local}-{attempt}"
-    return f"{local}@{SANDBOX_EMAIL_DOMAIN}"
+    return _synthetic_email_for_digest(_digest_text(email_hash(email)), attempt)
+
+
+def synthetic_emails(email: str, attempt: int = 1) -> list[str]:
+    """Current address first, then the legacy one when a key is configured.
+
+    DUAL-READ: an account created before M7 lives at the sha256 address.  On
+    the first redemption after the change both are tried, so the repeat
+    visitor lands on the same account instead of silently getting a new one.
+    """
+    addresses = [synthetic_email(email, attempt)]
+    if _email_hash_key():
+        addresses.append(
+            _synthetic_email_for_digest(legacy_email_hash(email), attempt)
+        )
+    unique: list[str] = []
+    for address in addresses:
+        if address not in unique:
+            unique.append(address)
+    return unique
 
 
 def synthetic_display_name(email: str) -> str:
     """``Sandbox guest <first 4 hex of the address hash>``."""
-    return f"Sandbox guest {email_hash(email)[:4]}"
+    return f"Sandbox guest {_digest_text(email_hash(email))[:4]}"
 
 
 # ---------------------------------------------------------------------------
@@ -320,18 +395,83 @@ def check_service_secret(provided: Optional[str]) -> None:
 # ---------------------------------------------------------------------------
 
 
-def client_ip(request: object) -> str:
-    """The client's address, honouring the first ``X-Forwarded-For`` hop.
+def _parse_ip(value: str) -> Optional[ipaddress.IPv4Address | ipaddress.IPv6Address]:
+    """Parse an address, tolerating a port and IPv4-mapped IPv6."""
+    raw = (value or "").strip()
+    if not raw:
+        return None
+    if raw.startswith("["):
+        raw = raw[1:].split("]", 1)[0]
+    elif raw.count(":") == 1 and "." in raw:  # 127.0.0.1:5432
+        raw = raw.rsplit(":", 1)[0]
+    try:
+        address = ipaddress.ip_address(raw)
+    except ValueError:
+        return None
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped:
+        return address.ipv4_mapped
+    return address
 
-    Caddy is the only writer of that header in the sandbox deployment, and
-    the API itself listens on loopback, so the first value is the visitor.
+
+def _trusted_proxy_networks() -> list[ipaddress.IPv4Network | ipaddress.IPv6Network]:
+    """The proxies whose ``X-Forwarded-For`` can be believed.
+
+    Reuses the login throttle's deployment convention rather than inventing a
+    second list (M16).
+    """
+    raw = os.getenv("LOGIN_TRUSTED_PROXY_IPS", "")
+    networks: list[ipaddress.IPv4Network | ipaddress.IPv6Network] = []
+    for item in raw.split(","):
+        item = item.strip()
+        if not item:
+            continue
+        try:
+            networks.append(ipaddress.ip_network(item, strict=False))
+        except ValueError:
+            logger.warning("Ignoring an invalid LOGIN_TRUSTED_PROXY_IPS entry")
+    return networks
+
+
+def _ip_bucket(address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> str:
+    """IPv4 exact; IPv6 by /64, because one host usually owns a whole /64."""
+    if isinstance(address, ipaddress.IPv6Address):
+        return str(ipaddress.ip_network(f"{address}/64", strict=False))
+    return str(address)
+
+
+def client_ip(request: object) -> str:
+    """The client's address, honouring XFF only from a trusted direct peer.
+
+    ``X-Forwarded-For`` is attacker-supplied until a proxy proves otherwise
+    (M16).  When the socket peer is a configured trusted proxy, the header is
+    walked from the right and the first non-proxy hop wins — the hop the
+    nearest proxy saw.  When the peer is NOT trusted, the header is ignored
+    and the peer itself is used.  With no peer at all (a unit-test request
+    object), the historical first-hop behaviour is kept.
     """
     headers = getattr(request, "headers", {}) or {}
-    forwarded = headers.get("x-forwarded-for", "") if hasattr(headers, "get") else ""
+    forwarded = (
+        headers.get("x-forwarded-for", "") if hasattr(headers, "get") else ""
+    )
+    client = getattr(request, "client", None)
+    peer_raw = (getattr(client, "host", "") or "") if client else ""
+    peer = _parse_ip(peer_raw)
+    trusted = _trusted_proxy_networks()
+
+    if peer is not None:
+        if forwarded and trusted and any(peer in net for net in trusted):
+            for part in reversed(
+                [p.strip() for p in forwarded.split(",") if p.strip()]
+            ):
+                candidate = _parse_ip(part)
+                if candidate is None:
+                    continue
+                if not any(candidate in net for net in trusted):
+                    return _ip_bucket(candidate)
+        return _ip_bucket(peer)
     if forwarded:
         return forwarded.split(",")[0].strip()[:64]
-    client = getattr(request, "client", None)
-    return (getattr(client, "host", "") or "")[:64]
+    return peer_raw[:64]
 
 
 def hash_ip(ip: str, secret: str) -> Optional[str]:
@@ -460,10 +600,16 @@ async def _user_for(db: AsyncSession, link: VerifiedLink) -> User:
     """
     role = sandbox_role()
     for attempt in range(1, _MAX_SYNTHETIC_ADDRESSES + 1):
-        address = synthetic_email(link.email, attempt)
-        result = await db.execute(select(User).where(User.email == address))
-        user = result.scalar_one_or_none()
+        addresses = synthetic_emails(link.email, attempt)
+        user = None
+        for address in addresses:
+            result = await db.execute(select(User).where(User.email == address))
+            user = result.scalar_one_or_none()
+            if user is not None:
+                break
         if user is None:
+            # Create at the CURRENT address, never the legacy one.
+            address = addresses[0]
             user = User(
                 email=address,
                 # A real random password, hashed, never returned and never
@@ -499,7 +645,7 @@ async def _user_for(db: AsyncSession, link: VerifiedLink) -> User:
         logger.info(
             "Sandbox address %s holds role %r / active=%s; trying the next "
             "suffix instead of elevating it",
-            address,
+            user.email,
             user.role,
             user.is_active,
         )

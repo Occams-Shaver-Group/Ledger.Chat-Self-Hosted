@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import json
-import re
+import logging
 import uuid
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
+
+import regex
 
 from sqlalchemy import and_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -14,13 +16,76 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from src.models.bank_rule import BankRule
 from src.models.bank_account import BankTransaction
 from src.validators.bank_rule import (
+    MAX_REGEX_INPUT_LENGTH,
     BankRuleCreate,
     BankRuleUpdate,
     BankRuleResponse,
     BankRuleApplyResponse,
     BankRuleLoadDefaultsResponse,
+    is_unsafe_regex,
+    regex_compile_bomb_reason,
+    validate_condition_definition,
 )
 from src.validators.bank import BankTransactionResponse
+
+logger = logging.getLogger(__name__)
+
+#: ``regex`` exposes ``search(..., timeout=)``; the stdlib engine does not,
+#: so a pathological pattern could run until the import was abandoned.  The
+#: package is a declared dependency (M22), not an optional import: the bound
+#: must exist in every deployment, not only where someone installed it.
+REGEX_TIMEOUT_SECONDS = 0.05
+
+
+def _regex_matches(pattern: str, text: Any) -> bool:
+    """Evaluate one user-supplied regex without letting it stall the loop.
+
+    M22 — the matcher runs synchronously inside ``apply_all_pending``'s nested
+    loop.  A pattern is allowed ``REGEX_TIMEOUT_SECONDS`` against one value;
+    a timeout is a NON-match, with a warning, never an exception that aborts
+    the import.  The timeout bounds MATCHING only: a counted repeat is
+    expanded while the pattern is COMPILED, inside the same call, so a
+    compile bomb is refused here before the engine sees it (the write-time
+    checks are the first line; this re-check covers rows written before
+    them).  The timeout remains the bound for patterns no shape check can
+    see, such as ``(a|aa)+$``.
+    """
+    bomb_reason = regex_compile_bomb_reason(pattern)
+    if bomb_reason is not None:
+        logger.warning(
+            "Bank rule regex refused at evaluation time (%s): %.80r",
+            bomb_reason,
+            pattern,
+        )
+        return False
+    if is_unsafe_regex(pattern):
+        logger.warning(
+            "Bank rule regex refused at evaluation time (nested quantifier): %.80r",
+            pattern,
+        )
+        return False
+    haystack = str(text)[:MAX_REGEX_INPUT_LENGTH]
+    try:
+        return bool(
+            regex.search(
+                pattern,
+                haystack,
+                regex.IGNORECASE,
+                timeout=REGEX_TIMEOUT_SECONDS,
+            )
+        )
+    except TimeoutError:
+        logger.warning(
+            "Bank rule regex timed out after %ss; treated as a non-match: %.80r",
+            REGEX_TIMEOUT_SECONDS,
+            pattern,
+        )
+        return False
+    except (regex.error, ValueError) as exc:
+        logger.warning(
+            "Bank rule regex is unusable (%s); treated as a non-match", exc
+        )
+        return False
 
 
 # ---------------------------------------------------------------------------
@@ -115,10 +180,7 @@ class BankRuleService:
         elif operator == "starts_with":
             return str(field_value).lower().startswith(cond_value.lower())
         elif operator == "regex":
-            try:
-                return bool(re.search(cond_value, str(field_value), re.IGNORECASE))
-            except re.error:
-                return False
+            return _regex_matches(cond_value, field_value)
         elif operator == "greater_than":
             try:
                 if rule.condition_field == "amount":
@@ -273,7 +335,19 @@ class BankRuleService:
         db: AsyncSession,
         data: BankRuleCreate,
     ) -> BankRuleResponse:
-        """Create a new bank rule."""
+        """Create a new bank rule.
+
+        The schema already validates the condition; this re-check is the
+        defence for callers that construct the model without validation
+        (``model_construct``, internal scripts) — an unsafe regex must never
+        reach the table where ``apply_all_pending`` will run it (M14).
+        """
+        try:
+            validate_condition_definition(
+                data.condition_field, data.condition_operator, data.condition_value
+            )
+        except ValueError as exc:
+            raise BankRuleServiceError(str(exc), status_code=422) from exc
         rule = BankRule(
             name=data.name,
             condition_field=data.condition_field,
@@ -318,6 +392,24 @@ class BankRuleService:
 
         # Apply partial updates
         update_data = data.model_dump(exclude_unset=True)
+
+        # M14 — validate the CONDITION THE RULE WILL HAVE, not just the fields
+        # in this payload.  Changing only the value can turn a literal into a
+        # regex (or an invalid pattern) while the operator stays in the row.
+        merged_field = update_data.get("condition_field", rule.condition_field)
+        merged_operator = update_data.get("condition_operator", rule.condition_operator)
+        merged_value = update_data.get("condition_value", rule.condition_value)
+        if any(
+            key in update_data
+            for key in ("condition_field", "condition_operator", "condition_value")
+        ):
+            try:
+                validate_condition_definition(
+                    merged_field, merged_operator, merged_value
+                )
+            except ValueError as exc:
+                raise BankRuleServiceError(str(exc), status_code=422) from exc
+
         for key, value in update_data.items():
             setattr(rule, key, value)
 

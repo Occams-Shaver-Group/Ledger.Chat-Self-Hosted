@@ -32,6 +32,38 @@ _config: dict[str, str] = {
 
 _FIELDS = ("api_url", "model", "api_key")
 
+#: The file holds the provider key in direct mode; it must never be readable by
+#: another process merely because the deployment forgot to set a umask (M35).
+CONFIG_FILE_MODE = 0o600
+CONFIG_DIR_MODE = 0o700
+
+
+def _write_private(path: Path, text: str) -> None:
+    """Write ``text`` 0600, creating the parent 0700 (and re-chmod after).
+
+    ``Path.write_text`` honours the process umask, which is typically 022 — the
+    saved config, including a plaintext ``api_key``, would be world-readable.
+    The final chmod also repairs a file that already existed with a wider mode.
+    """
+    parent = path.parent
+    if parent not in (Path(""), Path("."), Path("/")):
+        parent.mkdir(mode=CONFIG_DIR_MODE, parents=True, exist_ok=True)
+        try:
+            parent.chmod(CONFIG_DIR_MODE)
+        except OSError as exc:  # noqa: BLE001 — best effort, the file mode is the control
+            logger.warning("LLM config directory mode not set (%s): %s", parent, exc)
+    # O_CREAT honours this mode only for a NEW file; the chmod below covers an
+    # existing one.
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, CONFIG_FILE_MODE)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+    finally:
+        try:
+            path.chmod(CONFIG_FILE_MODE)
+        except OSError as exc:  # noqa: BLE001
+            logger.warning("LLM config file mode not set (%s): %s", path, exc)
+
 
 def _load_from_disk() -> None:
     if not CONFIG_PATH:
@@ -96,7 +128,7 @@ def update_config(fields: dict[str, str]) -> dict[str, str]:
             _config["api_key"] = ""
         if CONFIG_PATH:
             try:
-                Path(CONFIG_PATH).write_text(json.dumps(_config))
+                _write_private(Path(CONFIG_PATH), json.dumps(_config))
             except OSError as exc:
                 logger.warning("LLM config file unwritable (%s): %s", CONFIG_PATH, exc)
     return dict(_config)

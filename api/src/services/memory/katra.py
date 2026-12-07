@@ -2,9 +2,11 @@
 
 This is the legacy path, kept honest: it delegates to the existing
 `KatraClient` so a deployment that already runs Katra (and the live one does)
-behaves exactly as before. The `user_id` argument is accepted and ignored —
-Katra authenticates with its own identity key and scopes by its configured
-user, not by the ledger's user id.
+behaves exactly as before. The `user_id` argument is the ledger user's uuid and
+is passed through as Katra's identity on both store and recall (M18); a
+per-user call without one is refused by the client instead of being written
+into the shared ``accounting-agent`` identity. Direct callers that omit the
+argument keep the legacy shared identity.
 
 When `KATRA_ENABLED` is false or no URL is set, `enabled` is false and the
 chat service treats it like `none`.
@@ -52,6 +54,7 @@ class KatraMemory:
             role=role,
             content=content,
             metadata=metadata,
+            user_id=user_id,
         )
 
     async def get_recent_events(
@@ -64,4 +67,6 @@ class KatraMemory:
         client = self._get()
         if not client.enabled:
             return []
-        return await client.get_recent_events(session_id, limit=limit)
+        return await client.get_recent_events(
+            session_id, limit=limit, user_id=user_id
+        )

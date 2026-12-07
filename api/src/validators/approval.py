@@ -6,7 +6,7 @@ import uuid
 from datetime import datetime
 from typing import Optional
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, model_validator
 
 
 # ---------------------------------------------------------------------------
@@ -38,12 +38,31 @@ class ApprovalCreate(BaseModel):
         description="Optional reason for the approval request",
     )
 
-    @field_validator("transaction_id", "invoice_id", "vat_return_id", mode="after")
-    @classmethod
-    def at_least_one_entity(cls, v: Optional[uuid.UUID], info) -> Optional[uuid.UUID]:
-        """Ensure at least one of transaction_id, invoice_id, vat_return_id is set."""
-        # We validate at model level that at least one is provided
-        return v
+    @model_validator(mode="after")
+    def at_most_one_entity(self) -> "ApprovalCreate":
+        """A request names ONE row, or none (the direct-request exception).
+
+        The amount and the module permission are read from the named entity;
+        naming two would let one of them supply the amount while the other is
+        the workflow the approval is later matched against. Zero is allowed:
+        a direct request has no row to read, which is the explicit policy
+        exception in ``ApprovalService.create_request``.
+        """
+        named = [
+            ident
+            for ident in (
+                self.transaction_id,
+                self.invoice_id,
+                self.vat_return_id,
+            )
+            if ident is not None
+        ]
+        if len(named) > 1:
+            raise ValueError(
+                "an approval request may reference at most one of "
+                "transaction_id, invoice_id, vat_return_id"
+            )
+        return self
 
 
 # ---------------------------------------------------------------------------

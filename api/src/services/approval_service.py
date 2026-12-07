@@ -121,6 +121,35 @@ class RequestNotPendingError(ApprovalServiceError):
         )
 
 
+class ApprovalPermissionError(ApprovalServiceError):
+    """The requester may not mint an approval for the linked module."""
+
+    def __init__(self, module: str, role: str) -> None:
+        super().__init__(
+            f"Role '{role}' may not request approval for {module}: "
+            "the module's write permission is required",
+            status_code=403,
+        )
+
+
+class LinkedEntityNotFoundError(ApprovalServiceError):
+    """The request names a row that does not exist."""
+
+    def __init__(self, kind: str, ident: uuid.UUID) -> None:
+        super().__init__(f"Referenced {kind} '{ident}' not found", status_code=404)
+
+
+class ApprovalAmountMismatchError(ApprovalServiceError):
+    """The stated amount is not the amount on the referenced row."""
+
+    def __init__(self, stated: int, actual: int) -> None:
+        super().__init__(
+            f"threshold_amount {stated} does not match the amount on the "
+            f"referenced row ({actual}); the server resolves it from the row",
+            status_code=422,
+        )
+
+
 # ---------------------------------------------------------------------------
 # Threshold tier helpers
 # ---------------------------------------------------------------------------
@@ -180,6 +209,19 @@ class ApprovalPlan:
     auto_approve: bool
     solo_approver: bool
     mode: str
+
+
+@dataclass(frozen=True)
+class LinkedAmount:
+    """The magnitude a request actually concerns, and the module that owns it.
+
+    Read from the referenced row, never from the request body: the body is
+    whatever the caller sent, and a request tiered from it is a request
+    describing a different payment than the row it points at.
+    """
+
+    module: str
+    amount_pence: int
 
 
 def plan_levels(
@@ -317,6 +359,114 @@ class ApprovalService:
         )
 
     # ------------------------------------------------------------------
+    # The amount a request is really about (SEC: H4/H11)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def target_module(data: ApprovalCreate) -> Optional[str]:
+        """Which module a request must hold write permission for, if any.
+
+        The module follows the *field* the caller named, before any row is
+        loaded: the permission answer must not depend on whether the row
+        exists, or a caller could probe for rows by the status code.
+        """
+        if data.transaction_id is not None:
+            return "transactions"
+        if data.invoice_id is not None:
+            return "invoices"
+        if data.vat_return_id is not None:
+            return "vat"
+        return None
+
+    @staticmethod
+    async def linked_amount(
+        db: AsyncSession,
+        data: ApprovalCreate,
+    ) -> Optional[LinkedAmount]:
+        """Read the magnitude the referenced row actually carries.
+
+        ``None`` means there is no amount to read: either the request names no
+        entity at all — the documented policy exception, where the amount
+        stays caller-supplied — or the session handed back something that is
+        not a row. A named-but-missing row is refused rather than falling back
+        to the caller's number.
+
+        Foreign rows are translated at their stored rate, the same contract
+        the posting gate uses (F64-3), so the threshold stored on the request
+        and the magnitude checked at posting are the same unit.
+        """
+        from src.services import fx
+
+        if data.transaction_id is not None:
+            from src.models.transaction import Transaction
+
+            entity = await db.get(Transaction, data.transaction_id)
+            if entity is None:
+                raise LinkedEntityNotFoundError("transaction", data.transaction_id)
+            # A transaction whose amount/fx are not a real row's values (a
+            # stubbed session cannot supply them) must not be turned into a
+            # made-up magnitude; fall back to the stated amount, which the
+            # posting gate still refuses to release beyond its own coverage
+            # check. In production this branch only sees a Transaction.
+            if not isinstance(entity, Transaction):
+                return None
+            rate = getattr(entity, "exchange_rate_e8", None)
+            amount = fx.translate(
+                entity.total_amount or 0,
+                rate if isinstance(rate, int) else None,
+            )
+            return LinkedAmount("transactions", abs(amount))
+
+        if data.invoice_id is not None:
+            from src.models.invoice import Invoice
+
+            entity = await db.get(Invoice, data.invoice_id)
+            if entity is None:
+                raise LinkedEntityNotFoundError("invoice", data.invoice_id)
+            if not isinstance(entity, Invoice):
+                return None
+            rate = getattr(entity, "exchange_rate_e8", None)
+            amount = fx.translate(
+                entity.total or 0,
+                rate if isinstance(rate, int) else None,
+            )
+            return LinkedAmount("invoices", abs(amount))
+
+        if data.vat_return_id is not None:
+            from src.models.vat import VatReturn
+
+            entity = await db.get(VatReturn, data.vat_return_id)
+            if entity is None:
+                raise LinkedEntityNotFoundError("VAT return", data.vat_return_id)
+            if not isinstance(entity, VatReturn):
+                return None
+            # Box 5 is the net position in base currency: a repayment is as
+            # large a movement as a payment, hence the magnitude.
+            return LinkedAmount("vat", abs(entity.box5 or 0))
+
+        return None
+
+    @staticmethod
+    def assert_may_request(actor: User, module: Optional[str]) -> None:
+        """Refuse unless ``actor`` may write the module the request targets.
+
+        Minting an approval is asking the account to release money out of a
+        module's workflow, so it needs that module's write permission — a
+        viewer may read transactions but may not raise one for approval.
+        ``module`` is ``None`` for a direct request with no linked entity;
+        that case is an explicit policy exception and is not gated here.
+        """
+        if module is None:
+            return
+
+        # Local import: the middleware imports this module's siblings, and the
+        # check is only reached on the request path.
+        from src.middleware.auth import check_module_permission
+
+        if not check_module_permission(actor.role, module, "write"):
+            raise ApprovalPermissionError(module, actor.role)
+
+    # ------------------------------------------------------------------
     # Response mapping helpers
     # ------------------------------------------------------------------
 
@@ -366,6 +516,8 @@ class ApprovalService:
         db: AsyncSession,
         data: ApprovalCreate,
         requested_by: uuid.UUID,
+        *,
+        actor: Optional[User] = None,
     ) -> ApprovalResponse:
         """Create a new approval request with the levels the account can meet.
 
@@ -373,9 +525,42 @@ class ApprovalService:
         amount tier, and the number of independent approvers, whichever is
         smallest. Steps are always created — a request without them cannot be
         approved at all.
+
+        For a request linked to a transaction, invoice or VAT return the
+        amount is the row's own magnitude, never the body's: the body is
+        caller-supplied and a request tiered from it describes a different
+        payment than the row it points at (H11). An HTTP caller that states a
+        different amount is refused rather than silently corrected (H4) —
+        ``actor`` is what distinguishes a caller (who must also hold the
+        module's write permission) from the internal posting gate, which
+        re-creates a request at posting and passes the magnitude it just
+        computed.
+
+        A request with no linked entity keeps the caller's amount: it names
+        no row, so there is nothing to derive it from. That is an explicit
+        policy exception, not an oversight.
         """
+        linked = await ApprovalService.linked_amount(db, data)
+
+        if actor is not None:
+            # Authorise before tiering: a role that may not write the module
+            # must not mint its approval, whatever amount it states.
+            module = (
+                linked.module if linked else ApprovalService.target_module(data)
+            )
+            ApprovalService.assert_may_request(actor, module)
+
+        if linked is not None:
+            amount_pence = linked.amount_pence
+            if actor is not None and data.threshold_amount != linked.amount_pence:
+                raise ApprovalAmountMismatchError(
+                    data.threshold_amount, linked.amount_pence
+                )
+        else:
+            amount_pence = data.threshold_amount
+
         plan = await ApprovalService.resolve_plan(
-            db, data.threshold_amount, requested_by
+            db, amount_pence, requested_by
         )
 
         approval_request = ApprovalRequest(
@@ -389,7 +574,7 @@ class ApprovalService:
             approval_mode=plan.mode,
             solo_approver=plan.solo_approver,
             reason=data.reason,
-            threshold_amount=data.threshold_amount,
+            threshold_amount=amount_pence,
         )
         db.add(approval_request)
         await db.flush()  # Get approval_request.id

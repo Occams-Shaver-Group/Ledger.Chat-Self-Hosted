@@ -8,7 +8,7 @@ import os
 import uuid
 from typing import Any, Optional
 
-from fastapi import APIRouter, Depends, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, Depends, HTTPException, WebSocket, WebSocketDisconnect
 import logging
 
 logger = logging.getLogger("accounting-api.chat")
@@ -17,7 +17,7 @@ from pydantic import BaseModel
 from src.middleware.auth import get_current_user, require_module_access
 from src.models.user import User
 from src.services import llm_config as llm_cfg
-from src.services.chat_service import ChatService
+from src.services.chat_service import ChatService, ChatSessionOwnershipError
 from src.services.skill_registry import SkillRegistry
 from src.validators.chat import (
     ErrorMessage,
@@ -36,6 +36,22 @@ ws_router = APIRouter(prefix="/api/v1", tags=["Chat"])
 _chat_service = ChatService()
 _registry = SkillRegistry()
 
+#: Cookie chat-ui sets with the API access token (Chat UI server.py).
+#: ``HttpOnly`` means JavaScript cannot read it, and the browser attaches it
+#: to the same-origin WebSocket handshake — so a socket can authenticate
+#: without ever putting the bearer token in a URL (M19).
+_SESSION_COOKIE = os.getenv("CHAT_SESSION_COOKIE", "aa_session")
+
+
+def _query_token_allowed() -> bool:
+    """Whether the deprecated ``?token=`` handshake door is open (M19).
+
+    It is closed by default. A bearer token in a URL is written to proxy
+    access logs, browser history and ``Referer`` headers. ``WS_ALLOW_QUERY_TOKEN=1``
+    re-opens it for a development harness that cannot set a header or cookie.
+    """
+    return os.getenv("WS_ALLOW_QUERY_TOKEN", "0").strip() == "1"
+
 
 # ---------------------------------------------------------------------------
 # WebSocket /ws/chat/{session_id}
@@ -46,17 +62,23 @@ async def _authenticate_websocket(websocket: WebSocket) -> "User | None":
     Router-level ``Depends(get_current_user)`` does not apply to websockets,
     so this endpoint used to accept any socket and run tools for it — the
     same second path around the posting gate as the tool executor (finding
-    20). Browsers cannot set headers on a WebSocket, so the token may arrive
-    as ``?token=`` as well as ``Authorization: Bearer``.
+    20). Identity comes from the ``Authorization: Bearer`` header or the
+    HttpOnly session cookie chat-ui sets; the query-string form is closed
+    unless ``WS_ALLOW_QUERY_TOKEN=1`` (M19).
+
+    A deactivated user is refused like the HTTP dependency refuses one (M34).
     """
     from src.config.database import get_db
     from src.services.auth_service import decode_access_token
 
-    token = websocket.query_params.get("token")
+    token = ""
+    header = websocket.headers.get("authorization", "")
+    if header.lower().startswith("bearer "):
+        token = header[7:].strip()
     if not token:
-        header = websocket.headers.get("authorization", "")
-        if header.lower().startswith("bearer "):
-            token = header[7:]
+        token = (websocket.cookies.get(_SESSION_COOKIE) or "").strip()
+    if not token and _query_token_allowed():
+        token = (websocket.query_params.get("token") or "").strip()
     if not token:
         return None
     try:
@@ -70,7 +92,13 @@ async def _authenticate_websocket(websocket: WebSocket) -> "User | None":
     except (TypeError, ValueError):
         return None
     async for db in get_db():
-        return await db.get(User, user_id)
+        user = await db.get(User, user_id)
+        # M34 — ``get_current_user`` rejects an inactive account; the socket
+        # must not be a second door for an unexpired token issued before the
+        # deactivation.
+        if user is None or not user.is_active:
+            return None
+        return user
     return None
 
 
@@ -80,6 +108,13 @@ async def chat_websocket(websocket: WebSocket, session_id: str) -> None:
     user = await _authenticate_websocket(websocket)
     if user is None:
         await websocket.close(code=4401)
+        return
+    # H1 — a session id belongs to the user who claimed it. Refuse before
+    # accepting so a second user cannot continue someone else's conversation.
+    try:
+        await _chat_service.claim_session(session_id, user.id)
+    except ChatSessionOwnershipError:
+        await websocket.close(code=4403)
         return
     await websocket.accept()
     PROCESSING_TIMEOUT = float(os.getenv("WS_PROCESSING_TIMEOUT", "120"))
@@ -275,9 +310,14 @@ async def chat_message(
         result = await _chat_service.process_message(
             body.session_id, body.message, user_id=current_user.id
         )
+    except ChatSessionOwnershipError:
+        # H1 — another user already owns this client-supplied session id.
+        raise HTTPException(
+            status_code=403,
+            detail="Chat session belongs to another user",
+        )
     except Exception as exc:
         logger.error("Chat processing failed (session %s): %s", body.session_id, exc)
-        from fastapi import HTTPException
         raise HTTPException(status_code=502, detail=f"LLM processing failed: {exc}")
     return ChatMessageResponse(
         session_id=result["session_id"],

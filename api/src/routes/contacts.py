@@ -5,7 +5,15 @@ from __future__ import annotations
 import uuid
 from typing import Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
+from fastapi import (
+    APIRouter,
+    Depends,
+    HTTPException,
+    Query,
+    Request,
+    Response,
+    status,
+)
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.config.database import get_db
@@ -17,6 +25,10 @@ from src.services.contact_service import (
     ContactService,
     ContactServiceError,
 )
+from src.services.entity_service import (
+    AmbiguousEntityError,
+    resolve_entity_scope,
+)
 from src.validators.contact import (
     ContactCreate,
     ContactListResponse,
@@ -27,6 +39,28 @@ from src.validators.contact import (
 )
 
 router = APIRouter(prefix="/api/v1/contacts", tags=["Contacts"])
+
+#: The entity context a proxying front end sets for the selected company.
+#: It is a transport for the same explicit id a caller may send as
+#: ``?entity_id=``; the request body is never a source of scope.
+ENTITY_HEADER = "x-entity-id"
+
+
+def _header_entity_id(request: Request) -> Optional[uuid.UUID]:
+    """The ``X-Entity-Id`` context header, or None when it is absent."""
+    raw = request.headers.get(ENTITY_HEADER)
+    if not raw or not raw.strip():
+        return None
+    try:
+        return uuid.UUID(raw.strip())
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "type": "invalid_entity_id",
+                "message": f"X-Entity-Id '{raw}' is not a UUID",
+            },
+        ) from exc
 
 
 # ---------------------------------------------------------------------------
@@ -42,12 +76,43 @@ router = APIRouter(prefix="/api/v1/contacts", tags=["Contacts"])
 )
 async def create_contact(
     data: ContactCreate,
+    request: Request,
+    entity_id: Optional[uuid.UUID] = Query(
+        None,
+        description=(
+            "The company whose book receives the card (Kolega H2). The "
+            "Contacts panel sends the selected company as this query "
+            "parameter or as the X-Entity-Id header; a body that names a "
+            "different company is refused."
+        ),
+    ),
     db: AsyncSession = Depends(get_db),
 ) -> ContactResponse:
     """Create a new contact. Name, email, and VAT number must be unique
-    within the contact's company (issue #6 — ``entity_id`` in the body)."""
+    within the contact's company (issue #6 — ``entity_id`` in the body).
+
+    The resolved selected company — the query's ``entity_id`` or
+    ``X-Entity-Id`` header, else the single active company — is the ONLY
+    write target.  The body's ``entity_id`` is IGNORED: a body naming
+    another company cannot win (Kolega H2).  More than one active company
+    with no explicit id is the same fail-loud 409 the orchestrator answers,
+    never a silent pick."""
     try:
-        return await ContactService.create_contact(db, data)
+        scope_id = await resolve_entity_scope(
+            db, entity_id if entity_id is not None else _header_entity_id(request)
+        )
+    except AmbiguousEntityError as exc:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "type": exc.error_type or "ambiguous_entity",
+                "message": exc.message,
+            },
+        )
+    try:
+        return await ContactService.create_contact(
+            db, data, entity_id=scope_id
+        )
     except ContactServiceError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message)
 

@@ -47,6 +47,41 @@ def _choice(value: str, field_name: str) -> str:
 _FISCAL_YEAR_RE = re.compile(r"^(\d{2})-(\d{2})$")
 
 
+#: The only characters a Formance ledger name may contain (Kolega M31).
+#: ``ledger_name`` is spliced into URL paths such as
+#: ``{base}/{ledger}/transactions``; a name with ``/``, ``..`` or a query
+#: character re-points the request at a different Formance resource. The
+#: same shape the auto-derived ``entity-<hex>`` name already has.
+_LEDGER_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+
+#: Ledger names the platform owns and a company must never claim. ``main`` is
+#: the legacy/global ledger the pre-entity rows are mirrored to; an entity
+#: attaching to it would merge its book (and its parity check) with every
+#: unscoped row.
+RESERVED_LEDGER_NAMES = frozenset({"main"})
+
+
+def validate_ledger_name(value: str) -> str:
+    """Return ``value`` if it is a safe, unreserved ledger name; else raise.
+
+    One rule for the API schema (:class:`EntityCreate`) and for the service
+    that writes the column: a value that never passes through pydantic (a
+    script, a test double, a future caller) must hit the same refusal.
+    """
+    if not _LEDGER_NAME_RE.fullmatch(value):
+        raise ValueError(
+            "ledger_name must match ^[a-z0-9][a-z0-9_-]{0,63}$ "
+            "(lower-case letters, digits, '_' and '-'; it becomes a URL path "
+            "segment in the Formance ledger)"
+        )
+    if value in RESERVED_LEDGER_NAMES:
+        raise ValueError(
+            f"ledger_name '{value}' is reserved for the platform's global "
+            "ledger; choose another name"
+        )
+    return value
+
+
 def _fiscal_year_format(value: str) -> str:
     """Return a validated ``MM-DD`` or raise.
 
@@ -126,6 +161,19 @@ class EntityCreate(BaseModel):
     @classmethod
     def _valid_jurisdiction(cls, v: str) -> str:
         return _jurisdiction(v)
+
+    @field_validator("ledger_name", mode="after")
+    @classmethod
+    def _valid_ledger_name(cls, v: Optional[str]) -> Optional[str]:
+        """Constrain the Formance ledger name (Kolega M31).
+
+        An omitted or blank value still means "derive it from the entity's
+        id", exactly as before. A supplied one must be a safe URL path
+        segment and must not claim a reserved platform ledger.
+        """
+        if v is None or not v.strip():
+            return None
+        return validate_ledger_name(v)
 
     @model_validator(mode="after")
     def _apply_jurisdiction_profile(self) -> EntityCreate:

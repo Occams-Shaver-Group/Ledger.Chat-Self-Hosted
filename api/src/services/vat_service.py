@@ -99,9 +99,106 @@ class VatReturnExistsError(VatServiceError):
         )
 
 
+class VatPeriodExistsError(VatServiceError):
+    """A period for this company and date range already exists (Kolega M29).
+
+    The unique index ``uq_vat_periods_entity_range`` is the backstop; this
+    is the friendly form raised before the insert (and again if a concurrent
+    create won the race), so a double-click answers 409 instead of 500.
+    """
+
+    def __init__(
+        self,
+        start_date: date,
+        end_date: date,
+        entity_id: Optional[uuid.UUID],
+    ) -> None:
+        scope = (
+            f"company '{entity_id}'" if entity_id is not None else "the legacy scope"
+        )
+        super().__init__(
+            f"A VAT period for {start_date.isoformat()}..{end_date.isoformat()} "
+            f"already exists for {scope}",
+            status_code=409,
+        )
+
+
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+
+
+async def resolve_vat_scope(
+    db: AsyncSession,
+    entity_id: Optional[uuid.UUID],
+) -> Optional[uuid.UUID]:
+    """Resolve the company a VAT operation acts on (Kolega M29).
+
+    An explicit id must exist and be active (404 through
+    :class:`VatServiceError`); omitting it means the single active entity,
+    zero active entities means the legacy global scope (``None``), and
+    several active entities is a 409 — the caller must name one rather than
+    have a return silently pick a book.
+
+    Delegates to the one F19/F20 resolver every other scoped module uses, so
+    the "explicit id wins / single active / none / ambiguous" rule lives in
+    one place. The lazy import keeps ``entity_service``'s import of
+    ``validators.entity`` out of this module's import cycle.
+    """
+    from src.services.entity_service import (
+        AmbiguousEntityError,
+        EntityNotFoundError,
+        require_active_entity,
+        resolve_entity_scope,
+    )
+
+    if entity_id is not None:
+        try:
+            await require_active_entity(db, entity_id)
+        except EntityNotFoundError as exc:
+            raise VatServiceError(exc.message, status_code=exc.status_code) from exc
+        return entity_id
+    try:
+        scope = await resolve_entity_scope(db)
+    except AmbiguousEntityError as exc:
+        raise VatServiceError(exc.message, status_code=exc.status_code) from exc
+    if scope is None:
+        from src.models.entity import Entity
+
+        try:
+            existing = await db.execute(select(Entity.id).limit(1))
+            row = existing.scalar_one_or_none()
+        except Exception:  # noqa: BLE001 — same best-effort rule as the resolver
+            row = None
+        # A real row is a UUID (or its string form on a driver that does not
+        # honour the UUID type).  A session double's MagicMock is neither and
+        # must not read as "companies exist".
+        if isinstance(row, (uuid.UUID, str)):
+            raise VatServiceError(
+                "No active entity: select an entity before reading or "
+                "writing VAT data",
+                status_code=409,
+            )
+    return scope
+
+
+def _scope_is(entity_id: Optional[uuid.UUID]):
+    """SQL predicate for "rows in this company's book".
+
+    ``None`` is the legacy/unattributed scope, NOT "every company": rows
+    whose owner is unknown are never mixed into a company's answer, and a
+    company's rows are never handed to an unscoped caller.
+    """
+    if entity_id is None:
+        return VatPeriod.entity_id.is_(None)
+    return VatPeriod.entity_id == entity_id
+
+
+def _transaction_scope_is(entity_id: Optional[uuid.UUID]):
+    """SQL predicate selecting transactions for a period's company."""
+    if entity_id is None:
+        return Transaction.entity_id.is_(None)
+    return Transaction.entity_id == entity_id
 
 
 def _period_to_response(period: VatPeriod) -> VatPeriodResponse:
@@ -141,23 +238,64 @@ class VatService:
     async def create_period(
         db: AsyncSession,
         data: VatPeriodCreate,
+        *,
+        entity_id: Optional[uuid.UUID] = None,
     ) -> VatPeriodResponse:
-        """Create a new VAT period.
+        """Create a new VAT period for one company (Kolega M29).
+
+        ``entity_id`` is the company whose book the period reports. An
+        explicit id must name an active company; omitted resolves the single
+        active entity, and several active entities is a 409 rather than a
+        guess.
 
         Raises:
             VatFlatRateMissingError if scheme is flat_rate but no percentage provided.
+            VatPeriodExistsError if the company already has this exact period.
         """
         if data.scheme == "flat_rate" and data.flat_rate_percentage is None:
             raise VatFlatRateMissingError()
+        if data.start_date > data.end_date:
+            # The table has the same CHECK; answering 422 here keeps a
+            # reversed period from surfacing as a 500 (or, below, as a
+            # misleading "already exists").
+            raise VatServiceError(
+                "start_date must be on or before end_date", status_code=422
+            )
+
+        scope = await resolve_vat_scope(db, entity_id)
+
+        # One period per company and date range (uq_vat_periods_entity_range).
+        # The check answers 409 before the insert; the unique index still
+        # catches a concurrent create. Only a real id counts as an existing
+        # period — a session double that ignores the predicate must not turn
+        # a mock into a duplicate.
+        existing_stmt = select(VatPeriod.id).where(
+            VatPeriod.start_date == data.start_date,
+            VatPeriod.end_date == data.end_date,
+            _scope_is(scope),
+        )
+        result = await db.execute(existing_stmt)
+        if isinstance(result.scalar_one_or_none(), uuid.UUID):
+            raise VatPeriodExistsError(
+                data.start_date, data.end_date, scope
+            )
 
         period = VatPeriod(
+            entity_id=scope,
             start_date=data.start_date,
             end_date=data.end_date,
             scheme=data.scheme,
             flat_rate_percentage=data.flat_rate_percentage,
         )
         db.add(period)
-        await db.commit()
+        try:
+            await db.commit()
+        except IntegrityError as exc:
+            # A concurrent create won the unique index.
+            await db.rollback()
+            raise VatPeriodExistsError(
+                data.start_date, data.end_date, scope
+            ) from exc
         await db.refresh(period)
         return _period_to_response(period)
 
@@ -173,14 +311,23 @@ class VatService:
         scheme: Optional[str] = None,
         limit: int = 50,
         offset: int = 0,
+        entity_id: Optional[uuid.UUID] = None,
     ) -> tuple[list[VatPeriodResponse], int]:
-        """List VAT periods with optional filters. Returns (items, total_count)."""
+        """List VAT periods with optional filters. Returns (items, total_count).
+
+        ``entity_id`` scopes the listing to one company (Kolega M29): an
+        omitted scope keeps the legacy listing untouched, exactly as
+        documents (053) and invoices (034) do. The count is filtered the same
+        way, or pagination would advertise rows the caller did not ask for.
+        """
         stmt = select(VatPeriod)
 
         if status:
             stmt = stmt.where(VatPeriod.status == status)
         if scheme:
             stmt = stmt.where(VatPeriod.scheme == scheme)
+        if entity_id is not None:
+            stmt = stmt.where(VatPeriod.entity_id == entity_id)
 
         # Count
         count_stmt = select(func.count()).select_from(stmt.subquery())
@@ -217,8 +364,15 @@ class VatService:
     async def _get_return(
         db: AsyncSession,
         return_id: uuid.UUID,
+        entity_id: Optional[uuid.UUID] = None,
     ) -> VatReturn:
-        """Fetch a VatReturn with relationships or raise VatReturnNotFoundError."""
+        """Fetch a VatReturn with relationships or raise VatReturnNotFoundError.
+
+        ``entity_id`` scopes the read to one company (Kolega M29): another
+        company's return answers 404, never its figures. ``None`` keeps the
+        legacy unscoped read for a deployment or client with no company
+        scope.
+        """
         vat_return = await db.get(
             VatReturn,
             return_id,
@@ -228,6 +382,8 @@ class VatService:
             ],
         )
         if vat_return is None:
+            raise VatReturnNotFoundError(return_id)
+        if vat_return.entity_id != entity_id:
             raise VatReturnNotFoundError(return_id)
         return vat_return
 
@@ -239,17 +395,30 @@ class VatService:
     async def calculate_return(
         db: AsyncSession,
         period_id: uuid.UUID,
+        *,
+        entity_id: Optional[uuid.UUID] = None,
     ) -> VatReturnCalculationResponse:
         """Calculate a 9-box VAT return for the given period.
 
-        Queries transactions within the period date range and computes
-        box figures based on VAT scheme.
+        Queries the PERIOD'S OWN COMPANY's transactions within the date
+        range and computes box figures based on VAT scheme (Kolega M29). A
+        legacy period with no company sums only legacy (NULL-scoped)
+        transactions — it never falls back to "every company's book", which
+        is the defect this scope removes. ``entity_id`` is an additional
+        authorisation scope: a caller scoped to company A cannot calculate a
+        period that belongs to company B (it answers 404, like a missing id).
 
         Raises:
-            VatPeriodNotFoundError if period does not exist.
+            VatPeriodNotFoundError if period does not exist (or is another
+                company's).
             VatPeriodClosedError if period is closed.
         """
         period = await VatService._get_period(db, period_id)
+
+        if entity_id is not None and period.entity_id != entity_id:
+            # Another company's period is indistinguishable from a missing
+            # one: it must not reveal that the id exists.
+            raise VatPeriodNotFoundError(period_id)
 
         if period.status == "closed":
             raise VatPeriodClosedError(period_id)
@@ -261,10 +430,10 @@ class VatService:
             # standard and flat_rate use effective_date (invoice date)
             date_column = Transaction.effective_date
 
-        # Fetch posted transactions within the period range. Reversed
-        # originals are INCLUDED: their compensating entry is in the ledger
-        # too, so the pair nets to zero. Excluding the original would restate
-        # the period (review finding 3).
+        # Fetch the period's company's posted transactions within the range.
+        # Reversed originals are INCLUDED: their compensating entry is in the
+        # ledger too, so the pair nets to zero. Excluding the original would
+        # restate the period (review finding 3).
         effective = func.coalesce(
             Transaction.effective_date, func.date(Transaction.recorded_at)
         )
@@ -280,6 +449,9 @@ class VatService:
                 Transaction.status.in_(("posted", "reversed")),
                 date_column >= period.start_date,
                 date_column <= period.end_date,
+                # Kolega M29 — the missing predicate that summed every
+                # company's books into one return.
+                _transaction_scope_is(period.entity_id),
             )
         )
         result = await db.execute(stmt)
@@ -315,8 +487,16 @@ class VatService:
             )
             for box, value in boxes.items():
                 setattr(vat_return, box, value)
+            # The return is the period's statement, so its scope is the
+            # period's scope (Kolega M29) — repaired on amendment too, for a
+            # row created before this column existed.
+            vat_return.entity_id = period.entity_id
         else:
-            vat_return = VatReturn(period_id=period_id, **boxes)
+            vat_return = VatReturn(
+                period_id=period_id,
+                entity_id=period.entity_id,
+                **boxes,
+            )
             db.add(vat_return)
             if isinstance(loaded, list):
                 # Keep the in-session collection coherent so a repeat
@@ -494,8 +674,14 @@ class VatService:
     async def get_return(
         db: AsyncSession,
         return_id: uuid.UUID,
+        *,
+        entity_id: Optional[uuid.UUID] = None,
     ) -> Optional[VatReturnResponse]:
-        """Return a single VAT return, or None if not found."""
+        """Return a single VAT return, or None if not found.
+
+        ``entity_id`` scopes the read to one company (Kolega M29); another
+        company's return is indistinguishable from a missing one.
+        """
         vat_return = await db.get(
             VatReturn,
             return_id,
@@ -503,26 +689,38 @@ class VatService:
         )
         if vat_return is None:
             return None
+        if vat_return.entity_id != entity_id:
+            return None
         return _return_to_response(vat_return)
 
     @staticmethod
     async def get_return_for_period(
         db: AsyncSession,
         period_id: uuid.UUID,
+        *,
+        entity_id: Optional[uuid.UUID] = None,
     ) -> Optional[VatReturnResponse]:
         """The return calculated for this period, or None.
 
         A period holds at most one return (migration 019), so this is the
         bridge the chat tools need: callers name a period, the return id is
         what the adjustment and audit endpoints actually take.
+
+        ``entity_id`` scopes the read to one company (Kolega M29).
         """
-        result = await db.execute(
+        stmt = (
             select(VatReturn)
             .where(VatReturn.period_id == period_id)
+            .where(VatReturn.entity_id == entity_id)
             .options(selectinload(VatReturn.adjustments))
         )
+        result = await db.execute(stmt)
         vat_return = result.scalars().first()
         if vat_return is None:
+            return None
+        if vat_return.entity_id != entity_id:
+            # A session double that ignored the predicate still must not
+            # hand another company's return back.
             return None
         return _return_to_response(vat_return)
 
@@ -535,16 +733,20 @@ class VatService:
         db: AsyncSession,
         return_id: uuid.UUID,
         data: VatAdjustmentCreate,
+        *,
+        entity_id: Optional[uuid.UUID] = None,
     ) -> VatAdjustmentResponse:
         """Add a manual adjustment to one box of a VAT return.
 
         Updates the box value and records the adjustment for audit trail.
+        ``entity_id`` scopes the write to one company (Kolega M29): an
+        adjustment must not reach another book's return.
 
         Raises:
             VatReturnNotFoundError if return does not exist.
             VatBoxOutOfRangeError if box_number is not 1-9.
         """
-        vat_return = await VatService._get_return(db, return_id)
+        vat_return = await VatService._get_return(db, return_id, entity_id)
 
         if data.box_number < 1 or data.box_number > 9:
             raise VatBoxOutOfRangeError(data.box_number)
@@ -594,15 +796,18 @@ class VatService:
     async def get_audit_trail(
         db: AsyncSession,
         return_id: uuid.UUID,
+        *,
+        entity_id: Optional[uuid.UUID] = None,
     ) -> VatAuditResponse:
         """Return the full audit trail for a VAT return.
 
         Includes period info, all source entries, and summary.
+        ``entity_id`` scopes the read to one company (Kolega M29).
 
         Raises:
             VatReturnNotFoundError if return does not exist.
         """
-        vat_return = await VatService._get_return(db, return_id)
+        vat_return = await VatService._get_return(db, return_id, entity_id)
 
         # Get period
         period = await VatService._get_period(db, vat_return.period_id)

@@ -269,6 +269,32 @@ async def test_a_missing_template_fails_loudly_in_the_row(monkeypatch) -> None:
     assert "template" in (schedule.last_error or "").lower()
 
 
+@pytest.mark.asyncio
+async def test_a_refused_recipient_stops_the_row_being_reselected(
+    monkeypatch,
+) -> None:
+    """M23 — a refused recipient is permanent, so it must leave the due set.
+
+    Leaving the row ACTIVE and due made ``run_due`` run_schedule it on every
+    tick: a refusal log every minute, forever, for an address that can never
+    become deliverable. The row is deactivated and records why.
+    """
+    monkeypatch.setenv("REPORT_RECIPIENT_ALLOWLIST", "example.com")
+    schedule = _schedule(recipient_email="attacker@outside-mail.net")
+    db = _db(_template(), schedule)
+
+    result = await SchedulerService.run_schedule(db, schedule, now=NOW)
+
+    assert result["status"] == STATUS_FAILED
+    assert "refused recipient" in (result["error"] or "")
+    assert schedule.last_status == STATUS_FAILED
+    assert "REPORT_RECIPIENT_ALLOWLIST" in (schedule.last_error or "")
+    # due_schedules selects is_active rows only: deactivation stops the loop.
+    assert schedule.is_active is False
+    # Nothing was generated, mailed, or counted as a run.
+    assert schedule.run_count == 0
+
+
 # ---------------------------------------------------------------------------
 # run_due
 # ---------------------------------------------------------------------------

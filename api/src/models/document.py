@@ -40,6 +40,15 @@ class Document(Base):
         primary_key=True,
         server_default=text("gen_random_uuid()"),
     )
+    entity_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("entities.id", ondelete="SET NULL"),
+        nullable=True,
+        comment=(
+            "The company whose book owns this document (Kolega H8); NULL = "
+            "legacy/unattached"
+        ),
+    )
     filename: Mapped[str] = mapped_column(
         String(255),
         nullable=False,
@@ -112,6 +121,7 @@ class Document(Base):
     )
 
     __table_args__ = (
+        Index("ix_documents_entity_id", "entity_id"),
         Index("ix_documents_status", "status"),
         Index("ix_documents_created_at", "created_at"),
         Index("ix_documents_transaction_id", "transaction_id"),

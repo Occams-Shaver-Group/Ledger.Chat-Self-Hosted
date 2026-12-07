@@ -24,6 +24,7 @@ from src.validators.recurring import (
     RecurringInvoiceDetail,
     RecurringInvoiceItem,
     RecurringTemplateCreate,
+    RecurringTemplateResponse,
     RecurringTransactionDetail,
 )
 
@@ -637,3 +638,242 @@ def test_validate_detail_missing_for_invoice() -> None:
             next_run_date=TODAY,
             end_type="never",
         )
+
+
+# ---------------------------------------------------------------------------
+# M26 — a template names the company it books to (create/update)
+# ---------------------------------------------------------------------------
+
+
+def _entity(
+    entity_id: uuid.UUID | None = None,
+    *,
+    is_active: bool = True,
+    currency: str = "GBP",
+):
+    from types import SimpleNamespace
+
+    return SimpleNamespace(
+        id=entity_id or uuid.uuid4(),
+        currency=currency,
+        is_active=is_active,
+    )
+
+
+def _named_entity_id(data: RecurringTemplateCreate, entity_id: uuid.UUID) -> RecurringTemplateCreate:
+    """A copy of ``data`` that explicitly names ``entity_id``."""
+    return data.model_copy(update={"entity_id": entity_id})
+
+
+def _record_adds(mock_db: AsyncMock) -> list:
+    added: list = []
+    original_add = mock_db.add
+
+    def _add(obj):
+        added.append(obj)
+        original_add(obj)
+
+    mock_db.add = _add
+    return added
+
+
+def _entity_lookup(entity):
+    """``db.get`` for (Account, ...) plus the entity the request names."""
+    async def _get(model, ident, **kwargs):
+        from src.models.entity import Entity
+
+        if model is Entity:
+            return entity if entity is not None and ident == entity.id else None
+        return None
+
+    return _get
+
+
+def test_the_create_schema_keeps_a_supplied_entity_id() -> None:
+    """M26 — Pydantic used to drop the field, so API-created rows were NULL."""
+    entity_id = uuid.uuid4()
+
+    data = RecurringTemplateCreate(
+        name="Rent",
+        template_type="transaction",
+        frequency="monthly",
+        next_run_date=TODAY,
+        entity_id=entity_id,
+        transaction_detail=RecurringTransactionDetail(
+            description="Rent",
+            debit_account_id=uuid.uuid4(),
+            credit_account_id=uuid.uuid4(),
+            amount_pence=1000,
+        ),
+    )
+
+    assert data.entity_id == entity_id
+    assert "entity_id" in data.model_fields_set
+
+
+def test_the_response_schema_carries_the_entity_scope() -> None:
+    assert "entity_id" in RecurringTemplateResponse.model_fields
+
+
+@pytest.mark.asyncio
+async def test_create_persists_the_named_entity(
+    mock_db: AsyncMock,
+    sample_transaction_create: RecurringTemplateCreate,
+    bank_account: Account,
+    expense_account: Account,
+) -> None:
+    entity = _entity()
+    data = _named_entity_id(sample_transaction_create, entity.id)
+    added = _record_adds(mock_db)
+
+    async def _get(model, ident, **kwargs):
+        from src.models.entity import Entity
+
+        if model is Entity:
+            return entity if ident == entity.id else None
+        return {
+            (Account, expense_account.id): expense_account,
+            (Account, bank_account.id): bank_account,
+        }.get((model, ident))
+
+    mock_db.get = _get
+
+    result = await RecurringService.create_template(mock_db, data)
+
+    template = next(obj for obj in added if isinstance(obj, RecurringTemplate))
+    assert template.entity_id == entity.id
+    assert result.entity_id == entity.id
+
+
+@pytest.mark.asyncio
+async def test_create_refuses_an_unknown_entity(
+    mock_db: AsyncMock,
+    sample_transaction_create: RecurringTemplateCreate,
+) -> None:
+    """An unknown entity is a 404/409, never a foreign-key 500."""
+    from fastapi import HTTPException
+
+    data = _named_entity_id(sample_transaction_create, uuid.uuid4())
+    mock_db.get = AsyncMock(return_value=None)
+
+    with pytest.raises(HTTPException) as exc_info:
+        await RecurringService.create_template(mock_db, data)
+
+    assert exc_info.value.status_code in (404, 409)
+
+
+@pytest.mark.asyncio
+async def test_create_refuses_an_inactive_entity(
+    mock_db: AsyncMock,
+    sample_transaction_create: RecurringTemplateCreate,
+) -> None:
+    from fastapi import HTTPException
+
+    entity = _entity(is_active=False)
+    data = _named_entity_id(sample_transaction_create, entity.id)
+    mock_db.get = _entity_lookup(entity)
+
+    with pytest.raises(HTTPException) as exc_info:
+        await RecurringService.create_template(mock_db, data)
+
+    assert exc_info.value.status_code == 409
+
+
+def _existing_template(entity_id: uuid.UUID | None = None) -> RecurringTemplate:
+    return RecurringTemplate(
+        id=uuid.uuid4(),
+        entity_id=entity_id,
+        name="Monthly Rent",
+        template_type="transaction",
+        frequency="monthly",
+        next_run_date=TODAY,
+        end_type="never",
+        is_active=True,
+        run_count=0,
+        created_at=NOW,
+        updated_at=NOW,
+    )
+
+
+def _update_lookup(template: RecurringTemplate, entity):
+    async def _get(model, ident, **kwargs):
+        from src.models.entity import Entity
+
+        if model is RecurringTemplate:
+            return template if ident == template.id else None
+        if model is Entity:
+            return entity if entity is not None and ident == entity.id else None
+        return None
+
+    return _get
+
+
+@pytest.mark.asyncio
+async def test_update_refuses_an_unknown_entity(
+    mock_db: AsyncMock,
+    sample_transaction_create: RecurringTemplateCreate,
+) -> None:
+    from fastapi import HTTPException
+
+    template = _existing_template()
+    data = _named_entity_id(sample_transaction_create, uuid.uuid4())
+    mock_db.get = _update_lookup(template, None)
+
+    with pytest.raises(HTTPException) as exc_info:
+        await RecurringService.update_template(mock_db, template.id, data)
+
+    assert exc_info.value.status_code in (404, 409)
+
+
+@pytest.mark.asyncio
+async def test_update_refuses_an_inactive_entity(
+    mock_db: AsyncMock,
+    sample_transaction_create: RecurringTemplateCreate,
+) -> None:
+    from fastapi import HTTPException
+
+    entity = _entity(is_active=False)
+    template = _existing_template()
+    data = _named_entity_id(sample_transaction_create, entity.id)
+    mock_db.get = _update_lookup(template, entity)
+
+    with pytest.raises(HTTPException) as exc_info:
+        await RecurringService.update_template(mock_db, template.id, data)
+
+    assert exc_info.value.status_code == 409
+
+
+@pytest.mark.asyncio
+async def test_update_without_entity_id_keeps_the_existing_scope(
+    mock_db: AsyncMock,
+    sample_transaction_create: RecurringTemplateCreate,
+    bank_account: Account,
+    expense_account: Account,
+) -> None:
+    """A body that omits the field must not wipe the company already named."""
+    existing = uuid.uuid4()
+    template = _existing_template(entity_id=existing)
+    mock_db.get = AsyncMock(return_value=template)
+
+    result = await RecurringService.update_template(
+        mock_db, template.id, sample_transaction_create
+    )
+
+    assert template.entity_id == existing
+    assert result.entity_id == existing
+
+
+@pytest.mark.asyncio
+async def test_update_naming_an_entity_sets_it(
+    mock_db: AsyncMock,
+    sample_transaction_create: RecurringTemplateCreate,
+) -> None:
+    entity = _entity()
+    template = _existing_template()
+    data = _named_entity_id(sample_transaction_create, entity.id)
+    mock_db.get = _update_lookup(template, entity)
+
+    result = await RecurringService.update_template(mock_db, template.id, data)
+
+    assert template.entity_id == entity.id
+    assert result.entity_id == entity.id

@@ -175,6 +175,19 @@ def tool_access(skill_id: str) -> str:
     return "read" if skill_id in _READ_ONLY_TOOLS else "write"
 
 
+#: Tools that are ADMINISTRATIVE acts, not bookkeeping (M23).
+#:
+#: Creating a scheduled report is a standing order to mail P&L or
+#: balance-sheet data to an address of the caller's choosing. ``tools:write``
+#: is held by accountants and the ``reports`` module grants write to every
+#: authenticated role, so neither matrix says who may do it. The owner/admin
+#: pair does — and this check is an authorisation boundary, so it runs
+#: regardless of ``PERMISSION_MODE`` (that switch governs the module matrix,
+#: not "may this role perform this act at all").
+_ADMIN_ONLY_TOOLS: frozenset[str] = frozenset({"report.schedule"})
+_ADMIN_ROLES: frozenset[str] = frozenset({"owner", "admin"})
+
+
 # Tools whose handler takes the authenticated user as a third argument.
 # Everything that moves money is in here: the handler can then apply the
 # posting gate and attribute the draft (review finding 20).
@@ -288,6 +301,30 @@ class ToolExecutor:
     # public API
     # ------------------------------------------------------------------
     @staticmethod
+    async def _caller_role(
+        db: AsyncSession,
+        skill_id: str,
+        user_id: uuid.UUID | None,
+        user_role: str | None,
+    ) -> str | None:
+        """The caller's role, resolved from the database when not supplied."""
+        if user_role is not None:
+            return user_role.lower() if isinstance(user_role, str) else user_role
+        if user_id is None:
+            return None
+        # Resolve it rather than trust the caller's silence. A caller that
+        # forgot to pass a role gets the truth, not a free pass.
+        from src.models.user import User
+
+        try:
+            user = await db.get(User, user_id)
+        except Exception:  # noqa: BLE001 — an unreadable user is not a role
+            logger.warning("tool %s: user lookup failed", skill_id, exc_info=True)
+            user = None
+        role = getattr(user, "role", None)
+        return role.lower() if isinstance(role, str) else role
+
+    @staticmethod
     async def _refuse_unauthorised(
         db: AsyncSession,
         skill_id: str,
@@ -302,6 +339,11 @@ class ToolExecutor:
         ``PERMISSION_MODE`` exactly as the routes do — ``off`` adds nothing,
         ``log`` records a would-be denial and allows, ``enforce`` refuses — so
         one environment variable describes the whole deployment's posture.
+
+        M23 — an administrative tool additionally requires owner/admin. That
+        check is above the ``PERMISSION_MODE`` switch on purpose: ``off``
+        turns off the module matrix during a rollout, not the rule that an
+        accountant may not set up a standing delivery of the accounts.
         """
         from src.middleware.auth import check_module_permission
         from src.middleware.permissions import permission_mode, record_would_be_denial
@@ -326,26 +368,21 @@ class ToolExecutor:
                 "type": "unauthenticated_tool",
             }
 
+        role = await ToolExecutor._caller_role(db, skill_id, user_id, user_role)
+
+        if skill_id in _ADMIN_ONLY_TOOLS and role not in _ADMIN_ROLES:
+            return {
+                "success": False,
+                "error": (
+                    f"{skill_id} is an administrative tool; it requires an "
+                    f"owner or admin, and role {role!r} does not hold either"
+                ),
+                "type": "permission_denied",
+            }
+
         mode = permission_mode()
         if mode == "off":
             return None
-
-        role = user_role
-        if role is None and user_id is not None:
-            # Resolve it rather than trust the caller's silence. A caller
-            # that forgot to pass a role gets the truth, not a free pass.
-            from src.models.user import User
-
-            try:
-                user = await db.get(User, user_id)
-            except Exception:  # noqa: BLE001 — an unreadable user is not a role
-                logger.warning(
-                    "tool %s: user lookup failed", skill_id, exc_info=True
-                )
-                user = None
-            role = getattr(user, "role", None)
-            if isinstance(role, str):
-                role = role.lower()
 
         # A role we cannot read as a string grants nothing.
         if isinstance(role, str) and check_module_permission(role, "tools", access):
@@ -1294,6 +1331,25 @@ async def _invoice_overdue(db: AsyncSession, params: dict) -> Any:
 
 # ── VAT ─────────────────────────────────────────────────────────────
 
+async def _vat_entity_scope(db: AsyncSession, params: dict) -> Any:
+    """The company a VAT tool acts on (Kolega M29).
+
+    An explicit ``entity_id`` wins and must name an active company; omitted
+    resolves the single active entity, and several active entities is a
+    refusal rather than a guess — the same rule the VAT routes apply. A VAT
+    return is one company's statement, so a multi-company deployment must say
+    which book the tool is reading or amending.
+    """
+    from src.services.vat_service import VatServiceError, resolve_vat_scope
+
+    raw = params.get("entity_id")
+    try:
+        return await resolve_vat_scope(db, uuid.UUID(str(raw)) if raw else None)
+    except (VatServiceError, ValueError) as exc:
+        message = getattr(exc, "message", str(exc))
+        raise ToolExecutorError(message) from exc
+
+
 async def _vat_preview_return(db: AsyncSession, params: dict) -> Any:
     """Calculate (and store) the return for a period.
 
@@ -1302,6 +1358,11 @@ async def _vat_preview_return(db: AsyncSession, params: dict) -> Any:
     rather than inventing one (review finding 20).
     """
     from src.services.vat_service import VatService
+
+    # M29 — every read/write below is scoped to one company. Resolve it once
+    # so the date lookup, the calculation and the authorisation check all use
+    # the same book; a chat user on a multi-company deployment must name one.
+    scope = await _vat_entity_scope(db, params)
 
     period_id = params.get("vat_period_id") or params.get("period_id")
     if not period_id:
@@ -1312,7 +1373,7 @@ async def _vat_preview_return(db: AsyncSession, params: dict) -> Any:
                 "vat.preview_return needs vat_period_id, or both start_date "
                 "and end_date of an existing period"
             )
-        periods, _ = await VatService.list_periods(db)
+        periods, _ = await VatService.list_periods(db, entity_id=scope)
         match = next(
             (p for p in periods if p.start_date == start and p.end_date == end),
             None,
@@ -1325,7 +1386,9 @@ async def _vat_preview_return(db: AsyncSession, params: dict) -> Any:
                 f"No VAT period runs {start}..{end}. Existing periods: {available}"
             )
         period_id = match.id
-    vat_return = await VatService.calculate_return(db, uuid.UUID(str(period_id)))
+    vat_return = await VatService.calculate_return(
+        db, uuid.UUID(str(period_id)), entity_id=scope
+    )
     return vat_return.model_dump()
 
 
@@ -1333,12 +1396,15 @@ async def _vat_transaction_detail(db: AsyncSession, params: dict) -> Any:
     """A calculated return, by return id or by its period."""
     from src.services.vat_service import VatService
 
+    scope = await _vat_entity_scope(db, params)
     return_id = params.get("vat_return_id")
     if return_id:
-        details = await VatService.get_return(db, uuid.UUID(str(return_id)))
+        details = await VatService.get_return(
+            db, uuid.UUID(str(return_id)), entity_id=scope
+        )
     else:
         details = await VatService.get_return_for_period(
-            db, uuid.UUID(str(params["vat_period_id"]))
+            db, uuid.UUID(str(params["vat_period_id"])), entity_id=scope
         )
     if details is None:
         raise ToolExecutorError(
@@ -1353,6 +1419,7 @@ async def _vat_adjustment(db: AsyncSession, params: dict) -> Any:
     from src.services.vat_service import VatService
     from src.validators.vat import VatAdjustmentCreate
 
+    scope = await _vat_entity_scope(db, params)
     return_id = params.get("vat_return_id") or params.get("vat_period_id")
     if not return_id:
         raise ToolExecutorError("vat.adjustment needs vat_return_id")
@@ -1361,17 +1428,22 @@ async def _vat_adjustment(db: AsyncSession, params: dict) -> Any:
         amount=int(params["amount"]),
         reason=str(params["reason"]),
     )
-    result = await VatService.add_adjustment(db, uuid.UUID(str(return_id)), data)
+    result = await VatService.add_adjustment(
+        db, uuid.UUID(str(return_id)), data, entity_id=scope
+    )
     return result.model_dump()
 
 
 async def _vat_audit_trail(db: AsyncSession, params: dict) -> Any:
     from src.services.vat_service import VatService
 
+    scope = await _vat_entity_scope(db, params)
     return_id = params.get("vat_return_id") or params.get("vat_period_id")
     if not return_id:
         raise ToolExecutorError("vat.audit_trail needs vat_return_id")
-    trail = await VatService.get_audit_trail(db, uuid.UUID(str(return_id)))
+    trail = await VatService.get_audit_trail(
+        db, uuid.UUID(str(return_id)), entity_id=scope
+    )
     return trail.model_dump()
 
 

@@ -10,22 +10,36 @@ from __future__ import annotations
 import functools
 import os
 import re
+import secrets
 from typing import Any, Awaitable, Callable, Optional, TypeVar
 
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError as MCPToolError
 
 from . import __version__
-from .client import FormanceClient, FormanceError
+from .client import (
+    ACCOUNT_ADDRESS_PATTERN,
+    ASSET_PATTERN,
+    FormanceClient,
+    FormanceError,
+    is_account_address,
+    is_asset,
+)
 
 __all__ = [
     "AMOUNT_RE",
+    "BearerAuthMiddleware",
     "FormanceToolError",
+    "MCP_AUTH_TOKEN_ENV",
+    "auth_token",
+    "build_http_app",
     "create_server",
     "get_client",
     "get_transport",
+    "host_is_loopback",
     "main",
     "mcp",
+    "require_auth_for_http",
 ]
 
 AMOUNT_PATTERN = r"^\d+(\.\d{1,2})?$"
@@ -110,6 +124,24 @@ def _validate_postings(postings: Any) -> None:
         for field in ("source", "destination", "asset"):
             if posting.get(field) is None:
                 raise FormanceToolError(f"{where}: missing required field {field!r}")
+        # H7 — presence is not safety: the client interpolates these values
+        # into Numscript, so a bracket, ``@``, quote or newline would let the
+        # caller append statements.  Refuse them at the tool boundary too.
+        if not is_account_address(posting.get("source")):
+            raise FormanceToolError(
+                f"{where}.source: invalid account address "
+                f"{posting.get('source')!r}; expected {ACCOUNT_ADDRESS_PATTERN}"
+            )
+        if not is_account_address(posting.get("destination")):
+            raise FormanceToolError(
+                f"{where}.destination: invalid account address "
+                f"{posting.get('destination')!r}; expected {ACCOUNT_ADDRESS_PATTERN}"
+            )
+        if not is_asset(posting.get("asset")):
+            raise FormanceToolError(
+                f"{where}.asset: invalid asset {posting.get('asset')!r}; "
+                f"expected {ASSET_PATTERN}"
+            )
         _validate_amount(posting.get("amount"), f"{where}.amount")
 
 
@@ -259,6 +291,101 @@ def get_transport() -> str:
     return os.getenv("MCP_TRANSPORT", "stdio").strip().lower()
 
 
+# ---------------------------------------------------------------------------
+# Inbound authentication for the HTTP transport (M15)
+# ---------------------------------------------------------------------------
+
+#: The bearer token a client must present on the streamable-http transport.
+#: ``FORMANCE_AUTH_TOKEN`` is deliberately NOT reused: it authenticates this
+#: server TO Formance and says nothing about who may call the server.
+MCP_AUTH_TOKEN_ENV = "MCP_AUTH_TOKEN"
+
+#: Hosts that are reachable only from the same machine.  A non-loopback bind
+#: exposes the mutation tools (create_transaction/create_ledger/run_script) to
+#: every peer that can route to the container, so it requires a token.
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+def auth_token() -> str:
+    """The configured inbound bearer token, or ``""`` when unset."""
+    return (os.getenv(MCP_AUTH_TOKEN_ENV) or "").strip()
+
+
+def host_is_loopback(host: str) -> bool:
+    return (host or "").strip().lower() in _LOOPBACK_HOSTS
+
+
+def require_auth_for_http(host: str) -> None:
+    """Refuse to expose the HTTP transport without authentication.
+
+    The shipped image defaults to ``MCP_HOST=127.0.0.1``.  A deployment that
+    overrides the bind to a non-loopback host without a token would publish
+    ledger mutation to anyone who can reach the port.  Refusing at startup is
+    the fail-closed choice — a deployment that wants the bind must configure a
+    token.
+    """
+    if auth_token() or host_is_loopback(host):
+        return
+    raise SystemExit(
+        f"refusing to serve MCP streamable-http on non-loopback host {host!r} "
+        f"without {MCP_AUTH_TOKEN_ENV}: set {MCP_AUTH_TOKEN_ENV} or bind "
+        "MCP_HOST=127.0.0.1"
+    )
+
+
+class BearerAuthMiddleware:
+    """Minimal ASGI bearer check around the MCP streamable-http app.
+
+    Only HTTP requests are checked; the lifespan scope passes through so the
+    session manager still starts.  The comparison is constant-time.
+    """
+
+    def __init__(self, app: Any, *, token: str) -> None:
+        self.app = app
+        self.token = token
+        self._expected = f"Bearer {token}".encode("utf-8")
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+        headers = {k.lower(): v for k, v in scope.get("headers") or []}
+        presented = headers.get(b"authorization", b"")
+        if not secrets.compare_digest(presented, self._expected):
+            await send(
+                {
+                    "type": "http.response.start",
+                    "status": 401,
+                    "headers": [
+                        (b"content-type", b"application/json"),
+                        (b"www-authenticate", b'Bearer realm="formance-mcp"'),
+                    ],
+                }
+            )
+            await send(
+                {
+                    "type": "http.response.body",
+                    "body": b'{"error":"unauthorized"}',
+                }
+            )
+            return
+        await self.app(scope, receive, send)
+
+
+def build_http_app(host: str) -> Any:
+    """The streamable-http Starlette app, wrapped with bearer auth when set.
+
+    ``streamable_http_app`` is the SDK's documented ASGI entry point; ``run``
+    is a thin uvicorn wrapper around it, so building the app here lets the
+    middleware gate every request without changing any tool.
+    """
+    app = mcp.streamable_http_app(host=host)
+    token = auth_token()
+    if token:
+        app.add_middleware(BearerAuthMiddleware, token=token)
+    return app
+
+
 def main() -> None:
     transport = get_transport()
     if transport not in SUPPORTED_TRANSPORTS:
@@ -268,8 +395,16 @@ def main() -> None:
         )
     if transport == "stdio":
         mcp.run(transport=transport)
-    else:
-        mcp.run(transport=transport, host=os.getenv("MCP_HOST", "127.0.0.1"))
+        return
+
+    host = os.getenv("MCP_HOST", "127.0.0.1")
+    require_auth_for_http(host)
+    port = int(os.getenv("MCP_PORT", "8000"))
+    # Imported here so the stdio path (and the test collection that only
+    # imports this module) does not require uvicorn.
+    import uvicorn
+
+    uvicorn.run(build_http_app(host), host=host, port=port)
 
 
 if __name__ == "__main__":

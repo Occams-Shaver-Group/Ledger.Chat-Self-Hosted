@@ -214,7 +214,11 @@ async def world():
 
 
 async def _add_contact(client: AsyncClient, **body) -> dict:
-    resp = await client.post("/api/v1/contacts/", json=body)
+    # H2: the selected company travels as the request scope, never as a
+    # body field the service would have to trust.
+    entity_id = body.pop("entity_id", None)
+    params = {"entity_id": entity_id} if entity_id is not None else None
+    resp = await client.post("/api/v1/contacts/", json=body, params=params)
     assert resp.status_code == 201, resp.text
     return resp.json()
 
@@ -397,31 +401,32 @@ async def test_the_counterparty_resolver_is_scoped(world) -> None:
 # ---------------------------------------------------------------------------
 
 
-async def test_an_unscoped_listing_keeps_the_legacy_global_behaviour(world) -> None:
-    """No entity_id at all is the pre-#6 listing: every row, NULL included.
+async def test_an_unscoped_request_is_refused_in_a_multi_entity_deployment(world) -> None:
+    """H2: with several active companies, no request scope is a 409.
 
-    A deployment or client that never formed a company keeps working, and a
-    legacy NULL row is not silently claimed by whichever company happens to
-    exist — a scoped company does not inherit it.
+    The previous contract let an unscoped create write a NULL row and an
+    unscoped list read every company's rows. Both are now refused; a legacy
+    deployment with no companies keeps the NULL scope (unit-tested in
+    test_contact_entity_scope.py), and a scoped request behaves normally.
     """
-    legacy = await _add_contact(
-        world.client, name="Legacy Supplier", type="supplier"
+    created = await world.client.post(
+        "/api/v1/contacts/",
+        json={"name": "Legacy Supplier", "type": "supplier"},
     )
-    assert legacy["entity_id"] is None
+    assert created.status_code == 409
+    assert created.json()["detail"]["type"] == "ambiguous_entity"
+
+    # An unscoped read is the legacy NULL book only — never every company's
+    # rows. Nothing legacy exists here, so it is empty.
+    listing = await world.client.get("/api/v1/contacts/")
+    assert listing.status_code == 200
+    assert listing.json()["contacts"] == []
+
     await _add_contact(
         world.client,
         name="UK Supplier",
         type="supplier",
         entity_id=str(world.uk.id),
     )
-
-    resp = await world.client.get("/api/v1/contacts/")
-    assert resp.status_code == 200
-    assert [c["name"] for c in resp.json()["contacts"]] == [
-        "Legacy Supplier",
-        "UK Supplier",
-    ]
-
-    # A scoped company does not inherit the legacy row.
     assert await _names(world.client, world.uk.id) == ["UK Supplier"]
     assert await _names(world.client, world.us.id) == []

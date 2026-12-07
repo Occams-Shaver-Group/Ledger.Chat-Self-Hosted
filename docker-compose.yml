@@ -168,6 +168,14 @@ services:
       LOGIN_HASH_SALT: ${LOGIN_HASH_SALT:-}
       # off / log / enforce — one switch for route and tool permissions.
       PERMISSION_MODE: ${PERMISSION_MODE:-enforce}
+      # M-series boundaries. Empty CORS means no browser origin (the UI
+      # proxies server-side); the query-token WebSocket door stays closed;
+      # the cookie name matches chat-ui; empty recipient allowlist accepts
+      # any valid address.
+      CORS_ALLOW_ORIGINS: ${CORS_ALLOW_ORIGINS:-}
+      REPORT_RECIPIENT_ALLOWLIST: ${REPORT_RECIPIENT_ALLOWLIST:-}
+      WS_ALLOW_QUERY_TOKEN: ${WS_ALLOW_QUERY_TOKEN:-0}
+      CHAT_SESSION_COOKIE: ${CHAT_SESSION_COOKIE:-aa_session}
     volumes:
       - ./api:/app
       - ./api/src/coa_templates:/app/coa_templates:ro
@@ -200,7 +208,10 @@ services:
       MCP_TRANSPORT: sse
       MCP_PORT: 3200
       # Bearer token every MCP client must present (review finding 11).
-      # Required: the gateway refuses to start without it.
+      # Required: the gateway refuses to start without it. The same token is
+      # the opt-in for a formance-mcp bind off loopback (M15): that image
+      # defaults to MCP_HOST=127.0.0.1 and refuses a networked bind without
+      # it.
       MCP_AUTH_TOKEN: ${MCP_AUTH_TOKEN:?MCP_AUTH_TOKEN is required (openssl rand -hex 32; see .env.example)}
       # Service credential for the protected accounting API. Prefer API_TOKEN
       # (a pre-minted JWT for the owner's user id); the login pair is the

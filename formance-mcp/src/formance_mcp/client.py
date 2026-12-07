@@ -24,6 +24,7 @@ exactly, observed against ``ghcr.io/formancehq/ledger`` v2.3.21:
 from __future__ import annotations
 
 import os
+import re
 from decimal import Decimal
 from typing import Any, Optional
 
@@ -31,6 +32,28 @@ import httpx
 
 DEFAULT_BASE_URL = "http://localhost:3068"
 MAX_PAGINATION_PAGES = 1000
+
+#: Formance account addresses are ``segment(:segment)*`` — letters, digits,
+#: ``_``, ``-`` and ``.`` inside a segment.  The Numscript interpolation below
+#: puts the value after ``@`` and inside a ``send`` statement, so anything that
+#: can end the statement (``]``, ``(``, ``)``, ``@``, quotes, whitespace or a
+#: newline) must be refused BEFORE it reaches the script text.
+ACCOUNT_ADDRESS_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.:-]{0,254}$")
+ACCOUNT_ADDRESS_PATTERN = ACCOUNT_ADDRESS_RE.pattern
+
+#: ``GBP`` or ``GBP/2``; no spaces, brackets or operators.
+ASSET_RE = re.compile(r"^[A-Za-z0-9_]+(/[0-9]+)?$")
+ASSET_PATTERN = ASSET_RE.pattern
+
+
+def is_account_address(value: Any) -> bool:
+    """True when ``value`` is safe to interpolate as a Numscript account."""
+    return isinstance(value, str) and ACCOUNT_ADDRESS_RE.fullmatch(value) is not None
+
+
+def is_asset(value: Any) -> bool:
+    """True when ``value`` is safe to interpolate as a Numscript asset."""
+    return isinstance(value, str) and ASSET_RE.fullmatch(value) is not None
 
 # Real create-ledger answer codes: 200/201/204 = created (or already
 # created), 400 LEDGER_ALREADY_EXISTS / 409 = duplicate — all idempotent
@@ -108,13 +131,37 @@ def _build_numscript(postings: list[dict[str, Any]]) -> str:
     would take a non-``world`` account below zero.
     """
     statements: list[str] = []
-    for posting in postings:
-        asset = str(posting.get("asset") or "")
+    for index, posting in enumerate(postings):
+        # Keep the raw value for validation: ``str(7)`` is a plausible asset
+        # string, and the public tool shape is a string, never a number.
+        asset_value = posting.get("asset")
+        source = posting.get("source")
+        destination = posting.get("destination")
+        # H7 — the tool schema only proves the fields are present.  Validate
+        # them here as well, because this function is what turns the values
+        # into executable Numscript; a caller that bypasses the tool layer
+        # must not be able to append statements with ``]``/``@``/newlines.
+        if not is_asset(asset_value):
+            raise ValueError(
+                f"postings[{index}].asset {asset_value!r} is not a valid asset "
+                f"({ASSET_PATTERN})"
+            )
+        if not is_account_address(source):
+            raise ValueError(
+                f"postings[{index}].source {source!r} is not a valid account "
+                f"address ({ACCOUNT_ADDRESS_PATTERN})"
+            )
+        if not is_account_address(destination):
+            raise ValueError(
+                f"postings[{index}].destination {destination!r} is not a "
+                f"valid account address ({ACCOUNT_ADDRESS_PATTERN})"
+            )
+        asset = str(asset_value)
         amount = _major_to_minor(posting.get("amount"), asset)
         statements.append(
             f"send [{asset} {amount}] (\n"
-            f"\tsource = @{posting.get('source')} allowing unbounded overdraft\n"
-            f"\tdestination = @{posting.get('destination')}\n"
+            f"\tsource = @{source} allowing unbounded overdraft\n"
+            f"\tdestination = @{destination}\n"
             ")"
         )
     return "\n".join(statements)

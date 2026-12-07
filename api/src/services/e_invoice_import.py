@@ -21,7 +21,7 @@ from typing import Optional
 from xml.etree import ElementTree as ET
 
 from defusedxml import ElementTree as SafeET
-from defusedxml.common import DefusedXmlException
+from defusedxml.common import DefusedXmlException, DTDForbidden
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -553,12 +553,16 @@ class EInvoiceImportService:
             raise ImportUnsafeError(
                 f"the document is {len(payload)} bytes; the limit is {MAX_BYTES}"
             )
-        if b"<!doctype" in payload.lower():
+        # M1 — the old guard was a byte substring test, which a UTF-16 document
+        # (or any encoding the byte scan cannot see) walked straight past.
+        # Forbid the DTD in the PARSER: it decodes the document first, so the
+        # policy applies to every encoding defusedxml accepts.
+        try:
+            root = SafeET.fromstring(payload, forbid_dtd=True)
+        except DTDForbidden as exc:
             raise ImportUnsafeError(
                 "an e-invoice never needs a DOCTYPE; the document was refused"
-            )
-        try:
-            root = SafeET.fromstring(payload)
+            ) from exc
         except (ET.ParseError, DefusedXmlException) as exc:
             raise ImportUnsupportedError(f"the XML does not parse: {exc}") from exc
 

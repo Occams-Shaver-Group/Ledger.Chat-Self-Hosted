@@ -18,6 +18,7 @@ import pytest
 from src.middleware.auth import outranks
 from src.models.user import User
 from src.services.auth_service import (
+    BOOTSTRAP_LOCK_KEY,
     AuthService,
     BootstrapClosedError,
     RoleEscalationError,
@@ -218,6 +219,88 @@ async def test_bootstrap_forces_the_owner_role(monkeypatch) -> None:
     await AuthService.bootstrap_first_user(db, data)
 
     assert captured["role"] == "owner"
+
+
+# ---------------------------------------------------------------------------
+# H6 (2026-12-06) — the count-then-insert is atomic
+#
+# Before this, ``bootstrap_first_user`` counted users and inserted in
+# separate statements with no lock. Two concurrent first registrations both
+# saw zero users and both committed an owner row; the only unique constraint
+# is on email, so nothing stopped the second.
+# ---------------------------------------------------------------------------
+
+
+class _LockedBootstrapSession:
+    """A session that refuses to be counted before the bootstrap lock.
+
+    The fake enforces the property the fix buys: the advisory lock is taken
+    by an ``execute`` *before* the count, not after it (which would be no
+    fence at all), and the SQL is transaction-scoped so a failed request
+    cannot leak it.
+    """
+
+    def __init__(self, total: int = 0) -> None:
+        self.total = total
+        self.lock_held = False
+        self.lock_sql: str | None = None
+        self.sequence: list[str] = []
+
+    async def execute(self, statement, parameters=None):
+        sql = str(statement)
+        assert "pg_advisory_xact_lock" in sql, sql
+        assert "pg_advisory_lock" not in sql, (
+            "a session-scoped lock outlives a failed bootstrap"
+        )
+        assert parameters == {"key": BOOTSTRAP_LOCK_KEY}
+        self.lock_held = True
+        self.lock_sql = sql
+        self.sequence.append("lock")
+
+    async def scalar(self, statement):
+        assert self.lock_held, "counted users before taking the bootstrap lock"
+        self.sequence.append("count")
+        return self.total
+
+
+@pytest.mark.asyncio
+async def test_bootstrap_takes_the_lock_before_counting(monkeypatch) -> None:
+    inserted: dict = {}
+
+    async def _insert(db, data):
+        inserted.update(data.model_dump())
+        return SimpleNamespace(role=data.role)
+
+    monkeypatch.setattr(AuthService, "_insert_user", _insert)
+    db = _LockedBootstrapSession(total=0)
+    data = UserCreate(
+        email="owner@example.com",
+        password="password123",
+        display_name="Owner",
+        role="viewer",
+    )
+
+    await AuthService.bootstrap_first_user(db, data)
+
+    assert db.sequence == ["lock", "count"]
+    assert inserted["role"] == "owner"
+
+
+@pytest.mark.asyncio
+async def test_bootstrap_closes_under_the_lock_when_a_user_appeared() -> None:
+    """The second concurrent bootstrap counts the first owner and refuses."""
+    db = _LockedBootstrapSession(total=1)
+    data = UserCreate(
+        email="owner@example.com",
+        password="password123",
+        display_name="Owner",
+        role="viewer",
+    )
+
+    with pytest.raises(BootstrapClosedError):
+        await AuthService.bootstrap_first_user(db, data)
+
+    assert db.sequence == ["lock", "count"]
 
 
 @pytest.mark.asyncio

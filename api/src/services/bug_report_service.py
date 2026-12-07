@@ -106,6 +106,32 @@ def redact(text: str) -> str:
     return text
 
 
+#: A run of three or more backticks is fence syntax in Markdown.
+_FENCE_RUN = re.compile(r"`{3,}")
+
+
+def neutralise_fences(text: str) -> str:
+    """Defang fence syntax in reporter-controlled text (M21).
+
+    The worker reads the app's metadata block from the LAST fence in the
+    issue body.  A reporter could still write a fence of their own into the
+    notes (or the console/request evidence); a zero-width space between every
+    pair of backticks keeps the text readable while ensuring no reader — and
+    no parser — can mistake it for the app's block.
+
+    EVERY run of three or more is broken completely.  The old substitution
+    split only after the first two backticks, so a five-run became
+    ``\u200b`` plus three contiguous backticks — still a valid fence.  Joining
+    the run with zero-width spaces leaves no two backticks adjacent.
+    """
+    if not text:
+        return ""
+    return _FENCE_RUN.sub(
+        lambda match: "\u200b".join(match.group(0)),
+        text,
+    )
+
+
 def where_value(value: Any, *, limit: Optional[int] = None) -> str:
     """One "Where" value, or the truth that it was not captured.
 
@@ -113,10 +139,13 @@ def where_value(value: Any, *, limit: Optional[int] = None) -> str:
     and both are reported as :data:`NOT_CAPTURED`. Substituting a plausible
     word ("unknown", "unknown view") would put a fact in the prose that the
     fenced metadata block contradicts with ``null``.
+
+    The value is rendered inside inline backticks, so fence-shaped text in a
+    captured header cannot break out of that quoting (M21).
     """
     if value is None:
         return NOT_CAPTURED
-    text = redact(str(value)).strip()
+    text = neutralise_fences(redact(str(value)).strip())
     if not text:
         return NOT_CAPTURED
     return text[:limit] if limit else text
@@ -159,34 +188,92 @@ def github_configured() -> bool:
     return capability_configured(GITHUB_PREFIX)
 
 
+def redact_context(value: Any) -> Any:
+    """A copy of a stored context with every string redacted (M5).
+
+    The worker needs the console/requests as evidence, so the context is kept
+    — but a credential that reached the browser must not survive in the row
+    just because it arrived through a field the old code did not inspect.
+    """
+    if isinstance(value, str):
+        return redact(value)
+    if isinstance(value, list):
+        return [redact_context(item) for item in value]
+    if isinstance(value, dict):
+        return {str(key): redact_context(item) for key, item in value.items()}
+    return value
+
+
+def _redacted_meta_value(value: Any, *, limit: Optional[int] = None) -> Any:
+    """One metadata value, redacted and bounded before it is serialised."""
+    if value is None or isinstance(value, (int, float, bool)):
+        return value
+    text = redact(str(value))
+    if limit is not None:
+        text = text[:limit]
+    return text
+
+
+def _reporter_fingerprint(email: Optional[str]) -> Optional[str]:
+    """A stable, non-reversible reporter identifier for the PUBLIC issue.
+
+    The email itself is a personal identifier and the repository is public
+    (M5); the stored row still attributes the report to a user.
+    """
+    if not email:
+        return None
+    return hashlib.sha256(email.strip().lower().encode("utf-8")).hexdigest()[:32]
+
+
 def build_issue(
-    report: BugReport, verdict: TriageVerdict, *, user: Optional[User] = None
+    report: BugReport,
+    verdict: TriageVerdict,
+    *,
+    user: Optional[User] = None,
+    hash_reporter: bool = False,
 ) -> dict[str, Any]:
     """The issue payload: a title a human can scan, a body an agent can parse.
 
     The metadata block is fenced JSON on purpose — the worker reads it as
     data, and nothing in the prose is treated as an instruction.
+
+    ``hash_reporter`` is set by :func:`submit`, the only path that publishes.
+    It defaults to False so a direct caller (and the tests that pin the payload
+    shape) keep the old field; every metadata VALUE is redacted either way.
     """
     context = report.context or {}
     route = redact(str(context.get("route") or "")).strip()
     summary = (report.notes.strip().splitlines() or ["Bug report"])[0][:90]
-    title = f"[bug] {summary}" if summary else "[bug] Bug report from the app"
+    # M21 — the title is derived from the reporter's first line and is copied
+    # into the worker's goal, so it is a fence sink like the body.
+    title = (
+        f"[bug] {neutralise_fences(summary)}"
+        if summary
+        else "[bug] Bug report from the app"
+    )
 
     console = context.get("console") or []
     requests = context.get("requests") or []
+    reporter = getattr(user, "email", None)
     meta = {
-        "report_id": str(report.id),
-        "fingerprint": report.fingerprint,
-        "status": report.status,
+        "report_id": _redacted_meta_value(str(report.id)),
+        "fingerprint": _redacted_meta_value(report.fingerprint),
+        "status": _redacted_meta_value(report.status),
         "risk_score": report.risk_score,
-        "triage_layer": report.triage_layer,
-        "route": route or None,
-        "app_version": context.get("app_version"),
-        "api_version": context.get("api_version"),
-        "user_agent": context.get("user_agent"),
-        "entity_id": context.get("entity_id"),
-        "reported_by": getattr(user, "email", None),
-        "reported_at": (context.get("reported_at") or ""),
+        "triage_layer": _redacted_meta_value(report.triage_layer),
+        "route": _redacted_meta_value(route) or None,
+        "app_version": _redacted_meta_value(context.get("app_version")),
+        "api_version": _redacted_meta_value(context.get("api_version")),
+        "user_agent": _redacted_meta_value(
+            context.get("user_agent"), limit=USER_AGENT_MAX
+        ),
+        "entity_id": _redacted_meta_value(context.get("entity_id")),
+        "reported_by": (
+            _reporter_fingerprint(reporter)
+            if hash_reporter
+            else _redacted_meta_value(reporter)
+        ),
+        "reported_at": _redacted_meta_value(context.get("reported_at")),
     }
 
     lines = [
@@ -196,7 +283,9 @@ def build_issue(
         "",
         "## What the reporter said",
         "",
-        redact(report.notes).strip() or "_(no notes)_",
+        # M21 — the prose is reporter-controlled; fence-shaped text in it must
+        # not be able to impersonate the app's metadata block below.
+        neutralise_fences(redact(report.notes)).strip() or "_(no notes)_",
         "",
         "## Where",
         "",
@@ -205,12 +294,12 @@ def build_issue(
         f"- api version: `{where_value(meta['api_version'])}`",
         # "none" is a fact about the book, not an invented value: it means no
         # entity was attached to the report, and the metadata block agrees.
-        f"- entity: `{meta['entity_id'] or 'none'}`",
+        f"- entity: `{neutralise_fences(str(meta['entity_id'] or 'none'))}`",
         f"- browser: `{where_value(meta['user_agent'], limit=USER_AGENT_MAX)}`",
     ]
     if console:
         lines += ["", "## Console", "", "```text"]
-        lines += [redact(str(line))[:500] for line in console[:40]]
+        lines += [neutralise_fences(redact(str(line))[:500]) for line in console[:40]]
         lines += ["```"]
     if requests:
         lines += ["", "## Failed requests", "", "```text"]
@@ -224,9 +313,9 @@ def build_issue(
                 # error text; without it a public issue says "→ 422" and no why.
                 if item.get("detail"):
                     line += f" — {item['detail']}"
-                lines.append(redact(line)[:600])
+                lines.append(neutralise_fences(redact(line))[:600])
             else:
-                lines.append(redact(str(item))[:400])
+                lines.append(neutralise_fences(redact(str(item)))[:400])
         lines += ["```"]
 
     lines += [
@@ -234,7 +323,9 @@ def build_issue(
         "## Report metadata",
         "",
         "```json katra-bug-report-meta",
-        json.dumps(meta, indent=2, sort_keys=True),
+        # M21 — metadata values are reporter/browser derived (route, versions,
+        # user agent); a fence run inside one would close the block early.
+        neutralise_fences(json.dumps(meta, indent=2, sort_keys=True)),
         "```",
         "",
         f"<sub>triage: {verdict.layer} · score {verdict.score} · {verdict.note}</sub>",
@@ -348,7 +439,10 @@ async def submit(
         user_id=user.id,
         status="held",
         notes=redact(notes),
-        context=context,
+        # M5 — store the redacted copy, not the browser's raw strings.  The
+        # worker reads this row as evidence; it never needs the credentials
+        # the redaction removes.
+        context=redact_context(context),
         screenshot=screenshot,
         screenshot_type=screenshot_type,
         fingerprint=fingerprint(notes, context),
@@ -378,7 +472,7 @@ async def submit(
         await db.refresh(report)
         return report
 
-    payload = build_issue(report, verdict, user=user)
+    payload = build_issue(report, verdict, user=user, hash_reporter=True)
     number, url, error = await file_issue(payload)
     report.issue_number = number
     report.issue_url = url

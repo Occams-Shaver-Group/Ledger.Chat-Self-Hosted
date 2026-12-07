@@ -17,6 +17,25 @@ KATRA_URL: str = os.getenv("KATRA_MCP_URL", "http://localhost:3113/mcp")
 KATRA_API_KEY: str = os.getenv("KATRA_API_KEY", "")
 KATRA_ENABLED: bool = os.getenv("KATRA_ENABLED", "true").lower() == "true"
 
+#: Marks "the caller did not name an identity" so the legacy shared identity
+#: can be kept for direct callers, while an explicit ``user_id=None`` from a
+#: per-user path is REFUSED instead of silently falling back to it (M18).
+_UNSET: Any = object()
+
+
+class KatraError(RuntimeError):
+    """Raised when Katra returns an error or is unreachable."""
+
+
+class KatraIdentityRequired(KatraError):
+    """A per-user memory call was made without a user identity."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            "Katra memory requires a user_id; the shared 'accounting-agent' "
+            "identity is not a per-user scope"
+        )
+
 
 class KatraClient:
     """Async client for the Katra cognitive memory MCP server.
@@ -59,6 +78,21 @@ class KatraClient:
         if self.api_key:
             h["Authorization"] = f"Bearer {self.api_key}"
         return h
+
+    def _identity(self, user_id: Any) -> str:
+        """The Katra ``user_id`` for this call (M18).
+
+        A caller that names a ledger user gets that user's identity on both
+        store and recall.  An explicit ``None`` is refused: falling back to the
+        shared ``accounting-agent`` identity is what made every ledger user
+        share one Katra scope.  Omitting the argument still keeps the legacy
+        identity for direct/administrative callers.
+        """
+        if user_id is _UNSET:
+            return self.user_id
+        if user_id is None:
+            raise KatraIdentityRequired()
+        return str(user_id)
 
     # ── MCP SSE handshake ────────────────────────────────────────────
 
@@ -142,19 +176,26 @@ class KatraClient:
         role: str,
         content: str,
         metadata: Optional[dict] = None,
+        *,
+        user_id: Any = _UNSET,
     ) -> str:
         """Persist a single conversation turn as an episodic event.
+
+        ``user_id`` is the ledger user's uuid.  It becomes Katra's identity
+        for the turn; a missing one on a per-user call is refused rather than
+        written into the shared identity (M18).
 
         Returns the event ID assigned by Katra.
         """
         if not self.enabled:
             return ""
+        identity = self._identity(user_id)
         try:
             result = await self._call("tools/call", {
                 "name": "store_memory",
                 "arguments": {
                     "content": content,
-                    "user_id": self.user_id,
+                    "user_id": identity,
                     "category": "event",
                     "session_id": session_id,
                     "source": "accounting-chat",
@@ -177,16 +218,19 @@ class KatraClient:
         self,
         session_id: str,
         context: dict[str, Any],
+        *,
+        user_id: Any = _UNSET,
     ) -> None:
         """Persist the full conversation context snapshot as a semantic fact."""
         if not self.enabled:
             return
+        identity = self._identity(user_id)
         try:
             await self._call("tools/call", {
                 "name": "add_semantic_fact",
                 "arguments": {
                     "content": json.dumps(context, default=str),
-                    "user_id": self.user_id,
+                    "user_id": identity,
                     "session_id": session_id,
                     "source": "accounting-context",
                     "tags": ["session-context"],
@@ -203,6 +247,8 @@ class KatraClient:
         self,
         query: str,
         limit: int = 5,
+        *,
+        user_id: Any = _UNSET,
     ) -> list[dict[str, Any]]:
         """Semantic search across prior conversations for relevant context.
 
@@ -210,12 +256,13 @@ class KatraClient:
         """
         if not self.enabled:
             return []
+        identity = self._identity(user_id)
         try:
             result = await self._call("tools/call", {
                 "name": "vector_search",
                 "arguments": {
                     "query": query,
-                    "user_id": self.user_id,
+                    "user_id": identity,
                     "limit": limit,
                 },
             })
@@ -232,15 +279,22 @@ class KatraClient:
         self,
         session_id: str,
         limit: int = 20,
+        *,
+        user_id: Any = _UNSET,
     ) -> list[dict[str, Any]]:
-        """Retrieve recent episodic events for a session."""
+        """Retrieve recent episodic events for a session.
+
+        ``user_id`` is the ledger user's uuid; reads are scoped to it so a
+        guessed session id alone cannot read another user's turns (M18).
+        """
         if not self.enabled:
             return []
+        identity = self._identity(user_id)
         try:
             result = await self._call("tools/call", {
                 "name": "temporal_recall",
                 "arguments": {
-                    "user_id": self.user_id,
+                    "user_id": identity,
                     "session_id": session_id,
                     "limit": limit,
                     "days": 7,
@@ -264,10 +318,6 @@ class KatraClient:
             return True
         except Exception:
             return False
-
-
-class KatraError(RuntimeError):
-    """Raised when Katra returns an error or is unreachable."""
 
 
 # Singletons — created lazily so tests can mock

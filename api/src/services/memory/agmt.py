@@ -113,12 +113,23 @@ class AgmtMemory:
     ) -> str:
         if not self.enabled:
             return ""
+        identity = _identity(user_id)
+        if identity is None:
+            # M27 — a turn with no owner would be written into the collection
+            # with no identity filter, which is exactly the shared scope this
+            # backend's per-user mode exists to avoid.  Drop it instead.
+            logger.warning(
+                "AGMT write without user_id for session %r; refusing to "
+                "write an unscoped turn",
+                session_id,
+            )
+            return ""
         payload = {
             "text": _mark(role, content),
             "id": f"{session_id}:{uuid.uuid4()}",
             "collection": f"ledger-chat:{session_id}",
             "category": role,
-            "user_id": str(user_id or "anonymous"),
+            "user_id": str(user_id),
             "shared_id": (os.getenv("AGMT_SHARED_ID") or "").strip(),
         }
         data = await self._request("POST", "/api/write", json=payload)
@@ -133,13 +144,22 @@ class AgmtMemory:
     ) -> list[dict[str, Any]]:
         if not self.enabled:
             return []
+        identity = _identity(user_id)
+        if identity is None:
+            # M27 — the identity filter is the user boundary inside the store.
+            # Without it `/api/list` returns the whole collection, so the read
+            # fails closed rather than widening to every user.
+            logger.warning(
+                "AGMT read without user_id for session %r; returning no "
+                "events instead of the whole collection",
+                session_id,
+            )
+            return []
         params: dict[str, Any] = {
             "limit": max(1, min(limit, 200)),
             "collection": f"ledger-chat:{session_id}",
+            "identity": identity,
         }
-        identity = _identity(user_id)
-        if identity:
-            params["identity"] = identity
         data = await self._request("GET", "/api/list", params=params)
 
         items = data.get("items") if isinstance(data, dict) else data

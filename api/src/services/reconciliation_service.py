@@ -222,6 +222,64 @@ class ReconciliationService:
         return bt
 
     @staticmethod
+    def _assert_line_in_session(
+        session: ReconciliationSession,
+        bt: BankTransaction,
+    ) -> None:
+        """Refuse a bank line that this session does not own (Kolega H13).
+
+        A reconciliation session belongs to ONE bank account and ONE date
+        window.  Without this check, a session opened on company A's account
+        could reconcile — and mark as reconciled — a line from company B's
+        account, and the counts in A's report would silently describe B's
+        money.
+
+        A line from another account answers like a missing id (404): the
+        caller has no business learning which other book holds it.  A line
+        outside the period is a 422: it exists in this book, but the session
+        did not open over it.
+        """
+        if bt.bank_account_id != session.bank_account_id:
+            raise BankTransactionNotFoundError(bt.id)
+        if not (session.start_date <= bt.date <= session.end_date):
+            raise ReconciliationServiceError(
+                f"Bank transaction '{bt.id}' is outside the session's "
+                f"date range ({session.start_date} to {session.end_date})",
+                status_code=422,
+            )
+
+    @staticmethod
+    async def _session_entity_id(
+        db: AsyncSession,
+        session: ReconciliationSession,
+    ) -> Optional[uuid.UUID]:
+        """The company that owns the session's bank account (Kolega H13).
+
+        The FK guarantees the account exists in a real database; a session
+        double may not, and a non-UUID scope is the legacy (NULL) book, so
+        both degrade to ``None`` exactly like ``create_and_match`` does.
+        """
+        bank_account = await db.get(BankAccount, session.bank_account_id)
+        raw = getattr(bank_account, "entity_id", None)
+        return raw if isinstance(raw, uuid.UUID) else None
+
+    @staticmethod
+    def _assert_ledger_entity(
+        entity_id: Optional[uuid.UUID],
+        transaction: Transaction,
+    ) -> None:
+        """Refuse a ledger transaction from another company's book (H13).
+
+        Matching A's bank line to B's journal entry would reconcile two
+        different companies' money.  The refusal is a 404, like an id that
+        does not exist, so the other book is not disclosed.
+        """
+        raw = getattr(transaction, "entity_id", None)
+        transaction_entity = raw if isinstance(raw, uuid.UUID) else None
+        if transaction_entity != entity_id:
+            raise TransactionNotFoundError(transaction.id)
+
+    @staticmethod
     async def _update_session_counts(
         db: AsyncSession,
         session: ReconciliationSession,
@@ -262,6 +320,8 @@ class ReconciliationService:
         """
         session = await ReconciliationService._get_open_session(db, session_id)
         bt = await ReconciliationService._get_bank_transaction(db, bank_transaction_id)
+        ReconciliationService._assert_line_in_session(session, bt)
+        session_entity = await ReconciliationService._session_entity_id(db, session)
 
         # Verify ledger transaction exists
         stmt = select(Transaction).where(Transaction.id == transaction_id)
@@ -269,6 +329,7 @@ class ReconciliationService:
         tx = result.scalar_one_or_none()
         if tx is None:
             raise TransactionNotFoundError(transaction_id)
+        ReconciliationService._assert_ledger_entity(session_entity, tx)
 
         # Calculate amount difference
         # Bank amount: negative = debit/out, positive = credit/in
@@ -314,6 +375,8 @@ class ReconciliationService:
         """
         session = await ReconciliationService._get_open_session(db, session_id)
         bt = await ReconciliationService._get_bank_transaction(db, bank_transaction_id)
+        ReconciliationService._assert_line_in_session(session, bt)
+        session_entity = await ReconciliationService._session_entity_id(db, session)
 
         # Verify all ledger transactions exist
         stmt = select(Transaction).where(Transaction.id.in_(transaction_ids))
@@ -322,6 +385,9 @@ class ReconciliationService:
         for tid in transaction_ids:
             if tid not in transactions:
                 raise TransactionNotFoundError(tid)
+            ReconciliationService._assert_ledger_entity(
+                session_entity, transactions[tid]
+            )
 
         # Calculate total matched amount
         total_ledger_amount = sum(
@@ -376,6 +442,7 @@ class ReconciliationService:
         """
         session = await ReconciliationService._get_open_session(db, session_id)
         bt = await ReconciliationService._get_bank_transaction(db, data.bank_transaction_id)
+        ReconciliationService._assert_line_in_session(session, bt)
 
         # Build TransactionCreate with debit/credit postings
         # The bank amount indicates direction: negative = money out (debit), positive = money in (credit)

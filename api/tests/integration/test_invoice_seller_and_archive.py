@@ -220,6 +220,7 @@ _SQLITE_SCHEMA = [
     """
     CREATE TABLE IF NOT EXISTS documents (
         id CHAR(36) PRIMARY KEY NOT NULL DEFAULT (gen_random_uuid()),
+        entity_id CHAR(36),
         filename VARCHAR(255) NOT NULL,
         content_type VARCHAR(127) NOT NULL,
         file_size INTEGER NOT NULL,
@@ -858,20 +859,36 @@ async def test_restoring_the_same_bytes_never_steals_an_existing_link() -> None:
             invoice_id=world.invoice.id,
         )
 
-        # A different owner asks for the same bytes: the link is NOT stolen.
-        await DocumentService.store_document(
-            world.db,
-            b"%PDF-1.4 shared",
-            "one.pdf",
-            "application/pdf",
-            transaction_id=uuid.uuid4(),
+        # A different, REAL owner asks for the same bytes: the link is NOT
+        # stolen. H8 now verifies that a named invoice exists and belongs to
+        # the same book, so the second owner must be a persisted row.
+        second = Invoice(
+            id=uuid.uuid4(),
+            reference=None,
+            contact_id=world.contact.id,
+            status="draft",
+            issue_date=TODAY,
+            due_date=TODAY,
+            subtotal=0,
+            vat_total=0,
+            total=0,
+            currency="GBP",
+            notes=None,
+            sent_at=None,
+            viewed_at=None,
+            paid_at=None,
+            created_at=NOW,
+            updated_at=NOW,
         )
+        world.db.add(second)
+        await world.db.commit()
+
         await DocumentService.store_document(
             world.db,
             b"%PDF-1.4 shared",
             "one.pdf",
             "application/pdf",
-            invoice_id=uuid.uuid4(),
+            invoice_id=second.id,
         )
         await world.db.refresh(owned)
         assert owned.invoice_id == world.invoice.id

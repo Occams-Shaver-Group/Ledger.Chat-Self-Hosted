@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import uuid
 from datetime import date, datetime, timezone
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from httpx import ASGITransport, AsyncClient
 
 from src.index import app
+from src.middleware.auth import get_current_user
 from src.validators.report import (
     ProfitAndLossReport,
     PnLSection,
@@ -492,3 +494,65 @@ class TestScheduleRoutes:
                 )
 
         assert response.status_code == 404
+
+
+# ---------------------------------------------------------------------------
+# M23 — schedule reads carry the delivery address, so they are owner/admin
+# ---------------------------------------------------------------------------
+
+
+def _act_as(role: str) -> None:
+    """Point ``get_current_user`` at a user with ``role`` for one test."""
+    user = SimpleNamespace(
+        id=uuid.uuid4(),
+        email=f"{role}@example.com",
+        role=role,
+        is_active=True,
+    )
+    app.dependency_overrides[get_current_user] = lambda: user
+
+
+@pytest.mark.parametrize("role", ["viewer", "accountant", "bookkeeper"])
+@pytest.mark.asyncio
+async def test_a_non_admin_cannot_list_schedule_recipients(role: str):
+    """Kolega M23 — ``recipient_email`` is the address the books are mailed to.
+
+    ``reports`` read access is open to every role, but a schedule row is a
+    delivery configuration, not a report: the list must not hand its
+    addresses to a viewer/accountant/bookkeeper.
+    """
+    _act_as(role)
+    try:
+        with patch(
+            "src.routes.reports.ReportService.list_schedules",
+            new_callable=AsyncMock,
+            return_value=([], 0),
+        ) as listed:
+            async with await _client() as client:
+                response = await client.get("/api/v1/reports/schedules")
+    finally:
+        app.dependency_overrides.pop(get_current_user, None)
+
+    assert response.status_code == 403, response.text
+    listed.assert_not_awaited()
+
+
+@pytest.mark.parametrize("role", ["viewer", "accountant", "bookkeeper"])
+@pytest.mark.asyncio
+async def test_a_non_admin_cannot_read_one_schedules_recipient(role: str):
+    _act_as(role)
+    try:
+        with patch(
+            "src.routes.reports.ReportService.get_schedule",
+            new_callable=AsyncMock,
+            return_value=None,
+        ) as fetched:
+            async with await _client() as client:
+                response = await client.get(
+                    f"/api/v1/reports/schedules/{uuid.uuid4()}"
+                )
+    finally:
+        app.dependency_overrides.pop(get_current_user, None)
+
+    assert response.status_code == 403, response.text
+    fetched.assert_not_awaited()

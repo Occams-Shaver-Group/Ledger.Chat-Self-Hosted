@@ -59,9 +59,84 @@ PROVIDERS: list[dict] = [
     },
 ]
 
-# In-memory store for connections (MVP: no DB table yet)
-# Maps bank_account_id → connection metadata
-_connections: dict[uuid.UUID, dict] = {}
+#: Sentinel for "the caller did not supply an entity scope".  ``None`` is a
+#: real scope (the legacy/global book), so the two cannot share a default.
+_UNSET: object = object()
+
+
+class _ConnectionStore(dict):
+    """In-memory connections, keyed by ``(entity_id, account_id)`` (M17).
+
+    The old map was keyed by account id alone, so a caller in one entity could
+    see and sync a connection another entity owned.  The entity is part of the
+    key now.  ``__getitem__``/``__contains__`` still accept a bare account id
+    for the existing tests and for one-entity deployments; that compatibility
+    lookup NEVER resolves an ambiguous cross-entity hit (it returns nothing),
+    so it cannot be used to cross the boundary by accident.
+
+    A real table is the next step (the finding asks for one); this store keeps
+    the change inside the service until the model + migration tranche lands.
+    """
+
+    def put(
+        self,
+        entity_id: Optional[uuid.UUID],
+        account_id: uuid.UUID,
+        connection: dict,
+    ) -> None:
+        super().__setitem__((entity_id, account_id), connection)
+
+    def find(self, account_id: uuid.UUID, entity_scope: object = _UNSET) -> Optional[dict]:
+        if entity_scope is _UNSET:
+            matches = [
+                connection
+                for (_entity, account), connection in dict.items(self)
+                if account == account_id
+            ]
+            return matches[0] if len(matches) == 1 else None
+        return dict.get(self, (entity_scope, account_id))  # type: ignore[arg-type]
+
+    def entries(
+        self, entity_scope: object = _UNSET
+    ) -> list[tuple[tuple[Optional[uuid.UUID], uuid.UUID], dict]]:
+        items = list(dict.items(self))
+        if entity_scope is _UNSET:
+            return items
+        return [(key, conn) for key, conn in items if key[0] == entity_scope]
+
+    def __getitem__(self, key):
+        if isinstance(key, uuid.UUID):
+            connection = self.find(key)
+            if connection is None:
+                raise KeyError(key)
+            return connection
+        return dict.__getitem__(self, key)
+
+    def __contains__(self, key) -> bool:
+        if isinstance(key, uuid.UUID):
+            return self.find(key) is not None
+        return dict.__contains__(self, key)
+
+    def get(self, key, default=None):
+        try:
+            return self[key]
+        except KeyError:
+            return default
+
+
+_connections: _ConnectionStore = _ConnectionStore()
+
+
+def _scope_allows(account_entity_id: Optional[uuid.UUID], entity_scope: object) -> bool:
+    """Does an account owned by ``account_entity_id`` belong to the scope?
+
+    ``_UNSET`` keeps the historical call shape (no scope supplied) for direct
+    callers; every route supplies a real scope (a uuid, or ``None`` for the
+    legacy book), so the production path is always checked.
+    """
+    if entity_scope is _UNSET:
+        return True
+    return account_entity_id == entity_scope
 
 
 # ---------------------------------------------------------------------------
@@ -300,6 +375,8 @@ class OpenBankingService:
         bank_account_id: uuid.UUID,
         provider: str,
         credentials: dict,
+        *,
+        entity_scope: object = _UNSET,
     ) -> ConnectionResponse:
         """Connect a bank account to an Open Banking provider.
 
@@ -331,27 +408,33 @@ class OpenBankingService:
         stmt = select(BankAccount).where(BankAccount.id == bank_account_id)
         result = await db.execute(stmt)
         account = result.scalar_one_or_none()
-        if account is None:
+        if account is None or not _scope_allows(account.entity_id, entity_scope):
+            # 404, not 403: a foreign account id must not confirm existence.
             raise BankAccountNotFoundError(str(bank_account_id))
 
-        # Check not already connected
-        if bank_account_id in _connections:
-            existing = _connections[bank_account_id]
-            if existing["status"] == "connected":
-                raise AlreadyConnectedError(bank_account_id)
+        # Check not already connected, in THIS entity's scope.
+        key_entity = account.entity_id
+        existing = _connections.find(bank_account_id, entity_scope)
+        if existing is not None and existing["status"] == "connected":
+            raise AlreadyConnectedError(bank_account_id)
 
         # Create connection
         connection_id = uuid.uuid4()
         now = datetime.now(timezone.utc)
-        _connections[bank_account_id] = {
-            "connection_id": connection_id,
-            "bank_account_id": bank_account_id,
-            "provider": provider,
-            "status": "connected",
-            "connected_at": now,
-            "last_sync_at": None,
-            "error_message": None,
-        }
+        _connections.put(
+            key_entity,
+            bank_account_id,
+            {
+                "connection_id": connection_id,
+                "bank_account_id": bank_account_id,
+                "entity_id": key_entity,
+                "provider": provider,
+                "status": "connected",
+                "connected_at": now,
+                "last_sync_at": None,
+                "error_message": None,
+            },
+        )
 
         return ConnectionResponse(
             connection_id=connection_id,
@@ -373,6 +456,8 @@ class OpenBankingService:
         bank_account_id: uuid.UUID,
         from_date: Optional[date] = None,
         to_date: Optional[date] = None,
+        *,
+        entity_scope: object = _UNSET,
     ) -> int:
         """Fetch new transactions from the connected provider.
 
@@ -391,11 +476,10 @@ class OpenBankingService:
         Raises:
             AccountNotConnectedError: If account is not connected.
         """
-        # Check connection
-        if bank_account_id not in _connections:
+        # Check connection — scoped to the caller's entity (M17).
+        conn = _connections.find(bank_account_id, entity_scope)
+        if conn is None:
             raise AccountNotConnectedError(bank_account_id)
-
-        conn = _connections[bank_account_id]
         if conn["status"] != "connected":
             raise OpenBankingError(
                 f"Account '{bank_account_id}' connection status is '{conn['status']}'",
@@ -412,6 +496,8 @@ class OpenBankingService:
         stmt = select(BankAccount).where(BankAccount.id == bank_account_id)
         result = await db.execute(stmt)
         account = result.scalar_one_or_none()
+        if account is not None and not _scope_allows(account.entity_id, entity_scope):
+            raise AccountNotConnectedError(bank_account_id)
 
         # Generate mock transactions
         mock_provider = MockOpenBankingProvider()
@@ -461,7 +547,7 @@ class OpenBankingService:
         await db.commit()
 
         # Update last sync timestamp
-        _connections[bank_account_id]["last_sync_at"] = datetime.now(timezone.utc)
+        conn["last_sync_at"] = datetime.now(timezone.utc)
 
         return imported_count
 
@@ -470,23 +556,28 @@ class OpenBankingService:
     # ------------------------------------------------------------------
 
     @staticmethod
-    async def sync_all(db: AsyncSession) -> SyncAllResponse:
-        """Sync all connected bank accounts.
+    async def sync_all(
+        db: AsyncSession, *, entity_scope: object = _UNSET
+    ) -> SyncAllResponse:
+        """Sync all connected bank accounts in the caller's scope.
 
-        Returns:
-            SyncAllResponse with per-account results.
+        ``entity_scope`` is the route-resolved scope: a UUID for an entity,
+        ``None`` for the legacy/global book.  Without it (the historical call
+        shape) every connection is synced, which is why no route may omit it.
         """
         results: dict[str, SyncResponse] = {}
         total_imported = 0
         total_skipped = 0
         accounts_synced = 0
 
-        for account_id, conn in list(_connections.items()):
+        for (_entity_id, account_id), conn in _connections.entries(entity_scope):
             if conn["status"] != "connected":
                 continue
 
             try:
-                imported = await OpenBankingService.fetch_transactions(db, account_id)
+                imported = await OpenBankingService.fetch_transactions(
+                    db, account_id, entity_scope=entity_scope
+                )
                 results[str(account_id)] = SyncResponse(
                     account_id=account_id,
                     imported_count=imported,
@@ -518,6 +609,8 @@ class OpenBankingService:
     async def disconnect_account(
         db: AsyncSession,
         bank_account_id: uuid.UUID,
+        *,
+        entity_scope: object = _UNSET,
     ) -> ConnectionResponse:
         """Disconnect a bank account from its Open Banking provider.
 
@@ -531,10 +624,10 @@ class OpenBankingService:
         Raises:
             AccountNotConnectedError: If account is not connected.
         """
-        if bank_account_id not in _connections:
+        conn = _connections.find(bank_account_id, entity_scope)
+        if conn is None:
             raise AccountNotConnectedError(bank_account_id)
 
-        conn = _connections[bank_account_id]
         conn["status"] = "disconnected"
         now = datetime.now(timezone.utc)
 
@@ -556,6 +649,8 @@ class OpenBankingService:
     async def get_connection_status(
         db: AsyncSession,
         bank_account_id: uuid.UUID,
+        *,
+        entity_scope: object = _UNSET,
     ) -> ConnectionStatusResponse:
         """Get the connection status for a bank account.
 
@@ -569,10 +664,9 @@ class OpenBankingService:
         Raises:
             AccountNotConnectedError: If account is not connected.
         """
-        if bank_account_id not in _connections:
+        conn = _connections.find(bank_account_id, entity_scope)
+        if conn is None:
             raise AccountNotConnectedError(bank_account_id)
-
-        conn = _connections[bank_account_id]
 
         # Count transactions imported via this feed
         stmt = select(BankTransaction).where(

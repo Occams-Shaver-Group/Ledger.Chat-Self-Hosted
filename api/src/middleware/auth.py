@@ -74,6 +74,7 @@ MODULE_PERMISSIONS: dict[str, dict[str, str]] = {
     "invoices":           {"read": "bookkeeper", "write": "bookkeeper"},  # no viewer read
     "vat":                {"read": "viewer",     "write": "accountant"},
     "reports":            {"read": "viewer",     "write": "viewer"},      # all can read
+    "documents":          {"read": "viewer",     "write": "bookkeeper"},  # H8 uploads
     "tools":              {"read": "viewer",     "write": "accountant"},  # SEC-F5
     "admin":              {"read": "admin",      "write": "admin"},
 }

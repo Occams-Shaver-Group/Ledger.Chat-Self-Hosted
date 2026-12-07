@@ -15,6 +15,8 @@ from src.config.database import close_db_connection
 from src.routes.approvals import router as approvals_router
 from src.routes.approvals import settings_router as approval_settings_router
 from src.middleware.auth import get_current_user
+from src.middleware.body_limit import BodyLimitMiddleware
+from src.middleware.module_permission import ModulePermissionMiddleware
 from src.middleware.sandbox import SandboxGuardMiddleware
 from src.routes.auth import router as auth_router
 from src.routes.bank import router as bank_router
@@ -103,19 +105,63 @@ app = FastAPI(
 )
 
 # ---- CORS ------------------------------------------------------------------
+#: Comma-separated browser origins the API answers. Unset means none: a
+#: self-hosted deployment reaches the API through the chat-ui's server-side
+#: proxy (not a browser origin), so the default browser caller is nobody and a
+#: deployment that needs one names it. ``*`` is accepted only as an explicit
+#: public, token-only choice.
+CORS_ALLOW_ORIGINS_ENV = "CORS_ALLOW_ORIGINS"
+
+
+def cors_settings() -> tuple[list[str], bool]:
+    """Resolve ``(allow_origins, allow_credentials)`` from the environment.
+
+    The previous policy was ``allow_origins=["*"]`` **with** credentials,
+    which makes Starlette reflect every request ``Origin`` and stamp
+    ``Access-Control-Allow-Credentials: true`` on it (L1). A wildcard and
+    credentials are incompatible, so a configured ``*`` keeps the wildcard
+    but drops credentials; an explicit list is safe to pair with them.
+    """
+    raw = os.getenv(CORS_ALLOW_ORIGINS_ENV, "").strip()
+    if not raw:
+        return [], False
+
+    origins = [origin.strip() for origin in raw.split(",") if origin.strip()]
+    if "*" in origins:
+        logger.warning(
+            "%s='*' answers every browser origin; credentials are disabled "
+            "because Starlette would otherwise reflect any Origin with "
+            "Access-Control-Allow-Credentials: true",
+            CORS_ALLOW_ORIGINS_ENV,
+        )
+        return ["*"], False
+    return origins, True
+
+
+_cors_origins, _cors_credentials = cors_settings()
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
+    allow_origins=_cors_origins,
+    allow_credentials=_cors_credentials,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
+# H12 — module write permissions were enforced on only two routes. Registered
+# below the sandbox guard so a blocked sandbox action still answers before any
+# permission work happens.
+app.add_middleware(ModulePermissionMiddleware)
+
 # F2 — the live-sandbox guard. Registered on every install and inert unless
 # SANDBOX_MODE=1, so a normal self-hosted deployment behaves exactly as
-# before. Starlette wraps the last-added middleware outermost; the guard only
-# answers before routing, never touches a request it does not refuse.
+# before. The guard only answers before routing, never touches a request it
+# does not refuse.
 app.add_middleware(SandboxGuardMiddleware)
+
+# M20/M32 — an upload's body is bounded before Starlette's multipart parser
+# spools it. Added last, so it is the outermost layer: an oversized document
+# is refused before authentication, permission or routing work happens.
+app.add_middleware(BodyLimitMiddleware)
 
 # ---- Routers ---------------------------------------------------------------
 # Every business router requires an authenticated user. The auth router

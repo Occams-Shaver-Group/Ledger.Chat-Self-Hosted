@@ -371,15 +371,18 @@ class ContactService:
     ) -> ContactResponse:
         """Create a new contact after duplicate checks, in the caller's company.
 
-        The scope is ``data.entity_id`` when the body names one, otherwise the
-        ``entity_id`` argument, otherwise None (the legacy/global book, issue
-        #6).  An explicit company must exist — an unknown id is a 404, not a
-        card nobody can see.
+        ``entity_id`` is the request's server-resolved SELECTED company and
+        is the only write target (Kolega H2).  The body's ``entity_id`` is
+        IGNORED: before that rule existed, a caller the route gave no context
+        could stamp a card into any company whose id it knew — the body was
+        the scope.  Without a selected company the card belongs to the
+        legacy/global book, never to a body-named one.  An explicit company
+        must exist — an unknown id is a 404, not a card nobody can see.
 
         Raises DuplicateContactError if name, email, or VAT number already
         exists IN THE SAME COMPANY.
         """
-        scope = data.entity_id if data.entity_id is not None else entity_id
+        scope = entity_id
         if scope is not None:
             await _require_entity(db, scope)
 
@@ -786,7 +789,9 @@ class ContactService:
             vat_number=vat_number,
             entity_id=entity_id,
         )
-        created = await ContactService.create_contact(db, create_data)
+        created = await ContactService.create_contact(
+            db, create_data, entity_id=entity_id
+        )
         return created, True
 
 

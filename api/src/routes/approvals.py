@@ -57,15 +57,27 @@ async def create_approval(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> ApprovalResponse:
-    """Create an approval request. Levels auto-calculated from threshold_amount.
+    """Create an approval request.
 
-    If amount < £500, the request is auto-approved.
+    The amount and the tier are resolved from the referenced row (H4/H11):
+    a transaction, invoice or VAT return carries its own magnitude, and a
+    body that states a different one is refused. Minting also requires that
+    module's write permission — a viewer may read a transaction but may not
+    ask the account to release one.
+
+    A request with no ``transaction_id``/``invoice_id``/``vat_return_id``
+    has no row to read an amount from; it keeps the caller's
+    ``threshold_amount`` as an explicit policy exception.
     """
-    return await ApprovalService.create_request(
-        db,
-        data,
-        current_user.id,
-    )
+    try:
+        return await ApprovalService.create_request(
+            db,
+            data,
+            current_user.id,
+            actor=current_user,
+        )
+    except ApprovalServiceError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message)
 
 
 # ---------------------------------------------------------------------------

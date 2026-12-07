@@ -138,6 +138,14 @@ class BootstrapClosedError(AuthServiceError):
         )
 
 
+#: The one key every bootstrap takes before counting users. A transaction-scoped
+#: advisory lock (released by COMMIT/ROLLBACK, never leaked by a crashed
+#: request) serialises the count-then-insert: two first registrations cannot
+#: both see an empty table. The value is arbitrary but must never change, or
+#: two deployments' bootstraps would stop excluding each other.
+BOOTSTRAP_LOCK_KEY = 7_431_000_001
+
+
 class AuthService:
     """Stateless service for user authentication and management."""
 
@@ -261,13 +269,25 @@ class AuthService:
         ranked: it refuses unless the users table is empty, and it forces the
         role to ``owner`` whatever the payload asked for. The fence is checked
         here, at the sink, and again by the route — a concurrent double
-        bootstrap cannot create a second owner.
+        bootstrap cannot create a second owner because the count and the
+        insert happen under one transaction-scoped advisory lock. Taking the
+        lock *before* the count is what makes the fence atomic: without it,
+        both statements could see zero users and both commit an owner row.
 
         Raises:
             BootstrapClosedError: if any user already exists.
             DuplicateEmailError: if the email is already in use.
         """
-        from sqlalchemy import func
+        from sqlalchemy import func, text
+
+        # The lock is held until ``_insert_user`` commits; a second bootstrap
+        # blocks here, then counts one user and closes. ``pg_advisory_xact_lock``
+        # rather than ``pg_advisory_lock`` because a session-scoped lock would
+        # outlive the request that failed to release it.
+        await db.execute(
+            text("SELECT pg_advisory_xact_lock(:key)"),
+            {"key": BOOTSTRAP_LOCK_KEY},
+        )
 
         total = await db.scalar(select(func.count()).select_from(User))
         if total:

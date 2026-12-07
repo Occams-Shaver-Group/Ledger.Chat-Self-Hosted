@@ -259,6 +259,7 @@ _SQLITE_SCHEMA = [
     """
     CREATE TABLE IF NOT EXISTS documents (
         id CHAR(36) PRIMARY KEY NOT NULL DEFAULT (gen_random_uuid()),
+        entity_id CHAR(36),
         filename VARCHAR(255) NOT NULL,
         content_type VARCHAR(127) NOT NULL,
         file_size INTEGER NOT NULL,

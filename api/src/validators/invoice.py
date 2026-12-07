@@ -8,6 +8,8 @@ from typing import Optional
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
+from src.services.tax_rate_service import parse_rate_label
+
 VatRate = str  # a LABEL: "20%", "8.25%", "0%", "exempt" — never basis points
 
 
@@ -34,13 +36,14 @@ class InvoiceLineCreate(BaseModel):
     )
     vat_rate: Optional[str] = Field(
         default=None,
-        pattern=r"^(\d+(\.\d{1,2})?%|exempt)$",
+        pattern=r"^(\d{1,3}(\.\d{1,2})?%|exempt)$",
         description=(
             "Rate LABEL as printed: '20%', '8.25%', '0%', 'exempt'. Parsed "
             "server-side into basis points — the client never sends basis "
-            "points. A 'vat' line must carry one; a 'sales_tax' line takes "
-            "the jurisdiction row's own label when it carries none; a 'none' "
-            "entity's line may leave it out."
+            "points, and a label above 100% is refused at the edge. A 'vat' "
+            "line must carry one; a 'sales_tax' line takes the jurisdiction "
+            "row's own label when it carries none; a 'none' entity's line "
+            "may leave it out."
         ),
         examples=["20%"],
     )
@@ -85,6 +88,20 @@ class InvoiceLineCreate(BaseModel):
     def _upper_state(cls, value: Optional[str]) -> Optional[str]:
         """'oh' and 'Oh' name the same state; the column stores 'OH'."""
         return value.upper() if value else None
+
+    @field_validator("vat_rate")
+    @classmethod
+    def _bounded_rate(cls, value: Optional[str]) -> Optional[str]:
+        """Refuse a label above 100% before any basis-point arithmetic (M33).
+
+        The pattern bounds the digit run, so an absurd label cannot reach
+        ``int()``; this reuses the ONE rate parser, so the edge refuses
+        exactly what the posting path would.
+        """
+        if value is None or value.lower() == "exempt":
+            return value
+        parse_rate_label(value)
+        return value
 
 
 class InvoiceLineResponse(BaseModel):

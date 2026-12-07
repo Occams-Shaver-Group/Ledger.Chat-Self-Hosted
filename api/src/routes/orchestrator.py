@@ -26,7 +26,7 @@ import uuid
 from dataclasses import asdict
 from typing import Any, Optional
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -340,6 +340,28 @@ GENERIC_DOCUMENT_CONTENT_TYPES = ("", "application/octet-stream")
 #: Hard upload limit (Contract F38) — larger uploads are 413.
 MAX_DOCUMENT_BYTES = 10 * 1024 * 1024
 
+#: Read the upload in bounded chunks so a caller cannot make the process
+#: buffer an unbounded body before the size check runs (M20).
+UPLOAD_CHUNK_BYTES = 1024 * 1024
+
+#: Multipart boundaries and part headers add a few hundred bytes around the
+#: file; the Content-Length guard is loose by this much, the byte count is not.
+MULTIPART_OVERHEAD_BYTES = 8 * 1024
+
+
+def _document_too_large(size: int) -> JSONResponse:
+    """The Contract F38 413 body, shared by every size guard."""
+    return JSONResponse(
+        status_code=413,
+        content={
+            "type": "document_too_large",
+            "message": (
+                f"document is {size} bytes — the limit is "
+                f"{MAX_DOCUMENT_BYTES} bytes (10MB)"
+            ),
+        },
+    )
+
 
 def _document_type_supported(filename: str, content_type: str) -> bool:
     """True when the type is on the whitelist (Contract F38).
@@ -414,6 +436,7 @@ def _parse_history_form(history: str) -> tuple[list[dict[str, Any]] | None, JSON
     },
 )
 async def document(
+    request: Request,
     file: UploadFile = File(
         ..., description="Invoice/bill/payroll document (PDF, JPG, JPEG or PNG)"
     ),
@@ -449,19 +472,32 @@ async def document(
             },
         )
 
-    data = await file.read()
-    if len(data) > MAX_DOCUMENT_BYTES:
-        return JSONResponse(
-            status_code=413,
-            content={
-                "type": "document_too_large",
-                "message": (
-                    f"document is {len(data)} bytes — the limit is "
-                    f"{MAX_DOCUMENT_BYTES} bytes (10MB)"
-                ),
-            },
-        )
+    # M20 — refuse an oversized body BEFORE materialising it.  The multipart
+    # parser may already know the part size; when it does not, the chunked
+    # read enforces the same cap so memory never exceeds it.
+    declared = request.headers.get("content-length")
+    if declared is not None:
+        try:
+            if int(declared) > MAX_DOCUMENT_BYTES + MULTIPART_OVERHEAD_BYTES:
+                return _document_too_large(int(declared))
+        except ValueError:
+            # A malformed Content-Length is the server stack's problem, not a
+            # reason to reject a body that the byte count below may accept.
+            pass
+    if file.size is not None and file.size > MAX_DOCUMENT_BYTES:
+        return _document_too_large(int(file.size))
 
+    chunks: list[bytes] = []
+    read_bytes = 0
+    while True:
+        chunk = await file.read(UPLOAD_CHUNK_BYTES)
+        if not chunk:
+            break
+        read_bytes += len(chunk)
+        if read_bytes > MAX_DOCUMENT_BYTES:
+            return _document_too_large(read_bytes)
+        chunks.append(chunk)
+    data = b"".join(chunks)
     parsed_history: list[dict[str, Any]] | None = None
     if history:
         parsed_history, history_error = _parse_history_form(history)
@@ -503,6 +539,9 @@ async def document(
             data,
             filename,
             _storage_content_type(filename, file.content_type or ""),
+            # Kolega H8 — the stored copy belongs to the company the upload
+            # resolved to, not to the legacy global book.
+            entity_id=scope_id,
         )
     except Exception as exc:  # noqa: BLE001 — storage must not block the entry
         logger.warning(
@@ -535,7 +574,10 @@ async def document(
     if result.status == "preview" and stored_document is not None:
         try:
             await DocumentService.link_document(
-                db, stored_document, result.transaction_id
+                db,
+                stored_document,
+                result.transaction_id,
+                entity_id=scope_id,
             )
         except Exception as exc:  # noqa: BLE001 — the draft is already made
             logger.warning(

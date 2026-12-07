@@ -14,6 +14,7 @@ from __future__ import annotations
 import ast
 import json
 import logging
+import re
 import shutil
 import subprocess
 import sys
@@ -2755,13 +2756,22 @@ def test_f56_inline_script_parses(tmp_path) -> None:
     if not node:
         pytest.skip("node not installed")
     html = CHATUI_INDEX.read_text(encoding="utf-8")
-    script = html.split("<script>", 1)[1].rsplit("</script>", 1)[0]
-    path = tmp_path / "inline.js"
-    path.write_text(script, encoding="utf-8")
-    result = subprocess.run(
-        [node, "--check", str(path)], capture_output=True, text=True, timeout=30
-    )
-    assert result.returncode == 0, result.stderr
+    # Only bare <script> blocks are inline JS. Splitting at the FIRST
+    # <script> and the LAST </script> swallows every tag in between (the
+    # page has vendor/attribute scripts), which is a test bug, not a syntax
+    # error in the page.
+    scripts = re.findall(r"<script>(.*?)</script>", html, re.S)
+    assert scripts, "index.html has no inline script"
+    for index, script in enumerate(scripts):
+        path = tmp_path / f"inline-{index}.js"
+        path.write_text(script, encoding="utf-8")
+        result = subprocess.run(
+            [node, "--check", str(path)],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert result.returncode == 0, f"inline script {index}: {result.stderr}"
 
 
 # ── Session auth ───────────────────────────────────────────────────────────
@@ -2806,6 +2816,90 @@ def test_login_sets_the_session_cookie(monkeypatch) -> None:
     assert resp.status_code == 200
     assert resp.cookies.get("aa_session") == "tok-123"
     assert saved["url"].endswith("/api/v1/auth/login")
+
+
+def _jwt_with_exp(exp: int) -> str:
+    """A token whose ``exp`` claim a test can read; the signature is unused."""
+    import base64
+    import json
+
+    payload = (
+        base64.urlsafe_b64encode(json.dumps({"sub": "u", "exp": exp}).encode())
+        .rstrip(b"=")
+        .decode()
+    )
+    return f"header.{payload}.signature"
+
+
+def _login_with_token(monkeypatch, token: str):
+    """POST /api/login against a fake upstream that returns ``token``."""
+    anon = TestClient(server.app)
+
+    class _FakeClient:
+        def __init__(self, *a, **k):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        async def post(self, url, json=None, **k):
+            import httpx
+
+            return httpx.Response(
+                200,
+                json={"access_token": token, "user": {"email": json["email"]}},
+            )
+
+    monkeypatch.setattr(server.httpx, "AsyncClient", _FakeClient)
+    return anon.post(
+        "/api/login", json={"email": "owner@example.com", "password": "pw"}
+    )
+
+
+def test_login_cookie_is_secure_and_expires_with_the_token(monkeypatch) -> None:
+    """M4 — the password login set no Secure flag while the sandbox redeem
+    path did, so the main session cookie could cross plaintext HTTP."""
+    import re
+    import time
+
+    monkeypatch.delenv("COOKIE_SECURE", raising=False)
+    resp = _login_with_token(monkeypatch, _jwt_with_exp(int(time.time()) + 900))
+
+    header = resp.headers["set-cookie"].lower()
+    assert "secure" in header
+    assert "httponly" in header
+    assert "samesite=lax" in header
+    match = re.search(r"max-age=(\d+)", header)
+    assert match is not None
+    # The cookie now dies with the access token instead of living as a
+    # session cookie that outlives it.
+    assert 850 <= int(match.group(1)) <= 900
+
+
+def test_login_cookie_follows_cookie_secure(monkeypatch) -> None:
+    """``COOKIE_SECURE=0`` remains the one way to drop the flag (local dev)."""
+    import time
+
+    monkeypatch.setenv("COOKIE_SECURE", "0")
+    resp = _login_with_token(monkeypatch, _jwt_with_exp(int(time.time()) + 900))
+
+    header = resp.headers["set-cookie"].lower()
+    assert "secure" not in header
+    assert "httponly" in header
+
+
+def test_login_with_an_opaque_token_falls_back_to_a_session_cookie(monkeypatch) -> None:
+    """A token whose lifetime cannot be read must not crash the login."""
+    monkeypatch.delenv("COOKIE_SECURE", raising=False)
+    resp = _login_with_token(monkeypatch, "tok-not-a-jwt")
+
+    header = resp.headers["set-cookie"].lower()
+    assert "aa_session=tok-not-a-jwt" in header
+    assert "secure" in header
+    assert "max-age" not in header
 
 
 def test_login_rejects_bad_credentials(monkeypatch) -> None:

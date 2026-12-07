@@ -10,10 +10,12 @@ source (the LLM over the real reports, via /api/books).
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import logging
 import os
 import sys
+import time
 from pathlib import Path
 from contextvars import ContextVar
 
@@ -64,6 +66,26 @@ def _sandbox_reset_label() -> str:
 def _cookie_secure() -> bool:
     """``COOKIE_SECURE=0`` is the only way to drop the Secure flag (local dev)."""
     return os.getenv("COOKIE_SECURE", "1").strip() != "0"
+
+
+def _token_max_age(token: str) -> int | None:
+    """Remaining lifetime from a JWT's ``exp`` claim, or None (M4).
+
+    The password login response carries no ``expires_in`` (only the sandbox
+    redemption does), so the cookie's ``Max-Age`` is read from the token
+    itself. No signature check is needed to size a cookie attribute — the API
+    validates the token on every forward — and a token this cannot read
+    yields a session cookie, exactly as before.
+    """
+    try:
+        _, payload_b64, _ = token.split(".")
+        payload_b64 += "=" * (-len(payload_b64) % 4)
+        claims = json.loads(base64.urlsafe_b64decode(payload_b64))
+        exp = int(claims["exp"])
+    except (ValueError, KeyError, TypeError):
+        return None
+    remaining = exp - int(time.time())
+    return remaining if remaining > 0 else None
 
 
 logger = logging.getLogger(__name__)
@@ -250,7 +272,16 @@ async def login(data: dict, response: Response):
             content={"status": "error", "type": "invalid_credentials"},
         )
     response.set_cookie(
-        "aa_session", token, httponly=True, samesite="lax", path="/"
+        "aa_session",
+        token,
+        max_age=_token_max_age(token),
+        httponly=True,
+        # M4 — the main session cookie carried no Secure flag while the
+        # sandbox redemption already did, so a plaintext-HTTP hop could leak
+        # it. Both doors now use the same switch.
+        secure=_cookie_secure(),
+        samesite="lax",
+        path="/",
     )
     return {"status": "ok", "user": payload.get("user")}
 
@@ -927,25 +958,81 @@ async def orchestrator_message(data: dict):
     return await _forward_orchestrator("message", data)
 
 
+#: The chat's document preview accepts 10MB of file (Contract F38); the
+#: multipart framing around it is allowed for on top, exactly as the API's
+#: own body guard does.
+MAX_DOCUMENT_UPLOAD_BYTES = 10 * 1024 * 1024
+MULTIPART_OVERHEAD_BYTES = 8 * 1024
+
+
+def _too_large_upload(size: int) -> JSONResponse:
+    """The 413 the API's body guard would answer, produced before buffering."""
+    limit = MAX_DOCUMENT_UPLOAD_BYTES
+    return JSONResponse(
+        status_code=413,
+        content={
+            "type": "request_too_large",
+            "detail": f"request body is {size} bytes; the limit is {limit} bytes",
+            "limit_bytes": limit,
+        },
+    )
+
+
+async def _read_document_body(request: Request) -> bytes | JSONResponse:
+    """Buffer the multipart body under a hard cap (H8).
+
+    ``await request.body()`` let a caller make this process hold an
+    arbitrarily large upload before the API ever saw it.  The declared
+    ``Content-Length`` is refused first (nothing is read), and a chunked or
+    lying body is counted as it streams: the first chunk past the cap stops
+    the read and answers 413, so the only bytes ever buffered are under the
+    cap plus one chunk.
+    """
+    cap = MAX_DOCUMENT_UPLOAD_BYTES + MULTIPART_OVERHEAD_BYTES
+
+    declared = request.headers.get("content-length")
+    if declared is not None:
+        try:
+            if int(declared) > cap:
+                return _too_large_upload(int(declared))
+        except ValueError:
+            # A malformed length is not a reason to refuse a body the byte
+            # counter below may still find legal.
+            pass
+
+    chunks: list[bytes] = []
+    received = 0
+    async for chunk in request.stream():
+        received += len(chunk)
+        if received > cap:
+            return _too_large_upload(received)
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
 @app.post("/api/orchestrator/document")
 async def orchestrator_document(request: Request):
     """POST → /api/v1/orchestrator/document (multipart upload passthrough).
 
-    Contract F38: the upload bytes pass through UNTOUCHED — the request
-    body is read whole via ``await request.body()`` and forwarded with the
-    browser's own content-type header (multipart boundary included), so no
-    form re-encoding can corrupt the file.  The browser's query string
-    (entity_id — F20) passes through; the document classify is slow, so
-    this uses the 65s LLM client, and an unreachable upstream is the usual
-    502 upstream_unreachable.  The body is buffered bytes, so the
-    cold-boot retry transport stays safe.
+    Contract F38: the upload bytes pass through UNTOUCHED — the body is
+    buffered and forwarded with the browser's own content-type header
+    (multipart boundary included), so no form re-encoding can corrupt the
+    file.  The browser's query string (entity_id — F20) passes through; the
+    document classify is slow, so this uses the 65s LLM client, and an
+    unreachable upstream is the usual 502 upstream_unreachable.  The body is
+    buffered bytes, so the cold-boot retry transport stays safe.
+
+    The buffer is bounded (H8): an oversized upload is a 413 before it is
+    held, never an unbounded ``await request.body()``.
     """
     url = f"{API_BASE_URL}/api/v1/orchestrator/document"
     headers: dict[str, str] = {}
     content_type = request.headers.get("content-type")
     if content_type:
         headers["Content-Type"] = content_type
-    body = await request.body()
+    body = await _read_document_body(request)
+    if isinstance(body, JSONResponse):
+        return body
     try:
         client = _get_llm_upstream_client()
         resp = await client.post(
@@ -1280,17 +1367,36 @@ async def list_contacts(request: Request):
     return _admin_passthrough(resp)
 
 
+def _contact_scope(request: Request, data: dict) -> dict[str, str]:
+    """The selected company as a query parameter, not only a body field (H8).
+
+    The page sends ``entity_id`` inside the JSON body, but the contacts API
+    resolves its scope from ``?entity_id=`` / ``X-Entity-Id`` and IGNORES the
+    body's copy.  Forwarding the same value as a query parameter is what
+    actually scopes the write; a browser that only filled the body used to
+    create the card in the wrong (or the legacy) book.
+    """
+    params = dict(request.query_params)
+    entity_id = data.get("entity_id") if isinstance(data, dict) else None
+    if entity_id and "entity_id" not in params:
+        params["entity_id"] = str(entity_id)
+    return params
+
+
 @app.post("/api/contacts")
-async def create_contact(data: dict):
+async def create_contact(request: Request, data: dict):
     """POST → /api/v1/contacts/ (unauthenticated — no token).
 
-    ``entity_id`` travels in the body: the card is stamped with the
-    company it was added under (issue #6).
+    The selected company is forwarded BOTH ways: ``entity_id`` stays in the
+    body (the page's payload) and is also sent as ``?entity_id=``, which is
+    the only place the contacts API reads scope from (issue #6, H8).
     """
     url = f"{API_BASE_URL}/api/v1/contacts/"
     try:
         client = _get_upstream_client()
-        resp = await client.post(url, json=data)
+        resp = await client.post(
+            url, params=_contact_scope(request, data), json=data
+        )
     except httpx.HTTPError as exc:
         return _admin_unreachable(exc)
     return _admin_passthrough(resp)
@@ -1322,8 +1428,10 @@ async def merge_contact(contact_id: str, request: Request, data: dict):
     Forwards the CALLER's session token: merging two cards is owner/admin
     only and the API must refuse a bookkeeper rather than see the owner
     service account.  ``{contact_id}`` is the target; ``source_id`` is in
-    the body.  ``?entity_id=`` scopes both cards to one company (issue #6).
-    Nothing is deleted — the source is archived upstream.
+    the body.  ``?entity_id=`` scopes both cards to one company (issue #6);
+    a body-only ``entity_id`` is promoted to that query parameter too (H8),
+    because the API does not read scope from the body.  Nothing is deleted —
+    the source is archived upstream.
     """
     url = f"{API_BASE_URL}/api/v1/contacts/{contact_id}/merge"
     headers = await _admin_auth_headers()
@@ -1332,7 +1440,7 @@ async def merge_contact(contact_id: str, request: Request, data: dict):
         resp = await client.post(
             url,
             headers=headers,
-            params=dict(request.query_params),
+            params=_contact_scope(request, data),
             json=data,
         )
     except httpx.HTTPError as exc:

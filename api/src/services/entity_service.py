@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import logging
+import os
 import uuid
 from typing import Optional
 
+import httpx
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -19,7 +21,12 @@ from src.services.jurisdiction_profiles import (
     validate_framework,
     validate_legal_type,
 )
-from src.validators.entity import EntityCreate, EntityUpdate, _fiscal_year_format
+from src.validators.entity import (
+    EntityCreate,
+    EntityUpdate,
+    _fiscal_year_format,
+    validate_ledger_name,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -123,6 +130,53 @@ class EntityService:
         return result.scalar_one_or_none() is not None
 
     @staticmethod
+    async def _ledger_holds_entries(ledger_name: str) -> bool:
+        """True when Formance already holds transactions in this ledger.
+
+        Kolega M31 — an explicit ``ledger_name`` can name a ledger this
+        entity did not create: the legacy global one (``main``, refused by
+        name), or a ledger left behind outside the ``entities`` table. The
+        unique index only stops two entities in THIS database from sharing
+        a name; it cannot see Formance. Posting into a ledger that already
+        carries entries would merge two books, so an explicit name that
+        demonstrably holds entries is refused.
+
+        A ledger that does not exist (404) or is empty is safe: initial
+        setup creates it for this entity. Formance being unreachable
+        degrades to "not in use" — exactly like :meth:`entity_in_use` —
+        because Postgres is authoritative and a company must be creatable
+        before Formance starts. The probe only runs when the mirror itself
+        is enabled (``FORNANCE_LEDGER_URL``); without it no entry is ever
+        mirrored, so there is no ledger to collide with.
+        """
+        if not os.getenv("FORNANCE_LEDGER_URL"):
+            return False
+        try:
+            result = await formance_client.list_transactions(
+                ledger_name, page_size=1
+            )
+        except httpx.HTTPStatusError as exc:
+            # 404: the ledger does not exist yet — initial setup creates it.
+            if exc.response.status_code == 404:
+                return False
+            logger.warning(
+                "Ledger check for '%s' returned HTTP %d; treating as unused "
+                "(Postgres remains authoritative)",
+                ledger_name,
+                exc.response.status_code,
+            )
+            return False
+        except Exception as exc:  # noqa: BLE001 — guard degrades, never blocks
+            logger.warning(
+                "Ledger check for '%s' failed (%s); treating as unused "
+                "(Postgres remains authoritative)",
+                ledger_name,
+                exc,
+            )
+            return False
+        return bool(result.get("data"))
+
+    @staticmethod
     async def create_entity(
         db: AsyncSession,
         data: EntityCreate,
@@ -137,6 +191,11 @@ class EntityService:
         A colliding AUTO-DERIVED ledger name triggers a regenerate-and-retry
         (up to 3 retries); an explicit ledger name that collides raises
         :class:`DuplicateLedgerNameError` (409) immediately.
+
+        An explicit name is validated here as well as in the schema (Kolega
+        M31): the column is spliced into Formance URL paths, so a value that
+        skipped pydantic must not reach it. A name whose Formance ledger
+        already holds entries belongs to another book and is refused too.
         """
         name = (data.name or "").strip()
         if not name:
@@ -145,12 +204,26 @@ class EntityService:
         if await EntityService._name_taken(db, name):
             raise DuplicateEntityNameError(name)
 
-        explicit_ledger = bool(data.ledger_name)
+        explicit_ledger_name: Optional[str] = None
+        if data.ledger_name:
+            try:
+                explicit_ledger_name = validate_ledger_name(data.ledger_name)
+            except ValueError as exc:
+                raise EntityServiceError(
+                    str(exc),
+                    status_code=422,
+                    error_type="invalid_ledger_name",
+                ) from exc
+            if await EntityService._ledger_holds_entries(explicit_ledger_name):
+                raise DuplicateLedgerNameError(explicit_ledger_name)
+
         max_attempts = 4  # initial + up to 3 retries
         entity: Entity | None = None
         for attempt in range(max_attempts):
             entity_id = uuid.uuid4()
-            ledger_name = data.ledger_name or f"entity-{entity_id.hex[:8]}"
+            ledger_name = (
+                explicit_ledger_name or f"entity-{entity_id.hex[:8]}"
+            )
             entity = Entity(
                 id=entity_id,
                 name=name,
@@ -190,7 +263,7 @@ class EntityService:
                 break
             except IntegrityError:
                 await db.rollback()
-                if explicit_ledger or attempt == max_attempts - 1:
+                if explicit_ledger_name or attempt == max_attempts - 1:
                     raise DuplicateLedgerNameError(ledger_name) from None
                 logger.warning(
                     "Auto-derived ledger name '%s' collided — regenerating (attempt %d)",

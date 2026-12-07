@@ -933,7 +933,14 @@ class TestAdjustmentGuards:
         db = AsyncMock()
         period = _make_period()
         vat_return = type(
-            "R", (), {"id": uuid.uuid4(), "period_id": period.id, "adjustments": []}
+            "R",
+            (),
+            {
+                "id": uuid.uuid4(),
+                "period_id": period.id,
+                "entity_id": None,
+                "adjustments": [],
+            },
         )()
         db.get = AsyncMock(return_value=vat_return)
 

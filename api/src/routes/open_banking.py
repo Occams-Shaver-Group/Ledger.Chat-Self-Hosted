@@ -18,6 +18,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.config.database import get_db
 from src.services.bank_service import BankAccountNotFoundError
+from src.services.entity_service import (
+    AmbiguousEntityError,
+    EntityNotFoundError,
+    require_active_entity,
+    resolve_entity_scope,
+)
 from src.services.open_banking_service import (
     AccountNotConnectedError,
     AlreadyConnectedError,
@@ -35,6 +41,38 @@ from src.validators.open_banking import (
 )
 
 router = APIRouter(prefix="/api/v1/bank/feeds", tags=["Open Banking Feeds"])
+
+
+# ---------------------------------------------------------------------------
+# Entity scope (Contract F19/F20) — the tenant boundary for every feed call
+# ---------------------------------------------------------------------------
+
+def _entity_query() -> Query:
+    """A fresh Query object per route (FastAPI FieldInfo is not shared)."""
+    return Query(
+        None,
+        description=(
+            "Entity whose book owns the bank account (Kolega M17). Omitted "
+            "uses the single active entity; more than one active entity is a "
+            "409."
+        ),
+    )
+
+
+async def _resolve_scope(db: AsyncSession, entity_id: Optional[uuid.UUID]):
+    """Explicit > single-active > NULL legacy; ambiguous → 409 (Contract F19).
+
+    An explicit id must exist and be active (F20).  Every feed route passes the
+    result to the service, where the account's own ``entity_id`` must match.
+    """
+    try:
+        if entity_id is not None:
+            await require_active_entity(db, entity_id)
+        return await resolve_entity_scope(db, entity_id)
+    except AmbiguousEntityError as exc:
+        raise HTTPException(status_code=409, detail=exc.message)
+    except EntityNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=exc.message)
 
 
 # ---------------------------------------------------------------------------
@@ -70,6 +108,7 @@ async def list_providers() -> list[ProviderResponse]:
 )
 async def connect_account(
     data: ConnectAccountRequest = Body(...),
+    entity_id: Optional[uuid.UUID] = _entity_query(),
     db: AsyncSession = Depends(get_db),
 ) -> ConnectionResponse:
     """Connect a bank account to an Open Banking provider for automated feeds.
@@ -77,12 +116,14 @@ async def connect_account(
     In test mode, creates a mock connection. In production, initiates
     OAuth/consent flow with the chosen provider.
     """
+    scope = await _resolve_scope(db, entity_id)
     try:
         return await OpenBankingService.connect_account(
             db,
             bank_account_id=data.bank_account_id,
             provider=data.provider,
             credentials=data.credentials,
+            entity_scope=scope,
         )
     except BankAccountNotFoundError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message)
@@ -106,11 +147,15 @@ async def connect_account(
 )
 async def get_connection_status(
     account_id: uuid.UUID,
+    entity_id: Optional[uuid.UUID] = _entity_query(),
     db: AsyncSession = Depends(get_db),
 ) -> ConnectionStatusResponse:
     """Return the current connection status for a bank account's Open Banking feed."""
+    scope = await _resolve_scope(db, entity_id)
     try:
-        return await OpenBankingService.get_connection_status(db, account_id)
+        return await OpenBankingService.get_connection_status(
+            db, account_id, entity_scope=scope
+        )
     except AccountNotConnectedError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message)
 
@@ -140,18 +185,21 @@ async def sync_account(
         None,
         description="End date for transaction fetch (default: today)",
     ),
+    entity_id: Optional[uuid.UUID] = _entity_query(),
     db: AsyncSession = Depends(get_db),
 ) -> SyncResponse:
     """Fetch and import new transactions from the connected Open Banking provider.
 
     In test mode, generates realistic mock UK bank transactions.
     """
+    scope = await _resolve_scope(db, entity_id)
     try:
         imported = await OpenBankingService.fetch_transactions(
             db,
             bank_account_id=account_id,
             from_date=from_date,
             to_date=to_date,
+            entity_scope=scope,
         )
         return SyncResponse(
             account_id=account_id,
@@ -178,13 +226,15 @@ async def sync_account(
     status_code=status.HTTP_200_OK,
 )
 async def sync_all_accounts(
+    entity_id: Optional[uuid.UUID] = _entity_query(),
     db: AsyncSession = Depends(get_db),
 ) -> SyncAllResponse:
-    """Trigger a sync for all connected bank accounts.
+    """Trigger a sync for all connected bank accounts in the caller's scope.
 
     Returns per-account results with import counts.
     """
-    return await OpenBankingService.sync_all(db)
+    scope = await _resolve_scope(db, entity_id)
+    return await OpenBankingService.sync_all(db, entity_scope=scope)
 
 
 # ---------------------------------------------------------------------------
@@ -201,13 +251,17 @@ async def sync_all_accounts(
 )
 async def disconnect_account(
     account_id: uuid.UUID,
+    entity_id: Optional[uuid.UUID] = _entity_query(),
     db: AsyncSession = Depends(get_db),
 ) -> ConnectionResponse:
     """Disconnect a bank account from its Open Banking provider.
 
     Transactions already imported are preserved.
     """
+    scope = await _resolve_scope(db, entity_id)
     try:
-        return await OpenBankingService.disconnect_account(db, account_id)
+        return await OpenBankingService.disconnect_account(
+            db, account_id, entity_scope=scope
+        )
     except AccountNotConnectedError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message)

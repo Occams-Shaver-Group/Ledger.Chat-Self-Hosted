@@ -39,9 +39,21 @@ UK_LABEL_BP: dict[str, int] = {
 
 _BP_PER_UNIT = 10_000
 
+#: The highest rate a label may express: 100% = 10,000 basis points (Kolega
+#: M33). Basis points feed INTEGER rate/amount columns, so an unbounded digit
+#: run (``9999999999%``) used to become a nonsensical or overflowing tax
+#: amount. No real tax rate is above 100%, so anything larger is refused
+#: rather than carried into arithmetic.
+MAX_RATE_BP = 10_000
+
 #: ``20%``, ``8.25%``, ``0%`` — at most two decimal places, and ``exempt``.
 #: The same shape ``InvoiceLineCreate.vat_rate`` accepts (Contract F63-4 C).
 _RATE_LABEL_RE = re.compile(r"^(\d+)(?:\.(\d{1,2}))?%$")
+
+#: More digits than this in the whole-number part cannot be <= 100%.
+#: Checked BEFORE ``int()`` because Python refuses to convert a 4,301-digit
+#: string (ValueError), which would surface as a 500 instead of a 422.
+_MAX_WHOLE_DIGITS = 3
 
 
 class UnknownTaxRateError(ValueError):
@@ -60,6 +72,11 @@ def parse_rate_label(label: str) -> int:
     decimal places are padded to hundredths and added to whole × 100.
     Anything that is not ``<number>[.<1-2 dp>]%`` or ``exempt`` raises
     :class:`UnknownTaxRateError` — a guess is worse than a refusal.
+
+    Kolega M33: the result is capped at :data:`MAX_RATE_BP`. An unbounded
+    digit run used to produce an unchecked basis-point rate that then fed
+    Integer columns; a rate above 100% is not a rate, so it is refused at
+    the one place every label passes through.
     """
     text = (label or "").strip()
     if text.lower() == "exempt":
@@ -71,7 +88,20 @@ def parse_rate_label(label: str) -> int:
             "'20%' or '8.25%', or 'exempt'"
         )
     whole, fraction = match.group(1), match.group(2) or ""
-    return int(whole) * 100 + int(fraction.ljust(2, "0") or 0)
+    if len(whole) > _MAX_WHOLE_DIGITS:
+        # Refuse before int(): a >4,300-digit string raises ValueError in
+        # Python and would answer 500 instead of the label being invalid.
+        raise UnknownTaxRateError(
+            f"unknown tax rate label {label!r}: a rate may not exceed "
+            f"{bp_percent(MAX_RATE_BP)}%"
+        )
+    bp = int(whole) * 100 + int(fraction.ljust(2, "0") or 0)
+    if bp > MAX_RATE_BP:
+        raise UnknownTaxRateError(
+            f"unknown tax rate label {label!r}: a rate may not exceed "
+            f"{bp_percent(MAX_RATE_BP)}%"
+        )
+    return bp
 
 
 #: Where each tax system's collected liability lives in its chart.

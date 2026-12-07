@@ -41,6 +41,16 @@ class VatPeriod(Base):
         primary_key=True,
         server_default=text("gen_random_uuid()"),
     )
+    entity_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("entities.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+        comment=(
+            "The company whose book this period reports (Kolega M29); "
+            "NULL = legacy/unattributed, never 'every company'"
+        ),
+    )
     start_date: Mapped[date] = mapped_column(
         Date,
         nullable=False,
@@ -100,6 +110,17 @@ class VatPeriod(Base):
             "end_date >= start_date",
             name="ck_vat_periods_date_range",
         ),
+        # One period per company and date range (Kolega M29). Postgres treats
+        # NULLs as distinct, so legacy unscoped periods keep their old,
+        # unconstrained behaviour — an unknown owner is not proof that two
+        # rows are the same company's.
+        Index(
+            "uq_vat_periods_entity_range",
+            "entity_id",
+            "start_date",
+            "end_date",
+            unique=True,
+        ),
         Index("ix_vat_periods_start_date", "start_date"),
         Index("ix_vat_periods_end_date", "end_date"),
         Index("ix_vat_periods_status", "status"),
@@ -128,6 +149,16 @@ class VatReturn(Base):
         UUID(as_uuid=True),
         primary_key=True,
         server_default=text("gen_random_uuid()"),
+    )
+    # Denormalised from the period (Kolega M29). A return is the period's
+    # statement, so its scope must be the period's scope; reading the period
+    # on every scoped query would be a join for a fact that never changes.
+    entity_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("entities.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+        comment="Owning company, copied from the period; NULL = legacy row",
     )
     period_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True),
@@ -253,7 +284,9 @@ class VatReturn(Base):
         CheckConstraint("box8 >= 0", name="ck_vat_returns_box8_non_negative"),
         CheckConstraint("box9 >= 0", name="ck_vat_returns_box9_non_negative"),
         # One return per period (review finding 26): a recalculation amends
-        # the existing row instead of appending a duplicate.
+        # the existing row instead of appending a duplicate. The period now
+        # belongs to one entity (Kolega M29), so this is also the per-company
+        # uniqueness rule: a second company cannot own a return for it.
         UniqueConstraint("period_id", name="uq_vat_returns_period_id"),
     )
 

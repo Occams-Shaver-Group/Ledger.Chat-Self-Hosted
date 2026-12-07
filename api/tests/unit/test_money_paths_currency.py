@@ -21,7 +21,10 @@ from src.models.account import Account
 from src.models.bank_account import BankAccount
 from src.models.reconciliation import ReconciliationSession
 from src.models.transaction import Transaction
-from src.services.reconciliation_service import ReconciliationService
+from src.services.reconciliation_service import (
+    BankTransactionNotFoundError,
+    ReconciliationService,
+)
 from src.services.recurring_service import RecurringService
 from src.services.setup_service import _create_opening_draft
 from src.validators.entity import SetupOpeningBalances, SetupOpeningBalanceItem
@@ -69,23 +72,40 @@ def _bank_tx() -> SimpleNamespace:
     )
 
 
+ACCOUNT_UNSET = object()
+
+
 async def _create_and_match(
-    bank_account: BankAccount, *, entity: SimpleNamespace | None = None
+    bank_account: BankAccount,
+    *,
+    entity: SimpleNamespace | None = None,
+    session_bank_account_id: object = ACCOUNT_UNSET,
 ) -> tuple[dict, dict]:
     """Run create_and_match; return the create_transaction call args.
 
     ``entity`` is what ``db.get(Entity, ...)`` answers: the entity's currency
     must win over the bank account's.
+
+    H13 — a reconciliation session owns ONE bank account, and the service
+    correctly refuses a line whose ``bank_account_id`` differs from the
+    session's. The default session is therefore scoped to the line's own
+    account; ``session_bank_account_id`` lets a test scope it to a DIFFERENT
+    account to prove the guard still refuses (it is not weakened).
     """
     from src.models.entity import Entity
 
+    bt = _bank_tx()
     session = ReconciliationSession(
         id=uuid.uuid4(),
+        bank_account_id=(
+            bt.bank_account_id
+            if session_bank_account_id is ACCOUNT_UNSET
+            else session_bank_account_id
+        ),
         status="open",
         start_date=date(2026, 11, 1),
         end_date=date(2026, 11, 30),
     )
-    bt = _bank_tx()
     db = AsyncMock()
     db.add = MagicMock()
 
@@ -216,6 +236,21 @@ async def test_without_an_entity_or_a_currency_it_is_gbp() -> None:
 
     assert txn_data.currency == "GBP"
     assert kwargs["entity_id"] is None
+
+
+@pytest.mark.asyncio
+async def test_a_session_still_refuses_a_line_from_another_account() -> None:
+    """H13 — scoping the fixture must not weaken the guard it exists for.
+
+    The session owns a DIFFERENT bank account than the line: create_and_match
+    must answer like a missing line (404) before it creates or posts anything.
+    """
+    bank_account = _bank_account(uuid.uuid4(), "GBP")
+
+    with pytest.raises(BankTransactionNotFoundError):
+        await _create_and_match(
+            bank_account, session_bank_account_id=uuid.uuid4()
+        )
 
 
 # ---------------------------------------------------------------------------

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import uuid
 from pathlib import Path
 from typing import Optional
@@ -20,6 +21,12 @@ from src.validators.account import AccountCreate, AccountResponse, AccountUpdate
 logger = logging.getLogger(__name__)
 
 COA_TEMPLATES_DIR = Path(__file__).resolve().parent.parent / "coa_templates"
+
+#: A template name is a filename stem, never a path (Kolega M6).  The value
+#: reaches this service from the chat tool and from the entity setup body, so
+#: it is attacker-controlled; anything outside this alphabet — dots, slashes,
+#: NULs — is refused before a path is built, not merely contained after.
+_TEMPLATE_NAME_RE = re.compile(r"^[a-z0-9_]+$")
 
 
 class CoaServiceError(Exception):
@@ -52,6 +59,16 @@ class TemplateNotFoundError(CoaServiceError):
         super().__init__(f"COA template '{template_name}' not found", status_code=404)
 
 
+class InvalidTemplateNameError(CoaServiceError):
+    """A template name that is not a plain filename stem (Kolega M6)."""
+
+    def __init__(self, template_name: str) -> None:
+        super().__init__(
+            f"COA template name '{template_name}' is invalid",
+            status_code=422,
+        )
+
+
 class InvalidCodeRangeError(CoaServiceError):
     """Account code not in valid range for its category."""
 
@@ -71,6 +88,67 @@ class AccountInUseError(CoaServiceError):
             f"Account '{code}' has transactions and cannot be deleted",
             status_code=409,
         )
+
+
+async def _require_entity(
+    db: AsyncSession, entity_id: Optional[uuid.UUID]
+) -> None:
+    """Refuse a COA scope that names no company (Kolega H9, 404).
+
+    ``create_account`` and ``load_template`` used to stamp whatever UUID the
+    query carried.  An unknown id must be a refusal, not an FK error or an
+    invisible COA.
+    """
+    if entity_id is None:
+        return
+
+    from src.models.entity import Entity
+
+    entity = await db.get(Entity, entity_id)
+    if entity is None:
+        raise CoaServiceError(
+            f"entity '{entity_id}' not found", status_code=404
+        )
+
+
+def _template_path(template_name: str) -> Path:
+    """Resolve a template stem inside :data:`COA_TEMPLATES_DIR` (Kolega M6).
+
+    Two gates: the name must be a bare ``[a-z0-9_]`` stem, and the RESOLVED
+    path must still sit under the templates directory (a symlink inside the
+    directory could otherwise point outside it).  Both raise
+    :class:`InvalidTemplateNameError`; nothing is opened first.
+    """
+    if not _TEMPLATE_NAME_RE.fullmatch(template_name):
+        raise InvalidTemplateNameError(template_name)
+
+    root = COA_TEMPLATES_DIR.resolve()
+    path = (root / f"{template_name}.json").resolve()
+    if not path.is_relative_to(root):
+        raise InvalidTemplateNameError(template_name)
+    return path
+
+
+async def _load_scoped_account(
+    db: AsyncSession,
+    account_id: uuid.UUID,
+    entity_id: Optional[uuid.UUID],
+) -> Account:
+    """Load an account that must belong EXACTLY to the given book (Kolega H9).
+
+    ``entity_id=None`` means the legacy/global book, so an entity-owned
+    account is just as out of reach as another company's.  The equality is
+    re-checked in Python as well as in SQL: a session double that ignores
+    the predicate must not turn the guard into a no-op.
+    """
+    stmt = select(Account).where(Account.id == account_id)
+    if entity_id is not None:
+        stmt = stmt.where(Account.entity_id == entity_id)
+    result = await db.execute(stmt)
+    account = result.scalar_one_or_none()
+    if account is None or account.entity_id != entity_id:
+        raise AccountNotFoundError(str(account_id))
+    return account
 
 
 class CoaService:
@@ -155,8 +233,11 @@ class CoaService:
         With ``entity_id`` the account is stamped with it and the code
         uniqueness check is scoped to that entity (allowing the same code
         in different entities); ``None`` keeps the legacy global stamp
-        (NULL) and global uniqueness check.
+        (NULL) and global uniqueness check.  A named company must exist —
+        an unknown id is a 404, not an invisible account (Kolega H9).
         """
+        await _require_entity(db, entity_id)
+
         # Validate code uniqueness (scoped to the entity when one is given)
         existing = await CoaService.get_account_by_code(
             db, data.code, entity_id=entity_id
@@ -187,13 +268,15 @@ class CoaService:
         db: AsyncSession,
         account_id: uuid.UUID,
         data: AccountUpdate,
+        *,
+        entity_id: Optional[uuid.UUID] = None,
     ) -> AccountResponse:
-        """Partially update an account. Returns updated account."""
-        stmt = select(Account).where(Account.id == account_id)
-        result = await db.execute(stmt)
-        account = result.scalar_one_or_none()
-        if account is None:
-            raise AccountNotFoundError(str(account_id))
+        """Partially update an account. Returns updated account.
+
+        The account must belong exactly to ``entity_id``'s book (Kolega H9):
+        an id copied from another company's COA is a 404, never an edit.
+        """
+        account = await _load_scoped_account(db, account_id, entity_id)
 
         update_data = data.model_dump(exclude_unset=True)
 
@@ -258,17 +341,16 @@ class CoaService:
     async def soft_delete_account(
         db: AsyncSession,
         account_id: uuid.UUID,
+        *,
+        entity_id: Optional[uuid.UUID] = None,
     ) -> AccountResponse:
         """Soft-delete an account by setting is_active=False.
 
         Contract F39 — refuses with :class:`AccountInUseError` (409) when
-        the account has ANY transactions (Postgres or Formance).
+        the account has ANY transactions (Postgres or Formance).  The
+        account must belong exactly to ``entity_id``'s book (Kolega H9).
         """
-        stmt = select(Account).where(Account.id == account_id)
-        result = await db.execute(stmt)
-        account = result.scalar_one_or_none()
-        if account is None:
-            raise AccountNotFoundError(str(account_id))
+        account = await _load_scoped_account(db, account_id, entity_id)
 
         if await CoaService.account_in_use(
             db, account.code, entity_id=account.entity_id
@@ -285,13 +367,14 @@ class CoaService:
         db: AsyncSession,
         account_id: uuid.UUID,
         vat_rate: str,
+        *,
+        entity_id: Optional[uuid.UUID] = None,
     ) -> AccountResponse:
-        """Set or update the VAT rate on an account."""
-        stmt = select(Account).where(Account.id == account_id)
-        result = await db.execute(stmt)
-        account = result.scalar_one_or_none()
-        if account is None:
-            raise AccountNotFoundError(str(account_id))
+        """Set or update the VAT rate on an account.
+
+        The account must belong exactly to ``entity_id``'s book (Kolega H9).
+        """
+        account = await _load_scoped_account(db, account_id, entity_id)
 
         account.vat_rate = vat_rate
         await db.commit()
@@ -316,17 +399,32 @@ class CoaService:
         With ``entity_id`` every created account is stamped with it and the
         duplicate-skip check is scoped to that entity (so two entities can
         both load the same template); ``None`` keeps the legacy global
-        stamp (NULL) and global dedup.
+        stamp (NULL) and global dedup.  An unknown company is a 404.
+
+        The template name is untrusted input (the chat ``coa.load_template``
+        tool and ``POST /entities/{id}/setup`` both carry it), so it is
+        whitelisted and contained inside :data:`COA_TEMPLATES_DIR` before
+        any file is opened (Kolega M6).
         """
+        await _require_entity(db, entity_id)
+
         # Direct match first
-        template_path = COA_TEMPLATES_DIR / f"{template_name}.json"
+        template_path = _template_path(template_name)
         if not template_path.exists():
-            # Fuzzy match: look for files starting with template_name
-            candidates = sorted(COA_TEMPLATES_DIR.glob(f"{template_name}*.json"))
+            # Fuzzy match: look for files starting with template_name.
+            # The stem is already whitelisted, so glob cannot escape; the
+            # containment check is repeated on every candidate anyway —
+            # a symlink inside the directory must not become an open().
+            root = COA_TEMPLATES_DIR.resolve()
+            candidates = sorted(
+                path
+                for path in COA_TEMPLATES_DIR.glob(f"{template_name}*.json")
+                if path.resolve().is_relative_to(root)
+            )
             if not candidates:
                 # Try without VAT/no-VAT suffix
                 for suffix in ("_vat", "_no_vat"):
-                    alt = COA_TEMPLATES_DIR / f"{template_name}{suffix}.json"
+                    alt = _template_path(f"{template_name}{suffix}")
                     if alt.exists():
                         candidates = [alt]
                         break
