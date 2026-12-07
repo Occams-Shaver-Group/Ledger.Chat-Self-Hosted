@@ -229,7 +229,7 @@ async def test_a_non_pdf_source_is_refused_by_name(world) -> None:
     invoice = await _issued_invoice(world)
     await DocumentService.store_document(
         world.db,
-        b"this is not a pdf",
+        b"%PDF-1.4\nthis is not a real pdf",
         "invoice.pdf",
         "application/pdf",
         invoice_id=invoice.id,

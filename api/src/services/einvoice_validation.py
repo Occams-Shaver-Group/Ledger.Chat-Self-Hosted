@@ -88,6 +88,13 @@ class OfficialValidation:
 
 
 _lock = threading.Lock()
+#: The Saxon processor is not thread-safe, so one transform runs at a time.
+#: A caller that cannot get the lock within this window is told the validator
+#: is busy instead of queueing a worker thread behind an unbounded transform.
+_LOCK_TIMEOUT_SECONDS = 10.0
+#: One generated document is far below this; the cap bounds the XML parser
+#: and the XSLT transform before either touches a pathological input.
+MAX_VALIDATION_BYTES = 10 * 1024 * 1024
 _schemas: dict[str, etree.XMLSchema] = {}
 _saxon: dict[str, tuple[Any, Any]] = {}
 _verified = False
@@ -221,6 +228,25 @@ class EInvoiceValidationService:
     def validate_payload(
         cls, payload: bytes, *, syntax: str, profile: str = "en16931"
     ) -> OfficialValidation:
+        if len(payload) > MAX_VALIDATION_BYTES:
+            return OfficialValidation(
+                status="fail",
+                syntax=syntax,
+                profile=profile,
+                xsd={
+                    "status": "fail",
+                    "errors": [
+                        {
+                            "source": "xsd",
+                            "message": (
+                                "document exceeds the validation size limit "
+                                f"({MAX_VALIDATION_BYTES} bytes)"
+                            ),
+                        }
+                    ],
+                },
+                schematron={"status": "unavailable", "reason": "not run"},
+            )
         _verify_artefacts()
         xsd = cls._xsd(payload, syntax)
         schematron = cls._schematron(payload, syntax)
@@ -249,9 +275,16 @@ class EInvoiceValidationService:
                 "status": "fail",
                 "errors": [{"source": "xsd", "message": str(exc)}],
             }
-        with _lock:
+        if not _lock.acquire(timeout=_LOCK_TIMEOUT_SECONDS):
+            return {
+                "status": "unavailable",
+                "reason": "another document is being validated; retry shortly",
+            }
+        try:
             ok = schema.validate(document)
             log = list(schema.error_log)
+        finally:
+            _lock.release()
         errors = [
             {
                 "source": "xsd",
@@ -288,23 +321,30 @@ class EInvoiceValidationService:
                     }
                 ],
             }
+        if not _lock.acquire(timeout=_LOCK_TIMEOUT_SECONDS):
+            return {
+                "status": "unavailable",
+                "reason": "another document is being validated; retry shortly",
+            }
         try:
-            with _lock:
+            try:
                 node = processor.parse_xml(xml_text=text)
                 svrl = executable.transform_to_string(xdm_node=node)
-        except Exception as exc:  # noqa: BLE001 - Saxon refusal
-            return {
-                "status": "fail",
-                "violations": [
-                    {
-                        "source": "schematron",
-                        "rule": None,
-                        "flag": "fatal",
-                        "message": f"the document could not be evaluated: {exc}",
-                        "location": None,
-                    }
-                ],
-            }
+            except Exception as exc:  # noqa: BLE001 - Saxon refusal
+                return {
+                    "status": "fail",
+                    "violations": [
+                        {
+                            "source": "schematron",
+                            "rule": None,
+                            "flag": "fatal",
+                            "message": f"the document could not be evaluated: {exc}",
+                            "location": None,
+                        }
+                    ],
+                }
+        finally:
+            _lock.release()
         if not svrl:
             return {
                 "status": "fail",

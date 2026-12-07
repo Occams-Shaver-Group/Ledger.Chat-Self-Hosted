@@ -207,6 +207,7 @@ def test_an_owner_can_run_a_schedule(
     client: TestClient, monkeypatch, fake_db
 ) -> None:
     _act_as(OWNER)
+    monkeypatch.setenv("REPORT_RECIPIENT_ALLOWLIST", "example.com")
     schedule = SimpleNamespace(
         id=SCHEDULE_ID, is_active=True, recipient_email="ops@example.com"
     )
@@ -307,6 +308,28 @@ def test_validate_report_recipient_canonicalises(
 def test_validate_report_recipient_refuses_a_malformed_address() -> None:
     with pytest.raises(InvalidReportParameterError):
         validate_report_recipient("nope")
+
+
+def test_no_allowlist_and_no_owner_refuses_delivery(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("REPORT_RECIPIENT_ALLOWLIST", raising=False)
+    monkeypatch.delenv("API_AUTH_EMAIL", raising=False)
+    monkeypatch.delenv("OWNER_EMAIL", raising=False)
+
+    with pytest.raises(InvalidReportParameterError, match="not configured"):
+        validate_report_recipient("ops@example.com")
+
+
+def test_the_owner_address_is_the_default_allowlist(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("REPORT_RECIPIENT_ALLOWLIST", raising=False)
+    monkeypatch.setenv("API_AUTH_EMAIL", "owner@example.com")
+
+    assert validate_report_recipient("owner@example.com") == "owner@example.com"
+    with pytest.raises(InvalidReportParameterError, match="ALLOWLIST"):
+        validate_report_recipient("attacker@outside-mail.net")
 
 
 # ---------------------------------------------------------------------------

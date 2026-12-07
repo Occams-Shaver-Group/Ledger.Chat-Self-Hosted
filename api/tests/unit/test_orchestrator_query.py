@@ -547,7 +547,8 @@ async def test_query_engine_failure_is_structured_error(
 
     assert result.status == "error"
     assert result.error["type"] == "query_error"
-    assert "formance unreachable" in result.error["message"]
+    assert "formance unreachable" not in result.error["message"]
+    assert "could not be completed" in result.error["message"]
 
 
 # ---------------------------------------------------------------------------

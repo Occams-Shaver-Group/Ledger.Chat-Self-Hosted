@@ -35,6 +35,25 @@ def _check_email_text(value: Optional[str]) -> Optional[str]:
     return value
 
 
+def _check_display_text(value: Optional[str], field: str) -> Optional[str]:
+    """Refuse control characters and blank values in a display field.
+
+    The name and company are rendered in the UI, exported to PDFs and put in
+    invoice/remittance text.  A CR/LF or other control character there is
+    either a header/format injection or an invisible corruption, so it is
+    refused at the schema boundary rather than stored.
+    """
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError(f"{field} must be a string")
+    if any(ord(character) < 32 or ord(character) == 127 for character in value):
+        raise ValueError(f"{field} must not contain control characters")
+    if not value.strip():
+        raise ValueError(f"{field} must not be blank")
+    return value
+
+
 class ContactCreate(BaseModel):
     """Schema for creating a new contact."""
 
@@ -124,6 +143,13 @@ class ContactCreate(BaseModel):
     def _email_is_header_safe(cls, value: Optional[str]) -> Optional[str]:
         return _check_email_text(value)
 
+    @field_validator("name", "company", mode="before")
+    @classmethod
+    def _display_text_is_control_free(
+        cls, value: Optional[str], info
+    ) -> Optional[str]:
+        return _check_display_text(value, info.field_name)
+
 
 class ContactUpdate(BaseModel):
     """Schema for partial contact update. All fields optional."""
@@ -204,6 +230,13 @@ class ContactUpdate(BaseModel):
     @classmethod
     def _email_is_header_safe(cls, value: Optional[str]) -> Optional[str]:
         return _check_email_text(value)
+
+    @field_validator("name", "company", mode="before")
+    @classmethod
+    def _display_text_is_control_free(
+        cls, value: Optional[str], info
+    ) -> Optional[str]:
+        return _check_display_text(value, info.field_name)
 
 
 class ContactResponse(BaseModel):

@@ -382,6 +382,27 @@ async def test_list_templates_with_filters(mock_db: AsyncMock) -> None:
     assert total == 1
 
 
+@pytest.mark.asyncio
+async def test_list_templates_scopes_to_the_selected_entity(
+    mock_db: AsyncMock,
+) -> None:
+    """A scoped listing carries the company predicate, never a global read."""
+    entity_id = uuid.uuid4()
+    mock_db.execute = AsyncMock()
+    mock_db.execute.side_effect = [
+        _mock_result(None),  # Count
+        _mock_result([]),  # Fetch
+    ]
+
+    await RecurringService.list_templates(mock_db, entity_id=entity_id)
+
+    count_stmt = mock_db.execute.await_args_list[0].args[0]
+    fetch_stmt = mock_db.execute.await_args_list[1].args[0]
+    assert "recurring_templates.entity_id" in str(count_stmt)
+    assert "recurring_templates.entity_id" in str(fetch_stmt)
+    assert entity_id in fetch_stmt.compile().params.values()
+
+
 # ---------------------------------------------------------------------------
 # skip_next
 # ---------------------------------------------------------------------------

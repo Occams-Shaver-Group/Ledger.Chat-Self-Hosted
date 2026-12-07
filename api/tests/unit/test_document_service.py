@@ -26,6 +26,21 @@ from src.validators.document import (
 )
 
 
+@pytest.fixture(autouse=True)
+def _skip_magic_byte_check(monkeypatch: pytest.MonkeyPatch) -> None:
+    """These tests exercise storage/OCR, not the content sniffer.
+
+    The sniffer has its own tests in ``test_document_content_sniffing.py``;
+    patching it here lets the storage fixtures keep using short stand-in
+    bytes instead of real PDF/JPEG headers.
+    """
+    monkeypatch.setattr(
+        DocumentService,
+        "_verify_content",
+        classmethod(lambda cls, content, content_type: None),
+    )
+
+
 # ---------------------------------------------------------------------------
 # Fixtures
 # ---------------------------------------------------------------------------

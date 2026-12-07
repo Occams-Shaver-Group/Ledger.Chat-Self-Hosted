@@ -205,6 +205,39 @@ async def test_get_account_not_found(mock_db: AsyncMock) -> None:
     assert result is None
 
 
+@pytest.mark.asyncio
+async def test_list_accounts_scopes_to_the_selected_entity(
+    mock_db: AsyncMock,
+) -> None:
+    """A scoped listing carries the company predicate, never a global read."""
+    entity_id = uuid.uuid4()
+    mock_db.execute.return_value = _mock_result([])
+
+    await BankService.list_accounts(mock_db, entity_id=entity_id)
+
+    stmt = mock_db.execute.await_args.args[0]
+    assert "bank_accounts.entity_id" in str(stmt)
+    assert entity_id in stmt.compile().params.values()
+
+
+@pytest.mark.asyncio
+async def test_get_account_scopes_to_the_selected_entity(
+    mock_db: AsyncMock,
+) -> None:
+    """A scoped get cannot return another company's account."""
+    entity_id = uuid.uuid4()
+    mock_db.execute.return_value = _mock_result(None)
+
+    result = await BankService.get_account(
+        mock_db, uuid.uuid4(), entity_id=entity_id
+    )
+
+    assert result is None
+    stmt = mock_db.execute.await_args.args[0]
+    assert "bank_accounts.entity_id" in str(stmt)
+    assert entity_id in stmt.compile().params.values()
+
+
 # ======================================================================
 # _compute_import_hash
 # ======================================================================

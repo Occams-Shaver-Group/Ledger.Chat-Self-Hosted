@@ -33,6 +33,16 @@ from src.validators.document import DocumentResponse
 ENTITY_A = uuid.uuid4()
 ENTITY_B = uuid.uuid4()
 NOW = datetime(2026, 12, 6, 12, 0, 0, tzinfo=timezone.utc)
+
+
+@pytest.fixture(autouse=True)
+def _skip_magic_byte_check(monkeypatch: pytest.MonkeyPatch) -> None:
+    """These tests exercise book scoping, not the content sniffer."""
+    monkeypatch.setattr(
+        DocumentService,
+        "_verify_content",
+        classmethod(lambda cls, content, content_type: None),
+    )
 VERSIONS = Path(__file__).resolve().parents[2] / "alembic" / "versions"
 
 

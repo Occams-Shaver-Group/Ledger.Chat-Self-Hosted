@@ -5,10 +5,11 @@ from __future__ import annotations
 import uuid
 from typing import Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.config.database import get_db
+from src.routes._entity_scope import entity_scope
 from src.services.coa_service import (
     AccountInUseError,
     AccountNotFoundError,
@@ -40,13 +41,13 @@ router = APIRouter(prefix="/api/v1/coa", tags=["Chart of Accounts"])
 )
 async def list_accounts(
     include_inactive: bool = False,
-    entity_id: Optional[uuid.UUID] = None,
+    entity_id: Optional[uuid.UUID] = Depends(entity_scope),
     db: AsyncSession = Depends(get_db),
 ) -> AccountListResponse:
     """Return all active accounts, or all accounts if include_inactive=true.
 
-    ``entity_id`` (Contract F39, from the chat-ui proxy) scopes the listing
-    to one entity's COA; ``None`` keeps the legacy global listing.
+    ``entity_id`` scopes the listing to one company's COA; an omitted scope
+    resolves the single active company and is a 409 when several are active.
     """
     accounts = await CoaService.list_accounts(
         db, include_inactive=include_inactive, entity_id=entity_id
@@ -66,10 +67,11 @@ async def list_accounts(
 )
 async def get_account(
     account_id: uuid.UUID,
+    entity_id: Optional[uuid.UUID] = Depends(entity_scope),
     db: AsyncSession = Depends(get_db),
 ) -> AccountResponse:
-    """Return a single account by its UUID."""
-    account = await CoaService.get_account(db, account_id)
+    """Return a single account by its UUID (scoped to the selected company)."""
+    account = await CoaService.get_account(db, account_id, entity_id=entity_id)
     if account is None:
         raise HTTPException(status_code=404, detail=f"Account '{account_id}' not found")
     return account
@@ -87,13 +89,13 @@ async def get_account(
 )
 async def create_account(
     data: AccountCreate,
-    entity_id: Optional[uuid.UUID] = None,
+    entity_id: Optional[uuid.UUID] = Depends(entity_scope),
     db: AsyncSession = Depends(get_db),
 ) -> AccountResponse:
     """Create a new account. Code must be unique and in valid range for category.
 
-    ``entity_id`` (Contract F39, from the chat-ui proxy) stamps the new
-    account with the entity scope; ``None`` keeps the legacy global stamp.
+    The resolved selected company stamps the new account; a deployment with
+    no company rows keeps the legacy global stamp.
     """
     try:
         return await CoaService.create_account(db, data, entity_id=entity_id)
@@ -116,14 +118,7 @@ async def create_account(
 async def update_account(
     account_id: uuid.UUID,
     data: AccountUpdate,
-    entity_id: Optional[uuid.UUID] = Query(
-        None,
-        description=(
-            "The company whose COA owns this account (Kolega H9). The "
-            "Selected company is required for a scoped edit; omitted only "
-            "reaches legacy (unscoped) accounts."
-        ),
-    ),
+    entity_id: Optional[uuid.UUID] = Depends(entity_scope),
     db: AsyncSession = Depends(get_db),
 ) -> AccountResponse:
     """Update one or more fields on an existing account.
@@ -156,13 +151,7 @@ async def update_account(
 )
 async def soft_delete_account(
     account_id: uuid.UUID,
-    entity_id: Optional[uuid.UUID] = Query(
-        None,
-        description=(
-            "The company whose COA owns this account (Kolega H9); another "
-            "company's account answers 404."
-        ),
-    ),
+    entity_id: Optional[uuid.UUID] = Depends(entity_scope),
     db: AsyncSession = Depends(get_db),
 ) -> AccountResponse:
     """Soft-delete an account by setting is_active=False.
@@ -194,13 +183,7 @@ async def soft_delete_account(
 async def set_vat_rate(
     account_id: uuid.UUID,
     data: VatRateUpdate,
-    entity_id: Optional[uuid.UUID] = Query(
-        None,
-        description=(
-            "The company whose COA owns this account (Kolega H9); another "
-            "company's account answers 404."
-        ),
-    ),
+    entity_id: Optional[uuid.UUID] = Depends(entity_scope),
     db: AsyncSession = Depends(get_db),
 ) -> AccountResponse:
     """Set or update the default VAT rate for an account.
@@ -226,14 +209,7 @@ async def set_vat_rate(
 )
 async def load_template(
     template_name: str,
-    entity_id: Optional[uuid.UUID] = Query(
-        None,
-        description=(
-            "The company whose COA receives the template (Kolega H9). The "
-            "setup flow always sends it, so template rows are stamped with "
-            "the new company's book, never the global one."
-        ),
-    ),
+    entity_id: Optional[uuid.UUID] = Depends(entity_scope),
     db: AsyncSession = Depends(get_db),
 ) -> AccountListResponse:
     """Load accounts from a COA template JSON file into the database.

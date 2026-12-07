@@ -181,6 +181,9 @@ def test_create_route_passes_the_selected_entity() -> None:
     """
     client = TestClient(app)
     with patch(
+        "src.routes._entity_scope.require_active_entity",
+        new_callable=AsyncMock,
+    ), patch(
         "src.routes.contacts.ContactService.create_contact",
         new_callable=AsyncMock,
     ) as mock_create:
@@ -204,7 +207,7 @@ def test_create_route_resolves_the_active_entity_over_the_body() -> None:
     """
     client = TestClient(app)
     with patch(
-        "src.routes.contacts.resolve_entity_scope",
+        "src.routes._entity_scope.resolve_required_entity_scope",
         new_callable=AsyncMock,
         return_value=ENTITY_B,
     ) as mock_scope, patch(
@@ -232,11 +235,13 @@ def test_create_route_honours_the_entity_context_header() -> None:
     """X-Entity-Id is the same explicit selected company as the query."""
     client = TestClient(app)
     with patch(
+        "src.routes._entity_scope.require_active_entity",
+        new_callable=AsyncMock,
+    ), patch(
         "src.routes.contacts.ContactService.create_contact",
         new_callable=AsyncMock,
     ) as mock_create:
         mock_create.return_value = _response()
-
         response = client.post(
             "/api/v1/contacts/",
             headers={"X-Entity-Id": str(ENTITY_B)},
@@ -273,7 +278,7 @@ def test_create_route_refuses_an_ambiguous_book() -> None:
 
     client = TestClient(app)
     with patch(
-        "src.routes.contacts.resolve_entity_scope",
+        "src.routes._entity_scope.resolve_required_entity_scope",
         new_callable=AsyncMock,
         side_effect=AmbiguousEntityError([ENTITY_A, ENTITY_B]),
     ), patch(

@@ -7,6 +7,7 @@ over Server-Sent Events (SSE) transport on port 3200.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import uuid
 from contextlib import asynccontextmanager
@@ -30,6 +31,8 @@ MCP_TRANSPORT: str = os.environ.get("MCP_TRANSPORT", "sse")
 SERVER_NAME: str = "agentic-accounting-mcp"
 SERVER_VERSION: str = "0.1.0"
 PROTOCOL_VERSION: str = "0.1.0"
+
+logger = logging.getLogger(__name__)
 
 # ── Lifespan ───────────────────────────────────────────────────────────────
 
@@ -254,7 +257,10 @@ async def handle_tools_call(
             payload["isError"] = True
         return jsonrpc_response(request_id, payload)
     except Exception as exc:
-        return jsonrpc_error(request_id, -32000, f"Tool execution failed: {exc}")
+        logger.exception("Tool %s execution failed", tool_name)
+        # The exception can contain an upstream URL, a token-bearing header
+        # or a database message. Log it; return only a stable refusal.
+        return jsonrpc_error(request_id, -32000, "Tool execution failed")
 
 
 async def handle_resources_list(

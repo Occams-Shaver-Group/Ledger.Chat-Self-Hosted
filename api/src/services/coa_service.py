@@ -194,9 +194,17 @@ class CoaService:
     async def get_account(
         db: AsyncSession,
         account_id: uuid.UUID,
+        *,
+        entity_id: Optional[uuid.UUID] = None,
     ) -> AccountResponse | None:
-        """Return a single account by ID, or None if not found."""
+        """Return a single account by ID, or None if not found.
+
+        With ``entity_id`` the lookup is scoped to that company's COA, so
+        another company's account answers exactly like a missing one.
+        """
         stmt = select(Account).where(Account.id == account_id)
+        if entity_id is not None:
+            stmt = stmt.where(Account.entity_id == entity_id)
         result = await db.execute(stmt)
         account = result.scalar_one_or_none()
         return CoaService._account_to_response(account) if account else None

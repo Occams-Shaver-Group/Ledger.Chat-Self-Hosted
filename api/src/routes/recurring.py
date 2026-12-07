@@ -14,6 +14,7 @@ from src.config.database import get_db
 from src.middleware.auth import get_current_user
 from src.models.entity import Entity
 from src.models.user import User
+from src.routes._entity_scope import entity_scope
 from src.services.recurring_service import (
     RecurringService,
     RecurringServiceError,
@@ -150,6 +151,7 @@ async def list_templates(
     ),
     limit: int = Query(50, ge=1, le=200),
     offset: int = Query(0, ge=0),
+    entity_id: Optional[uuid.UUID] = Depends(entity_scope),
     db: AsyncSession = Depends(get_db),
 ) -> RecurringTemplateListResponse:
     """List recurring templates with optional type and active status filters."""
@@ -159,6 +161,7 @@ async def list_templates(
         is_active=is_active,
         limit=limit,
         offset=offset,
+        entity_id=entity_id,
     )
     return RecurringTemplateListResponse(templates=items, total=total)
 
@@ -177,10 +180,13 @@ async def list_templates(
 )
 async def get_template(
     template_id: uuid.UUID,
+    entity_id: Optional[uuid.UUID] = Depends(entity_scope),
     db: AsyncSession = Depends(get_db),
 ) -> RecurringTemplateResponse:
     """Get a single recurring template with its transaction or invoice detail."""
-    template = await RecurringService.get_template(db, template_id)
+    template = await RecurringService.get_template(
+        db, template_id, entity_id=entity_id
+    )
     if template is None:
         raise HTTPException(
             status_code=404,

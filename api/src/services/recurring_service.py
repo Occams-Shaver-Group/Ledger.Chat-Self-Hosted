@@ -7,7 +7,7 @@ import uuid
 from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 from datetime import timedelta
-from typing import Optional
+from typing import Any, Optional
 
 from dateutil.relativedelta import relativedelta
 from fastapi import HTTPException
@@ -542,8 +542,10 @@ class RecurringService:
     async def get_template(
         db: AsyncSession,
         template_id: uuid.UUID,
+        *,
+        entity_id: Optional[uuid.UUID] = None,
     ) -> Optional[RecurringTemplateResponse]:
-        """Get a single template with its detail."""
+        """Get a single template with its detail, scoped when asked."""
         template = await db.get(
             RecurringTemplate,
             template_id,
@@ -553,6 +555,8 @@ class RecurringService:
             ],
         )
         if template is None:
+            return None
+        if entity_id is not None and template.entity_id != entity_id:
             return None
         return _template_to_response(template)
 
@@ -568,13 +572,21 @@ class RecurringService:
         is_active: Optional[bool] = None,
         limit: int = 50,
         offset: int = 0,
+        entity_id: Optional[uuid.UUID] = None,
     ) -> tuple[list[RecurringTemplateResponse], int]:
-        """List templates with optional filters. Returns (items, total_count)."""
+        """List templates with optional filters. Returns (items, total_count).
+
+        ``entity_id`` scopes the listing to one company's templates;
+        ``None`` keeps the legacy global listing for a deployment with no
+        company rows.
+        """
         stmt = select(RecurringTemplate).options(
             selectinload(RecurringTemplate.recurring_transaction),
             selectinload(RecurringTemplate.recurring_invoice),
         )
 
+        if entity_id is not None:
+            stmt = stmt.where(RecurringTemplate.entity_id == entity_id)
         if template_type:
             stmt = stmt.where(RecurringTemplate.template_type == template_type)
         if is_active is not None:

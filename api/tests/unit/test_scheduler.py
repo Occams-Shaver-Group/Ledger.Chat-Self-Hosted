@@ -39,6 +39,12 @@ from src.services.recurring_service import RecurringProcessResult
 NOW = datetime(2026, 11, 28, 12, 0, 0, tzinfo=timezone.utc)
 
 
+@pytest.fixture(autouse=True)
+def _report_recipient_allowlist(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The scheduler tests use example.com recipients under the allowlist."""
+    monkeypatch.setenv("REPORT_RECIPIENT_ALLOWLIST", "example.com")
+
+
 # ---------------------------------------------------------------------------
 # schedule arithmetic
 # ---------------------------------------------------------------------------

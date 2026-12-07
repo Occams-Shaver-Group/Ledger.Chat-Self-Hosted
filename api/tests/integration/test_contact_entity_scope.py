@@ -333,13 +333,14 @@ async def test_a_merge_cannot_cross_companies(world) -> None:
     )
     assert scoped.status_code == 404
 
-    # Unscoped, both exist — and the cross-company merge is refused, 422.
+    # Unscoped in a multi-company deployment is now a 409: the caller must
+    # say which book, so no cross-company merge is attempted at all.
     unscoped = await world.client.post(
         f"/api/v1/contacts/{uk_card['id']}/merge",
         json={"source_id": us_card["id"]},
     )
-    assert unscoped.status_code == 422
-    assert "different companies" in unscoped.json()["detail"]
+    assert unscoped.status_code == 409
+    assert unscoped.json()["detail"]["type"] == "ambiguous_entity"
 
 
 # ---------------------------------------------------------------------------
@@ -416,11 +417,12 @@ async def test_an_unscoped_request_is_refused_in_a_multi_entity_deployment(world
     assert created.status_code == 409
     assert created.json()["detail"]["type"] == "ambiguous_entity"
 
-    # An unscoped read is the legacy NULL book only — never every company's
-    # rows. Nothing legacy exists here, so it is empty.
+    # An unscoped read is refused too: it must never fall through to every
+    # company's rows. A deployment with no companies still keeps the legacy
+    # NULL scope.
     listing = await world.client.get("/api/v1/contacts/")
-    assert listing.status_code == 200
-    assert listing.json()["contacts"] == []
+    assert listing.status_code == 409
+    assert listing.json()["detail"]["type"] == "ambiguous_entity"
 
     await _add_contact(
         world.client,

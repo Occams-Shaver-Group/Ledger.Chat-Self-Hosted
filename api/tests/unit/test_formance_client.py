@@ -52,6 +52,21 @@ def test_major_to_minor_and_back():
     assert _minor_to_major(5, "GBP/2") == "0.05"
 
 
+def test_path_segments_refuse_traversal():
+    from src.services.formance_client import _ledger_segment, _path_segment
+
+    with pytest.raises(ValueError):
+        _ledger_segment("../main")
+    with pytest.raises(ValueError):
+        _ledger_segment("main/accounts")
+    with pytest.raises(ValueError):
+        _path_segment("a/b", "account address")
+    with pytest.raises(ValueError):
+        _path_segment("..", "account address")
+    assert _ledger_segment("entity-abc123") == "entity-abc123"
+    assert _path_segment(42, "transaction id") == "42"
+
+
 def test_major_to_minor_rejects_sub_minor_amount():
     from src.services.formance_client import _major_to_minor
 

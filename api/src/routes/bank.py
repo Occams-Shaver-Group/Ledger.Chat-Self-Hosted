@@ -13,13 +13,13 @@ from fastapi import (
     File,
     HTTPException,
     Query,
-    Response,
     UploadFile,
     status,
 )
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.config.database import get_db
+from src.routes._entity_scope import entity_scope
 from src.services.bank_service import (
     BankAccountNotFoundError,
     BankService,
@@ -136,10 +136,11 @@ async def _read_statement_upload(
 )
 async def create_account(
     data: BankAccountCreate,
+    scope: Optional[uuid.UUID] = Depends(entity_scope),
     db: AsyncSession = Depends(get_db),
 ) -> BankAccountResponse:
     """Create a new bank account for statement import."""
-    return await BankService.create_account(db, data)
+    return await BankService.create_account(db, data, entity_id=scope)
 
 
 # ---------------------------------------------------------------------------
@@ -158,10 +159,13 @@ async def list_accounts(
         False,
         description="Include inactive bank accounts",
     ),
+    scope: Optional[uuid.UUID] = Depends(entity_scope),
     db: AsyncSession = Depends(get_db),
 ) -> list[BankAccountResponse]:
     """List bank accounts, optionally including inactive ones."""
-    return await BankService.list_accounts(db, include_inactive=include_inactive)
+    return await BankService.list_accounts(
+        db, include_inactive=include_inactive, entity_id=scope
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -178,10 +182,11 @@ async def list_accounts(
 )
 async def get_account(
     account_id: uuid.UUID,
+    scope: Optional[uuid.UUID] = Depends(entity_scope),
     db: AsyncSession = Depends(get_db),
 ) -> BankAccountResponse:
     """Return a single bank account by its UUID."""
-    account = await BankService.get_account(db, account_id)
+    account = await BankService.get_account(db, account_id, entity_id=scope)
     if account is None:
         raise HTTPException(
             status_code=404,

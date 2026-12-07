@@ -163,6 +163,21 @@ class ProviderNotFoundError(OpenBankingError):
         )
 
 
+class ProviderNotImplementedError(OpenBankingError):
+    """The provider is advertised but this build has no real connector.
+
+    Generating the mock feed under a real provider's name would silently
+    fabricate bank transactions, so the connect path refuses instead.
+    """
+
+    def __init__(self, provider: str) -> None:
+        super().__init__(
+            f"Provider '{provider}' is not implemented in this build; "
+            "only the 'test' provider can be connected",
+            status_code=501,
+        )
+
+
 class AccountNotConnectedError(OpenBankingError):
     """Bank account not connected to any Open Banking provider."""
 
@@ -401,6 +416,10 @@ class OpenBankingService:
         valid_providers = [p["name"] for p in PROVIDERS]
         if provider not in valid_providers:
             raise ProviderNotFoundError(provider)
+        if provider != "test":
+            # The real Connector classes do not exist yet; fetching would
+            # otherwise fall through to the mock generator below.
+            raise ProviderNotImplementedError(provider)
 
         # Verify bank account exists
         from src.services.bank_service import BankAccountNotFoundError
@@ -485,6 +504,10 @@ class OpenBankingService:
                 f"Account '{bank_account_id}' connection status is '{conn['status']}'",
                 status_code=400,
             )
+        if conn.get("provider") != "test":
+            # A legacy connection row, or one written by an older build,
+            # must not be fed fabricated transactions under a real name.
+            raise ProviderNotImplementedError(str(conn.get("provider")))
 
         # Default date range: last 30 days
         if to_date is None:

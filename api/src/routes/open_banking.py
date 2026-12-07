@@ -29,6 +29,7 @@ from src.services.open_banking_service import (
     AlreadyConnectedError,
     OpenBankingError,
     OpenBankingService,
+    ProviderNotImplementedError,
     ProviderNotFoundError,
 )
 from src.validators.open_banking import (
@@ -128,6 +129,8 @@ async def connect_account(
     except BankAccountNotFoundError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message)
     except ProviderNotFoundError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message)
+    except ProviderNotImplementedError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message)
     except AlreadyConnectedError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message)

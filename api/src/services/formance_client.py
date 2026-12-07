@@ -28,6 +28,7 @@ import os
 import re
 from decimal import Decimal
 from typing import Any, Optional
+from urllib.parse import quote
 
 import httpx
 
@@ -52,6 +53,31 @@ ACCOUNT_ADDRESS_RE = re.compile(ACCOUNT_ADDRESS_PATTERN)
 MAX_ASSET_PRECISION = 18
 ASSET_PATTERN = r"^[A-Za-z0-9_]+(/(?:[0-9]|1[0-8]))?$"
 ASSET_RE = re.compile(ASSET_PATTERN)
+
+#: The ledger name becomes one URL path segment.  It is validated by the
+#: entity schema, but this adapter is also called by tests and scripts, so
+#: it enforces the same rule before accepting a path that could contain
+#: ``/``, ``..``, ``?`` or ``#``.
+LEDGER_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+PATH_SEGMENT_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.:-]{0,254}$")
+
+
+def _ledger_segment(ledger: str) -> str:
+    """Return a URL-safe ledger path segment, or refuse it by name."""
+    text = str(ledger)
+    if LEDGER_NAME_RE.fullmatch(text) is None:
+        raise ValueError(
+            f"ledger {ledger!r} is not a safe URL path segment"
+        )
+    return quote(text, safe="")
+
+
+def _path_segment(value: object, label: str) -> str:
+    """Return a URL-safe account/txid path segment, or refuse it by name."""
+    text = str(value)
+    if PATH_SEGMENT_RE.fullmatch(text) is None:
+        raise ValueError(f"{label} {value!r} is not a safe URL path segment")
+    return quote(text, safe="")
 #: Kept for import-time readers; ``FormanceClient`` resolves the URL per
 #: instance (see ``__init__``) so a test or a config reload can change it.
 FORNANCE_URL = os.getenv("FORNANCE_LEDGER_URL", DEFAULT_FORNANCE_URL)
@@ -222,7 +248,7 @@ class FormanceClient:
 
         async with httpx.AsyncClient(timeout=30.0) as client:
             resp = await client.post(
-                f"{self.base_url}/{ledger}/transactions",
+                f"{self.base_url}/{_ledger_segment(ledger)}/transactions",
                 json=body,
             )
             resp.raise_for_status()
@@ -242,7 +268,8 @@ class FormanceClient:
         """Fetch a transaction by its numeric ID (normalised shape)."""
         async with httpx.AsyncClient(timeout=30.0) as client:
             resp = await client.get(
-                f"{self.base_url}/{ledger}/transactions/{txid}"
+                f"{self.base_url}/{_ledger_segment(ledger)}/transactions/"
+                f"{_path_segment(txid, 'transaction id')}"
             )
             resp.raise_for_status()
             payload = resp.json()
@@ -271,7 +298,7 @@ class FormanceClient:
 
         async with httpx.AsyncClient(timeout=30.0) as client:
             resp = await client.get(
-                f"{self.base_url}/{ledger}/transactions",
+                f"{self.base_url}/{_ledger_segment(ledger)}/transactions",
                 params=params,
             )
             resp.raise_for_status()
@@ -307,7 +334,8 @@ class FormanceClient:
 
         async with httpx.AsyncClient(timeout=10.0) as client:
             resp = await client.get(
-                f"{self.base_url}/{ledger}/accounts/{address}/transactions",
+                f"{self.base_url}/{_ledger_segment(ledger)}/accounts/"
+                f"{_path_segment(address, 'account address')}/transactions",
                 params=params,
             )
             resp.raise_for_status()
@@ -340,7 +368,7 @@ class FormanceClient:
 
         async with httpx.AsyncClient(timeout=30.0) as client:
             resp = await client.get(
-                f"{self.base_url}/{ledger}/balances",
+                f"{self.base_url}/{_ledger_segment(ledger)}/balances",
                 params=params,
             )
             resp.raise_for_status()
@@ -381,7 +409,9 @@ class FormanceClient:
         """
         try:
             async with httpx.AsyncClient(timeout=10.0) as client:
-                resp = await client.post(f"{self.base_url}/v2/{ledger}")
+                resp = await client.post(
+                    f"{self.base_url}/v2/{_ledger_segment(ledger)}"
+                )
             if resp.status_code in _CREATE_LEDGER_DUPLICATE:
                 logger.warning(
                     "Formance ledger '%s' already exists (%d) — continuing",

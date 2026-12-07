@@ -170,10 +170,14 @@ services:
       PERMISSION_MODE: ${PERMISSION_MODE:-enforce}
       # M-series boundaries. Empty CORS means no browser origin (the UI
       # proxies server-side); the query-token WebSocket door stays closed;
-      # the cookie name matches chat-ui; empty recipient allowlist accepts
-      # any valid address.
+      # the cookie name matches chat-ui; with no recipient allowlist the
+      # owner's address is the only permitted report recipient (and no
+      # owner configured refuses delivery).
       CORS_ALLOW_ORIGINS: ${CORS_ALLOW_ORIGINS:-}
       REPORT_RECIPIENT_ALLOWLIST: ${REPORT_RECIPIENT_ALLOWLIST:-}
+      # The owner address is the default scheduled-report allowlist when
+      # REPORT_RECIPIENT_ALLOWLIST is empty.
+      OWNER_EMAIL: ${OWNER_EMAIL:-}
       WS_ALLOW_QUERY_TOKEN: ${WS_ALLOW_QUERY_TOKEN:-0}
       CHAT_SESSION_COOKIE: ${CHAT_SESSION_COOKIE:-aa_session}
     volumes:

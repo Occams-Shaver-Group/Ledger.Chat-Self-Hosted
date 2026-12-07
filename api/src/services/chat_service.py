@@ -304,8 +304,12 @@ class ChatService:
             r"*\2*", text, flags=re.IGNORECASE | re.DOTALL,
         )
 
-        # 6. Strip any remaining HTML tags (div, span, a, etc.)
-        text = re.sub(r"<[^>]+>", "", text)
+        # 6. Strip well-formed tags not converted above, then escape any
+        # surviving angle bracket.  A lone "<" or a malformed "<script"
+        # without a closing ">" used to survive the old one-pass regex and
+        # reach a markdown/HTML renderer.
+        text = re.sub(r"<[^>]*>", "", text)
+        text = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
         # 7. Collapse multiple blank lines
         text = re.sub(r"\n{3,}", "\n\n", text)

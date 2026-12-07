@@ -27,11 +27,34 @@ import os
 import re
 from decimal import Decimal
 from typing import Any, Optional
+from urllib.parse import quote
 
 import httpx
 
 DEFAULT_BASE_URL = "http://localhost:3068"
 MAX_PAGINATION_PAGES = 1000
+
+#: A ledger name becomes one URL path segment.  The API validates this on
+#: creation, but the MCP client is also called directly with a caller-supplied
+#: name, so it refuses anything that could traverse the path.
+LEDGER_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+
+
+def _ledger_path(ledger: str) -> str:
+    """Return a URL-safe ledger segment, or raise ``ValueError``."""
+    if LEDGER_NAME_RE.fullmatch(str(ledger)) is None:
+        raise ValueError(
+            f"ledger {ledger!r} is not a safe URL path segment"
+        )
+    return quote(str(ledger), safe="")
+
+
+def _path_segment(value: object, label: str) -> str:
+    """Return a URL-safe path segment for an id, or raise ``ValueError``."""
+    text = str(value)
+    if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.:-]{0,254}", text):
+        raise ValueError(f"{label} {value!r} is not a safe URL path segment")
+    return quote(text, safe="")
 
 #: Formance account addresses are ``segment(:segment)*`` — letters, digits,
 #: ``_``, ``-`` and ``.`` inside a segment.  The Numscript interpolation below
@@ -324,7 +347,7 @@ class FormanceClient:
         if idempotency_key:
             headers["Idempotency-Key"] = idempotency_key
         payload = await self._request_json(
-            "POST", f"/{ledger}/transactions", json=body, headers=headers
+            "POST", f"/{_ledger_path(ledger)}/transactions", json=body, headers=headers
         )
         rows: list[Any] = []
         if isinstance(payload, dict):
@@ -340,7 +363,11 @@ class FormanceClient:
         The transaction inside ``data`` is normalised to major-unit decimal
         string amounts; the ``{"data": {...}}`` envelope is preserved.
         """
-        payload = await self._request_json("GET", f"/{ledger}/transactions/{txid}")
+        payload = await self._request_json(
+            "GET",
+            f"/{_ledger_path(ledger)}/transactions/"
+            f"{_path_segment(txid, 'transaction id')}",
+        )
         if isinstance(payload, dict) and isinstance(payload.get("data"), dict):
             return {"data": _normalise_transaction(payload["data"])}
         return payload
@@ -365,7 +392,7 @@ class FormanceClient:
             params = {"pageSize": page_size}
 
         payload = await self._request_json(
-            "GET", f"/{ledger}/transactions", params=params
+            "GET", f"/{_ledger_path(ledger)}/transactions", params=params
         )
         cursor, rows = _cursor_data(payload)
         data = [
@@ -430,7 +457,9 @@ class FormanceClient:
         if address:
             params["address"] = address
 
-        payload = await self._request_json("GET", f"/{ledger}/balances", params=params)
+        payload = await self._request_json(
+            "GET", f"/{_ledger_path(ledger)}/balances", params=params
+        )
         _, rows = _cursor_data(payload)
         data: list[dict[str, Any]] = []
         for row in rows:
@@ -454,7 +483,7 @@ class FormanceClient:
         when the ledger exists (created now or already present).  Other
         4xx/5xx and connection failures raise a structured ``FormanceError``.
         """
-        resp = await self._send("POST", f"/v2/{ledger}")
+        resp = await self._send("POST", f"/v2/{_ledger_path(ledger)}")
         if resp.status_code in _CREATE_LEDGER_OK:
             return True
         body: Any = None
@@ -527,5 +556,5 @@ class FormanceClient:
     async def run_script(self, ledger: str, plain: str) -> dict[str, Any]:
         """POST /{ledger}/script with Numscript body {"plain": plain}."""
         return await self._request_json(
-            "POST", f"/{ledger}/script", json={"plain": plain}
+            "POST", f"/{_ledger_path(ledger)}/script", json={"plain": plain}
         )

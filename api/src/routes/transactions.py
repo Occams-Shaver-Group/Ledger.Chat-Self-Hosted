@@ -615,7 +615,6 @@ async def set_counterparty(
             "transaction_id": str(transaction_id),
             "previous_contact_id": previous,
             "contact_id": str(contact.id),
-            "contact_name": contact.name,
             "created": created,
             "by": str(current_user.id),
         },

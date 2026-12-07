@@ -462,6 +462,28 @@ class TestFormattingHelpers:
         assert "| 1000 | Bank Current Account |" in out["formatted"]
         assert "| 4000 | Sales |" in out["formatted"]
 
+    def test_render_table_escapes_untrusted_markup(self) -> None:
+        rows = [
+            {
+                "code": "1000",
+                "name": "<script>alert(1)</script> [pay](https://evil.test)",
+            }
+        ]
+        out = render_table(rows, [("code", "Code"), ("name", "Name")])
+        assert "<script>" not in out["formatted"]
+        assert "[pay]" not in out["formatted"]
+        assert "\\<script\\>" in out["formatted"]
+        assert "\\[pay\\]" in out["formatted"]
+
+    def test_sanitize_html_escapes_a_malformed_tag(self) -> None:
+        """An unterminated tag must not survive as raw HTML."""
+        out = ChatService._sanitize_html("hello <script")
+        assert "<script" not in out
+        assert "&lt;script" in out
+
+    def test_sanitize_html_still_strips_well_formed_tags(self) -> None:
+        assert ChatService._sanitize_html("<div>hello</div>") == "hello"
+
     def test_render_table_empty(self) -> None:
         out = render_table([], [("code", "Code")])
         assert out["count"] == 0

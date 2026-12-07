@@ -11,6 +11,23 @@ from typing import Any
 
 from src.services.currency import format_money
 
+#: Markdown/table syntax that untrusted cell text must not be able to start.
+_CELL_ESCAPES = ("\\", "|", "`", "<", ">", "[", "]", "*", "_", "~")
+
+
+def _escape_cell(value: Any) -> str:
+    """Render one table cell as inert markdown text.
+
+    A merchant name, description or reference is data, not markup.  The old
+    renderer escaped only ``|`` and newlines, so a value could open a link,
+    a code span, emphasis or an HTML tag in the chat renderer.  Backslash is
+    escaped first so the escapes below are not themselves consumed.
+    """
+    text = str(value)
+    for character in _CELL_ESCAPES:
+        text = text.replace(character, "\\" + character)
+    return text.replace("\r", " ").replace("\n", " ")
+
 
 def render_table(
     rows: list[dict],
@@ -48,8 +65,7 @@ def render_table(
             if v is None:
                 cells.append("")
             else:
-                s = str(v).replace("|", "\\|").replace("\n", " ")
-                cells.append(s)
+                cells.append(_escape_cell(v))
         body_lines.append("| " + " | ".join(cells) + " |")
 
     table = "\n".join([header, sep, *body_lines])

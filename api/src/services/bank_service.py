@@ -188,9 +188,17 @@ class BankService:
     async def get_account(
         db: AsyncSession,
         account_id: uuid.UUID,
+        *,
+        entity_id: Optional[uuid.UUID] = None,
     ) -> Optional[BankAccountResponse]:
-        """Return a single bank account by ID, or None."""
+        """Return a single bank account by ID, or None.
+
+        With ``entity_id`` the lookup is scoped to that company's accounts,
+        so an id from another company answers exactly like a missing one.
+        """
         stmt = select(BankAccount).where(BankAccount.id == account_id)
+        if entity_id is not None:
+            stmt = stmt.where(BankAccount.entity_id == entity_id)
         result = await db.execute(stmt)
         account = result.scalar_one_or_none()
         return BankService._account_to_response(account) if account else None

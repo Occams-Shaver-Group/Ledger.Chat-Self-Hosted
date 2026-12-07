@@ -10,7 +10,6 @@ from fastapi import (
     Depends,
     HTTPException,
     Query,
-    Request,
     Response,
     status,
 )
@@ -19,15 +18,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from src.config.database import get_db
 from src.middleware.auth import require_role
 from src.models.user import User
+from src.routes._entity_scope import entity_scope
 from src.services.contact_service import (
     ContactMergeError,
     ContactNotFoundError,
     ContactService,
     ContactServiceError,
-)
-from src.services.entity_service import (
-    AmbiguousEntityError,
-    resolve_entity_scope,
 )
 from src.validators.contact import (
     ContactCreate,
@@ -39,28 +35,6 @@ from src.validators.contact import (
 )
 
 router = APIRouter(prefix="/api/v1/contacts", tags=["Contacts"])
-
-#: The entity context a proxying front end sets for the selected company.
-#: It is a transport for the same explicit id a caller may send as
-#: ``?entity_id=``; the request body is never a source of scope.
-ENTITY_HEADER = "x-entity-id"
-
-
-def _header_entity_id(request: Request) -> Optional[uuid.UUID]:
-    """The ``X-Entity-Id`` context header, or None when it is absent."""
-    raw = request.headers.get(ENTITY_HEADER)
-    if not raw or not raw.strip():
-        return None
-    try:
-        return uuid.UUID(raw.strip())
-    except ValueError as exc:
-        raise HTTPException(
-            status_code=422,
-            detail={
-                "type": "invalid_entity_id",
-                "message": f"X-Entity-Id '{raw}' is not a UUID",
-            },
-        ) from exc
 
 
 # ---------------------------------------------------------------------------
@@ -76,16 +50,7 @@ def _header_entity_id(request: Request) -> Optional[uuid.UUID]:
 )
 async def create_contact(
     data: ContactCreate,
-    request: Request,
-    entity_id: Optional[uuid.UUID] = Query(
-        None,
-        description=(
-            "The company whose book receives the card (Kolega H2). The "
-            "Contacts panel sends the selected company as this query "
-            "parameter or as the X-Entity-Id header; a body that names a "
-            "different company is refused."
-        ),
-    ),
+    scope: Optional[uuid.UUID] = Depends(entity_scope),
     db: AsyncSession = Depends(get_db),
 ) -> ContactResponse:
     """Create a new contact. Name, email, and VAT number must be unique
@@ -98,20 +63,8 @@ async def create_contact(
     with no explicit id is the same fail-loud 409 the orchestrator answers,
     never a silent pick."""
     try:
-        scope_id = await resolve_entity_scope(
-            db, entity_id if entity_id is not None else _header_entity_id(request)
-        )
-    except AmbiguousEntityError as exc:
-        raise HTTPException(
-            status_code=409,
-            detail={
-                "type": exc.error_type or "ambiguous_entity",
-                "message": exc.message,
-            },
-        )
-    try:
         return await ContactService.create_contact(
-            db, data, entity_id=scope_id
+            db, data, entity_id=scope
         )
     except ContactServiceError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message)
@@ -141,14 +94,7 @@ async def list_contacts(
         None,
         description="Search contacts by name, company, or email",
     ),
-    entity_id: Optional[uuid.UUID] = Query(
-        None,
-        description=(
-            "The company whose contact book is read (issue #6). The Contacts "
-            "panel always sends the selected company, so a newly formed "
-            "company starts empty."
-        ),
-    ),
+    entity_id: Optional[uuid.UUID] = Depends(entity_scope),
     limit: int = Query(50, ge=1, le=200),
     offset: int = Query(0, ge=0),
     db: AsyncSession = Depends(get_db),
@@ -179,9 +125,7 @@ async def list_contacts(
 )
 async def get_contact(
     contact_id: uuid.UUID,
-    entity_id: Optional[uuid.UUID] = Query(
-        None, description="Only return the card when it belongs to this company"
-    ),
+    entity_id: Optional[uuid.UUID] = Depends(entity_scope),
     db: AsyncSession = Depends(get_db),
 ) -> ContactResponse:
     """Return a single contact by its UUID (scoped to ``entity_id`` when given)."""
@@ -213,9 +157,7 @@ async def get_contact(
 async def update_contact(
     contact_id: uuid.UUID,
     data: ContactUpdate,
-    entity_id: Optional[uuid.UUID] = Query(
-        None, description="Only update the card when it belongs to this company"
-    ),
+    entity_id: Optional[uuid.UUID] = Depends(entity_scope),
     db: AsyncSession = Depends(get_db),
 ) -> ContactResponse:
     """Update one or more fields on an existing contact."""
@@ -240,9 +182,7 @@ async def update_contact(
 )
 async def archive_contact(
     contact_id: uuid.UUID,
-    entity_id: Optional[uuid.UUID] = Query(
-        None, description="Only archive the card when it belongs to this company"
-    ),
+    entity_id: Optional[uuid.UUID] = Depends(entity_scope),
     db: AsyncSession = Depends(get_db),
 ) -> ContactResponse:
     """Archive a contact by setting status='archived'."""
@@ -272,9 +212,7 @@ async def archive_contact(
 async def merge_contacts(
     contact_id: uuid.UUID,
     data: ContactMergeRequest,
-    entity_id: Optional[uuid.UUID] = Query(
-        None, description="Only merge cards inside this company's book"
-    ),
+    entity_id: Optional[uuid.UUID] = Depends(entity_scope),
     current_user: User = Depends(require_role("owner", "admin")),
     db: AsyncSession = Depends(get_db),
 ) -> ContactMergeResponse:
@@ -307,9 +245,7 @@ async def find_or_create_contact(
     name: str = Query(..., description="Contact name to find or create"),
     email: Optional[str] = Query(None, description="Email for lookup"),
     vat_number: Optional[str] = Query(None, description="VAT number for lookup"),
-    entity_id: Optional[uuid.UUID] = Query(
-        None, description="The company whose contact book is searched"
-    ),
+    entity_id: Optional[uuid.UUID] = Depends(entity_scope),
     db: AsyncSession = Depends(get_db),
 ) -> ContactResponse:
     """Find a contact by email, VAT number, or name; auto-create if not found.

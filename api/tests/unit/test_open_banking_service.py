@@ -17,6 +17,7 @@ from src.services.open_banking_service import (
     MockOpenBankingProvider,
     OpenBankingError,
     OpenBankingService,
+    ProviderNotImplementedError,
     ProviderNotFoundError,
     _connections,
 )
@@ -280,6 +281,24 @@ async def test_connect_account_provider_not_found(
 
 
 @pytest.mark.asyncio
+async def test_connect_account_refuses_an_unimplemented_provider(
+    mock_db: AsyncMock,
+    sample_bank_account: BankAccount,
+) -> None:
+    """A listed provider with no real connector must not generate mock data."""
+    mock_db.execute.return_value = _mock_result(sample_bank_account)
+
+    with pytest.raises(ProviderNotImplementedError) as exc_info:
+        await OpenBankingService.connect_account(
+            mock_db,
+            bank_account_id=sample_bank_account.id,
+            provider="truelayer",
+            credentials={},
+        )
+    assert exc_info.value.status_code == 501
+
+
+@pytest.mark.asyncio
 async def test_connect_account_bank_account_not_found(mock_db: AsyncMock) -> None:
     """Should raise BankAccountNotFoundError for missing account."""
     mock_db.execute.return_value = _mock_result(None)
@@ -315,7 +334,7 @@ async def test_connect_account_already_connected(
         await OpenBankingService.connect_account(
             mock_db,
             bank_account_id=sample_bank_account.id,
-            provider="truelayer",
+            provider="test",
             credentials={},
         )
     assert exc_info.value.status_code == 409
@@ -481,7 +500,7 @@ async def test_sync_all_multiple_accounts(
     await OpenBankingService.connect_account(
         mock_db,
         bank_account_id=account2.id,
-        provider="truelayer",
+        provider="test",
         credentials={},
     )
 
@@ -556,7 +575,7 @@ async def test_get_connection_status_success(
     await OpenBankingService.connect_account(
         mock_db,
         bank_account_id=sample_bank_account.id,
-        provider="plaid",
+        provider="test",
         credentials={"client_id": "test_client"},
     )
 
@@ -572,7 +591,7 @@ async def test_get_connection_status_success(
 
     assert isinstance(result, ConnectionStatusResponse)
     assert result.bank_account_id == sample_bank_account.id
-    assert result.provider == "plaid"
+    assert result.provider == "test"
     assert result.status == "connected"
     assert result.connected_at is not None
 

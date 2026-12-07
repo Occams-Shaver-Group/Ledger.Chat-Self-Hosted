@@ -2529,3 +2529,19 @@ async def test_as_at_keeps_unparseable_timestamps_in_the_snapshot(monkeypatch) -
         assert report["totals"]["equity"] == 10000
     finally:
         await world.close()
+
+
+@pytest.mark.asyncio
+async def test_the_cursor_walk_is_capped_before_it_materialises_the_ledger(
+    monkeypatch,
+) -> None:
+    """A huge ledger is refused, never silently truncated or held in memory."""
+    fake = ScriptedFormance(
+        transactions=[{"txid": i, "postings": []} for i in range(1, 6)],
+        page_size=1,
+    )
+    monkeypatch.setattr(fr, "formance_client", fake)
+    monkeypatch.setattr(fr, "MAX_TRANSACTION_ROWS", 2)
+
+    with pytest.raises(ReportEngineError, match="more than 2 transactions"):
+        await fr._list_all_transactions("main")

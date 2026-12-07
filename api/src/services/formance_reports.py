@@ -99,6 +99,11 @@ __all__ = [
 DEFAULT_LEDGER = "main"
 PAGE_SIZE = 500
 MAX_PAGES = 1000
+#: Hard ceiling on rows materialised for one report.  A cursor walk is
+#: bounded by pages, but 1000 pages x 500 rows still lets one request pin
+#: hundreds of megabytes.  A report that needs more is refused, never
+#: silently truncated (a truncated P&L is a wrong P&L).
+MAX_TRANSACTION_ROWS = 100_000
 
 
 class ReportEngineError(Exception):
@@ -321,6 +326,12 @@ async def _list_all_transactions(ledger: str) -> list[dict[str, Any]]:
         batch = response.get("data") or []
         if isinstance(batch, list):
             collected.extend(batch)
+            if len(collected) > MAX_TRANSACTION_ROWS:
+                raise ReportEngineError(
+                    "the ledger holds more than "
+                    f"{MAX_TRANSACTION_ROWS} transactions; this report must "
+                    "be run over a narrower period"
+                )
         if not cursor.get("hasMore"):
             break
         nxt = cursor.get("next")

@@ -213,16 +213,27 @@ def _date(text: Optional[str], field: str, *, fmt: str = "%Y-%m-%d") -> date:
 
 
 
+MAX_RATE_BP = 10_000  # 100.00% — a VAT rate above 100% is not a real rate
+
+
 def _rate_bp(text: Optional[str], field: str = "line VAT rate") -> int:
     """Parse a VAT rate percentage into basis points, or refuse by name."""
     if not text:
         return 0
     try:
-        return int((Decimal(text) * 100).to_integral_value())
+        value = Decimal(text)
+        if not value.is_finite():
+            raise InvalidOperation
+        rate_bp = int((value * 100).to_integral_value())
     except (InvalidOperation, ValueError) as exc:
         raise ImportArithmeticError(
             f"{field} {text!r} is not a usable percentage"
         ) from exc
+    if rate_bp < 0 or rate_bp > MAX_RATE_BP:
+        raise ImportArithmeticError(
+            f"{field} {text!r} is outside 0-100%"
+        )
+    return rate_bp
 
 def _derived_line_tax(net: int, category: str, rate_bp: int) -> int:
     """BT-152 derived from the line's category and rate.

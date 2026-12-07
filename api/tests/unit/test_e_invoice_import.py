@@ -359,3 +359,41 @@ def test_a_malformed_rate_is_a_named_refusal_not_a_500() -> None:
     with _pytest.raises(EInvoiceImportError) as refused:
         _rate_bp("abc")
     assert "not a usable percentage" in refused.value.message
+
+
+def test_a_rate_above_one_hundred_percent_is_refused() -> None:
+    import pytest as _pytest
+
+    from src.services.e_invoice_import import (
+        EInvoiceImportError,
+        _rate_bp,
+    )
+
+    with _pytest.raises(EInvoiceImportError) as refused:
+        _rate_bp("101")
+    assert "outside 0-100%" in refused.value.message
+
+
+def test_a_negative_rate_is_refused() -> None:
+    import pytest as _pytest
+
+    from src.services.e_invoice_import import (
+        EInvoiceImportError,
+        _rate_bp,
+    )
+
+    with _pytest.raises(EInvoiceImportError) as refused:
+        _rate_bp("-5")
+    assert "outside 0-100%" in refused.value.message
+
+
+def test_a_non_finite_rate_is_refused() -> None:
+    import pytest as _pytest
+
+    from src.services.e_invoice_import import (
+        EInvoiceImportError,
+        _rate_bp,
+    )
+
+    with _pytest.raises(EInvoiceImportError):
+        _rate_bp("NaN")

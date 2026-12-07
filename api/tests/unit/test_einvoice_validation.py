@@ -11,6 +11,7 @@ import pytest
 
 from src.services.einvoice_validation import (
     ARTEFACTS,
+    MAX_VALIDATION_BYTES,
     EInvoiceValidationService,
     ValidationArtefactError,
     _verify_artefacts,
@@ -28,6 +29,15 @@ async def _payloads() -> tuple[bytes, bytes]:
         EInvoiceService.to_cii(document),
         EInvoiceService.to_ubl(document),
     )
+
+
+def test_an_oversized_document_is_refused_before_the_artefacts_run() -> None:
+    """The size cap is checked before the XSD/Schematron work."""
+    report = EInvoiceValidationService.validate_payload(
+        b"x" * (MAX_VALIDATION_BYTES + 1), syntax="cii"
+    )
+    assert report.status == "fail"
+    assert "size limit" in report.xsd["errors"][0]["message"]
 
 
 def test_every_artefact_matches_its_pinned_digest() -> None:

@@ -146,11 +146,13 @@ def validate_report_recipient(recipient_email: Optional[str]) -> Optional[str]:
     The recipient was a free string that ``SchedulerService`` handed straight
     to the mailer, so any authenticated user could have P&L or balance-sheet
     data sent to an outside mailbox. Parse it as an address, then apply the
-    deployment's optional allowlist: ``REPORT_RECIPIENT_ALLOWLIST`` is a
+    deployment's allowlist: ``REPORT_RECIPIENT_ALLOWLIST`` is a
     comma-separated list of exact addresses and/or domains (a bare domain
-    matches every address at that domain). With no allowlist configured any
-    valid address is accepted, which keeps existing self-hosted setups
-    working.
+    matches every address at that domain). When the allowlist is unset, the
+    deployment owner's address (``API_AUTH_EMAIL``, else ``OWNER_EMAIL``) is
+    the only permitted recipient; a deployment with neither configured
+    refuses scheduled delivery. This keeps the common self-hosted case
+    (mail the owner) working without leaving an open relay.
 
     Returns the canonical address (or None for "no recipient"); raises
     :class:`InvalidReportParameterError` otherwise.
@@ -166,7 +168,16 @@ def validate_report_recipient(recipient_email: Optional[str]) -> Optional[str]:
 
     allowlist = os.getenv("REPORT_RECIPIENT_ALLOWLIST", "").strip()
     if not allowlist:
-        return address
+        owner = (
+            os.getenv("API_AUTH_EMAIL", "").strip()
+            or os.getenv("OWNER_EMAIL", "").strip()
+        )
+        if not owner:
+            raise InvalidReportParameterError(
+                "scheduled report delivery is not configured: set "
+                "REPORT_RECIPIENT_ALLOWLIST or API_AUTH_EMAIL"
+            )
+        allowlist = owner
 
     entries = {entry.strip().lower() for entry in allowlist.split(",") if entry.strip()}
     domain = address.rsplit("@", 1)[-1].lower()

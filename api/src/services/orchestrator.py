@@ -1083,14 +1083,15 @@ async def _answer_query(
             },
         )
     except Exception as exc:  # noqa: BLE001 — a query never raises to the caller
-        logger.error(
-            "Orchestrator %s query failed: %s: %s",
+        logger.exception(
+            "Orchestrator %s query failed (%s)",
             query_type,
             exc.__class__.__name__,
-            exc,
         )
+        # The class name and message can carry SQL, table names, paths or
+        # connection details. Log them; never put them in the answer.
         return OrchestrateResult.failure(
-            "query_error", f"{exc.__class__.__name__}: {exc}"
+            "query_error", "The query could not be completed."
         )
 
 

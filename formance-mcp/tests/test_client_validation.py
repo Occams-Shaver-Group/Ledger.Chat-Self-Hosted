@@ -150,3 +150,18 @@ def test_a_valid_posting_still_produces_the_pinned_wire_script() -> None:
         "\tdestination = @alice\n"
         ")"
     )
+
+
+def test_ledger_and_path_segments_refuse_traversal() -> None:
+    from formance_mcp.client import _ledger_path, _path_segment
+
+    with pytest.raises(ValueError):
+        _ledger_path("../main")
+    with pytest.raises(ValueError):
+        _ledger_path("main/accounts")
+    with pytest.raises(ValueError):
+        _path_segment("a/b", "account address")
+    with pytest.raises(ValueError):
+        _path_segment("..", "account address")
+    assert _ledger_path("entity-abc123") == "entity-abc123"
+    assert _path_segment(42, "transaction id") == "42"

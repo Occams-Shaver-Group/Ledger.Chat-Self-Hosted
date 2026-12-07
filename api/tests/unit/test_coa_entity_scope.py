@@ -18,6 +18,7 @@ from fastapi.testclient import TestClient
 
 from src.index import app
 from src.models.account import Account
+from src.routes._entity_scope import entity_scope
 from src.services.coa_service import (
     AccountNotFoundError,
     CoaService,
@@ -28,6 +29,14 @@ from src.validators.account import AccountCreate, AccountResponse, AccountUpdate
 ENTITY_A = uuid.uuid4()
 ENTITY_B = uuid.uuid4()
 NOW = datetime(2026, 12, 6, 12, 0, 0, tzinfo=timezone.utc)
+
+
+@pytest.fixture(autouse=True)
+def _resolved_scope() -> None:
+    """The route tests supply ENTITY_B; avoid a live entity lookup."""
+    app.dependency_overrides[entity_scope] = lambda: ENTITY_B
+    yield
+    app.dependency_overrides.pop(entity_scope, None)
 
 
 def _account(entity_id: uuid.UUID | None = ENTITY_B) -> Account:

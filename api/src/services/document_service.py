@@ -56,6 +56,17 @@ class InvalidDocumentTypeError(DocumentServiceError):
         )
 
 
+class DocumentContentMismatchError(DocumentServiceError):
+    """The bytes do not match the declared content type."""
+
+    def __init__(self, declared: str, detected: Optional[str]) -> None:
+        super().__init__(
+            f"Declared content type '{declared}' does not match the uploaded "
+            f"bytes (detected {detected or 'none'}); refusing to store it",
+            status_code=422,
+        )
+
+
 class ExtractionAlreadyConfirmedError(DocumentServiceError):
     """Extraction has already been reviewed."""
 
@@ -188,6 +199,27 @@ class DocumentService:
     }
     MAX_DOCUMENT_BYTES = 25 * 1024 * 1024  # 25 MiB
 
+    @staticmethod
+    def _sniff_content_type(content: bytes) -> Optional[str]:
+        """Identify the supported type from the bytes, never the declaration."""
+        if content.startswith(b"%PDF-"):
+            return "application/pdf"
+        if content.startswith(b"\x89PNG\r\n\x1a\n"):
+            return "image/png"
+        if content.startswith(b"\xff\xd8\xff"):
+            return "image/jpeg"
+        head = content.lstrip(b"\xef\xbb\xbf\x00\t\r\n ")
+        if head.startswith(b"<?xml") or head.startswith(b"<"):
+            return "application/xml"
+        return None
+
+    @classmethod
+    def _verify_content(cls, content: bytes, content_type: str) -> None:
+        """Refuse bytes whose magic does not match the declared type."""
+        detected = cls._sniff_content_type(content)
+        if detected != content_type:
+            raise DocumentContentMismatchError(content_type, detected)
+
     # ------------------------------------------------------------------
     # Response mapping
     # ------------------------------------------------------------------
@@ -242,6 +274,7 @@ class DocumentService:
         """
         if content_type not in DocumentService.SUPPORTED_TYPES:
             raise InvalidDocumentTypeError(content_type)
+        DocumentService._verify_content(file_content, content_type)
 
         await _require_entity(db, entity_id)
 
@@ -320,6 +353,7 @@ class DocumentService:
         """
         if content_type not in DocumentService.SUPPORTED_TYPES:
             raise InvalidDocumentTypeError(content_type)
+        DocumentService._verify_content(file_content, content_type)
 
         linked: list[tuple[str, Optional[uuid.UUID]]] = []
         if transaction_id is not None:

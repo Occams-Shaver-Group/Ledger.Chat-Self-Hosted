@@ -126,6 +126,26 @@ async def test_get_account_not_found(mock_db: AsyncMock) -> None:
     assert result is None
 
 
+@pytest.mark.asyncio
+async def test_get_account_scopes_to_the_selected_entity(
+    mock_db: AsyncMock,
+) -> None:
+    """A scoped get carries the company predicate, never a global lookup."""
+    entity_id = uuid.uuid4()
+    mock_result = MagicMock()
+    mock_result.scalar_one_or_none.return_value = None
+    mock_db.execute.return_value = mock_result
+
+    result = await CoaService.get_account(
+        mock_db, uuid.uuid4(), entity_id=entity_id
+    )
+
+    assert result is None
+    stmt = mock_db.execute.await_args.args[0]
+    assert "accounts.entity_id" in str(stmt)
+    assert entity_id in stmt.compile().params.values()
+
+
 # ---------------------------------------------------------------------------
 # get_account_by_code
 # ---------------------------------------------------------------------------
