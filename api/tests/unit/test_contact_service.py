@@ -304,6 +304,43 @@ async def test_update_contact_success(
 
 
 @pytest.mark.asyncio
+async def test_update_contact_ignores_fields_outside_the_allow_list(
+    mock_db: AsyncMock,
+    sample_contact: Contact,
+) -> None:
+    """A mass-assignment payload cannot re-stamp or forge counters.
+
+    ``ContactUpdate`` does not currently expose these fields, but the service
+    must not rely on that: a future schema field (or a duck-typed caller)
+    would otherwise write whatever ``model_dump`` returns.
+    """
+
+    class _HostileUpdate:
+        def model_dump(self, exclude_unset: bool = True) -> dict:
+            return {
+                "name": "Renamed",
+                "entity_id": uuid.uuid4(),
+                "status": "archived",
+                "total_paid": 999_999,
+            }
+
+    original_entity = sample_contact.entity_id
+    mock_db.execute.side_effect = [
+        _mock_result(sample_contact),
+        _mock_result(None),
+    ]
+
+    result = await ContactService.update_contact(
+        mock_db, sample_contact.id, _HostileUpdate()
+    )
+
+    assert result.name == "Renamed"
+    assert sample_contact.entity_id == original_entity
+    assert sample_contact.status == "active"
+    assert sample_contact.total_paid == 0
+
+
+@pytest.mark.asyncio
 async def test_update_contact_not_found(mock_db: AsyncMock) -> None:
     """Should raise ContactNotFoundError for non-existent contact."""
     mock_db.execute.return_value = _mock_result(None)

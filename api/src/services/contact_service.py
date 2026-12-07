@@ -217,6 +217,29 @@ def contact_similarity(left: str, right: str) -> float:
 class ContactService:
     """Stateless service for Contact CRUD operations and duplicate detection."""
 
+    #: The only fields a client may change through ``update_contact``.  The
+    #: Pydantic schema is the first gate; this explicit allow-list is the
+    #: second, so a future schema field cannot silently become writable and
+    #: re-stamp the card into another company or forge the AR/AP counters.
+    UPDATABLE_FIELDS = frozenset(
+        {
+            "name",
+            "type",
+            "company",
+            "email",
+            "phone",
+            "address_line1",
+            "address_line2",
+            "city",
+            "postcode",
+            "country",
+            "vat_number",
+            "payment_terms",
+            "default_gl_account_id",
+            "currency",
+        }
+    )
+
     # ------------------------------------------------------------------
     # Response mapping
     # ------------------------------------------------------------------
@@ -528,8 +551,9 @@ class ContactService:
                 entity_id=contact.entity_id,
             )
 
-        for field, value in update_data.items():
-            setattr(contact, field, value)
+        for field in ContactService.UPDATABLE_FIELDS:
+            if field in update_data:
+                setattr(contact, field, update_data[field])
 
         await db.commit()
         await db.refresh(contact)
