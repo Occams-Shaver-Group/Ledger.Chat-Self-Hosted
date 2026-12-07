@@ -59,11 +59,6 @@ PROVIDERS: list[dict] = [
     },
 ]
 
-#: Sentinel for "the caller did not supply an entity scope".  ``None`` is a
-#: real scope (the legacy/global book), so the two cannot share a default.
-_UNSET: object = object()
-
-
 class _ConnectionStore(dict):
     """In-memory connections, keyed by ``(entity_id, account_id)`` (M17).
 
@@ -71,8 +66,9 @@ class _ConnectionStore(dict):
     see and sync a connection another entity owned.  The entity is part of the
     key now.  ``__getitem__``/``__contains__`` still accept a bare account id
     for the existing tests and for one-entity deployments; that compatibility
-    lookup NEVER resolves an ambiguous cross-entity hit (it returns nothing),
-    so it cannot be used to cross the boundary by accident.
+    lookup resolves only the LEGACY (``None``) scope, exactly like an omitted
+    ``entity_scope`` on the public methods, so it cannot be used to cross the
+    boundary by accident.
 
     A real table is the next step (the finding asks for one); this store keeps
     the change inside the service until the model + migration tranche lands.
@@ -86,23 +82,21 @@ class _ConnectionStore(dict):
     ) -> None:
         super().__setitem__((entity_id, account_id), connection)
 
-    def find(self, account_id: uuid.UUID, entity_scope: object = _UNSET) -> Optional[dict]:
-        if entity_scope is _UNSET:
-            matches = [
-                connection
-                for (_entity, account), connection in dict.items(self)
-                if account == account_id
-            ]
-            return matches[0] if len(matches) == 1 else None
-        return dict.get(self, (entity_scope, account_id))  # type: ignore[arg-type]
+    def find(
+        self,
+        account_id: uuid.UUID,
+        entity_scope: Optional[uuid.UUID] = None,
+    ) -> Optional[dict]:
+        return dict.get(self, (entity_scope, account_id))
 
     def entries(
-        self, entity_scope: object = _UNSET
+        self, entity_scope: Optional[uuid.UUID] = None
     ) -> list[tuple[tuple[Optional[uuid.UUID], uuid.UUID], dict]]:
-        items = list(dict.items(self))
-        if entity_scope is _UNSET:
-            return items
-        return [(key, conn) for key, conn in items if key[0] == entity_scope]
+        return [
+            (key, conn)
+            for key, conn in dict.items(self)
+            if key[0] == entity_scope
+        ]
 
     def __getitem__(self, key):
         if isinstance(key, uuid.UUID):
@@ -127,15 +121,17 @@ class _ConnectionStore(dict):
 _connections: _ConnectionStore = _ConnectionStore()
 
 
-def _scope_allows(account_entity_id: Optional[uuid.UUID], entity_scope: object) -> bool:
+def _scope_allows(
+    account_entity_id: Optional[uuid.UUID],
+    entity_scope: Optional[uuid.UUID],
+) -> bool:
     """Does an account owned by ``account_entity_id`` belong to the scope?
 
-    ``_UNSET`` keeps the historical call shape (no scope supplied) for direct
-    callers; every route supplies a real scope (a uuid, or ``None`` for the
-    legacy book), so the production path is always checked.
+    ``None`` is a real scope — the legacy/unattributed book — not "any
+    company". An omitted argument therefore matches only a legacy account,
+    so a forgotten ``entity_scope`` cannot reach an entity-owned account or
+    connection (review finding 24).
     """
-    if entity_scope is _UNSET:
-        return True
     return account_entity_id == entity_scope
 
 
@@ -391,7 +387,7 @@ class OpenBankingService:
         provider: str,
         credentials: dict,
         *,
-        entity_scope: object = _UNSET,
+        entity_scope: Optional[uuid.UUID] = None,
     ) -> ConnectionResponse:
         """Connect a bank account to an Open Banking provider.
 
@@ -476,7 +472,7 @@ class OpenBankingService:
         from_date: Optional[date] = None,
         to_date: Optional[date] = None,
         *,
-        entity_scope: object = _UNSET,
+        entity_scope: Optional[uuid.UUID] = None,
     ) -> int:
         """Fetch new transactions from the connected provider.
 
@@ -580,13 +576,14 @@ class OpenBankingService:
 
     @staticmethod
     async def sync_all(
-        db: AsyncSession, *, entity_scope: object = _UNSET
+        db: AsyncSession, *, entity_scope: Optional[uuid.UUID] = None
     ) -> SyncAllResponse:
         """Sync all connected bank accounts in the caller's scope.
 
         ``entity_scope`` is the route-resolved scope: a UUID for an entity,
-        ``None`` for the legacy/global book.  Without it (the historical call
-        shape) every connection is synced, which is why no route may omit it.
+        ``None`` for the legacy/global book. An omitted scope is the legacy
+        book too, never "every company": a forgotten argument syncs no
+        entity-owned connection at all (review finding 24).
         """
         results: dict[str, SyncResponse] = {}
         total_imported = 0
@@ -633,7 +630,7 @@ class OpenBankingService:
         db: AsyncSession,
         bank_account_id: uuid.UUID,
         *,
-        entity_scope: object = _UNSET,
+        entity_scope: Optional[uuid.UUID] = None,
     ) -> ConnectionResponse:
         """Disconnect a bank account from its Open Banking provider.
 
@@ -673,7 +670,7 @@ class OpenBankingService:
         db: AsyncSession,
         bank_account_id: uuid.UUID,
         *,
-        entity_scope: object = _UNSET,
+        entity_scope: Optional[uuid.UUID] = None,
     ) -> ConnectionStatusResponse:
         """Get the connection status for a bank account.
 

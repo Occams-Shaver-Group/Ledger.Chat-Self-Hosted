@@ -727,7 +727,17 @@ async def message_handler(request: Request) -> JSONResponse:
             status_code=400,
         )
 
-    req = JSONRPCRequest(**body)
+    try:
+        req = JSONRPCRequest(**body)
+    except Exception:
+        # A body whose shape does not match the request model is the client's
+        # error, not an internal failure: answer with the stable JSON-RPC
+        # refusal rather than letting FastAPI surface validator internals.
+        return JSONResponse(
+            content=jsonrpc_error(None, -32600, "Invalid Request"),
+            status_code=200,
+        )
+
     method = req.method
     rid = req.id
     params = req.params
@@ -750,8 +760,13 @@ async def message_handler(request: Request) -> JSONResponse:
     try:
         result = await handler(rid, params)
         return JSONResponse(content=result, status_code=200)
-    except Exception as exc:
+    except Exception:
+        # Handler inputs are untrusted. The exception text can contain an
+        # upstream URL, a token-bearing header or a database message — the
+        # same reason handle_tools_call and proxy_to_api return only stable
+        # refusals. Log it here, never in the JSON-RPC error (CWE-200).
+        logger.exception("JSON-RPC method %r failed", method)
         return JSONResponse(
-            content=jsonrpc_error(rid, -32603, f"Internal error: {exc}"),
+            content=jsonrpc_error(rid, -32603, "Internal error"),
             status_code=200,
         )

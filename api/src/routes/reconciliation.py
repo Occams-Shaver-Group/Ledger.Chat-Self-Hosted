@@ -141,7 +141,7 @@ async def start_session(
                 detail=f"Bank account '{data.bank_account_id}' not found",
             )
     try:
-        return await ReconciliationService.start_session(db, data)
+        return await ReconciliationService.start_session(db, data, entity_id=scope)
     except BankAccountNotFoundError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message)
     except ReconciliationServiceError as exc:

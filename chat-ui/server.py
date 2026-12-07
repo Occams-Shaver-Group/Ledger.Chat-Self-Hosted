@@ -112,17 +112,20 @@ _BUG_REPORT_MAX_BYTES = 4 * 1024 * 1024 + 64 * 1024
 
 
 def _looks_like_session_jwt(token: str) -> bool:
-    """Whether ``token`` is a structurally valid, unexpired JWT.
+    """Whether ``token`` is a structurally plausible, unexpired JWT.
 
-    This is a cheap gateway check, not the authority: the API still verifies
-    the signature on every forward. It replaces "a cookie exists" with "a
-    JWT-shaped, unexpired credential exists", so an arbitrary string such as
-    ``aa_session=x`` cannot pass the middleware and reach a proxy route.
+    This is a cheap gateway pre-filter, not the authority: chat-ui does not
+    hold the signing key, so it cannot verify the signature, and the API
+    re-validates the token on every forward. It replaces "a cookie exists"
+    with "a JWT-shaped, unexpired credential exists", rejecting ``alg: none``
+    and an empty signature so a hand-written unsigned token cannot pass.
+    Routes chat-ui answers itself call ``_require_verified_session`` because
+    there is no upstream re-check on those paths.
     """
     if not isinstance(token, str) or token.count(".") != 2:
         return False
-    header_b64, payload_b64, _signature = token.split(".")
-    if not header_b64 or not payload_b64:
+    header_b64, payload_b64, signature = token.split(".")
+    if not header_b64 or not payload_b64 or not signature:
         return False
     try:
         header_b64 += "=" * (-len(header_b64) % 4)
@@ -133,7 +136,8 @@ def _looks_like_session_jwt(token: str) -> bool:
         return False
     if not isinstance(header, dict) or not isinstance(claims, dict):
         return False
-    if not header.get("alg"):
+    alg = header.get("alg")
+    if not alg or not isinstance(alg, str) or alg.lower() == "none":
         return False
     if not claims.get("sub"):
         return False
@@ -312,6 +316,37 @@ def _sandbox_read_only() -> JSONResponse:
     )
 
 
+async def _require_verified_session() -> JSONResponse | None:
+    """None when the API confirms this cookie's token, else the refusal.
+
+    ``_looks_like_session_jwt`` proves only shape; it cannot prove the
+    signature because chat-ui does not hold the public key. A proxied route
+    gets a second check from the API when the call is forwarded. A route
+    chat-ui answers ITSELF has no second check, so it must ask the API here:
+    a forged or unsigned JWT that passed the cheap middleware is refused, and
+    an expired one clears the cookie.
+    """
+    state, user = await _session_identity()
+    if state == "ok" and user is not None:
+        return None
+    if state == "anonymous":
+        return JSONResponse(
+            status_code=401,
+            content={"status": "error", "type": "unauthenticated"},
+        )
+    if state == "down":
+        return JSONResponse(
+            status_code=503,
+            content={"status": "error", "type": "upstream_unreachable"},
+        )
+    expired = JSONResponse(
+        status_code=401,
+        content={"status": "error", "type": "session_expired"},
+    )
+    expired.delete_cookie("aa_session", path="/")
+    return expired
+
+
 @app.post("/api/login")
 async def login(data: dict, response: Response):
     """Exchange owner (or any) credentials for a session cookie."""
@@ -446,19 +481,85 @@ async def sandbox_landing():
     )
 
 
+def _parse_ip(value: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    """Parse an address, tolerating brackets, a port and IPv4-mapped IPv6."""
+    raw = (value or "").strip()
+    if not raw:
+        return None
+    if raw.startswith("["):
+        raw = raw[1:].split("]", 1)[0]
+    elif raw.count(":") == 1 and "." in raw:  # 127.0.0.1:5432
+        raw = raw.rsplit(":", 1)[0]
+    try:
+        address = ipaddress.ip_address(raw)
+    except ValueError:
+        return None
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped:
+        return address.ipv4_mapped
+    return address
+
+
+def _trusted_proxy_networks() -> list[
+    ipaddress.IPv4Network | ipaddress.IPv6Network
+]:
+    """The proxies whose ``X-Forwarded-For`` this process may believe.
+
+    Deployment configuration, read at call time. ``TRUSTED_PROXIES`` is the
+    chat-ui name; ``LOGIN_TRUSTED_PROXY_IPS`` is accepted too because the API
+    already uses that convention for the same addresses. Unset means trust
+    nobody: the forwarded header is then ignored (the API does the same).
+    """
+    raw = os.getenv("TRUSTED_PROXIES", "") or os.getenv(
+        "LOGIN_TRUSTED_PROXY_IPS", ""
+    )
+    networks: list[ipaddress.IPv4Network | ipaddress.IPv6Network] = []
+    for item in raw.split(","):
+        item = item.strip()
+        if not item:
+            continue
+        try:
+            networks.append(ipaddress.ip_network(item, strict=False))
+        except ValueError:
+            logger.warning("Ignoring an invalid trusted-proxy entry")
+    return networks
+
+
 def _sandbox_client_ip(request: Request) -> str:
-    """The visitor's address as Caddy saw it, for the API's rate limit.
+    """The visitor's address for the API's per-address rate limit.
 
     chat-ui is the only caller of the redeem endpoint and the API sees this
-    process, not the browser. Forwarding the first X-Forwarded-For hop keeps
-    the API's per-address budget meaningful instead of putting every visitor
-    in one 127.0.0.1 bucket.
+    process, not the browser, so the visitor's address must be forwarded for
+    the budget to mean anything. ``X-Forwarded-For`` is attacker-supplied
+    until the direct peer proves otherwise: it is honoured only when
+    ``request.client.host`` is inside ``TRUSTED_PROXIES``, and the header is
+    walked from the right so a spoofed leftmost hop cannot choose the bucket.
+    With an untrusted (or no parseable) peer the header is ignored — the
+    legacy first-hop behaviour is kept only when there is no address at all
+    to classify, as in an in-process test client.
     """
     forwarded = (request.headers.get("x-forwarded-for") or "").strip()
-    if forwarded:
-        return forwarded.split(",")[0].strip()[:64]
     client = request.client
-    return (getattr(client, "host", "") or "")[:64]
+    peer_raw = getattr(client, "host", "") or ""
+    peer = _parse_ip(peer_raw)
+
+    if peer is None:
+        # No socket peer to classify (ASGI test client): keep the historical
+        # first-hop shape rather than silently changing test-only behaviour.
+        if forwarded:
+            return forwarded.split(",")[0].strip()[:64]
+        return peer_raw[:64]
+
+    trusted = _trusted_proxy_networks()
+    if forwarded and trusted and any(peer in net for net in trusted):
+        for part in reversed(
+            [p.strip() for p in forwarded.split(",") if p.strip()]
+        ):
+            candidate = _parse_ip(part)
+            if candidate is None:
+                continue
+            if not any(candidate in net for net in trusted):
+                return str(candidate)[:64]
+    return str(peer)[:64]
 
 
 @app.post("/sandbox/redeem")
@@ -682,7 +783,15 @@ async def session_status():
 
 @app.get("/api/account")
 async def account():
-    """Return backend connection info."""
+    """Return backend connection info to a verified session.
+
+    This route is answered locally, so the middleware's structural JWT check
+    is not an authorisation: it cannot verify the signature. Ask the API who
+    the token belongs to before disclosing the deployment's backend address.
+    """
+    refusal = await _require_verified_session()
+    if refusal is not None:
+        return refusal
     try:
         async with httpx.AsyncClient(timeout=5.0) as client:
             resp = await client.get(f"{API_BASE_URL}/health")

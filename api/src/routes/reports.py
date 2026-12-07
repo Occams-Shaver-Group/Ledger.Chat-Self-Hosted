@@ -33,6 +33,22 @@ from src.validators.report import (
 router = APIRouter(prefix="/api/v1/reports", tags=["Reports"])
 
 
+async def _schedule_scope(
+    db: AsyncSession, entity_id: Optional[uuid.UUID]
+) -> Optional[uuid.UUID]:
+    """Resolve the company a schedule request may touch (Kolega SEC-R4)."""
+    try:
+        return await ReportService.resolve_scope(db, entity_id)
+    except ReportServiceError as exc:
+        raise HTTPException(
+            status_code=exc.status_code,
+            detail={
+                "type": getattr(exc, "code", None) or "report_scope_error",
+                "message": exc.message,
+            },
+        )
+
+
 # ---------------------------------------------------------------------------
 # GET /templates — List report templates
 # ---------------------------------------------------------------------------
@@ -171,6 +187,11 @@ async def list_schedules(
         None,
         description="Filter by active status",
     ),
+    entity_id: Optional[uuid.UUID] = Query(
+        None,
+        description="Company whose schedules to list; omitted resolves the "
+        "single active entity",
+    ),
     limit: int = Query(50, ge=1, le=200),
     offset: int = Query(0, ge=0),
     db: AsyncSession = Depends(get_db),
@@ -183,8 +204,10 @@ async def list_schedules(
     addresses, and the row is only useful to the owner/admin who manages
     delivery, so the read carries the same gate as create/run/delete.
     """
+    scope = await _schedule_scope(db, entity_id)
     items, total = await ReportService.list_schedules(
         db,
+        entity_id=scope,
         is_active=is_active,
         limit=limit,
         offset=offset,
@@ -219,8 +242,11 @@ async def create_schedule(
     every role (including ``viewer``), so the module matrix cannot be the
     gate; the same owner/admin pair the deployment's admin routes use is.
     """
+    scope = await _schedule_scope(db, data.entity_id)
     try:
-        return await ReportService.create_schedule(db, data)
+        return await ReportService.create_schedule(
+            db, data, entity_id=scope
+        )
     except InvalidReportParameterError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message)
     except ReportServiceError as exc:
@@ -244,6 +270,11 @@ async def create_schedule(
 )
 async def get_schedule(
     schedule_id: uuid.UUID,
+    entity_id: Optional[uuid.UUID] = Query(
+        None,
+        description="Company whose schedule to read; omitted resolves the "
+        "single active entity",
+    ),
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(require_role("owner", "admin")),
 ) -> ScheduledReportResponse:
@@ -252,7 +283,8 @@ async def get_schedule(
     M23 — the response includes the delivery address, so the read is gated
     like the list and the write endpoints.
     """
-    sched = await ReportService.get_schedule(db, schedule_id)
+    scope = await _schedule_scope(db, entity_id)
+    sched = await ReportService.get_schedule(db, schedule_id, entity_id=scope)
     if sched is None:
         raise HTTPException(
             status_code=404,
@@ -277,6 +309,11 @@ async def get_schedule(
 )
 async def run_schedule(
     schedule_id: uuid.UUID,
+    entity_id: Optional[uuid.UUID] = Query(
+        None,
+        description="Company whose schedule to run; omitted resolves the "
+        "single active entity",
+    ),
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(require_role("owner", "admin")),
 ) -> dict[str, Any]:
@@ -294,8 +331,9 @@ async def run_schedule(
     """
     from src.scheduler.service import SchedulerService
 
+    scope = await _schedule_scope(db, entity_id)
     schedule = await db.get(ScheduledReport, schedule_id)
-    if schedule is None:
+    if schedule is None or getattr(schedule, "entity_id", None) != scope:
         raise HTTPException(
             status_code=404,
             detail=f"Scheduled report '{schedule_id}' not found",
@@ -322,6 +360,11 @@ async def run_schedule(
 )
 async def delete_schedule(
     schedule_id: uuid.UUID,
+    entity_id: Optional[uuid.UUID] = Query(
+        None,
+        description="Company whose schedule to delete; omitted resolves the "
+        "single active entity",
+    ),
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(require_role("owner", "admin")),
 ) -> None:
@@ -330,7 +373,10 @@ async def delete_schedule(
     M23 — a viewer must not be able to remove (or, before the gate, create
     and run) a standing delivery of financial statements.
     """
-    deleted = await ReportService.delete_schedule(db, schedule_id)
+    scope = await _schedule_scope(db, entity_id)
+    deleted = await ReportService.delete_schedule(
+        db, schedule_id, entity_id=scope
+    )
     if not deleted:
         raise HTTPException(
             status_code=404,

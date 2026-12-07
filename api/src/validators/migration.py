@@ -396,6 +396,14 @@ class ApprovalInput(BaseModel):
         max_length=64,
         description="SHA-256 of the approval evidence (64 lowercase hex)",
     )
+    approver_user_id: Optional[uuid.UUID] = Field(
+        default=None,
+        description=(
+            "The authenticated user who gave the approval. Required, and "
+            "must differ from the committer, whenever the commit has an "
+            "actor: a cutover is a four-eyes control."
+        ),
+    )
 
     @field_validator("name", "scope")
     @classmethod

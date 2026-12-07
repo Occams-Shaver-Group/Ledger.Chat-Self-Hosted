@@ -110,10 +110,11 @@ def accounts_result(accounts: list[Account]) -> MagicMock:
     return result
 
 
-async def _fake_create_transaction(db, data):
+async def _fake_create_transaction(db, data, **kwargs):
     tx = MagicMock()
     tx.id = TX_ID
     tx.postings = data.postings
+    tx.entity_id = kwargs.get("entity_id")
     return tx
 
 
@@ -197,6 +198,7 @@ def setup_patches(mock_db: AsyncMock):
             "ledger": mock_ledger,
             "create_tx": mock_create_tx,
             "coa_responses": coa_responses,
+            "orm_accounts": [bank_1000, equity_3000],
             "counts": counts,
             "entity": entity,
         }
@@ -436,8 +438,10 @@ async def test_opening_balance_facts_produce_balanced_draft(
     assert captured.description == "Opening balances as at 2026-04-06"
     assert captured.effective_date == date(2026, 4, 6)
 
-    bank = setup_patches["coa_responses"][0]  # code 1000
-    equity = setup_patches["coa_responses"][1]  # code 3000
+    # The scoped COA query is authoritative now; the unscoped service
+    # response is not consulted when the entity is known.
+    bank = setup_patches["orm_accounts"][0]  # code 1000
+    equity = setup_patches["orm_accounts"][1]  # code 3000
     legs = {
         (p.account_id, p.debit_amount, p.credit_amount) for p in captured.postings
     }

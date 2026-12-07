@@ -212,6 +212,48 @@ def _transaction_scope_is(entity_id: Optional[uuid.UUID]):
     return Transaction.entity_id == entity_id
 
 
+async def _assert_calculate_scope(
+    db: AsyncSession,
+    period: VatPeriod,
+    entity_id: Optional[uuid.UUID],
+) -> None:
+    """Authorise ``calculate_return`` before it reads or writes a period.
+
+    An explicit scope must equal the period's company (404 otherwise, like a
+    missing id). An OMITTED scope is the legacy/unattributed book, NOT "every
+    company" (review finding 29): in a deployment that has company rows it
+    must not calculate — or amend — a period owned by one. Only a deployment
+    with no company rows at all keeps the legacy behaviour (a scoped period
+    cannot exist there in a real database: the FK would have nulled it).
+
+    The probe fails closed: "I could not check whether companies exist" is not
+    "there are no companies". This mirrors ``resolve_vat_scope``.
+    """
+    if entity_id is not None:
+        if period.entity_id != entity_id:
+            raise VatPeriodNotFoundError(period.id)
+        return
+    if period.entity_id is None:
+        return
+
+    from src.models.entity import Entity
+
+    try:
+        existing = await db.execute(select(Entity.id).limit(1))
+        row = existing.scalar_one_or_none()
+    except Exception as exc:  # surface, never fail open
+        raise VatServiceError(
+            "Entity scope could not be resolved; select an entity before "
+            "calculating a VAT return",
+            status_code=503,
+        ) from exc
+    # A real row is a UUID (or its string form on a driver that does not
+    # honour the UUID type). A session double's MagicMock is neither and
+    # must not read as "companies exist".
+    if isinstance(row, (uuid.UUID, str)):
+        raise VatPeriodNotFoundError(period.id)
+
+
 def _period_to_response(period: VatPeriod) -> VatPeriodResponse:
     """Map an ORM VatPeriod to a VatPeriodResponse."""
     return VatPeriodResponse.model_validate(period)
@@ -437,9 +479,12 @@ class VatService:
         range and computes box figures based on VAT scheme (Kolega M29). A
         legacy period with no company sums only legacy (NULL-scoped)
         transactions — it never falls back to "every company's book", which
-        is the defect this scope removes. ``entity_id`` is an additional
+        is the defect this scope removes. ``entity_id`` is the caller's
         authorisation scope: a caller scoped to company A cannot calculate a
         period that belongs to company B (it answers 404, like a missing id).
+        An OMITTED scope is not a wildcard either: when company rows exist it
+        refuses a company-owned period rather than calculating (or amending)
+        another book's return (review finding 29).
 
         Raises:
             VatPeriodNotFoundError if period does not exist (or is another
@@ -448,10 +493,10 @@ class VatService:
         """
         period = await VatService._get_period(db, period_id)
 
-        if entity_id is not None and period.entity_id != entity_id:
-            # Another company's period is indistinguishable from a missing
-            # one: it must not reveal that the id exists.
-            raise VatPeriodNotFoundError(period_id)
+        # Scope is enforced whether or not the caller named a company
+        # (review finding 29): an omitted scope must not reach a company's
+        # period in a deployment that has companies.
+        await _assert_calculate_scope(db, period, entity_id)
 
         if period.status == "closed":
             raise VatPeriodClosedError(period_id)

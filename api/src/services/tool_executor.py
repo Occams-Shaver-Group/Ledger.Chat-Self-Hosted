@@ -1438,11 +1438,13 @@ async def _bank_import_csv(db: AsyncSession, params: dict) -> Any:
     from src.services.bank_service import BankService
 
     content = await _bank_statement_bytes(db, params, "bank.import_csv")
+    entity_id = await _scoped_entity(db, params)
     result = await BankService.import_csv(
         db,
         uuid.UUID(params["bank_account_id"]),
         content,
         template_name=params.get("template_name"),
+        entity_id=entity_id,
     )
     return {"imported": result.get("imported", 0), "skipped": result.get("skipped", 0)}
 
@@ -1451,15 +1453,24 @@ async def _bank_import_ofx(db: AsyncSession, params: dict) -> Any:
     from src.services.bank_service import BankService
 
     content = await _bank_statement_bytes(db, params, "bank.import_ofx")
+    entity_id = await _scoped_entity(db, params)
     result = await BankService.import_ofx(
-        db, uuid.UUID(params["bank_account_id"]), content
+        db,
+        uuid.UUID(params["bank_account_id"]),
+        content,
+        entity_id=entity_id,
     )
     return {"imported": result.get("imported", 0), "skipped": result.get("skipped", 0)}
 
 
 async def _bank_list_accounts(db: AsyncSession, params: dict) -> Any:
     from src.services.bank_service import BankService
-    accounts = await BankService.list_accounts(db)
+    # A bank account names its company and carries the account number/sort
+    # code, so the listing is scoped like every other read tool.  An
+    # ambiguous deployment is refused by _scoped_entity, never served the
+    # whole deployment's accounts.
+    entity_id = await _scoped_entity(db, params)
+    accounts = await BankService.list_accounts(db, entity_id=entity_id)
     return [a.model_dump() for a in accounts]
 
 
@@ -1500,11 +1511,13 @@ async def _bank_add_account(db: AsyncSession, params: dict) -> Any:
 async def _bank_transactions(db: AsyncSession, params: dict) -> Any:
     from src.services.bank_service import BankService
     from datetime import date
+    entity_id = await _scoped_entity(db, params)
     date_from = date.fromisoformat(params["start_date"]) if params.get("start_date") else None
     date_to = date.fromisoformat(params["end_date"]) if params.get("end_date") else None
     items, total = await BankService.list_transactions(
         db, uuid.UUID(params["bank_account_id"]),
         date_from=date_from, date_to=date_to, status=params.get("status", "all"),
+        entity_id=entity_id,
     )
     return {"transactions": [t.model_dump() for t in items], "total": total}
 
@@ -1517,6 +1530,7 @@ async def _bank_categorize(db: AsyncSession, params: dict) -> Any:
         uuid.UUID(params["account_id"]),
         contact_id=uuid.UUID(params["contact_id"]) if params.get("contact_id") else None,
         vat_rate=params.get("vat_rate"),
+        entity_id=await _scoped_entity(db, params),
     )
     return result.model_dump()
 
@@ -2469,7 +2483,10 @@ async def _migration_validate(db: AsyncSession, params: dict) -> Any:
     from src.validators.migration import MigrationValidateRequest
 
     batch_id = uuid.UUID(str(params["job_id"]))
-    batch = await MigrationBatchService.get_batch(db, batch_id)
+    scope = await _scoped_entity(db, params)
+    batch = await MigrationBatchService.get_batch(
+        db, batch_id, entity_id=scope
+    )
     payload = {key: value for key, value in params.items() if key != "job_id"}
     try:
         data = MigrationValidateRequest(**payload)
@@ -2503,10 +2520,11 @@ async def _migration_commit(
     from src.validators.migration import MigrationCommitRequest
 
     batch_id = uuid.UUID(str(params["job_id"]))
+    scope = await _scoped_entity(db, params)
     payload = {key: value for key, value in params.items() if key != "job_id"}
     data = MigrationCommitRequest(**payload)
     result = await MigrationBatchService.commit_batch(
-        db, batch_id, data, user_id
+        db, batch_id, data, user_id, entity_id=scope
     )
     return result.model_dump(mode="json")
 
@@ -2516,8 +2534,9 @@ async def _migration_verify(db: AsyncSession, params: dict) -> Any:
     from src.services.migration_batch_service import MigrationBatchService
     from src.services.migration_verify_service import MigrationVerifyService
 
+    scope = await _scoped_entity(db, params)
     batch = await MigrationBatchService.get_batch(
-        db, uuid.UUID(str(params["job_id"]))
+        db, uuid.UUID(str(params["job_id"])), entity_id=scope
     )
     report = await MigrationVerifyService.verify(
         db, batch, statement_balances=params.get("statement_balances")
@@ -2533,10 +2552,11 @@ async def _migration_rollback(
     from src.validators.migration import MigrationRollbackRequest
 
     batch_id = uuid.UUID(str(params["job_id"]))
+    scope = await _scoped_entity(db, params)
     payload = {key: value for key, value in params.items() if key != "job_id"}
     data = MigrationRollbackRequest(**payload)
     result = await MigrationBatchService.rollback_batch(
-        db, batch_id, data, user_id
+        db, batch_id, data, user_id, entity_id=scope
     )
     return result.model_dump(mode="json")
 

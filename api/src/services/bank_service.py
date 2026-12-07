@@ -20,6 +20,7 @@ from sqlalchemy import and_, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.models.bank_account import BankAccount, BankTransaction
+from src.models.contact import Contact
 from src.validators.bank import (
     BankAccountCreate,
     BankAccountResponse,
@@ -204,6 +205,51 @@ class BankService:
         return BankService._account_to_response(account) if account else None
 
     @staticmethod
+    async def _load_account_in_scope(
+        db: AsyncSession,
+        account_id: uuid.UUID,
+        entity_id: Optional[uuid.UUID],
+    ) -> BankAccount:
+        """Load the bank account the request may write to.
+
+        A statement import, a transaction listing and a categorization all
+        name a bank account, and the account is what carries the owning
+        company.  A caller scoped to company A must not reach company B's
+        account merely by knowing its UUID, so the SQL predicate and the
+        in-Python equality check both apply (a query alone is not a tenant
+        boundary).  ``entity_id=None`` keeps the legacy/unattributed
+        deployment's global book.
+        """
+        stmt = select(BankAccount).where(BankAccount.id == account_id)
+        if entity_id is None:
+            stmt = stmt.where(BankAccount.entity_id.is_(None))
+        else:
+            stmt = stmt.where(BankAccount.entity_id == entity_id)
+        result = await db.execute(stmt)
+        account = result.scalar_one_or_none()
+        if account is None:
+            raise BankAccountNotFoundError(str(account_id))
+        if getattr(account, "entity_id", None) != entity_id:
+            raise BankAccountNotFoundError(str(account_id))
+        return account
+
+    @staticmethod
+    def _contact_in_scope(
+        contact: Contact,
+        entity_id: Optional[uuid.UUID],
+    ) -> bool:
+        """True when the contact may be attached to a transaction in this book.
+
+        A contact stamped with another company is refused.  A NULL contact
+        scope is the legacy/global book and stays allowed, mirroring
+        ``InvoiceService._assert_contact_entity``.
+        """
+        contact_entity = getattr(contact, "entity_id", None)
+        if isinstance(contact_entity, uuid.UUID):
+            return contact_entity == entity_id
+        return True
+
+    @staticmethod
     async def list_accounts(
         db: AsyncSession,
         include_inactive: bool = False,
@@ -216,7 +262,9 @@ class BankService:
         ``None`` keeps the legacy global listing (Contract F18).
         """
         stmt = select(BankAccount).order_by(BankAccount.name)
-        if entity_id is not None:
+        if entity_id is None:
+            stmt = stmt.where(BankAccount.entity_id.is_(None))
+        else:
             stmt = stmt.where(BankAccount.entity_id == entity_id)
         if not include_inactive:
             stmt = stmt.where(BankAccount.is_active == True)  # noqa: E712
@@ -335,22 +383,24 @@ class BankService:
         account_id: uuid.UUID,
         file_content: bytes,
         template_name: Optional[str] = None,
+        *,
+        entity_id: Optional[uuid.UUID] = None,
     ) -> BankImportResult:
         """Parse CSV file and create BankTransactions.
 
         Uses either a named template or auto-detection for column mapping.
         Detects duplicates via SHA-256 import_hash.
+
+        ``entity_id`` (the caller's resolved book) confines the import to
+        that company's bank account; another company's account answers 404
+        exactly like a missing one.
         """
         errors: list[str] = []
         imported: list[BankTransaction] = []
         skipped_count: int = 0
 
-        # Verify account exists
-        stmt = select(BankAccount).where(BankAccount.id == account_id)
-        result = await db.execute(stmt)
-        account = result.scalar_one_or_none()
-        if account is None:
-            raise BankAccountNotFoundError(str(account_id))
+        # Verify the account exists AND belongs to the caller's book.
+        await BankService._load_account_in_scope(db, account_id, entity_id)
 
         # Load column mapping from template or auto-detect
         column_mapping: dict[str, Optional[str]] = {}
@@ -556,21 +606,22 @@ class BankService:
         db: AsyncSession,
         account_id: uuid.UUID,
         file_content: bytes,
+        *,
+        entity_id: Optional[uuid.UUID] = None,
     ) -> BankImportResult:
         """Parse OFX file and create BankTransactions.
 
         Supports OFX versions 1.02, 2.1, 2.2. Uses FITID for duplicate detection.
+
+        ``entity_id`` confines the import to the caller's company, exactly
+        like :meth:`import_csv`.
         """
         errors: list[str] = []
         imported: list[BankTransaction] = []
         skipped_count: int = 0
 
-        # Verify account exists
-        stmt = select(BankAccount).where(BankAccount.id == account_id)
-        result = await db.execute(stmt)
-        account = result.scalar_one_or_none()
-        if account is None:
-            raise BankAccountNotFoundError(str(account_id))
+        # Verify the account exists AND belongs to the caller's book.
+        await BankService._load_account_in_scope(db, account_id, entity_id)
 
         # Parse OFX
         try:
@@ -706,8 +757,16 @@ class BankService:
         date_to: Optional[date] = None,
         limit: int = 50,
         offset: int = 0,
+        *,
+        entity_id: Optional[uuid.UUID] = None,
     ) -> tuple[list[BankTransactionResponse], int]:
-        """List bank transactions with optional filters."""
+        """List bank transactions with optional filters.
+
+        ``entity_id`` refuses another company's account (404) instead of
+        returning its transaction lines.
+        """
+        await BankService._load_account_in_scope(db, account_id, entity_id)
+
         stmt = select(BankTransaction).where(
             BankTransaction.bank_account_id == account_id
         )
@@ -740,12 +799,19 @@ class BankService:
     async def categorize_transaction(
         db: AsyncSession,
         transaction_id: uuid.UUID,
+        *,
         contact_id: Optional[uuid.UUID] = None,
         category: Optional[str] = None,
+        entity_id: Optional[uuid.UUID] = None,
     ) -> BankTransactionResponse:
         """Update category and/or contact on a bank transaction.
 
         Auto-transitions status to 'categorized' if currently 'imported'.
+
+        ``entity_id`` resolves the owning company through the transaction's
+        bank account and answers 404 for another company's line.  A named
+        ``contact_id`` must exist and belong to that same book; a contact
+        owned by another company is refused before anything is written.
         """
         stmt = select(BankTransaction).where(BankTransaction.id == transaction_id)
         result = await db.execute(stmt)
@@ -753,6 +819,29 @@ class BankService:
 
         if tx is None:
             raise BankTransactionNotFoundError(str(transaction_id))
+
+        # The account is the transaction's owner.  Compare always: None is
+        # the legacy NULL book, never "any company" (Kolega BANK-3).
+        account = await db.get(BankAccount, tx.bank_account_id)
+        if (
+            account is None
+            or getattr(account, "entity_id", None) != entity_id
+        ):
+            raise BankTransactionNotFoundError(str(transaction_id))
+
+        if contact_id is not None:
+            contact = await db.get(Contact, contact_id)
+            if contact is None or not BankService._contact_in_scope(
+                contact, entity_id
+            ):
+                raise BankServiceError(
+                    f"Contact '{contact_id}' not found", status_code=404
+                )
+
+        if category is not None and len(category) > 100:
+            raise BankServiceError(
+                "category must be at most 100 characters", status_code=422
+            )
 
         if contact_id is not None:
             tx.contact_id = contact_id

@@ -139,11 +139,9 @@ async def _require_account_in_scope(
             detail=f"Bank account '{bank_account_id}' not found",
         )
     account_entity = getattr(account, "entity_id", None)
-    if (
-        scope is not None
-        and account_entity is not None
-        and account_entity != scope
-    ):
+    # NULL is the legacy book, not a shared account: the owner must be
+    # exactly the caller's resolved scope (Kolega BR-1).
+    if account_entity != scope:
         raise HTTPException(
             status_code=404,
             detail=f"Bank account '{bank_account_id}' not found",

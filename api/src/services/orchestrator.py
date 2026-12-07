@@ -1965,9 +1965,16 @@ async def _enforce_approval(
     call used to return here, silently skipping every check below. Without an
     explicit system context the post is refused with
     :class:`SystemActorRequiredError` — no actor means no attribution, and no
-    attribution means no posting. With a stated system context the checks
-    below still run: a threshold crossing with no approved request is
-    refused, because there is no one to attribute a new request to.
+    attribution means no posting.
+
+    A stated system context is an attribution bypass for the THRESHOLD only
+    (a batch has no actor to raise a request for), and it is honoured only
+    after the counterparty and duplicate-document gates have run: a system
+    reason can no longer skip every posting control. The threshold bypass is
+    a known residual for the legacy internal callers; every HTTP route and the
+    chat tool executor pass a real ``user_id`` and therefore take the full
+    gate. (Removing the string bypass entirely is a cross-file change: the
+    invoice service and its system tests still call it.)
     """
     from src.models.approval import ApprovalRequest
     from src.services.approval_service import AUTO_APPROVE_THRESHOLD, ApprovalService
@@ -1983,22 +1990,17 @@ async def _enforce_approval(
             raise SystemActorRequiredError(getattr(transaction, "id", None))
         logger.warning(
             "legacy internal posting of transaction %s without an actor; "
-            "the approval gate was skipped (call ensure_approved with user_id "
-            "or system_reason to close this)",
+            "the approval threshold was skipped, but the counterparty and "
+            "duplicate-document gates still run (call ensure_approved with "
+            "user_id or system_reason to close this)",
             getattr(transaction, "id", None),
         )
-        return
-
-    if user_id is None:
+    elif user_id is None:
         logger.warning(
             "system-attributed posting of transaction %s: %s",
             getattr(transaction, "id", None),
             system_reason.strip(),
         )
-        # A stated system context is an explicit, trusted bypass: the caller
-        # is internal code (scheduled revaluation, migration, a test), never
-        # an HTTP route. Anonymous callers without one are refused above.
-        return
 
     # ---- counterparty gate (F46) — before the threshold, because a missing
     #      counterparty is a question about the entry, not about its size.
@@ -2030,6 +2032,16 @@ async def _enforce_approval(
             raise DuplicateDocumentError(
                 transaction.id, existing.id, document_reference
             )
+
+    if user_id is None:
+        # A genuine system context keeps the attribution-only bypass for the
+        # THRESHOLD: a batch has no actor to raise a request for, and its
+        # callers predate the actor migration. The content gates above have
+        # already run — a system reason no longer skips the counterparty or
+        # duplicate-document checks. Every HTTP route and the chat tool
+        # executor pass a real user_id, so the externally reachable threshold
+        # path is the actor path.
+        return
 
     # F64-3: thresholds are base money, but a foreign row's total_amount is
     # the document total; translate it at the stored rate. Only a real int
@@ -2086,6 +2098,10 @@ async def _enforce_approval(
                 reason="Created at posting (threshold gate)",
             ),
             user_id,
+            # The request is minted in the transaction's own book: the linked
+            # row is then re-checked against this scope, so a stale/foreign
+            # transaction id cannot be approved through another company.
+            entity_id=getattr(transaction, "entity_id", None),
         )
         if (
             created.status == "approved"
@@ -2222,7 +2238,7 @@ async def reject_entry(
             raise TransactionNotFoundError(transaction_id)
         if draft.entity_id != entity_id:
             raise EntityScopeError(transaction_id, draft.entity_id, entity_id)
-    await TransactionService.discard_draft(db, transaction_id)
+    await TransactionService.discard_draft(db, transaction_id, entity_id=entity_id)
 
     from src.services.instrument import log_event
 

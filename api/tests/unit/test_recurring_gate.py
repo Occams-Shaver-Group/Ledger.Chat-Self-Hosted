@@ -782,7 +782,9 @@ async def test_patch_without_an_entity_still_checks_the_accounts_company() -> No
     """A legacy template's PATCH is validated against the active company."""
     named = _entity("GBP")
     other = _entity("USD")
-    template, _detail = _template_and_detail()
+    # The template belongs to the active company so the request reaches the
+    # account-company check; the accounts it names belong to another.
+    template, _detail = _template_and_detail(entity_id=named.id)
     debit = _account(other.id)
     credit = _account(other.id)
     db = _ApiDb(

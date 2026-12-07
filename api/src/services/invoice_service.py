@@ -382,6 +382,19 @@ def _invoice_to_response(
     return response
 
 
+def _credit_note_transaction_key(invoice_id: uuid.UUID) -> uuid.UUID:
+    """The deterministic idempotency key for an invoice's credit-note journal.
+
+    An invoice can be credited at most once (the credit sets it to
+    ``cancelled``), so the reversal is keyed by the invoice itself. A retry
+    or a second concurrent caller that slipped past the row lock therefore
+    cannot post a second reversal: the transaction service sees the same key
+    and refuses the duplicate. This replaces the random ``uuid4()``, which
+    made every attempt a distinct journal.
+    """
+    return uuid.uuid5(uuid.NAMESPACE_URL, f"invoice-credit:{invoice_id}")
+
+
 def _credit_note_to_response(cn: CreditNote) -> CreditNoteResponse:
     """Map an ORM CreditNote to a CreditNoteResponse."""
     return CreditNoteResponse.model_validate(cn)
@@ -824,22 +837,47 @@ class InvoiceService:
     async def create_invoice(
         db: AsyncSession,
         data: InvoiceCreate,
+        *,
+        entity_id: Optional[uuid.UUID] = None,
     ) -> InvoiceResponse:
         """Create a new invoice in Draft status with calculated totals.
 
-        F57: the entity scope is stored on the invoice — an explicit
-        ``entity_id`` from the body/route, otherwise the single active
+        F57: the entity scope is stored on the invoice — the request's
+        server-resolved company (``entity_id``), otherwise the single active
         entity (and the existing 409 when several are active and none was
         named). The scope is what approve/send/PDF/preview then use.
 
+        ``entity_id`` is the caller's resolved book, and it is authoritative:
+        a body that names a different company is refused rather than allowed
+        to select the write target (Kolega R4/F57 — the body used to be the
+        only scope the create path consulted). Callers that do not pass it
+        keep the historic body-or-single-active resolution; the HTTP route
+        overwrites the body with its resolved scope before calling here.
+
         Raises ContactNotFoundError if contact_id does not exist.
         """
+        if (
+            entity_id is not None
+            and data.entity_id is not None
+            and entity_id != data.entity_id
+        ):
+            raise InvoiceServiceError(
+                f"body entity_id {data.entity_id} does not match the "
+                f"request's resolved company {entity_id}: an invoice is "
+                "created in the company the caller selected, never in a "
+                "company named only by the payload.",
+                status_code=422,
+                error_type="invoice_entity_mismatch",
+            )
+
         # Validate contact exists
         contact = await db.get(Contact, data.contact_id)
         if contact is None:
             raise ContactNotFoundError(data.contact_id)
 
-        entity_id = await InvoiceService._entity_scope_for(db, data.entity_id)
+        entity_id = await InvoiceService._entity_scope_for(
+            db, entity_id if entity_id is not None else data.entity_id
+        )
         InvoiceService._assert_contact_entity(contact, entity_id)
         tax_system = await InvoiceService._entity_tax_system(db, entity_id)
         # One company, one set of books (owner decision): the invoice carries
@@ -1883,7 +1921,9 @@ class InvoiceService:
 
         ref = invoice.reference or "INV"
         tx = TransactionCreate(
-            idempotency_key=uuid.uuid4(),
+            # Deterministic, not random: a reversal is one journal per
+            # invoice, so a retry cannot mint a second one.
+            idempotency_key=_credit_note_transaction_key(invoice.id),
             description=f"Credit note for {ref}",
             effective_date=datetime.now(timezone.utc).date(),
             currency=invoice.currency,
@@ -2041,6 +2081,11 @@ class InvoiceService:
             Invoice,
             invoice_id,
             options=[selectinload(Invoice.lines).selectinload(InvoiceLine.tax_jurisdiction)],
+            # Refresh an identity-map copy: the column_property reads
+            # (pdf_document_id, transaction_status) are part of the row, and
+            # a transient/flushed Invoice would otherwise lazy-load them
+            # outside the greenlet while the response is validated.
+            populate_existing=True,
         )
         if invoice is None:
             return None
@@ -2836,6 +2881,17 @@ class InvoiceService:
             Invoice,
             invoice_id,
             options=[selectinload(Invoice.lines)],
+            # Two concurrent credit notes must not both read a live invoice
+            # and both post a reversal. The lock is held from this read to
+            # the commit below, so the second caller observes ``cancelled``
+            # and the lifecycle guard refuses it (compare update_invoice /
+            # settle_invoice, which lock for the same reason).
+            # ``populate_existing`` is not an optimisation: a plain ``get``
+            # served from the identity map emits no SQL, so the route's
+            # earlier scoped read would leave this call unlocked and holding
+            # a stale status. Force the SELECT FOR UPDATE and refresh.
+            with_for_update=True,
+            populate_existing=True,
         )
         if invoice is None:
             raise InvoiceNotFoundError(str(invoice_id))

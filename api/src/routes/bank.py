@@ -73,6 +73,30 @@ def _upload_suffix(filename: Optional[str]) -> str:
     return Path(filename or "").suffix.lower()
 
 
+def _resolved_scope(scope: object) -> Optional[uuid.UUID]:
+    """The value FastAPI resolved for ``entity_scope``.
+
+    A handler is normally called by FastAPI, which replaces the ``Depends``
+    marker with the resolved company (or ``None`` for the legacy book).  A
+    direct unit-test call can pass the marker itself; that is not a company
+    id and must not be handed to the service as one.
+    """
+    return scope if isinstance(scope, uuid.UUID) else None
+
+
+def _scope_kwargs(scope: object) -> dict[str, object]:
+    """Pass ``entity_id`` only when the dependency actually resolved.
+
+    FastAPI always resolves a dependency to a UUID or ``None``, so a real
+    request always carries the scope.  A direct Python call (unit tests) may
+    still hold the ``Depends`` marker; there is no request to scope, and the
+    service's legacy keyword is the pre-existing behaviour.
+    """
+    if scope is None or isinstance(scope, uuid.UUID):
+        return {"entity_id": _resolved_scope(scope)}
+    return {}
+
+
 async def _read_statement_upload(
     file: UploadFile,
     *,
@@ -224,12 +248,16 @@ async def import_csv(
             "path-shaped value at the edge (M36)."
         ),
     ),
+    scope: Optional[uuid.UUID] = Depends(entity_scope),
     db: AsyncSession = Depends(get_db),
 ) -> BankImportResult:
     """Import transactions from a CSV bank statement.
 
     Auto-detects columns if no template specified. Duplicates are detected
     via SHA-256 hash and skipped automatically.
+
+    The account must belong to the request's resolved company; another
+    company's account is a 404, exactly like a missing one.
     """
     file_content = await _read_statement_upload(
         file,
@@ -243,6 +271,7 @@ async def import_csv(
             account_id=account_id,
             file_content=file_content,
             template_name=template,
+            **_scope_kwargs(scope),
         )
     except BankAccountNotFoundError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message)
@@ -268,11 +297,14 @@ async def import_csv(
 async def import_ofx(
     file: UploadFile = File(..., description="OFX statement file"),
     account_id: uuid.UUID = Query(..., description="Bank account UUID"),
+    scope: Optional[uuid.UUID] = Depends(entity_scope),
     db: AsyncSession = Depends(get_db),
 ) -> BankImportResult:
     """Import transactions from an OFX bank statement (versions 1.02, 2.1, 2.2).
 
-    Duplicates are detected via FITID and skipped automatically.
+    Duplicates are detected via FITID and skipped automatically. The account
+    must belong to the request's resolved company; another company's account
+    is a 404.
     """
     file_content = await _read_statement_upload(
         file,
@@ -285,6 +317,7 @@ async def import_ofx(
             db,
             account_id=account_id,
             file_content=file_content,
+            **_scope_kwargs(scope),
         )
     except BankAccountNotFoundError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message)
@@ -320,18 +353,27 @@ async def list_transactions(
     ),
     limit: int = Query(50, ge=1, le=200),
     offset: int = Query(0, ge=0),
+    scope: Optional[uuid.UUID] = Depends(entity_scope),
     db: AsyncSession = Depends(get_db),
 ) -> list[BankTransactionResponse]:
-    """List bank transactions for a specific bank account with optional filters."""
-    items, _total = await BankService.list_transactions(
-        db,
-        account_id=account_id,
-        status=status_filter,
-        date_from=date_from,
-        date_to=date_to,
-        limit=limit,
-        offset=offset,
-    )
+    """List bank transactions for a specific bank account with optional filters.
+
+    The account must belong to the request's resolved company; another
+    company's account answers 404.
+    """
+    try:
+        items, _total = await BankService.list_transactions(
+            db,
+            account_id=account_id,
+            status=status_filter,
+            date_from=date_from,
+            date_to=date_to,
+            limit=limit,
+            offset=offset,
+            **_scope_kwargs(scope),
+        )
+    except BankAccountNotFoundError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message)
     return items
 
 
@@ -350,11 +392,14 @@ async def list_transactions(
 async def categorize_transaction(
     transaction_id: uuid.UUID,
     data: CategorizeTransaction,
+    scope: Optional[uuid.UUID] = Depends(entity_scope),
     db: AsyncSession = Depends(get_db),
 ) -> BankTransactionResponse:
     """Assign a category and/or contact to a bank transaction.
 
     Automatically transitions status from 'imported' to 'categorized'.
+    The transaction's bank account and the named contact must both belong to
+    the request's resolved company.
     """
     try:
         return await BankService.categorize_transaction(
@@ -362,6 +407,9 @@ async def categorize_transaction(
             transaction_id=transaction_id,
             contact_id=data.contact_id,
             category=data.category,
+            **_scope_kwargs(scope),
         )
     except BankTransactionNotFoundError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message)
+    except BankServiceError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message)

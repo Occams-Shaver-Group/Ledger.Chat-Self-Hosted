@@ -141,6 +141,16 @@ class ScheduledReport(Base):
         server_default=text("'json'"),
         comment="Output format: json|csv|html|pdf",
     )
+    entity_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("entities.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+        comment=(
+            "Company whose report this schedule mails (Kolega SEC-R4); "
+            "NULL = legacy/unattributed schedule"
+        ),
+    )
     is_active: Mapped[bool] = mapped_column(
         Boolean,
         nullable=False,

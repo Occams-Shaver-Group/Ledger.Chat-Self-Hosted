@@ -512,6 +512,7 @@ async def test_status_flow_imported_to_categorized_to_reconciled() -> None:
 
     # Categorize → should change to 'categorized'
     db.execute.return_value = _mock_result(tx)
+    db.get = AsyncMock(return_value=tx.bank_account)
     result = await BankService.categorize_transaction(
         db,
         transaction_id=tx.id,

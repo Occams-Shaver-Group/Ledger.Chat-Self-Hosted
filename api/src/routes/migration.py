@@ -14,6 +14,7 @@ to carry only the router's authentication.
 from __future__ import annotations
 
 import uuid
+from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -21,6 +22,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from src.config.database import get_db
 from src.middleware.auth import require_role
 from src.models.user import User
+from src.routes._entity_scope import entity_scope
 from src.services.migration_batch_service import (
     MigrationBatchError,
     MigrationBatchService,
@@ -57,6 +59,7 @@ async def commit_batch(
     batch_id: uuid.UUID,
     data: MigrationCommitRequest,
     current_user: User = Depends(require_role("owner", "admin")),
+    scope: Optional[uuid.UUID] = Depends(entity_scope),
     db: AsyncSession = Depends(get_db),
 ) -> MigrationCommitResult:
     """Post the opening TB, items and schedules in exactly one transaction.
@@ -65,7 +68,7 @@ async def commit_batch(
     """
     try:
         return await MigrationBatchService.commit_batch(
-            db, batch_id, data, user_id=current_user.id
+            db, batch_id, data, user_id=current_user.id, entity_id=scope
         )
     except MigrationBatchError as exc:
         raise _http_error(exc)
@@ -89,6 +92,7 @@ async def rollback_batch(
     batch_id: uuid.UUID,
     data: MigrationRollbackRequest,
     current_user: User = Depends(require_role("owner", "admin")),
+    scope: Optional[uuid.UUID] = Depends(entity_scope),
     db: AsyncSession = Depends(get_db),
 ) -> MigrationCommitResult:
     """Reverse the batch's journals and void its items in one transaction.
@@ -98,7 +102,7 @@ async def rollback_batch(
     """
     try:
         return await MigrationBatchService.rollback_batch(
-            db, batch_id, data, user_id=current_user.id
+            db, batch_id, data, user_id=current_user.id, entity_id=scope
         )
     except MigrationBatchError as exc:
         raise _http_error(exc)

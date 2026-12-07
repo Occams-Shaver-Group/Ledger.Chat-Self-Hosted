@@ -81,6 +81,13 @@ class ScheduleReportCreate(BaseModel):
         "json",
         description="Output format: json, csv, html, or pdf",
     )
+    entity_id: Optional[uuid.UUID] = Field(
+        default=None,
+        description=(
+            "Company whose book the report reads. Omitted resolves the "
+            "single active entity; scope is stored on the schedule."
+        ),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -120,6 +127,7 @@ class ScheduledReportResponse(BaseModel):
     format: str
     is_active: bool
     created_at: datetime
+    entity_id: Optional[uuid.UUID] = None
     # Run bookkeeping (finding 30): what the runner last did with this row.
     last_run: Optional[datetime] = None
     last_status: Optional[str] = None

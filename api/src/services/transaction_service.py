@@ -12,7 +12,7 @@ from datetime import date, datetime, timezone
 from decimal import Decimal
 from typing import Any, Optional
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -30,6 +30,13 @@ from src.validators.transaction import (
 )
 
 logger = logging.getLogger(__name__)
+
+#: Base key for the transaction-scoped advisory lock that serialises
+#: JE-YYYY-NNNN allocation. The year is added, so each calendar year has its
+#: own key (the sequence resets yearly). The base is arbitrary but must never
+#: change, or deployments sharing a PostgreSQL cluster would stop excluding
+#: each other; it is distinct from AuthService's bootstrap lock.
+JE_REFERENCE_LOCK_KEY = 7_431_000_002
 
 
 # ---------------------------------------------------------------------------
@@ -344,16 +351,54 @@ class TransactionService:
         return found
 
     @staticmethod
+    async def _serialise_je_reference_allocation(
+        db: AsyncSession,
+        year: int,
+    ) -> None:
+        """Serialise MAX+1 JE reference allocation across concurrent posters.
+
+        ``post_transaction`` locks only its OWN transaction row, so two
+        posters holding two different drafts both read the same highest
+        reference and both compute the same next number. The unique
+        ``ix_transactions_reference`` then turns the race into an
+        IntegrityError 500 for the loser (or, without the index, into two
+        ledger entries sharing one reference).
+
+        A transaction-scoped advisory lock closes the window: every poster
+        takes the same per-year key before reading MAX, and the read-then-
+        insert stays atomic until COMMIT/ROLLBACK — the same mechanism the
+        first-user bootstrap uses. The key is per year because the numbering
+        sequence resets each calendar year.
+
+        Only PostgreSQL needs (and supports) this: SQLite serialises writers
+        at the database level and is not a production backend, while every
+        other dialect keeps the unique index as its backstop.
+        """
+        bind = getattr(db, "bind", None)
+        dialect_name = getattr(getattr(bind, "dialect", None), "name", None)
+        if dialect_name != "postgresql":
+            return
+        await db.execute(
+            text("SELECT pg_advisory_xact_lock(:key)"),
+            {"key": JE_REFERENCE_LOCK_KEY + year},
+        )
+
+    @staticmethod
     async def _generate_je_reference(
         db: AsyncSession,
         effective_date: date,
     ) -> str:
         """Generate next JE-YYYY-NNNN reference for the given year.
 
-        Sequential numbers reset each calendar year.  Uses a SELECT FOR
-        UPDATE-style approach with advisory locks left to the DB.
+        Sequential numbers reset each calendar year. The MAX+1 read is
+        serialised by a transaction-scoped advisory lock so two concurrent
+        postings cannot allocate the same reference (review finding 34).
         """
         year = effective_date.year if effective_date else date.today().year
+
+        # Take the per-year allocation lock BEFORE reading the highest
+        # number; it is held until this transaction commits or rolls back.
+        await TransactionService._serialise_je_reference_allocation(db, year)
 
         # Highest NNNN for this year. ORDER BY the numeric suffix, not the
         # string: "JE-2026-9999" sorts above "JE-2026-10000" lexicographically
@@ -774,25 +819,41 @@ class TransactionService:
     async def discard_draft(
         db: AsyncSession,
         transaction_id: uuid.UUID,
+        *,
+        entity_id: Optional[uuid.UUID] = None,
     ) -> None:
         """Delete a Draft transaction — the only state a transaction may ever
         be deleted in.  Posted/reversed rows are append-only.
+
+        ``entity_id`` is the request's resolved book scope (review finding
+        11). When it is set, a draft stamped with another company (or the
+        legacy NULL scope) answers :class:`TransactionNotFoundError` — a
+        404, like a missing id, so the other book is not disclosed. The row
+        is loaded ``FOR UPDATE``, exactly like posting, so a draft cannot be
+        deleted while another request is posting it. ``None`` keeps the
+        legacy unscoped call shape for internal callers.
 
         F55 fix: an invoice's journal is a draft while approval is pending,
         but the invoice owns it. Discarding it here would 500 on PostgreSQL
         (the invoice FK is ON DELETE RESTRICT) or leave ``invoices.transaction_id``
         dangling where SQLite FKs are off, so it is refused up front.
 
-        Raises TransactionNotFoundError if the transaction does not exist,
-        TransactionNotDraftError if it is not in draft status, or
-        TransactionOwnedByInvoiceError (422 ``transaction_owned_by_invoice``)
-        if an invoice links it.
+        Raises TransactionNotFoundError if the transaction does not exist (or
+        lies outside the caller's scope), TransactionNotDraftError if it is
+        not in draft status, or TransactionOwnedByInvoiceError (422
+        ``transaction_owned_by_invoice``) if an invoice links it.
         """
-        stmt = select(Transaction).where(Transaction.id == transaction_id)
+        stmt = (
+            select(Transaction)
+            .where(Transaction.id == transaction_id)
+            .with_for_update()
+        )
         result = await db.execute(stmt)
         transaction = result.scalar_one_or_none()
 
         if transaction is None:
+            raise TransactionNotFoundError(transaction_id)
+        if entity_id is not None and transaction.entity_id != entity_id:
             raise TransactionNotFoundError(transaction_id)
         if transaction.status != "draft":
             raise TransactionNotDraftError(transaction_id, transaction.status)

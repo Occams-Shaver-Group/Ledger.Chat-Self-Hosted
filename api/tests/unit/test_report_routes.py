@@ -354,6 +354,21 @@ class TestReportRunRoutes:
 class TestScheduleRoutes:
     """Tests for /api/v1/reports/schedules endpoints."""
 
+    @pytest.fixture(autouse=True)
+    def _legacy_scope(self):
+        """The fake session cannot answer entity resolution.
+
+        Scope resolution itself is covered by the round-4 tests; here the
+        route runs against the legacy NULL-scoped book so the schedule
+        service mocks are what is under test.
+        """
+        with patch(
+            "src.routes.reports.ReportService.resolve_scope",
+            new_callable=AsyncMock,
+            return_value=None,
+        ):
+            yield
+
     @pytest.mark.asyncio
     async def test_list_schedules_empty(self):
         """Listing schedules when none exist."""

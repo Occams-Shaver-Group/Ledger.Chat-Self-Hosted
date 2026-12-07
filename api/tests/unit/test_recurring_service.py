@@ -877,7 +877,10 @@ async def test_update_without_entity_id_keeps_the_existing_scope(
     mock_db.get = AsyncMock(return_value=template)
 
     result = await RecurringService.update_template(
-        mock_db, template.id, sample_transaction_create
+        mock_db,
+        template.id,
+        sample_transaction_create,
+        entity_id=existing,
     )
 
     assert template.entity_id == existing

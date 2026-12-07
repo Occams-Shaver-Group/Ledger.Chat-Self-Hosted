@@ -423,21 +423,18 @@ class RecurringService:
     async def skip_next(
         db: AsyncSession,
         template_id: uuid.UUID,
+        *,
+        entity_id: Optional[uuid.UUID] = None,
     ) -> RecurringTemplateResponse:
         """Skip one occurrence: advance next_run_date without creating.
 
+        ``entity_id`` scopes the mutation to the caller's company; another
+        company's template answers 404 exactly like a missing one.
         Raises TemplateNotFoundError if template not found.
         """
-        template = await db.get(
-            RecurringTemplate,
-            template_id,
-            options=[
-                selectinload(RecurringTemplate.recurring_transaction),
-                selectinload(RecurringTemplate.recurring_invoice),
-            ],
+        template = await RecurringService._load_scoped_template(
+            db, template_id, entity_id=entity_id
         )
-        if template is None:
-            raise TemplateNotFoundError(str(template_id))
 
         if not template.is_active:
             raise TemplateNotActiveError(template_id)
@@ -459,21 +456,17 @@ class RecurringService:
     async def pause_template(
         db: AsyncSession,
         template_id: uuid.UUID,
+        *,
+        entity_id: Optional[uuid.UUID] = None,
     ) -> RecurringTemplateResponse:
         """Pause a template (set is_active=False).
 
+        ``entity_id`` scopes the mutation to the caller's company.
         Raises TemplateNotFoundError if not found.
         """
-        template = await db.get(
-            RecurringTemplate,
-            template_id,
-            options=[
-                selectinload(RecurringTemplate.recurring_transaction),
-                selectinload(RecurringTemplate.recurring_invoice),
-            ],
+        template = await RecurringService._load_scoped_template(
+            db, template_id, entity_id=entity_id
         )
-        if template is None:
-            raise TemplateNotFoundError(str(template_id))
 
         template.is_active = False
         template.updated_at = datetime.now(timezone.utc)
@@ -490,22 +483,18 @@ class RecurringService:
     async def resume_template(
         db: AsyncSession,
         template_id: uuid.UUID,
+        *,
+        entity_id: Optional[uuid.UUID] = None,
     ) -> RecurringTemplateResponse:
         """Resume a paused template (set is_active=True).
 
-        If next_run_date is in the past, set it to today.
+        If next_run_date is in the past, set it to today. ``entity_id``
+        scopes the mutation to the caller's company.
         Raises TemplateNotFoundError if not found.
         """
-        template = await db.get(
-            RecurringTemplate,
-            template_id,
-            options=[
-                selectinload(RecurringTemplate.recurring_transaction),
-                selectinload(RecurringTemplate.recurring_invoice),
-            ],
+        template = await RecurringService._load_scoped_template(
+            db, template_id, entity_id=entity_id
         )
-        if template is None:
-            raise TemplateNotFoundError(str(template_id))
 
         template.is_active = True
         # If the next run date is in the past, bring it forward to today
@@ -527,14 +516,18 @@ class RecurringService:
     async def delete_template(
         db: AsyncSession,
         template_id: uuid.UUID,
+        *,
+        entity_id: Optional[uuid.UUID] = None,
     ) -> None:
         """Delete a template and its detail record (cascade).
 
+        ``entity_id`` scopes the deletion to the caller's company; another
+        company's template answers 404 and is never deleted.
         Raises TemplateNotFoundError if not found.
         """
-        template = await db.get(RecurringTemplate, template_id)
-        if template is None:
-            raise TemplateNotFoundError(str(template_id))
+        template = await RecurringService._load_scoped_template(
+            db, template_id, entity_id=entity_id, with_detail=False
+        )
 
         await db.delete(template)
         await db.commit()
@@ -561,7 +554,7 @@ class RecurringService:
         )
         if template is None:
             return None
-        if entity_id is not None and template.entity_id != entity_id:
+        if template.entity_id != entity_id:
             return None
         return _template_to_response(template)
 
@@ -582,15 +575,16 @@ class RecurringService:
         """List templates with optional filters. Returns (items, total_count).
 
         ``entity_id`` scopes the listing to one company's templates;
-        ``None`` keeps the legacy global listing for a deployment with no
-        company rows.
+        ``None`` is the legacy NULL-scoped book, never "every company".
         """
         stmt = select(RecurringTemplate).options(
             selectinload(RecurringTemplate.recurring_transaction),
             selectinload(RecurringTemplate.recurring_invoice),
         )
 
-        if entity_id is not None:
+        if entity_id is None:
+            stmt = stmt.where(RecurringTemplate.entity_id.is_(None))
+        else:
             stmt = stmt.where(RecurringTemplate.entity_id == entity_id)
         if template_type:
             stmt = stmt.where(RecurringTemplate.template_type == template_type)
@@ -618,25 +612,35 @@ class RecurringService:
         db: AsyncSession,
         template_id: uuid.UUID,
         data: RecurringTemplateCreate,
+        *,
+        entity_id: Optional[uuid.UUID] = None,
     ) -> RecurringTemplateResponse:
         """Update a template and its detail record.
 
+        ``entity_id`` scopes the update to the caller's company; another
+        company's template answers 404.  A body that names a DIFFERENT
+        company is refused too, so an in-scope caller cannot push its
+        template into another company's book.
         Raises TemplateNotFoundError if not found.
         """
-        template = await db.get(
-            RecurringTemplate,
-            template_id,
-            options=[
-                selectinload(RecurringTemplate.recurring_transaction),
-                selectinload(RecurringTemplate.recurring_invoice),
-            ],
+        template = await RecurringService._load_scoped_template(
+            db, template_id, entity_id=entity_id
         )
-        if template is None:
-            raise TemplateNotFoundError(str(template_id))
 
         # M26 — validate before mutating anything: an update that names a
         # missing or retired company is refused whole, not half-applied.
         entity_named = "entity_id" in data.model_fields_set
+        if (
+            entity_named
+            and entity_id is not None
+            and data.entity_id is not None
+            and data.entity_id != entity_id
+        ):
+            raise RecurringServiceError(
+                "A recurring template can only belong to the caller's "
+                "company; naming another company's book is refused.",
+                status_code=403,
+            )
         if entity_named:
             await RecurringService._require_active_entity(db, data.entity_id)
             # Kolega REC-3 — a NULL rebind would silently move the template
@@ -739,6 +743,43 @@ class RecurringService:
     # ------------------------------------------------------------------
     # Private helpers
     # ------------------------------------------------------------------
+
+    @staticmethod
+    async def _load_scoped_template(
+        db: AsyncSession,
+        template_id: uuid.UUID,
+        *,
+        entity_id: Optional[uuid.UUID] = None,
+        with_detail: bool = True,
+    ) -> RecurringTemplate:
+        """Load a template the caller's company owns (or answer 404).
+
+        Every mutation used ``db.get`` by primary key alone, so any caller
+        holding a template UUID could pause, skip, rewrite or delete another
+        company's series (Kolega REC-5).  The loaded row's ``entity_id`` is
+        compared in Python, and a real but different owner is
+        indistinguishable from a missing template.
+        ``entity_id=None`` keeps the legacy/unattributed deployment's global
+        book; a NULL-scoped template stays reachable as the legacy row the
+        update path resolves against the active company.
+        """
+        kwargs: dict[str, Any] = {}
+        if with_detail:
+            kwargs["options"] = [
+                selectinload(RecurringTemplate.recurring_transaction),
+                selectinload(RecurringTemplate.recurring_invoice),
+            ]
+        template = await db.get(RecurringTemplate, template_id, **kwargs)
+        if template is None:
+            raise TemplateNotFoundError(str(template_id))
+
+        template_entity = getattr(template, "entity_id", _MISSING)
+        if template_entity is _MISSING or template_entity != entity_id:
+            # The row's owner must be exactly the caller's book. NULL is the
+            # legacy/unattributed book, not a shared template: a scoped
+            # caller never mutates it (Kolega REC-5).
+            raise TemplateNotFoundError(str(template_id))
+        return template
 
     @staticmethod
     async def _require_active_entity(

@@ -379,9 +379,31 @@ class ApprovalService:
         return None
 
     @staticmethod
+    def _assert_linked_scope(
+        row: object,
+        kind: str,
+        ident: uuid.UUID,
+        entity_id: Optional[uuid.UUID],
+    ) -> None:
+        """Refuse a linked row that is not in the caller's book.
+
+        ``entity_id`` is the request's resolved company: ``None`` is the
+        legacy NULL book, never "every company" — the same rule as
+        ``CoaService._load_scoped_account`` and ``DocumentService._book_scope``.
+        The equality is re-checked in Python so a session double that ignores
+        the predicate cannot turn the guard into a no-op, and the refusal is
+        the same 404 as a missing row so the error itself cannot be used to
+        probe another company's ids.
+        """
+        if getattr(row, "entity_id", None) != entity_id:
+            raise LinkedEntityNotFoundError(kind, ident)
+
+    @staticmethod
     async def linked_amount(
         db: AsyncSession,
         data: ApprovalCreate,
+        *,
+        entity_id: Optional[uuid.UUID] = None,
     ) -> Optional[LinkedAmount]:
         """Read the magnitude the referenced row actually carries.
 
@@ -390,6 +412,11 @@ class ApprovalService:
         stays caller-supplied — or the session handed back something that is
         not a row. A named-but-missing row is refused rather than falling back
         to the caller's number.
+
+        The row must belong to ``entity_id`` (the caller's resolved book);
+        ``None`` matches only legacy NULL-scoped rows. A foreign row answers
+        the same 404 as a missing one, so a caller holding another company's
+        UUID learns neither its amount nor whether it exists.
 
         Foreign rows are translated at their stored rate, the same contract
         the posting gate uses (F64-3), so the threshold stored on the request
@@ -410,6 +437,9 @@ class ApprovalService:
             # check. In production this branch only sees a Transaction.
             if not isinstance(entity, Transaction):
                 return None
+            ApprovalService._assert_linked_scope(
+                entity, "transaction", data.transaction_id, entity_id
+            )
             rate = getattr(entity, "exchange_rate_e8", None)
             amount = fx.translate(
                 entity.total_amount or 0,
@@ -425,6 +455,9 @@ class ApprovalService:
                 raise LinkedEntityNotFoundError("invoice", data.invoice_id)
             if not isinstance(entity, Invoice):
                 return None
+            ApprovalService._assert_linked_scope(
+                entity, "invoice", data.invoice_id, entity_id
+            )
             rate = getattr(entity, "exchange_rate_e8", None)
             amount = fx.translate(
                 entity.total or 0,
@@ -440,6 +473,9 @@ class ApprovalService:
                 raise LinkedEntityNotFoundError("VAT return", data.vat_return_id)
             if not isinstance(entity, VatReturn):
                 return None
+            ApprovalService._assert_linked_scope(
+                entity, "VAT return", data.vat_return_id, entity_id
+            )
             # Box 5 is the net position in base currency: a repayment is as
             # large a movement as a payment, hence the magnitude.
             return LinkedAmount("vat", abs(entity.box5 or 0))
@@ -518,6 +554,7 @@ class ApprovalService:
         requested_by: uuid.UUID,
         *,
         actor: Optional[User] = None,
+        entity_id: Optional[uuid.UUID] = None,
     ) -> ApprovalResponse:
         """Create a new approval request with the levels the account can meet.
 
@@ -539,8 +576,16 @@ class ApprovalService:
         A request with no linked entity keeps the caller's amount: it names
         no row, so there is nothing to derive it from. That is an explicit
         policy exception, not an oversight.
+
+        ``entity_id`` is the caller's resolved company. A linked row outside
+        it answers 404, exactly like a missing row: approval is the control
+        that releases money, so a foreign document must not be readable (its
+        magnitude) or approvable through this book. ``None`` is the legacy
+        NULL book, not "any company".
         """
-        linked = await ApprovalService.linked_amount(db, data)
+        linked = await ApprovalService.linked_amount(
+            db, data, entity_id=entity_id
+        )
 
         if actor is not None:
             # Authorise before tiering: a role that may not write the module
@@ -685,6 +730,7 @@ class ApprovalService:
             .where(ApprovalRequest.id == approval_id)
             .options(selectinload(ApprovalRequest.steps))
             .with_for_update()
+            .execution_options(populate_existing=True)
         )
         result = await db.execute(stmt)
         approval_request = result.scalar_one_or_none()
@@ -817,6 +863,7 @@ class ApprovalService:
             .where(ApprovalRequest.id == approval_id)
             .options(selectinload(ApprovalRequest.steps))
             .with_for_update()
+            .execution_options(populate_existing=True)
         )
         result = await db.execute(stmt)
         approval_request = result.scalar_one_or_none()
@@ -901,17 +948,28 @@ class ApprovalService:
         — the requester, for a solo request.
 
         Marks the request as 'approved' and all steps as 'approved'.
+
+        Same row lock and pending guard as :meth:`approve_step` /
+        :meth:`reject_step` (Kolega SEC-R4): a decision that was already
+        taken — especially a rejection — must not be reversible by an
+        auto-approval that read the row before the decision committed, and a
+        rejected/cancelled request must not be resurrected by id.
         """
         stmt = (
             select(ApprovalRequest)
             .where(ApprovalRequest.id == approval_id)
             .options(selectinload(ApprovalRequest.steps))
+            .with_for_update()
+            .execution_options(populate_existing=True)
         )
         result = await db.execute(stmt)
         approval_request = result.scalar_one_or_none()
 
         if approval_request is None:
             raise ApprovalNotFoundError(approval_id)
+
+        if approval_request.status != "pending":
+            raise RequestNotPendingError(approval_id, approval_request.status)
 
         now = datetime.now(timezone.utc)
         approval_request.status = "approved"

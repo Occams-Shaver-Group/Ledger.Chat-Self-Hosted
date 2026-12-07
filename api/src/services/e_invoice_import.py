@@ -30,6 +30,7 @@ from src.models.contact import Contact
 from src.models.entity import Entity
 from src.services.e_invoice import amount as format_amount
 from src.services.e_invoice import rate as format_rate
+from src.validators.transaction import MAX_POSTINGS_PER_TRANSACTION
 
 UBL_NS = "urn:oasis:names:specification:ubl:schema:xsd:Invoice-2"
 CAC_NS = "urn:oasis:names:specification:ubl:schema:xsd:CommonAggregateComponents-2"
@@ -41,6 +42,29 @@ CII_UDT = "urn:un:unece:uncefact:data:standard:UnqualifiedDataType:100"
 
 MAX_BYTES = 5 * 1024 * 1024
 SUPPORTED_CATEGORIES = {"S", "Z", "E"}
+
+#: The draft this importer builds has one posting per line plus at most a VAT
+#: leg and a creditor leg, and TransactionCreate bounds the whole list.  A
+#: longer document can never become a single draft, so it is refused by name
+#: here instead of failing later inside the journal validator.
+MAX_IMPORT_LINES = MAX_POSTINGS_PER_TRANSACTION - 2
+
+#: A real figure from a supplier document never needs more than this many
+#: characters.  Refusing longer text before ``Decimal()`` keeps the parser
+#: from spending unbounded time on a multi-megabyte numeral.
+MAX_NUMBER_TEXT_CHARS = 64
+
+#: ``Decimal.adjusted()`` is the exponent of the most significant digit, and
+#: reading it is O(1).  These bounds are checked BEFORE any ``int()`` or
+#: arithmetic: ``Decimal("1E+1000000000")`` is finite and integral, so the
+#: old "is it integral?" test passed it and ``int()`` then tried to
+#: materialise a billion-digit integer.  1E12 major units (a trillion) is
+#: already far beyond any supplier invoice.
+MAX_AMOUNT_ADJUSTED = 12
+#: Quantities above a billion units are not a bill line.
+MAX_QUANTITY_ADJUSTED = 9
+#: 100.00 has ``adjusted() == 2``; anything larger cannot be <= 100%.
+MAX_RATE_ADJUSTED = 2
 
 
 # ---------------------------------------------------------------------------
@@ -171,32 +195,53 @@ class SupplierDocument:
 # ---------------------------------------------------------------------------
 
 
-def _pence(text: Optional[str], field: str) -> int:
-    """A document amount as integer pence; more than 2 decimals is refused."""
+def _shown(text: str, limit: int = 48) -> str:
+    """A bounded rendering of attacker-supplied text for an error message."""
+    return repr(text if len(text) <= limit else text[:limit] + "…")
+
+
+def _bounded_decimal(
+    text: Optional[str], field: str, *, max_adjusted: int
+) -> Decimal:
+    """A finite Decimal whose magnitude is bounded before it is used.
+
+    The bound is applied to ``Decimal.adjusted()``, not to the digits, so a
+    short exponent form such as ``1E+1000000000`` is refused in O(1) instead
+    of being expanded by ``int()``/arithmetic into a huge integer.
+    """
     if text is None or not text.strip():
         raise ImportArithmeticError(f"{field} is missing")
+    raw = text.strip()
+    if len(raw) > MAX_NUMBER_TEXT_CHARS:
+        raise ImportArithmeticError(
+            f"{field} {_shown(raw)} is longer than "
+            f"{MAX_NUMBER_TEXT_CHARS} characters"
+        )
     try:
-        value = Decimal(text.strip())
+        value = Decimal(raw)
     except (InvalidOperation, ValueError) as exc:
-        raise ImportArithmeticError(f"{field} {text!r} is not a decimal") from exc
+        raise ImportArithmeticError(f"{field} {_shown(raw)} is not a decimal") from exc
     if not value.is_finite():
-        raise ImportArithmeticError(f"{field} {text!r} is not a finite amount")
+        raise ImportArithmeticError(f"{field} {_shown(raw)} is not a finite amount")
+    if abs(value.adjusted()) > max_adjusted:
+        raise ImportArithmeticError(
+            f"{field} {_shown(raw)} is outside the supported magnitude"
+        )
+    return value
+
+
+def _pence(text: Optional[str], field: str) -> int:
+    """A document amount as integer pence; more than 2 decimals is refused."""
+    raw = text.strip() if text else ""
+    value = _bounded_decimal(raw, field, max_adjusted=MAX_AMOUNT_ADJUSTED)
     scaled = value * 100
     if scaled != scaled.to_integral_value():
-        raise ImportArithmeticError(f"{field} {text!r} has more than 2 decimals")
+        raise ImportArithmeticError(f"{field} {_shown(raw)} has more than 2 decimals")
     return int(scaled)
 
 
 def _decimal(text: Optional[str], field: str) -> Decimal:
-    if text is None or not text.strip():
-        raise ImportArithmeticError(f"{field} is missing")
-    try:
-        value = Decimal(text.strip())
-    except (InvalidOperation, ValueError) as exc:
-        raise ImportArithmeticError(f"{field} {text!r} is not a decimal") from exc
-    if not value.is_finite():
-        raise ImportArithmeticError(f"{field} {text!r} is not a finite amount")
-    return value
+    return _bounded_decimal(text, field, max_adjusted=MAX_QUANTITY_ADJUSTED)
 
 
 def _date(text: Optional[str], field: str, *, fmt: str = "%Y-%m-%d") -> date:
@@ -217,21 +262,37 @@ MAX_RATE_BP = 10_000  # 100.00% — a VAT rate above 100% is not a real rate
 
 
 def _rate_bp(text: Optional[str], field: str = "line VAT rate") -> int:
-    """Parse a VAT rate percentage into basis points, or refuse by name."""
+    """Parse a VAT rate percentage into basis points, or refuse by name.
+
+    The magnitude is checked BEFORE ``int()``: the range cap alone used to
+    run after the conversion, so ``1E+1000000000`` was expanded into a huge
+    integer before it could be rejected.
+    """
     if not text:
         return 0
+    raw = text.strip()
+    if len(raw) > MAX_NUMBER_TEXT_CHARS:
+        raise ImportArithmeticError(
+            f"{field} {_shown(raw)} is not a usable percentage"
+        )
     try:
-        value = Decimal(text)
+        value = Decimal(raw)
         if not value.is_finite():
             raise InvalidOperation
+        # Rates below 0.01% are meaningless but harmless (the int conversion
+        # is tiny); only an oversized exponent can expand before int().
+        if value.adjusted() > MAX_RATE_ADJUSTED:
+            raise ImportArithmeticError(
+                f"{field} {_shown(raw)} is outside 0-100%"
+            )
         rate_bp = int((value * 100).to_integral_value())
     except (InvalidOperation, ValueError) as exc:
         raise ImportArithmeticError(
-            f"{field} {text!r} is not a usable percentage"
+            f"{field} {_shown(raw)} is not a usable percentage"
         ) from exc
     if rate_bp < 0 or rate_bp > MAX_RATE_BP:
         raise ImportArithmeticError(
-            f"{field} {text!r} is outside 0-100%"
+            f"{field} {_shown(raw)} is outside 0-100%"
         )
     return rate_bp
 
@@ -593,6 +654,13 @@ class EInvoiceImportService:
 
     @classmethod
     def _verify(cls, document: SupplierDocument) -> None:
+        if len(document.lines) > MAX_IMPORT_LINES:
+            raise ImportUnsupportedError(
+                f"the document has {len(document.lines)} lines; one imported "
+                f"bill is limited to {MAX_IMPORT_LINES} (the journal-entry "
+                "posting cap, including the VAT and creditor legs)"
+            )
+
         violations: list[dict] = []
 
         def bad(rule: str, bt: str, message: str) -> None:

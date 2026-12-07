@@ -16,6 +16,7 @@ import hashlib
 import uuid
 from datetime import datetime, time, timezone
 from io import BytesIO
+from typing import Optional
 from xml.sax.saxutils import escape
 
 from sqlalchemy import select
@@ -36,15 +37,30 @@ class FacturXService:
 
     @classmethod
     async def build(
-        cls, db: AsyncSession, invoice_id: uuid.UUID, *, store: bool = True
+        cls,
+        db: AsyncSession,
+        invoice_id: uuid.UUID,
+        *,
+        store: bool = True,
+        entity_id: Optional[uuid.UUID] = None,
     ) -> tuple[bytes, EInvoice]:
+        """Build the hybrid for one invoice inside the caller's book.
+
+        ``entity_id`` is the request's resolved company (Kolega EINV-1):
+        another company's invoice answers ``InvoiceNotFoundError`` exactly
+        like a missing id, before any document bytes are produced.
+        """
         invoice = await db.get(Invoice, invoice_id)
         if invoice is None:
+            raise InvoiceNotFoundError(str(invoice_id))
+        if entity_id is not None and invoice.entity_id != entity_id:
             raise InvoiceNotFoundError(str(invoice_id))
 
         # The CII document first: its refusals (unissued invoice, missing
         # BT-10, invalid content) are the reason a hybrid must not exist.
-        document = await EInvoiceService.build(db, invoice_id, profile="facturx")
+        document = await EInvoiceService.build(
+            db, invoice_id, profile="facturx", entity_id=entity_id
+        )
         cii = EInvoiceService.render(document, "cii")
 
         source = await cls._source_pdf(db, invoice)

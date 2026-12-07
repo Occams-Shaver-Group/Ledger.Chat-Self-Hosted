@@ -321,27 +321,51 @@ class EInvoiceService:
     """Build, validate and serialise an EN 16931 e-invoice."""
 
     @staticmethod
-    async def load(db: AsyncSession, invoice_id: uuid.UUID) -> Invoice:
-        """The ORM row with its lines and customer — the fields the mapping needs."""
-        invoice = (
-            await db.execute(
-                select(Invoice)
-                .options(
-                    selectinload(Invoice.lines),
-                    selectinload(Invoice.contact),
-                )
-                .where(Invoice.id == invoice_id)
+    async def load(
+        db: AsyncSession,
+        invoice_id: uuid.UUID,
+        *,
+        entity_id: Optional[uuid.UUID] = None,
+    ) -> Invoice:
+        """The ORM row with its lines and customer — the fields the mapping needs.
+
+        ``entity_id`` is the caller's resolved company: the SELECT carries the
+        ownership predicate, and the loaded row is compared again, so another
+        company's invoice answers :class:`EInvoiceNotFoundError` exactly like
+        a missing id (Kolega R4 — the builder used to derive the seller from
+        whatever invoice the UUID named). ``None`` keeps the historic unscoped
+        read for the legacy/single-company caller.
+        """
+        stmt = (
+            select(Invoice)
+            .options(
+                selectinload(Invoice.lines),
+                selectinload(Invoice.contact),
             )
-        ).scalars().first()
-        if invoice is None:
+            .where(Invoice.id == invoice_id)
+        )
+        if entity_id is not None:
+            stmt = stmt.where(Invoice.entity_id == entity_id)
+        invoice = (await db.execute(stmt)).scalars().first()
+        if invoice is None or (
+            entity_id is not None
+            and getattr(invoice, "entity_id", None) != entity_id
+        ):
             raise EInvoiceNotFoundError(invoice_id)
         return invoice
 
     @classmethod
     async def build(
-        cls, db: AsyncSession, invoice_id: uuid.UUID, *, profile: str = "en16931"
+        cls,
+        db: AsyncSession,
+        invoice_id: uuid.UUID,
+        *,
+        profile: str = "en16931",
+        entity_id: Optional[uuid.UUID] = None,
     ) -> EInvoice:
-        document = await cls.assemble(db, invoice_id, profile=profile)
+        document = await cls.assemble(
+            db, invoice_id, profile=profile, entity_id=entity_id
+        )
         violations = cls.validate(document)
         if violations:
             raise EInvoiceInvalidError(violations)
@@ -349,29 +373,52 @@ class EInvoiceService:
 
     @classmethod
     async def validate_only(
-        cls, db: AsyncSession, invoice_id: uuid.UUID, *, profile: str = "en16931"
+        cls,
+        db: AsyncSession,
+        invoice_id: uuid.UUID,
+        *,
+        profile: str = "en16931",
+        entity_id: Optional[uuid.UUID] = None,
     ) -> tuple[EInvoice, list[dict]]:
         """Build and validate WITHOUT refusing — the dry-run answer."""
-        document = await cls.assemble(db, invoice_id, profile=profile)
+        document = await cls.assemble(
+            db, invoice_id, profile=profile, entity_id=entity_id
+        )
         return document, cls.validate(document)
 
     @classmethod
     async def assemble(
-        cls, db: AsyncSession, invoice_id: uuid.UUID, *, profile: str = "en16931"
+        cls,
+        db: AsyncSession,
+        invoice_id: uuid.UUID,
+        *,
+        profile: str = "en16931",
+        entity_id: Optional[uuid.UUID] = None,
     ) -> EInvoice:
-        """The mapping alone; ``build`` adds the rule gate."""
+        """The mapping alone; ``build`` adds the rule gate.
+
+        ``entity_id`` scopes the invoice read (see :meth:`load`). The seller
+        block is still resolved from the invoice's own stored scope, which
+        the read has already proved equals the caller's company.
+        """
         if profile not in {"en16931", "facturx"}:
             raise EInvoiceError(
                 f"Unknown e-invoice profile {profile!r}; valid: en16931, facturx"
             )
         from src.services.invoice_service import InvoiceService
 
-        invoice = await cls.load(db, invoice_id)
+        invoice = await cls.load(db, invoice_id, entity_id=entity_id)
         if invoice.status in {"draft", "cancelled"} or not invoice.reference:
             raise EInvoiceNotIssuedError(invoice.status, bool(invoice.reference))
 
-        entity_id = await InvoiceService._invoice_entity_scope(db, invoice)
-        entity = await db.get(Entity, entity_id) if entity_id else None
+        seller_entity_id = await InvoiceService._invoice_entity_scope(
+            db, invoice
+        )
+        entity = (
+            await db.get(Entity, seller_entity_id)
+            if seller_entity_id
+            else None
+        )
         contact = invoice.contact
 
         seller = Party(
@@ -884,13 +931,18 @@ class EInvoiceService:
         profile: str = "en16931",
         pretty: bool = False,
         archive: bool = True,
+        entity_id: Optional[uuid.UUID] = None,
     ) -> tuple[bytes, EInvoice]:
         """Build, validate, render — and keep the document that was produced.
 
         Archiving is content-addressed (F47/F53's rule): a second download of
         the same bytes reuses the stored document instead of duplicating it.
+        ``entity_id`` scopes the build (and the archived row's book) to the
+        caller's resolved company; another company's invoice is a 404.
         """
-        document = await cls.build(db, invoice_id, profile=profile)
+        document = await cls.build(
+            db, invoice_id, profile=profile, entity_id=entity_id
+        )
         payload = cls.render(document, syntax, pretty=pretty)
         if archive and not pretty:
             # A human-readable copy is never the document of record.
@@ -902,5 +954,6 @@ class EInvoiceService:
                 f"{document.number}-{syntax}.xml",
                 "application/xml",
                 invoice_id=invoice_id,
+                entity_id=entity_id,
             )
         return payload, document

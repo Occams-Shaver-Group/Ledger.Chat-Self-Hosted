@@ -79,6 +79,7 @@ class BillFxRevaluationService:
         period_end: date,
         rates: dict[str, str],
         entity_id: Optional[uuid.UUID] = None,
+        user_id: Optional[uuid.UUID] = None,
     ) -> BillRevaluationResult:
         parsed_rates: dict[str, int] = {}
         for currency, raw in rates.items():
@@ -172,6 +173,7 @@ class BillFxRevaluationService:
                 closing_rate_e8=parsed_rates[bill.currency.upper()],
                 entity_id=scope,
                 base_currency=base_currency,
+                user_id=user_id,
             )
             if adjusted is None:
                 result.skipped.append(bill.id)
@@ -232,6 +234,7 @@ class BillFxRevaluationService:
         closing_rate_e8: int,
         entity_id: Optional[uuid.UUID],
         base_currency: str,
+        user_id: Optional[uuid.UUID] = None,
     ) -> Optional[BillRevaluationLine]:
         from src.services.coa_service import CoaService
         from src.services.transaction_service import (
@@ -336,6 +339,7 @@ class BillFxRevaluationService:
             key=revaluation_key,
             expected_total=amount,
             bill_id=bill.id,
+            user_id=user_id,
         )
         reversal_tx = await cls._ensure_journal(
             db,
@@ -352,6 +356,7 @@ class BillFxRevaluationService:
             key=reversal_key,
             expected_total=amount,
             bill_id=bill.id,
+            user_id=user_id,
         )
 
         row = BillFxRevaluation(
@@ -412,6 +417,7 @@ class BillFxRevaluationService:
         key: uuid.UUID,
         expected_total: int,
         bill_id: uuid.UUID,
+        user_id: Optional[uuid.UUID] = None,
     ):
         """Post a deterministic journal, or reuse it if a crash left it.
 
@@ -500,6 +506,34 @@ class BillFxRevaluationService:
                 error_type="fx_bill_revaluation_conflict",
             )
         if existing.status == "draft":
+            # Same approval gate as every posting path: a threshold-crossing
+            # revaluation needs a decided request covering it.  The AR
+            # implementation owns the rule, so reuse it and re-stamp the
+            # error as this resource's.
+            from src.services.fx_revaluation import (
+                FxRevaluationError,
+                FxRevaluationService,
+            )
+
+            if user_id is not None:
+                # An actor-less internal run keeps the legacy system path
+                # (the same attribution-only bypass ensure_approved grants);
+                # every HTTP revaluation carries a real user and is gated.
+                try:
+                    await FxRevaluationService._require_posting_approval(
+                        db,
+                        transaction_id=existing.id,
+                        magnitude=abs(int(expected_total)),
+                        user_id=user_id,
+                    )
+                except FxRevaluationError as exc:
+                    raise BillFxRevaluationError(
+                        exc.message,
+                        status_code=exc.status_code,
+                        error_type=(
+                            "fx_bill_revaluation_approval_required"
+                        ),
+                    ) from None
             try:
                 await TransactionService.post_transaction(
                     db, existing.id, entity_id=entity_id

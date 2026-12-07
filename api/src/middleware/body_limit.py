@@ -1,4 +1,5 @@
-"""Streaming request-body limit for upload routes (Kolega M20/M32).
+"""Streaming request-body limits for upload routes, plus a global JSON cap
+(Kolega M20/M32).
 
 The upload handlers already know how big a document may be, but by the time
 the handler runs Starlette's multipart parser has consumed the whole body:
@@ -14,14 +15,17 @@ This is a pure ASGI middleware because a ``BaseHTTPMiddleware`` cannot wrap
   arrives; the first chunk that crosses the cap aborts the request with a
   413, and the application's later sends are swallowed so the refusal is
   the only response;
-* leaves requests for unlisted paths completely untouched.
+* applies :data:`DEFAULT_MAX_BODY_BYTES` to every HTTP path that has no
+  larger named limit, so an endpoint the table never anticipated is still
+  bounded before Starlette/FastAPI buffer and parse its JSON.  The table
+  entries are *per-path allowances*, not the complete set of bounded paths.
 
-Only the upload/JSON routes the review named are listed: the chat's document
+The named upload/JSON routes get their own, larger caps: the chat's document
 preview accepts 10MB, the Documents panel accepts 25MB, a bank statement
-imports at 10MB and a bug report (bounded screenshot + context) at 6MB.  The
-multipart framing around a file is allowed for on top of the file cap,
-matching the handlers' own ``Content-Length`` guard, so a legal file of
-exactly the cap is not refused for its boundary.
+imports at 10MB, a supplier e-invoice at 5MB and a bug report (bounded
+screenshot + context) at 6MB.  The multipart framing around a file is allowed
+for on top of the file cap, matching the handlers' own ``Content-Length``
+guard, so a legal file of exactly the cap is not refused for its boundary.
 """
 
 from __future__ import annotations
@@ -53,13 +57,36 @@ BANK_IMPORT_PATHS: tuple[str, ...] = (
 BUG_REPORT_PATH = "/api/v1/bug-reports"
 BUG_REPORT_BODY_MAX_BYTES = 6 * 1024 * 1024
 
+#: The supplier e-invoice import accepts a 5 MiB XML document
+#: (``e_invoice_import.MAX_BYTES``); the global JSON cap must not shrink it.
+E_INVOICE_IMPORT_PATH = "/api/v1/invoices/import-e-invoice"
+E_INVOICE_IMPORT_MAX_BYTES = 5 * 1024 * 1024
+
+#: A migration batch commit carries up to 2,000 opening rows, each with its
+#: own postings; a legal commit has been observed at 2.8MB, so the global
+#: 2MiB JSON cap would refuse real work.  The batch size caps (row count and
+#: per-leg bounds) remain the authoritative limit; this only stops the
+#: middleware from being the binding one.
+MIGRATION_PATH = "/api/v1/migration"
+MIGRATION_BODY_MAX_BYTES = 8 * 1024 * 1024
+
 DEFAULT_BODY_LIMITS: tuple[tuple[str, int], ...] = (
     (ORCHESTRATOR_DOCUMENT_PATH, 10 * 1024 * 1024),
     (DOCUMENTS_UPLOAD_PATH, 25 * 1024 * 1024),
     (BANK_IMPORT_PATHS[0], BANK_STATEMENT_MAX_BYTES),
     (BANK_IMPORT_PATHS[1], BANK_STATEMENT_MAX_BYTES),
     (BUG_REPORT_PATH, BUG_REPORT_BODY_MAX_BYTES),
+    (E_INVOICE_IMPORT_PATH, E_INVOICE_IMPORT_MAX_BYTES),
+    (MIGRATION_PATH, MIGRATION_BODY_MAX_BYTES),
 )
+
+#: Every other HTTP route is capped here.  A JSON request body this large is
+#: already far outside any legitimate API call (the largest explicit fields
+#: are bounded well below it), while leaving room for multi-line journals,
+#: chat history and import payloads.  Without it, an endpoint that is not in
+#: ``DEFAULT_BODY_LIMITS`` is parsed and buffered by Starlette without any
+#: bound at all — uvicorn enforces none by default.
+DEFAULT_MAX_BODY_BYTES = 2 * 1024 * 1024
 
 ASGIReceive = Callable[[], Awaitable[dict[str, Any]]]
 ASGISend = Callable[[dict[str, Any]], Awaitable[None]]
@@ -113,20 +140,29 @@ class BodyLimitMiddleware:
     ``limits`` is an ordered sequence of ``(path_prefix, max_bytes)``.  A
     prefix matches at a path boundary (``/a/b`` matches ``/a/b/c`` but not
     ``/a/bc``); the longest matching prefix wins when several overlap.
+    ``default_limit`` bounds every path the table does not name (pass
+    ``None`` to leave unmatched paths untouched, e.g. in a focused test).
     """
 
     def __init__(
         self,
         app: ASGIApp,
         limits: Sequence[tuple[str, int]] | None = None,
+        *,
+        default_limit: int | None = DEFAULT_MAX_BODY_BYTES,
     ) -> None:
         self.app = app
         self.limits: tuple[tuple[str, int], ...] = (
             tuple(limits) if limits is not None else DEFAULT_BODY_LIMITS
         )
+        self.default_limit = default_limit
 
     def limit_for(self, path: str) -> int | None:
-        """Return the byte cap for a path, or None when it is unlisted."""
+        """The path-specific byte cap, or None when the path is unlisted.
+
+        The caller then applies :attr:`default_limit`; this method reports
+        only what the table says, so override tables stay inspectable.
+        """
         normalized = path.rstrip("/") or "/"
         best_prefix = -1
         best_limit: int | None = None
@@ -149,6 +185,10 @@ class BodyLimitMiddleware:
             return
 
         limit = self.limit_for(scope.get("path", ""))
+        if limit is None:
+            # The table is an allowance list, not the complete set of bounded
+            # paths: everything it does not name still gets the global cap.
+            limit = self.default_limit
         if limit is None:
             await self.app(scope, receive, send)
             return

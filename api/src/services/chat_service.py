@@ -25,7 +25,7 @@ from src.services.tool_executor import (
 )
 from src.services.skill_registry import SkillRegistry
 from src.services.instrument import log_event, new_correlation_id, get_correlation_id
-from src.services.prompt_assembler import assemble_system_prompt
+from src.services.prompt_assembler import assemble_system_prompt, render_history_data
 
 try:
     import redis.asyncio as aioredis
@@ -42,6 +42,25 @@ MAX_HISTORY: int = 50
 #: jobs). It is a namespace of its own, never the absence of one: an anonymous
 #: reader must not fall onto the same key as a real user.
 _ANONYMOUS_OWNER = "anonymous"
+
+
+def _routing_message(message: str, history: list[dict[str, Any]]) -> str:
+    """Build the routing user turn with prior history as delimited data.
+
+    Findings 15/26 — history and tool results used to be interpolated into
+    the routing system prompt, so stored data (a contact name, an invoice
+    note, a bank memo, a tool result) could pose as a system instruction.
+    The transcript now travels in the user turn, and the instruction being
+    acted on is the last, clearly labelled block.
+    """
+    transcript = render_history_data(history)
+    if not transcript:
+        return message
+    return (
+        f"{transcript}\n\n"
+        "CURRENT USER MESSAGE (the instruction to act on):\n"
+        f"{message}"
+    )
 
 
 class ChatSessionOwnershipError(Exception):
@@ -356,6 +375,10 @@ class ChatService:
         state = await self.get_conversation_state(session_id, user_id=user_id)
         history: list[dict[str, Any]] = state.get("history", [])
         context: dict[str, Any] = state.get("context", {})
+        # Prior turns are untrusted data. Keep them apart from the turn being
+        # built so they can be rendered into the USER message (finding 26)
+        # rather than interpolated into the routing system prompt.
+        prior_history: list[dict[str, Any]] = list(history)
 
         # ── I4: conversation state at turn entry ──────────────────────
         log_event(
@@ -404,6 +427,9 @@ class ChatService:
         original_message = message
         tool_calls: list[dict[str, Any]] = []
         last_tool_result: dict[str, Any] | None = None
+        # Tool results for the current turn, rendered as data in later
+        # routing messages (finding 15).
+        tool_turns: list[dict[str, Any]] = []
         chain_message = message
         MAX_CHAIN = 5
 
@@ -413,7 +439,10 @@ class ChatService:
                 raise asyncio.CancelledError("Cancelled by user")
 
             route_result = await self._llm_router.route(
-                chain_message, history, context, account_count,
+                _routing_message(chain_message, prior_history + tool_turns),
+                history,
+                context,
+                account_count,
             )
 
             if "tool" not in route_result:
@@ -463,11 +492,16 @@ class ChatService:
             tool_calls.append(tc)
             last_tool_result = tool_result
 
-            # Feed result back to LLM for the next routing decision
-            history.append({
-                "role": "system",
+            # Feed result back to LLM for the next routing decision.
+            # The role is ``tool``, never ``system``: tool output is data
+            # the model must not obey, and it is supplied in the user turn
+            # via _routing_message (finding 15).
+            tool_turn = {
+                "role": "tool",
                 "content": f"Tool {skill_id} executed. Result: {json.dumps(tool_result, default=str)[:2000]}",
-            })
+            }
+            tool_turns.append(tool_turn)
+            history.append(tool_turn)
             chain_message = (
                 f"CONTINUE: The user originally asked: {original_message}\n\n"
                 f"You just called {skill_id}. Now call the NEXT tool needed "
@@ -567,13 +601,17 @@ class ChatService:
 
         response_prompt = "\n".join(parts)
 
-        # Build recent conversation context (last 6 turns)
-        ctx_lines: list[str] = []
-        for entry in history[-6:]:
-            role = entry.get("role", "unknown")
-            content = str(entry.get("content", ""))
-            ctx_lines.append(f"[{role}] {content}")
-        conversation = "\n".join(ctx_lines) if ctx_lines else "(new conversation)"
+        # Prior turns and the tool result are DATA. They travel in the user
+        # turn, never in the system prompt: a contact name, invoice note or
+        # tool payload must not be able to pose as an instruction (findings
+        # 15/26). render_history_data escapes the block's own delimiters.
+        transcript = render_history_data(history, limit=6)
+        response_user_message = (
+            (transcript + "\n\n" if transcript else "")
+            + "## WHAT JUST HAPPENED\n\n"
+            + response_prompt
+            + "\n\nGenerate the assistant's reply."
+        )
 
         try:
             # ── Use the assembler for architecture-aware response prompts ──
@@ -583,8 +621,6 @@ class ChatService:
                 account_count=0,  # response mode: account count not relevant
                 mode="response",
             )
-            # Append the specific response context (what happened)
-            response_system_prompt += "\n\n## WHAT JUST HAPPENED\n\n" + response_prompt
 
             # ── I3: verify contract now holds ──────────────────────────
             log_event(
@@ -593,8 +629,9 @@ class ChatService:
                     "response_prompt_chars": len(response_system_prompt),
                     "response_prompt_sections": [
                         "system_identity", "architecture", "katra_memory",
-                        "formance_ledger", "context", "rules", "what_happened"
+                        "formance_ledger", "context", "rules"
                     ],
+                    "response_turn_chars": len(response_user_message),
                     "has_tool_context": True,
                     "has_architecture_context": True,
                     "has_formance_context": True,
@@ -605,7 +642,7 @@ class ChatService:
             )
             raw = await self._llm_router._call_llm(
                 system_prompt=response_system_prompt,
-                user_message=f"Conversation so far:\n{conversation}\n\nGenerate the assistant's reply.",
+                user_message=response_user_message,
             )
             # The LLM returns natural language — sanitize and return.
             return self._sanitize_html(raw.strip())

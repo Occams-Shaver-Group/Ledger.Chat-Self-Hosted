@@ -506,22 +506,32 @@ async def submit(
     if await _rate_limited(db, user.id):
         raise BugReportRateLimited()
 
+    # M5 — redact ONCE and use that copy for both destinations: the stored row
+    # the worker reads, and the triage payload JEV receives.  The triage call
+    # is an outbound HTTP request to an external provider (triage_service
+    # embeds the notes and console in ``state``), so handing it the raw text
+    # would contradict the module's "every string that leaves the process goes
+    # through redact first" contract for exactly the credentials the rules
+    # exist to remove.
+    safe_notes = redact(notes)
+    safe_context = redact_context(context)
+
     report = BugReport(
         user_id=user.id,
         status="held",
-        notes=redact(notes),
-        # M5 — store the redacted copy, not the browser's raw strings.  The
-        # worker reads this row as evidence; it never needs the credentials
-        # the redaction removes.
-        context=redact_context(context),
+        notes=safe_notes,
+        context=safe_context,
         screenshot=screenshot,
         screenshot_type=screenshot_type,
+        # The fingerprint is a local digest (it never leaves except as the
+        # hash itself), so it keeps hashing the reporter's original text;
+        # redacting first would collapse distinct failures onto one issue.
         fingerprint=fingerprint(notes, context),
     )
     db.add(report)
     await db.flush()
 
-    verdict = await triage(notes, context)
+    verdict = await triage(safe_notes, safe_context)
     report.risk_score = verdict.score
     report.triage_layer = verdict.layer
     report.triage_note = verdict.note

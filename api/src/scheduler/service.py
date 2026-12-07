@@ -177,6 +177,10 @@ class SchedulerService:
                 start_date=start_date,
                 end_date=end_date,
                 format=schedule.format,
+                # The schedule's own company (Kolega SEC-R4); a legacy
+                # NULL row falls back to _build_report's active-entity
+                # resolution.
+                entity_id=getattr(schedule, "entity_id", None),
             )
             payload, report = await SchedulerService._build_report(db, request)
             report_size = len(report)

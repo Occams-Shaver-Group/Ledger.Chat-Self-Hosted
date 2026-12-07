@@ -29,6 +29,7 @@ from src.services.e_invoice_import import (
     EInvoiceImportError,
     EInvoiceImportService,
 )
+from src.routes._entity_scope import entity_scope
 from src.services.entity_service import (
     AmbiguousEntityError,
     NoActiveEntityError,
@@ -181,6 +182,7 @@ def _invoice_error(exc: InvoiceServiceError) -> HTTPException:
 )
 async def create_invoice(
     data: InvoiceCreate,
+    scope: Optional[uuid.UUID] = Depends(entity_scope),
     db: AsyncSession = Depends(get_db),
 ) -> InvoiceResponse:
     """Create a new draft invoice with line items.
@@ -189,11 +191,12 @@ async def create_invoice(
     ``entity_id`` in the body scopes the invoice (and its posting); omitted,
     the single active entity is used and several active entities are a 409.
     """
-    scope = await _resolve_scope(db, data.entity_id)
-    if scope != data.entity_id:
-        data = data.model_copy(update={"entity_id": scope})
+    # The resolved scope is authoritative and is also stamped on the body,
+    # so a caller reading the request back cannot think the invoice was
+    # created unscoped (Kolega INV-2).
+    data = data.model_copy(update={"entity_id": scope})
     try:
-        return await InvoiceService.create_invoice(db, data)
+        return await InvoiceService.create_invoice(db, data, entity_id=scope)
     except ContactNotFoundError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message)
     except InvoiceServiceError as exc:
@@ -927,7 +930,7 @@ async def generate_e_invoice(
         await _require_scoped_invoice(db, invoice_id, scope)
         if dry_run:
             document, violations = await EInvoiceService.validate_only(
-                db, invoice_id, profile=profile
+                db, invoice_id, profile=profile, entity_id=scope
             )
             from src.services.einvoice_validation import (
                 EInvoiceValidationService,
@@ -958,6 +961,7 @@ async def generate_e_invoice(
             syntax=format,
             profile=profile,
             pretty=pretty,
+            entity_id=scope,
         )
     except EInvoiceError as exc:
         raise _einvoice_error(exc) from exc
@@ -1029,7 +1033,7 @@ async def generate_factur_x(
         scope = await _resolve_scope(db, entity_id)
         await _require_scoped_invoice(db, invoice_id, scope)
         payload, document = await FacturXService.build(
-            db, invoice_id, store=not dry_run
+            db, invoice_id, store=not dry_run, entity_id=scope
         )
     except EInvoiceError as exc:
         raise _einvoice_error(exc) from exc

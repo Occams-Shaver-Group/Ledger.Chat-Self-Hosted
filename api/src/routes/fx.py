@@ -186,6 +186,7 @@ async def create_revaluation(
             period_end=data.period_end,
             rates=data.rates,
             entity_id=scope,
+            user_id=current_user.id,
         )
     except (FxRevaluationError, FxScopeError, InvoiceServiceError) as exc:
         raise _error(exc) from exc
@@ -275,6 +276,7 @@ async def create_bill_revaluation(
             period_end=data.period_end,
             rates=data.rates,
             entity_id=scope,
+            user_id=current_user.id,
         )
     except (BillFxRevaluationError, FxScopeError, InvoiceServiceError) as exc:
         raise _error(exc) from exc

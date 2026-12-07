@@ -30,6 +30,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+import time
 from typing import Any
 
 logger = logging.getLogger(__name__)
@@ -38,6 +39,11 @@ __all__ = [
     "IMAGE_EXTENSIONS",
     "MIN_PDF_TEXT_CHARS",
     "MAX_OCR_PAGES",
+    "MAX_OCR_IMAGES",
+    "MAX_OCR_IMAGE_PIXELS",
+    "MAX_EXTRACT_BYTES",
+    "OCR_TIMEOUT_SECONDS",
+    "OCR_TOTAL_TIMEOUT_SECONDS",
     "PDFTOTEXT_TIMEOUT_SECONDS",
     "DocumentExtractError",
     "extract_document_text",
@@ -51,6 +57,23 @@ PDFTOTEXT_TIMEOUT_SECONDS = 20
 #: scanned/blank and the embedded-image OCR pass runs.
 MIN_PDF_TEXT_CHARS = 40
 MAX_OCR_PAGES = 20  # verifier fix-list: bounded OCR budget
+
+#: The extraction seam has its own input cap.  Callers do cap uploads (the
+#: route at 10 MiB, DocumentService at 25 MiB), but extraction is a public
+#: function and must not depend on every future caller remembering to.
+MAX_EXTRACT_BYTES = 25 * 1024 * 1024
+
+#: OCR work is bounded in every dimension an attacker controls: the number of
+#: embedded images (a page may carry hundreds), the decoded pixel count of
+#: each (Pillow only warns below ~89M pixels and only raises above ~178M),
+#: and the wall-clock spent inside Tesseract.  ``MAX_OCR_PAGES`` alone bounds
+#: none of those.
+MAX_OCR_IMAGES = 40
+MAX_OCR_IMAGE_PIXELS = 40_000_000  # > A4 at 600dpi, far below a bomb
+OCR_TIMEOUT_SECONDS = 20
+#: Two minutes is above a 20-page scan at a normal OCR pace but still bounds
+#: what one request can occupy a worker for.
+OCR_TOTAL_TIMEOUT_SECONDS = 120
 
 #: OCR'd image formats (extension → PIL/pytesseract path).
 IMAGE_EXTENSIONS = (".jpg", ".jpeg", ".png")
@@ -146,10 +169,45 @@ def _pdftotext(data: bytes) -> str:
                 logger.warning("could not remove extraction tempfile %s", tmp_path)
 
 
-def _ocr_pil_image(pytesseract: Any, image: Any) -> str:
-    """OCR one PIL image; a missing tesseract binary is ``ocr_unavailable``."""
+def _check_image_size(image: Any, label: str) -> None:
+    """Refuse an image whose decoded dimensions exceed the OCR budget.
+
+    ``Image.open`` reads only the header, so ``image.size`` is available
+    without decoding pixels.  The explicit check is what turns Pillow's
+    warning-only band (``DecompressionBombWarning``) into a refusal the
+    caller can report; Pillow's own hard error only starts at roughly twice
+    the default ``MAX_IMAGE_PIXELS``.
+    """
     try:
-        return str(pytesseract.image_to_string(image) or "")
+        width, height = image.size
+    except Exception as exc:  # noqa: BLE001 — a header we cannot read is unreadable
+        raise DocumentExtractError(
+            f"{label} has no readable dimensions: {exc.__class__.__name__}",
+            "document_unreadable",
+        ) from exc
+    pixels = int(width) * int(height)
+    if int(width) <= 0 or int(height) <= 0:
+        raise DocumentExtractError(
+            f"{label} has empty dimensions {width}x{height}",
+            "document_unreadable",
+        )
+    if pixels > MAX_OCR_IMAGE_PIXELS:
+        raise DocumentExtractError(
+            f"{label} is {width}x{height} pixels ({pixels}); OCR refuses more "
+            f"than {MAX_OCR_IMAGE_PIXELS} pixels per image",
+            "document_unreadable",
+        )
+
+
+def _ocr_pil_image(pytesseract: Any, image: Any, *, timeout: float) -> str:
+    """OCR one PIL image; a missing tesseract binary is ``ocr_unavailable``.
+
+    ``timeout`` is passed through to pytesseract, which kills the Tesseract
+    subprocess when it overruns.  Without it a crafted image can occupy the
+    worker thread indefinitely.
+    """
+    try:
+        return str(pytesseract.image_to_string(image, timeout=timeout) or "")
     except Exception as exc:  # never leak a raw OCR crash
         error_type = (
             "ocr_unavailable"
@@ -174,22 +232,67 @@ def _ocr_image(data: bytes) -> str:
             f"image could not be read: {exc.__class__.__name__}: {exc}",
             "document_unreadable",
         ) from exc
-    return _ocr_pil_image(pytesseract, image)
+    try:
+        _check_image_size(image, "image")
+        return _ocr_pil_image(
+            pytesseract, image, timeout=float(OCR_TIMEOUT_SECONDS)
+        )
+    finally:
+        close = getattr(image, "close", None)
+        if callable(close):
+            close()
 
 
 def _ocr_pdf_images(data: bytes) -> str:
-    """Scanned-PDF fallback: pypdf embedded images → pytesseract each."""
+    """Scanned-PDF fallback: pypdf embedded images → pytesseract each.
+
+    Bounded on four axes: pages (:data:`MAX_OCR_PAGES`), total images
+    (:data:`MAX_OCR_IMAGES`), decoded pixels per image
+    (:data:`MAX_OCR_IMAGE_PIXELS`) and wall-clock
+    (:data:`OCR_TOTAL_TIMEOUT_SECONDS`, with
+    :data:`OCR_TIMEOUT_SECONDS` per Tesseract call).
+    """
     pypdf = _require("pypdf")
     pytesseract = _require("pytesseract")
     Image = _require("PIL.Image")
 
     chunks: list[str] = []
+    deadline = time.monotonic() + OCR_TOTAL_TIMEOUT_SECONDS
+    processed = 0
     try:
         reader = pypdf.PdfReader(io.BytesIO(data))
         for page in reader.pages[:MAX_OCR_PAGES]:
             for image_file in getattr(page, "images", []) or []:
+                if processed >= MAX_OCR_IMAGES:
+                    raise DocumentExtractError(
+                        f"the PDF carries more than {MAX_OCR_IMAGES} embedded "
+                        "images; OCR is refused rather than run unbounded",
+                        "document_unreadable",
+                    )
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise DocumentExtractError(
+                        f"OCR did not finish within "
+                        f"{OCR_TOTAL_TIMEOUT_SECONDS}s",
+                        "document_unreadable",
+                    )
                 image = Image.open(io.BytesIO(image_file.data))
-                chunks.append(_ocr_pil_image(pytesseract, image))
+                try:
+                    _check_image_size(image, f"embedded image {processed + 1}")
+                    chunks.append(
+                        _ocr_pil_image(
+                            pytesseract,
+                            image,
+                            timeout=min(
+                                float(OCR_TIMEOUT_SECONDS), remaining
+                            ),
+                        )
+                    )
+                finally:
+                    close = getattr(image, "close", None)
+                    if callable(close):
+                        close()
+                processed += 1
     except DocumentExtractError:
         raise
     except Exception as exc:  # corrupt PDF, not a crash
@@ -209,6 +312,16 @@ def extract_document_text(filename: str, data: bytes) -> str:
     ``ocr_unavailable``) — never a raw exception.  Nothing is persisted.
     """
     extension = _extension(filename)
+
+    # The module's own bound, so no caller can hand the parsers a document
+    # larger than the extraction budget (the 10/25 MiB route caps are the
+    # caller's control, not this function's).
+    if len(data) > MAX_EXTRACT_BYTES:
+        raise DocumentExtractError(
+            f"the document is {len(data)} bytes; extraction refuses more "
+            f"than {MAX_EXTRACT_BYTES} bytes",
+            "document_unreadable",
+        )
 
     if extension == ".pdf":
         text = _pdftotext(data)

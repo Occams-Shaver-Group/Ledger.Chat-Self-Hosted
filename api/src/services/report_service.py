@@ -1647,11 +1647,26 @@ class ReportService:
     # ------------------------------------------------------------------
 
     @staticmethod
+    async def resolve_scope(
+        db: AsyncSession,
+        entity_id: Optional[uuid.UUID],
+    ) -> Optional[uuid.UUID]:
+        """Resolve and validate the company a schedule may read (RPT-1)."""
+        return await _require_report_scope(db, entity_id)
+
+    @staticmethod
     async def create_schedule(
         db: AsyncSession,
         data: ScheduleReportCreate,
+        *,
+        entity_id: Optional[uuid.UUID] = None,
     ) -> ScheduledReportResponse:
-        """Create a new scheduled report."""
+        """Create a new scheduled report for one company's book.
+
+        ``entity_id`` is the route's resolved scope (Kolega SEC-R4): the
+        schedule persists it, so every later list/get/delete/run is bounded
+        to that company instead of the whole deployment.
+        """
         # M23 — the address a standing delivery mails to is validated before
         # anything is stored, so a bad or disallowed recipient never becomes
         # a scheduled send.
@@ -1670,6 +1685,7 @@ class ReportService:
             next_run=data.next_run,
             recipient_email=recipient_email,
             format=data.format,
+            entity_id=entity_id,
         )
         db.add(schedule)
         await db.commit()
@@ -1680,12 +1696,22 @@ class ReportService:
     async def list_schedules(
         db: AsyncSession,
         *,
+        entity_id: Optional[uuid.UUID] = None,
         is_active: Optional[bool] = None,
         limit: int = 50,
         offset: int = 0,
     ) -> tuple[list[ScheduledReportResponse], int]:
-        """List scheduled reports with optional active filter."""
+        """List this company's scheduled reports (Kolega SEC-R4).
+
+        A schedule carries the recipient address its report is mailed to, so
+        the list is scoped like the report itself. ``entity_id=None`` is the
+        legacy NULL-scoped book, never "every company".
+        """
         stmt = select(ScheduledReport)
+        if entity_id is None:
+            stmt = stmt.where(ScheduledReport.entity_id.is_(None))
+        else:
+            stmt = stmt.where(ScheduledReport.entity_id == entity_id)
 
         if is_active is not None:
             stmt = stmt.where(ScheduledReport.is_active == is_active)
@@ -1706,10 +1732,19 @@ class ReportService:
     async def get_schedule(
         db: AsyncSession,
         schedule_id: uuid.UUID,
+        *,
+        entity_id: Optional[uuid.UUID] = None,
     ) -> Optional[ScheduledReportResponse]:
-        """Get a single scheduled report by ID."""
+        """Get one schedule inside ``entity_id``'s scope.
+
+        Another company's schedule is reported as missing, exactly like a
+        nonexistent id, so the lookup cannot be used to enumerate ids or
+        read its recipient address.
+        """
         sched = await db.get(ScheduledReport, schedule_id)
         if sched is None:
+            return None
+        if sched.entity_id != entity_id:
             return None
         return _schedule_to_response(sched)
 
@@ -1717,10 +1752,16 @@ class ReportService:
     async def delete_schedule(
         db: AsyncSession,
         schedule_id: uuid.UUID,
+        *,
+        entity_id: Optional[uuid.UUID] = None,
     ) -> bool:
-        """Delete a scheduled report. Returns True if deleted, False if not found."""
+        """Delete one of this company's schedules.
+
+        Returns True if deleted, False if it does not exist or belongs to
+        another book (the caller cannot tell those apart).
+        """
         sched = await db.get(ScheduledReport, schedule_id)
-        if sched is None:
+        if sched is None or sched.entity_id != entity_id:
             return False
         await db.delete(sched)
         await db.commit()

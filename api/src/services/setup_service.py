@@ -116,22 +116,41 @@ async def _resolve_leg_account(
     db: AsyncSession,
     code: str,
     by_code: dict[str, Account],
+    *,
+    entity_id: Optional[uuid.UUID] = None,
 ) -> Optional[Any]:
     """Resolve a constructor leg's account code.
 
-    Prefers the legacy unscoped lookup (keeps the plain ``(db, code)``
-    service call for single-entity compatibility); when several entities
-    share the code — the unscoped lookup is ambiguous — the entity-scoped
-    COA map (``by_code``) decides, so cross-entity resolution is
-    impossible.
+    The unscoped lookup keeps the plain ``(db, code)`` service call for
+    single-entity/legacy compatibility, but when ``entity_id`` is set the
+    returned row must belong to THIS entity (or be a NULL-scoped legacy
+    row, which F19 treats as shared). A row owned by another company is
+    discarded and the entity's own COA map (``by_code``) decides — the
+    ``equity_account_code`` case especially, where the code is caller-
+    supplied and may exist only in another company's chart (review finding
+    28). A miss is a miss; it must never fall through to another book.
+
+    ``entity_id=None`` keeps the historic global resolution unchanged.
     """
+    if entity_id is not None:
+        # The scoped map holds this entity's rows.  A legacy NULL-scoped
+        # row is shared (F19), so fall back to that book only — never to
+        # another company's account with the same code.
+        account = by_code.get(code)
+        if account is not None:
+            return account
+        result = await db.execute(
+            select(Account).where(
+                Account.code == code, Account.entity_id.is_(None)
+            )
+        )
+        return result.scalars().first()
+
+    # Legacy unscoped call: keep the historic global resolution unchanged.
     try:
-        account = await CoaService.get_account_by_code(db, code)
+        return await CoaService.get_account_by_code(db, code)
     except MultipleResultsFound:
-        account = None
-    if account is not None:
-        return account
-    return by_code.get(code)
+        return by_code.get(code)
 
 
 async def _create_opening_draft(
@@ -181,12 +200,26 @@ async def _create_opening_draft(
 
     postings: list[PostingCreate] = []
     for leg in entry.legs:
-        account = await _resolve_leg_account(db, leg.account, by_code)
+        account = await _resolve_leg_account(
+            db, leg.account, by_code, entity_id=entity_id
+        )
         if account is None:
             raise SetupError(
                 f"Account code '{leg.account}' not found in the COA",
                 status_code=404,
             )
+        # Belt and braces (review finding 28): the F19 account-ownership
+        # rule create_transaction applies when it is given an entity. The
+        # plain (db, data) call is kept for wrapper compatibility, so the
+        # same check is made here — no leg may point at another book.
+        if entity_id is not None:
+            account_entity = getattr(account, "entity_id", None)
+            if account_entity not in (None, entity_id):
+                raise SetupError(
+                    f"Account code '{leg.account}' belongs to a different "
+                    "entity",
+                    status_code=422,
+                )
         postings.append(
             PostingCreate(
                 account_id=account.id,
@@ -214,13 +247,12 @@ async def _create_opening_draft(
         postings=postings,
     )
     # Draft only — never posted here. Approval is the orchestrator's job.
-    transaction = await TransactionService.create_transaction(db, tx_data)
-    # Stamp the draft with the entity.  Done as a post-creation update
-    # rather than a create_transaction keyword so callers that wrap
-    # create_transaction with a strict (db, data) signature keep working.
-    # The currency was set at creation, so the draft never exists as GBP
-    # for a USD entity.
-    transaction.entity_id = entity_id
+    # The entity is passed INTO creation so create_transaction's F19
+    # account-ownership validation runs on this book; stamping it afterwards
+    # skipped that check entirely (Kolega finding 28).
+    transaction = await TransactionService.create_transaction(
+        db, tx_data, entity_id=entity_id
+    )
     await db.commit()
     return transaction
 

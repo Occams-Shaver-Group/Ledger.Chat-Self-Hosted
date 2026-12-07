@@ -137,17 +137,30 @@ class ReconciliationService:
     async def start_session(
         db: AsyncSession,
         data: StartReconciliation,
+        *,
+        entity_id: Optional[uuid.UUID] = None,
     ) -> ReconciliationSessionResponse:
         """Create a new reconciliation session.
 
-        Verifies the bank account exists and counts unmatched bank lines
-        within the date range.
+        Verifies the bank account exists, belongs to the caller's book (when
+        a scope is supplied), and counts unmatched bank lines within the
+        date range.
+
+        ``entity_id`` is the request's resolved company (review finding 8).
+        A session on another company's bank account answers 404, exactly like
+        a missing id, so the other book is not disclosed. ``None`` is the
+        legacy NULL-scoped book, never "any company".
         """
-        # Verify bank account exists
+        # Verify bank account exists (and is in the caller's book)
         stmt = select(BankAccount).where(BankAccount.id == data.bank_account_id)
         result = await db.execute(stmt)
         account = result.scalar_one_or_none()
         if account is None:
+            raise BankAccountNotFoundError(data.bank_account_id)
+        # The account's owner must be exactly the caller's book.  None is
+        # the legacy NULL book, not "any company" (review finding 8).
+        account_entity = getattr(account, "entity_id", None)
+        if account_entity != entity_id:
             raise BankAccountNotFoundError(data.bank_account_id)
 
         # Count total bank lines in date range

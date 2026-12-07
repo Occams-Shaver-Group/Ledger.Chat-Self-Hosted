@@ -144,6 +144,14 @@ class MigrationBatch(Base):
         nullable=True,
         comment="SHA-256 of the approval evidence (F-MA-03)",
     )
+    approval_approver_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        UUID(as_uuid=True),
+        nullable=True,
+        comment=(
+            "Authenticated user who approved the cutover; must differ from "
+            "the committer (Kolega MIG-2 four-eyes gate)"
+        ),
+    )
     clearing_account_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True),
         ForeignKey("accounts.id", ondelete="RESTRICT"),

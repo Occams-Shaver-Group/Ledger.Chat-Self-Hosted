@@ -661,6 +661,7 @@ async def test_list_transactions_success(
     sample_bank_transaction.bank_account = sample_bank_account
 
     mock_db.execute.side_effect = [
+        _mock_result(sample_bank_account),  # scoped account load
         _mock_result(None),  # count
         _mock_result([sample_bank_transaction]),  # fetch
     ]
@@ -685,6 +686,7 @@ async def test_list_transactions_with_filters(
     sample_bank_transaction.bank_account = sample_bank_account
 
     mock_db.execute.side_effect = [
+        _mock_result(sample_bank_account),  # scoped account load
         _mock_result(None),  # count
         _mock_result([sample_bank_transaction]),  # fetch
     ]
@@ -712,9 +714,11 @@ async def test_list_transactions_with_filters(
 async def test_categorize_transaction_success(
     mock_db: AsyncMock,
     sample_bank_transaction: BankTransaction,
+    sample_bank_account: BankAccount,
 ) -> None:
     """Should categorize a transaction and transition status."""
     mock_db.execute.return_value = _mock_result(sample_bank_transaction)
+    mock_db.get = AsyncMock(return_value=sample_bank_account)
 
     result = await BankService.categorize_transaction(
         mock_db,
@@ -732,9 +736,11 @@ async def test_categorize_transaction_success(
 async def test_categorize_transaction_contact_only(
     mock_db: AsyncMock,
     sample_bank_transaction: BankTransaction,
+    sample_bank_account: BankAccount,
 ) -> None:
     """Should transition to categorized with just a contact."""
     mock_db.execute.return_value = _mock_result(sample_bank_transaction)
+    mock_db.get = AsyncMock(return_value=sample_bank_account)
 
     contact_id = uuid.uuid4()
     result = await BankService.categorize_transaction(
@@ -765,11 +771,13 @@ async def test_categorize_transaction_not_found(mock_db: AsyncMock) -> None:
 async def test_categorize_transaction_no_status_change_if_not_imported(
     mock_db: AsyncMock,
     sample_bank_transaction: BankTransaction,
+    sample_bank_account: BankAccount,
 ) -> None:
     """Should not change status if already categorized."""
     sample_bank_transaction.status = "categorized"
     sample_bank_transaction.category = "Existing"
     mock_db.execute.return_value = _mock_result(sample_bank_transaction)
+    mock_db.get = AsyncMock(return_value=sample_bank_account)
 
     result = await BankService.categorize_transaction(
         mock_db,

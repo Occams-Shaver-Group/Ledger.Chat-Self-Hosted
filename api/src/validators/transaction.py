@@ -8,6 +8,15 @@ from typing import Optional
 
 from pydantic import BaseModel, Field, model_validator
 
+#: A journal entry is not a bulk-import format, but a migration's opening
+#: trial balance is one balanced entry with a leg per account (a 502-leg
+#: opening TB is a real customer shape), and an invoice adds at most 200
+#: lines plus VAT/debtor/creditor legs.  The cap is a complexity bound, not a
+#: business limit: 2,000 leaves room for every legitimate entry while still
+#: refusing a request that would instantiate and sum an arbitrary number of
+#: PostingCreate objects (payload/complexity DoS).
+MAX_POSTINGS_PER_TRANSACTION = 2000
+
 
 # ---------------------------------------------------------------------------
 # PostingCreate
@@ -90,7 +99,11 @@ class TransactionCreate(BaseModel):
     postings: list[PostingCreate] = Field(
         ...,
         min_length=2,
-        description="At least 2 posting lines (double-entry)",
+        max_length=MAX_POSTINGS_PER_TRANSACTION,
+        description=(
+            "At least 2 posting lines (double-entry) and at most "
+            f"{MAX_POSTINGS_PER_TRANSACTION}"
+        ),
     )
     idempotency_key: uuid.UUID = Field(
         ...,

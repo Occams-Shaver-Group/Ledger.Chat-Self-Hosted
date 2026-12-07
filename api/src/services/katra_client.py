@@ -7,15 +7,58 @@ context, episodic memory, and semantic search across agent sessions.
 from __future__ import annotations
 
 import json
+import logging
 import os
 from datetime import datetime, timezone
 from typing import Any, Optional
+from urllib.parse import urlsplit
 
 import httpx
+
+logger = logging.getLogger(__name__)
 
 KATRA_URL: str = os.getenv("KATRA_MCP_URL", "http://localhost:3113/mcp")
 KATRA_API_KEY: str = os.getenv("KATRA_API_KEY", "")
 KATRA_ENABLED: bool = os.getenv("KATRA_ENABLED", "true").lower() == "true"
+
+#: The MCP message path when the handshake names no usable one.
+DEFAULT_MESSAGE_PATH: str = "/message"
+
+
+def _safe_message_path(uri: object) -> str:
+    """Return the MCP message path, or the default when ``uri`` is unsafe.
+
+    The endpoint URI arrives in the SSE handshake, which is plain HTTP by
+    default, and every credential-bearing JSON-RPC POST is built from it.  A
+    value that is not a plain absolute path — an absolute URL, a network-path
+    reference (``//host``), userinfo (``@host``), a backslash, a control
+    character or a ``..`` segment — could send the Katra bearer token and the
+    memory payload to a host the operator did not configure (CWE-918), so it
+    is refused: the documented ``/message`` path is used instead.
+
+    A path with a query string (``/message?sessionId=...``) is allowed; it
+    stays on ``self.base_url``.
+    """
+    if not isinstance(uri, str):
+        return DEFAULT_MESSAGE_PATH
+    candidate = uri.strip()
+    if not candidate.startswith("/") or candidate.startswith("//"):
+        return DEFAULT_MESSAGE_PATH
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in candidate):
+        return DEFAULT_MESSAGE_PATH
+    if "\\" in candidate:
+        return DEFAULT_MESSAGE_PATH
+    try:
+        parsed = urlsplit(candidate)
+    except ValueError:
+        return DEFAULT_MESSAGE_PATH
+    # A scheme or netloc means the "path" can choose a different origin.
+    if parsed.scheme or parsed.netloc:
+        return DEFAULT_MESSAGE_PATH
+    if any(segment in (".", "..") for segment in parsed.path.split("/")):
+        return DEFAULT_MESSAGE_PATH
+    return candidate
+
 
 #: Marks "the caller did not name an identity" so the legacy shared identity
 #: can be kept for direct callers, while an explicit ``user_id=None`` from a
@@ -123,7 +166,19 @@ class KatraClient:
                             for line in event_block.split("\n"):
                                 if line.startswith("data: "):
                                     data = json.loads(line[6:])
-                                    self._mcp_message_url = data.get("uri", "/message")
+                                    if not isinstance(data, dict):
+                                        continue
+                                    raw_uri = data.get(
+                                        "uri", DEFAULT_MESSAGE_PATH
+                                    )
+                                    safe_uri = _safe_message_path(raw_uri)
+                                    if safe_uri != raw_uri:
+                                        logger.warning(
+                                            "Katra handshake endpoint URI is not "
+                                            "a safe path; using %s",
+                                            DEFAULT_MESSAGE_PATH,
+                                        )
+                                    self._mcp_message_url = safe_uri
                                     break
                         if self._mcp_message_url:
                             break
@@ -131,7 +186,7 @@ class KatraClient:
                         break
 
         if not self._mcp_message_url:
-            self._mcp_message_url = "/message"  # fallback
+            self._mcp_message_url = DEFAULT_MESSAGE_PATH  # fallback
 
         # Step 2: initialize
         try:
@@ -151,7 +206,7 @@ class KatraClient:
             "method": method,
             "params": params or {},
         }
-        url = f"{self.base_url}{self._mcp_message_url or '/message'}"
+        url = f"{self.base_url}{_safe_message_path(self._mcp_message_url)}"
         async with httpx.AsyncClient(timeout=15.0) as client:
             resp = await client.post(url, json=payload, headers=self._headers())
             resp.raise_for_status()

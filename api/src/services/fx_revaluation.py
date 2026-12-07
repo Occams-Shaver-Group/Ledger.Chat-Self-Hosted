@@ -75,7 +75,17 @@ class FxRevaluationService:
         period_end: date,
         rates: dict[str, str],
         entity_id: Optional[uuid.UUID] = None,
+        user_id: Optional[uuid.UUID] = None,
     ) -> RevaluationResult:
+        """Revalue every open foreign invoice at ``period_end``.
+
+        ``user_id`` is the authenticated actor. Revaluation journals are real
+        ledger movements (4910/5910 against AR), so they pass the same
+        approval gate as every other posting: a movement at or above the
+        account's threshold needs an approved request. A caller with an actor
+        gets one created for them; a caller without one is refused and told
+        which draft journal to approve (Kolega SEC-R4).
+        """
         parsed_rates: dict[str, int] = {}
         for currency, raw in rates.items():
             code = (currency or "").strip().upper()
@@ -121,6 +131,7 @@ class FxRevaluationService:
                 period_end=period_end,
                 closing_rate_e8=parsed_rates[invoice.currency.upper()],
                 entity_id=scope,
+                user_id=user_id,
             )
             if adjusted is None:
                 result.skipped.append(invoice.id)
@@ -230,6 +241,7 @@ class FxRevaluationService:
         period_end: date,
         closing_rate_e8: int,
         entity_id: Optional[uuid.UUID],
+        user_id: Optional[uuid.UUID] = None,
     ) -> Optional[RevaluationLine]:
         from src.models.entity import Entity
         from src.models.transaction import Transaction
@@ -341,6 +353,7 @@ class FxRevaluationService:
             entity_id=scope,
             key=revaluation_key,
             expected_total=amount,
+            user_id=user_id,
         )
         reversal_tx = await cls._ensure_journal(
             db,
@@ -355,6 +368,7 @@ class FxRevaluationService:
             entity_id=scope,
             key=reversal_key,
             expected_total=amount,
+            user_id=user_id,
         )
 
         row = FxRevaluation(
@@ -414,12 +428,20 @@ class FxRevaluationService:
         entity_id: Optional[uuid.UUID],
         key: uuid.UUID,
         expected_total: int,
+        user_id: Optional[uuid.UUID] = None,
     ):
         """Post a deterministic journal, or reuse it if a crash left it.
 
         The reuse is validated: same date and same total, or a named 409 —
         a retry with a different closing rate must never relabel a journal
         that is already on the books.
+
+        Posting goes through the approval gate (Kolega SEC-R4): the closing
+        rate is caller-supplied, so the journal amount is caller-controlled
+        and must not be releasable by one signature. Above the account's
+        threshold the draft needs an approved request covering its amount;
+        with an actor one is created/checked here, and without one the run is
+        refused with the draft's id so it can be put through approval.
         """
         from src.models.transaction import Transaction
         from src.services.transaction_service import (
@@ -506,7 +528,77 @@ class FxRevaluationService:
                 error_type="fx_revaluation_conflict",
             )
         if existing.status == "draft":
+            await cls._require_posting_approval(
+                db,
+                transaction_id=existing.id,
+                magnitude=abs(int(expected_total)),
+                user_id=user_id,
+            )
             await TransactionService.post_transaction(
                 db, existing.id, entity_id=entity_id
             )
         return existing
+
+    @staticmethod
+    async def _require_posting_approval(
+        db: AsyncSession,
+        *,
+        transaction_id: uuid.UUID,
+        magnitude: int,
+        user_id: Optional[uuid.UUID],
+    ) -> None:
+        """Refuse to post a threshold-crossing revaluation without approval.
+
+        The same rule as every other posting path (``ensure_approved``), kept
+        here as an explicit coverage check as well because this service can be
+        called without an actor: an approved request must cover the movement.
+        A pending request is not enough, and a smaller approval does not
+        release a larger journal (SEC-F1).
+        """
+        from src.models.approval import ApprovalRequest
+        from src.services.approval_service import AUTO_APPROVE_THRESHOLD
+
+        if magnitude < AUTO_APPROVE_THRESHOLD:
+            return
+
+        if user_id is not None:
+            from src.services.orchestrator import (
+                ApprovalRequiredError,
+                ensure_approved,
+            )
+
+            try:
+                await ensure_approved(db, transaction_id, user_id)
+            except ApprovalRequiredError as exc:
+                raise FxRevaluationError(
+                    f"revaluation journal {transaction_id} needs approval "
+                    f"request {exc.approval_id} to be decided before it can "
+                    "post.",
+                    status_code=409,
+                    error_type="fx_revaluation_approval_required",
+                ) from None
+            return
+
+        result = await db.execute(
+            select(ApprovalRequest)
+            .where(ApprovalRequest.transaction_id == transaction_id)
+            .order_by(ApprovalRequest.created_at.desc())
+        )
+        request = result.scalars().first()
+        stated = getattr(request, "threshold_amount", None)
+        if (
+            request is not None
+            and getattr(request, "status", None) == "approved"
+            and isinstance(stated, int)
+            and stated >= magnitude
+        ):
+            return
+
+        raise FxRevaluationError(
+            f"revaluation journal {transaction_id} moves {magnitude}p, at or "
+            f"above the {AUTO_APPROVE_THRESHOLD}p approval threshold, and has "
+            "no approved request covering it. Approve that draft transaction "
+            "and re-run.",
+            status_code=409,
+            error_type="fx_revaluation_approval_required",
+        )

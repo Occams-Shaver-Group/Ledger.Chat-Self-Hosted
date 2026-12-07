@@ -279,10 +279,11 @@ async def _opening_transaction(entity_currency: str) -> tuple[Transaction, objec
     db.execute.return_value = _result([bank, equity])
     captured: dict = {}
 
-    async def _fake_create(db_, data):
+    async def _fake_create(db_, data, **kwargs):
         captured["data"] = data
         tx = MagicMock()
         tx.id = uuid.uuid4()
+        tx.entity_id = kwargs.get("entity_id")
         return tx
 
     entity = SimpleNamespace(id=entity_id, currency=entity_currency)

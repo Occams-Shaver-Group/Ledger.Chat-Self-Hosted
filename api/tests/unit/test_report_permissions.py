@@ -16,7 +16,7 @@ from __future__ import annotations
 import uuid
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 import pytest
 from fastapi.testclient import TestClient
@@ -36,6 +36,17 @@ ACCOUNTANT = SimpleNamespace(id=uuid.uuid4(), role="accountant", is_active=True)
 OWNER = SimpleNamespace(id=uuid.uuid4(), role="owner", is_active=True)
 TEMPLATE_ID = uuid.uuid4()
 SCHEDULE_ID = uuid.uuid4()
+
+
+@pytest.fixture(autouse=True)
+def _legacy_scope():
+    """Scope resolution has its own tests; these exercise the RBAC gate."""
+    with patch(
+        "src.routes.reports.ReportService.resolve_scope",
+        new_callable=AsyncMock,
+        return_value=None,
+    ):
+        yield
 
 
 @pytest.fixture

@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from src.config.database import get_db
 from src.middleware.auth import get_current_user, require_role
 from src.models.user import User
+from src.routes._entity_scope import entity_scope
 from src.services.approval_service import (
     AlreadyDecidedError,
     ApprovalNotFoundError,
@@ -55,6 +56,7 @@ settings_router = APIRouter(
 async def create_approval(
     data: ApprovalCreate,
     current_user: User = Depends(get_current_user),
+    scope: Optional[uuid.UUID] = Depends(entity_scope),
     db: AsyncSession = Depends(get_db),
 ) -> ApprovalResponse:
     """Create an approval request.
@@ -91,6 +93,7 @@ async def create_approval(
             data,
             current_user.id,
             actor=current_user,
+            entity_id=scope,
         )
     except ApprovalServiceError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message)

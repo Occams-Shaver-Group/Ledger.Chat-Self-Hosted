@@ -33,6 +33,16 @@ router = APIRouter(prefix="/api/v1/recurring", tags=["Recurring"])
 logger = logging.getLogger(__name__)
 
 
+def _resolved_scope(scope: object) -> Optional[uuid.UUID]:
+    """The company FastAPI resolved for ``entity_scope``.
+
+    A direct unit-test call can hold the ``Depends`` marker instead of the
+    resolved company; that is not a template's owner and must not be
+    compared with one.
+    """
+    return scope if isinstance(scope, uuid.UUID) else None
+
+
 async def _resolve_process_scope(db: AsyncSession) -> Optional[uuid.UUID]:
     """The company a non-admin processing pass may act for (Kolega REC-1).
 
@@ -213,11 +223,17 @@ async def get_template(
 async def update_template(
     template_id: uuid.UUID,
     data: RecurringTemplateCreate,
+    entity_id: Optional[uuid.UUID] = Depends(entity_scope),
     db: AsyncSession = Depends(get_db),
 ) -> RecurringTemplateResponse:
-    """Update a recurring template and its detail record."""
+    """Update a recurring template and its detail record.
+
+    The template must belong to the request's resolved company.
+    """
     try:
-        return await RecurringService.update_template(db, template_id, data)
+        return await RecurringService.update_template(
+            db, template_id, data, entity_id=_resolved_scope(entity_id)
+        )
     except RecurringServiceError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message)
 
@@ -235,11 +251,14 @@ async def update_template(
 )
 async def delete_template(
     template_id: uuid.UUID,
+    entity_id: Optional[uuid.UUID] = Depends(entity_scope),
     db: AsyncSession = Depends(get_db),
 ) -> None:
     """Delete a recurring template and its detail record."""
     try:
-        await RecurringService.delete_template(db, template_id)
+        await RecurringService.delete_template(
+            db, template_id, entity_id=_resolved_scope(entity_id)
+        )
     except TemplateNotFoundError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message)
 
@@ -261,11 +280,14 @@ async def delete_template(
 )
 async def skip_next(
     template_id: uuid.UUID,
+    entity_id: Optional[uuid.UUID] = Depends(entity_scope),
     db: AsyncSession = Depends(get_db),
 ) -> RecurringTemplateResponse:
     """Skip one occurrence: advance next_run_date without creating a record."""
     try:
-        return await RecurringService.skip_next(db, template_id)
+        return await RecurringService.skip_next(
+            db, template_id, entity_id=_resolved_scope(entity_id)
+        )
     except TemplateNotFoundError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message)
     except TemplateNotActiveError as exc:
@@ -286,11 +308,14 @@ async def skip_next(
 )
 async def pause_template(
     template_id: uuid.UUID,
+    entity_id: Optional[uuid.UUID] = Depends(entity_scope),
     db: AsyncSession = Depends(get_db),
 ) -> RecurringTemplateResponse:
     """Pause a template (set is_active=False)."""
     try:
-        return await RecurringService.pause_template(db, template_id)
+        return await RecurringService.pause_template(
+            db, template_id, entity_id=_resolved_scope(entity_id)
+        )
     except TemplateNotFoundError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message)
 
@@ -309,6 +334,7 @@ async def pause_template(
 )
 async def resume_template(
     template_id: uuid.UUID,
+    entity_id: Optional[uuid.UUID] = Depends(entity_scope),
     db: AsyncSession = Depends(get_db),
 ) -> RecurringTemplateResponse:
     """Resume a paused template (set is_active=True).
@@ -316,7 +342,9 @@ async def resume_template(
     If next_run_date is in the past, it is set to today.
     """
     try:
-        return await RecurringService.resume_template(db, template_id)
+        return await RecurringService.resume_template(
+            db, template_id, entity_id=_resolved_scope(entity_id)
+        )
     except TemplateNotFoundError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message)
 

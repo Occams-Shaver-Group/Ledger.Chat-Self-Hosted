@@ -19,6 +19,9 @@ the commit, best-effort, and never un-posts a committed batch.
 
 from __future__ import annotations
 
+import hashlib
+import hmac
+import json
 import logging
 import re
 import uuid
@@ -114,8 +117,20 @@ def _require_hex64(value: Optional[str], field_name: str) -> str:
     return cleaned
 
 
-def _validate_approval(approval: Optional[ApprovalInput]) -> ApprovalInput:
-    """Require a named, scoped, hash-backed approval."""
+def _validate_approval(
+    approval: Optional[ApprovalInput],
+    *,
+    expected_hash: Optional[str] = None,
+) -> ApprovalInput:
+    """Require a named, scoped, hash-backed approval.
+
+    ``expected_hash`` binds the approval to the exact cutover payload: when
+    supplied, the supplied hash must equal it (constant-time), so a fixed
+    ``'0' * 64`` — or an approval copied from a different batch or a
+    different set of numbers — no longer satisfies the gate. Callers that
+    have no canonical payload to verify (the optional rollback approval)
+    omit it and keep the format check.
+    """
     if approval is None:
         raise MigrationBatchError(
             "approval_required",
@@ -129,7 +144,19 @@ def _validate_approval(approval: Optional[ApprovalInput]) -> ApprovalInput:
         raise MigrationBatchError(
             "approval_required", "the approval must state what it covered"
         )
-    _require_hex64(approval.hash, "approval hash")
+    supplied = _require_hex64(approval.hash, "approval hash")
+    if expected_hash is not None and not hmac.compare_digest(
+        expected_hash, supplied
+    ):
+        raise MigrationBatchError(
+            "approval_hash_mismatch",
+            "approval.hash does not match this cutover: it must be the "
+            "SHA-256 of the canonical approval payload (batch id, cutover "
+            "date, currency, opening TB, items, schedules, freeze proof and "
+            "approval name/scope/time). Recompute it with "
+            "MigrationBatchService.approval_digest(batch, data); an "
+            "approval for any other batch or any other numbers is refused.",
+        )
     return approval
 
 
@@ -141,6 +168,96 @@ def _approved_at(approval: ApprovalInput) -> datetime:
     return at
 
 
+def _approval_digest(
+    batch: MigrationBatch, data: MigrationCommitRequest
+) -> str:
+    """SHA-256 of the canonical cutover payload the approval covers.
+
+    The hash in ``ApprovalInput`` used to be evidence the server could not
+    interpret, so any 64-hex string satisfied the gate. This digest is the
+    payload itself, rendered deterministically: an approval issued for this
+    batch and these numbers verifies; the same string replayed against a
+    different amount, date, item, schedule or freeze proof does not. The
+    approval's own ``hash`` is excluded (it is the value being compared) and
+    ``statement_balances`` is excluded (a verification input, not a posting).
+    """
+    approval = data.approval
+    payload = {
+        "batch_id": str(batch.id),
+        "entity_id": str(batch.entity_id),
+        "cutover_date": batch.cutover_date.isoformat(),
+        "currency": getattr(batch, "currency", None),
+        "tax_basis": getattr(batch, "tax_basis", None),
+        "manifest_hash": getattr(batch, "manifest_hash", None),
+        "opening_tb": data.opening_tb.model_dump(mode="json"),
+        "opening_items": [
+            item.model_dump(mode="json") for item in data.opening_items
+        ],
+        "schedules": [
+            schedule.model_dump(mode="json") for schedule in data.schedules
+        ],
+        "freeze_proof_hash": (data.freeze_proof_hash or "").strip(),
+        "approval": {
+            "name": approval.name if approval is not None else "",
+            "scope": approval.scope if approval is not None else "",
+            "at": (
+                approval.model_dump(mode="json").get("at")
+                if approval is not None
+                else None
+            ),
+            "approver_user_id": (
+                str(approval.approver_user_id)
+                if approval is not None and approval.approver_user_id
+                else None
+            ),
+        },
+    }
+    canonical = json.dumps(
+        payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+async def _require_independent_approver(
+    db: AsyncSession,
+    approval: ApprovalInput,
+    user_id: Optional[uuid.UUID],
+) -> Optional[uuid.UUID]:
+    """Return the authenticated approver, refusing self-approval.
+
+    The approval's ``name`` is self-asserted text; it cannot prove that a
+    second person exists.  When the commit has an actor, the approval must
+    name an ``approver_user_id`` that exists, is active, and is NOT the
+    committer (Kolega MIG-2 four-eyes gate).  An actor-less internal call has
+    no second identity to compare, so it may omit one and keeps the legacy
+    path.
+    """
+    approver_id = approval.approver_user_id
+    if user_id is None:
+        return approver_id
+    if approver_id is None:
+        raise MigrationBatchError(
+            "approval_required",
+            "the cutover approval must name approver_user_id: a cutover is "
+            "approved by a second authenticated user, not by a string.",
+        )
+    if approver_id == user_id:
+        raise MigrationBatchError(
+            "approval_separation_required",
+            "the approver must be a different user from the committer; "
+            "a cutover cannot be approved by the person posting it.",
+        )
+    from src.models.user import User
+
+    approver = await db.get(User, approver_id)
+    if approver is None or not getattr(approver, "is_active", False):
+        raise MigrationBatchError(
+            "approval_required",
+            "the named approver does not exist or is inactive",
+        )
+    return approver_id
+
+
 class MigrationBatchService:
     """Stateless service for one cutover batch's commit and rollback."""
 
@@ -150,17 +267,43 @@ class MigrationBatchService:
 
     @staticmethod
     async def get_batch(
-        db: AsyncSession, batch_id: uuid.UUID
+        db: AsyncSession,
+        batch_id: uuid.UUID,
+        *,
+        entity_id: Optional[uuid.UUID] = None,
     ) -> MigrationBatch:
-        """Load one batch, or refuse it with the service's typed 404."""
+        """Load one batch, or refuse it with the service's typed 404.
+
+        ``entity_id`` is the caller's resolved company. A batch owned by a
+        different company answers the SAME 404 as a missing id (the typed
+        ``not_found``), so the read cannot be used to confirm that another
+        company's batch exists. Omitting it keeps the historic unscoped read
+        for the legacy/single-company callers; the routes that serve a
+        selected company pass the resolved scope.
+        """
         batch = await db.get(MigrationBatch, batch_id)
-        if batch is None:
+        if batch is None or (
+            entity_id is not None and batch.entity_id != entity_id
+        ):
             raise MigrationBatchError(
                 "not_found",
                 f"migration batch {batch_id} does not exist",
                 status_code=404,
             )
         return batch
+
+    @staticmethod
+    def approval_digest(
+        batch: MigrationBatch, data: MigrationCommitRequest
+    ) -> str:
+        """The canonical approval hash for this batch and payload.
+
+        Exposed so an approver (or the skill that prepares the commit) can
+        compute the value ``approval.hash`` must carry: SHA-256 over the
+        batch identity and the exact opening TB, items, schedules, freeze
+        proof and approval metadata, in canonical JSON.
+        """
+        return _approval_digest(batch, data)
 
     @staticmethod
     async def validate_payload(
@@ -358,6 +501,8 @@ class MigrationBatchService:
         batch_id: uuid.UUID,
         data: MigrationCommitRequest,
         user_id: Optional[uuid.UUID] = None,
+        *,
+        entity_id: Optional[uuid.UUID] = None,
     ) -> MigrationCommitResult:
         """Commit the whole cutover in exactly one database transaction.
 
@@ -366,12 +511,19 @@ class MigrationBatchService:
         be committed (a retry is safe because every journal key is derived
         from the batch id).
 
+        ``entity_id`` is the caller's resolved company: a batch belonging to
+        another company answers the same typed 404 as a missing one, before
+        its status or payload is read. ``entity_id=None`` keeps the historic
+        unscoped call for a legacy caller.
+
         Structural validation that needs the batch row — approval, freeze
         proof, dates, the TB control-account ban and account resolution for
         the TB — happens before anything is written, so a refusal leaves the
         batch ``staged`` with no ledger rows.
         """
-        batch = await MigrationBatchService._load_for_update(db, batch_id)
+        batch = await MigrationBatchService._load_for_update(
+            db, batch_id, entity_id=entity_id
+        )
         if batch is None:
             raise MigrationBatchError(
                 "not_found",
@@ -397,7 +549,13 @@ class MigrationBatchService:
                 status_code=409,
             )
 
-        approval = _validate_approval(data.approval)
+        approval = _validate_approval(
+            data.approval,
+            expected_hash=_approval_digest(batch, data),
+        )
+        approver_id = await _require_independent_approver(
+            db, approval, user_id
+        )
         await MigrationBatchService._preflight(db, batch, data)
 
         try:
@@ -424,6 +582,7 @@ class MigrationBatchService:
             batch.approval_at = _approved_at(approval)
             batch.approval_scope = approval.scope
             batch.approval_hash = approval.hash
+            batch.approval_approver_id = approver_id
             batch.freeze_proof_hash = (data.freeze_proof_hash or "").strip()
             batch.posted_at = datetime.now(timezone.utc)
             batch.counts = counts
@@ -462,7 +621,31 @@ class MigrationBatchService:
         data: MigrationCommitRequest,
     ) -> None:
         """Refuse an unrunnable cutover before writing anything."""
-        _require_hex64(data.freeze_proof_hash, "freeze_proof_hash")
+        supplied_freeze = _require_hex64(
+            data.freeze_proof_hash, "freeze_proof_hash"
+        )
+        # A staged batch may already record the freeze proof it was built
+        # from. Commit must present THAT proof: accepting a fresh 64-hex
+        # value here let a caller swap the evidence after staging, which made
+        # the field unverifiable.
+        staged_freeze = getattr(batch, "freeze_proof_hash", None)
+        if not staged_freeze:
+            raise MigrationBatchError(
+                "freeze_proof_required",
+                "the batch carries no freeze proof from staging; a cutover "
+                "cannot be committed against an unfrozen source.",
+            )
+        if staged_freeze:
+            if not hmac.compare_digest(
+                str(staged_freeze).strip(), supplied_freeze
+            ):
+                raise MigrationBatchError(
+                    "freeze_proof_mismatch",
+                    f"freeze_proof_hash {supplied_freeze} differs from the "
+                    f"proof recorded when batch {batch.id} was staged; the "
+                    "cutover is committed against the freeze it was "
+                    "extracted from, never a replacement.",
+                )
 
         opening_tb = data.opening_tb
         if opening_tb.effective_date != batch.cutover_date:
@@ -624,17 +807,25 @@ class MigrationBatchService:
         batch_id: uuid.UUID,
         data: MigrationRollbackRequest,
         user_id: Optional[uuid.UUID] = None,
+        *,
+        entity_id: Optional[uuid.UUID] = None,
     ) -> MigrationCommitResult:
         """Reverse a posted batch and void its items in one transaction.
 
         Repeating a rollback on an already-reversed batch returns its existing
         result; a batch that is not posted is refused. The clearing account is
         reactivated so ordinary postings can use it again.
+
+        ``entity_id`` scopes the operation to the caller's company: another
+        company's batch answers the same typed 404 as a missing one, so a
+        leaked batch id cannot reverse it.
         """
         if data.approval is not None:
             _validate_approval(data.approval)
 
-        batch = await MigrationBatchService._load_for_update(db, batch_id)
+        batch = await MigrationBatchService._load_for_update(
+            db, batch_id, entity_id=entity_id
+        )
         if batch is None:
             raise MigrationBatchError(
                 "not_found",
@@ -730,15 +921,36 @@ class MigrationBatchService:
 
     @staticmethod
     async def _load_for_update(
-        db: AsyncSession, batch_id: uuid.UUID
+        db: AsyncSession,
+        batch_id: uuid.UUID,
+        *,
+        entity_id: Optional[uuid.UUID] = None,
     ) -> Optional[MigrationBatch]:
-        """Load the batch row under a write lock."""
-        result = await db.execute(
-            select(MigrationBatch)
-            .where(MigrationBatch.id == batch_id)
-            .with_for_update()
+        """Load the batch row under a write lock, scoped to one company.
+
+        The entity predicate is part of the locking SELECT, not a check after
+        it, so a caller can never lock (and then act on) another company's
+        batch. The loaded row is compared again in Python: the SQL predicate
+        is the boundary, and the comparison is the cheap assertion that a
+        driver or a stubbed session did not hand back a foreign row.
+        """
+        stmt = select(MigrationBatch).where(
+            MigrationBatch.id == batch_id
         )
-        return result.scalar_one_or_none()
+        if entity_id is not None:
+            stmt = stmt.where(MigrationBatch.entity_id == entity_id)
+        # Refresh any object already in the identity map, so the status this
+        # caller decides on is the row the lock just read, not a stale copy.
+        stmt = stmt.execution_options(populate_existing=True)
+        result = await db.execute(stmt.with_for_update())
+        batch = result.scalar_one_or_none()
+        if (
+            batch is not None
+            and entity_id is not None
+            and batch.entity_id != entity_id
+        ):
+            return None
+        return batch
 
     @staticmethod
     def _counts(data: MigrationCommitRequest) -> dict[str, int]:

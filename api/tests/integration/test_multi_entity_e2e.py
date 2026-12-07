@@ -556,7 +556,10 @@ async def test_multi_entity_e2e(monkeypatch) -> None:
             banks_b = await BankService.list_accounts(db, entity_id=entity_b.id)
             assert [b.name for b in banks_a] == ["Alpha Bank"]
             assert [b.name for b in banks_b] == ["Beta Bank"]
-            assert len(await BankService.list_accounts(db)) == 2
+            # An unscoped call is the legacy NULL book, never "all
+            # companies": both accounts belong to a named entity, so the
+            # legacy listing is empty.
+            assert await BankService.list_accounts(db) == []
 
             # ---- opening drafts stamped with their entity ----
             draft_b = await TransactionService.get_transaction(
