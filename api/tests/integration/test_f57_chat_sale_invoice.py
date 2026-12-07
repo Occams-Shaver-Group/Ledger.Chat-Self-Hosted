@@ -483,8 +483,9 @@ async def _make_world(*, entities: int = 1) -> SimpleNamespace:
         second.is_active = False
     accounts = _coa(first.id) + (_coa(second.id) if entities == 2 else [])
     customer = _customer(first.id)
+    other_customer = _customer(second.id) if entities == 2 else None
 
-    db.add_all([owner, first, second, customer, *accounts])
+    db.add_all([owner, first, second, customer, *([other_customer] if other_customer else []), *accounts])
     await db.commit()
 
     return SimpleNamespace(
@@ -494,6 +495,7 @@ async def _make_world(*, entities: int = 1) -> SimpleNamespace:
         entity=first,
         other_entity=second,
         customer=customer,
+        other_customer=other_customer,
         accounts={a.code: a for a in accounts if a.entity_id == first.id},
         other_accounts={a.code: a for a in accounts if a.entity_id == second.id},
     )
@@ -625,7 +627,7 @@ async def test_chat_sale_approves_through_the_invoice_flow_and_posts_once(
     )
     assert result.status == "preview", result.error
 
-    outcome = await InvoiceService.approve_invoice(db, result.invoice_id, None)
+    outcome = await InvoiceService.approve_invoice(db, result.invoice_id, None, system_reason="test")
     assert outcome["status"] == "posted"
     assert re.fullmatch(r"INV-\d{4}-\d{4}", outcome["reference"]), outcome
     transaction_id = outcome["transaction_id"]
@@ -643,7 +645,7 @@ async def test_chat_sale_approves_through_the_invoice_flow_and_posts_once(
     # A second approve is a no-op — the number and the posting are not
     # reissued (and the trap of numbering after the early return is escaped
     # because the first approval numbered it).
-    again = await InvoiceService.approve_invoice(db, result.invoice_id, None)
+    again = await InvoiceService.approve_invoice(db, result.invoice_id, None, system_reason="test")
     assert again["status"] == "posted"
     assert again["reference"] == outcome["reference"]
     assert again["transaction_id"] == transaction_id
@@ -785,7 +787,7 @@ async def test_two_line_invoice_posts_one_credit_leg_per_account(world) -> None:
     revenue_legs = [leg for leg in preview["legs"] if leg["account_code"] in ("4000", "4010")]
     assert len(revenue_legs) == 2
 
-    outcome = await InvoiceService.approve_invoice(db, created.id, None)
+    outcome = await InvoiceService.approve_invoice(db, created.id, None, system_reason="test")
     assert outcome["status"] == "posted"
     assert _legs_map(await _posting_rows(db, outcome["transaction_id"])) == preview_map
 
@@ -902,7 +904,7 @@ async def test_two_active_entities_refuse_an_unscoped_invoice(
     created = await InvoiceService.create_invoice(
         db,
         InvoiceCreate(
-            contact_id=two_entity_world.customer.id,
+            contact_id=two_entity_world.other_customer.id,
             entity_id=two_entity_world.other_entity.id,
             issue_date=TODAY,
             due_date=TODAY + timedelta(days=30),
@@ -933,7 +935,7 @@ async def test_two_active_entities_refuse_an_unscoped_invoice(
     )
     assert {p.account_id for p in postings} <= other_codes
 
-    outcome = await InvoiceService.approve_invoice(db, created.id, None)
+    outcome = await InvoiceService.approve_invoice(db, created.id, None, system_reason="test")
     assert outcome["status"] == "posted"
     transaction = await db.get(Transaction, outcome["transaction_id"])
     assert transaction.entity_id == two_entity_world.other_entity.id
@@ -986,7 +988,7 @@ async def test_legacy_unscoped_invoice_still_approves_and_prints(world) -> None:
     # NULL revenue account falls back to 4000.
     assert ("4000" in [leg["account_code"] for leg in preview["legs"]])
 
-    outcome = await InvoiceService.approve_invoice(db, invoice_id, None)
+    outcome = await InvoiceService.approve_invoice(db, invoice_id, None, system_reason="test")
     assert outcome["status"] == "posted"
     assert re.fullmatch(r"INV-\d{4}-\d{4}", outcome["reference"])
 

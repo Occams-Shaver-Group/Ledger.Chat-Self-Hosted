@@ -6,10 +6,33 @@ import uuid
 from datetime import datetime
 from typing import Literal, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, EmailStr, Field, field_validator
 
 ContactType = Literal["customer", "supplier", "both", "other"]
 ContactStatus = Literal["active", "archived"]
+
+#: RFC 5321 caps a forward path at 254 characters.
+EMAIL_MAX = 254
+
+
+def _check_email_text(value: Optional[str]) -> Optional[str]:
+    """Refuse header-injection shapes before the address parser sees them.
+
+    The field used to be a free ``str``: ``"a@b.com\\r\\nBcc: attacker@x"``
+    was accepted and stored, and any later consumer that put it in a mail
+    header (the scheduled-report mailer, a notification) carried the second
+    line with it.  CR/LF and every other control character is refused, as is
+    an over-long address; ``EmailStr`` then rejects the non-addresses.
+    """
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError("email must be a string")
+    if any(ord(character) < 32 or ord(character) == 127 for character in value):
+        raise ValueError("email must not contain control characters")
+    if len(value) > EMAIL_MAX:
+        raise ValueError(f"email must be at most {EMAIL_MAX} characters")
+    return value
 
 
 class ContactCreate(BaseModel):
@@ -39,9 +62,9 @@ class ContactCreate(BaseModel):
         max_length=255,
         description="Company / trading name",
     )
-    email: Optional[str] = Field(
+    email: Optional[EmailStr] = Field(
         default=None,
-        max_length=255,
+        max_length=EMAIL_MAX,
         description="Primary email address",
     )
     phone: Optional[str] = Field(
@@ -96,6 +119,11 @@ class ContactCreate(BaseModel):
         description="ISO 4217 currency code",
     )
 
+    @field_validator("email", mode="before")
+    @classmethod
+    def _email_is_header_safe(cls, value: Optional[str]) -> Optional[str]:
+        return _check_email_text(value)
+
 
 class ContactUpdate(BaseModel):
     """Schema for partial contact update. All fields optional."""
@@ -115,9 +143,9 @@ class ContactUpdate(BaseModel):
         max_length=255,
         description="Updated company name",
     )
-    email: Optional[str] = Field(
+    email: Optional[EmailStr] = Field(
         default=None,
-        max_length=255,
+        max_length=EMAIL_MAX,
         description="Updated email address",
     )
     phone: Optional[str] = Field(
@@ -171,6 +199,11 @@ class ContactUpdate(BaseModel):
         max_length=3,
         description="Updated currency code",
     )
+
+    @field_validator("email", mode="before")
+    @classmethod
+    def _email_is_header_safe(cls, value: Optional[str]) -> Optional[str]:
+        return _check_email_text(value)
 
 
 class ContactResponse(BaseModel):

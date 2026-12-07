@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import contextvars
 import logging
+import re
 import uuid
 from datetime import date, datetime, timezone
 from typing import Any
@@ -110,8 +111,112 @@ def _symbol() -> str:
     return symbol_for(_DISPLAY_CURRENCY.get())
 
 
+# ---------------------------------------------------------------------------
+# What a failed tool may say to the client
+# ---------------------------------------------------------------------------
+# A driver error keeps its DSN in the message ("connection to server at
+# 'db' …, password authentication failed for user …", a full
+# postgresql://user:secret@host/db URL), and a library ValueError keeps
+# whatever it was parsing. Both used to travel to the chat socket and the REST
+# answer verbatim, so a failed connection handed the client the database
+# credentials. The detail belongs in the log; the client gets one sentence.
+_GENERIC_TOOL_FAILURE = (
+    "The tool could not complete because of an internal error. "
+    "The details were written to the server log."
+)
+
+#: Credential-shaped fragments that may survive inside an otherwise
+#: user-facing refusal (a service error that wraps a lower-level one).
+_CREDENTIAL_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    # scheme://user:secret@host — a connection string's userinfo.
+    (
+        re.compile(r"(?i)([a-z][a-z0-9+.\-]*://)([^/\s:@]+):([^/\s@]+)@"),
+        r"\1\2:<redacted>@",
+    ),
+    # password=…, api_key: …, access_token=…
+    (
+        re.compile(
+            r"(?i)\b(password|passwd|secret|api[_-]?key|access[_-]?token"
+            r"|private[_-]?key|token)\b(\s*[=:]\s*)[^\s\"',;]+"
+        ),
+        r"\1\2<redacted>",
+    ),
+    (re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._\-]{8,}"), "Bearer <redacted>"),
+)
+
+
 class ToolExecutorError(Exception):
     """A tool execution failed at the service layer."""
+
+
+def redact_internal_detail(text: str) -> str:
+    """Strip credential-shaped fragments from text that may reach a client."""
+    for pattern, replacement in _CREDENTIAL_PATTERNS:
+        text = pattern.sub(replacement, text)
+    return text
+
+
+def client_error_message(exc: BaseException) -> str:
+    """What a chat/MCP client may be told about a failed tool call.
+
+    Two kinds of failure reach :meth:`ToolExecutor.execute`'s handler:
+
+    * a **product refusal** — ``ToolExecutorError``, or any error class the
+      service layer defines in ``src.services``.  These messages are written
+      for the person using the app ("no counterparty given", "multiple active
+      entities"), so they are kept — with any credential-shaped fragment
+      redacted, because a service may wrap a lower-level message.
+    * an **internal failure** — a SQLAlchemy/asyncpg/httpx/builtin error.  Its
+      text is an implementation detail and may contain a DSN or a secret, so
+      the client gets one generic sentence instead.
+
+    The caller logs ``exc`` with its traceback; nothing here is a substitute
+    for that.
+    """
+    module = type(exc).__module__ or ""
+    if module.startswith("src."):
+        message = redact_internal_detail(str(exc)).strip()
+        if message:
+            return message
+    return _GENERIC_TOOL_FAILURE
+
+
+async def _scoped_entity(
+    db: AsyncSession,
+    params: dict | None = None,
+) -> uuid.UUID | None:
+    """The book a scoped tool reads or writes; ambiguity is a refusal.
+
+    ``_active_entity_scope`` collapses "no active entity" and "several
+    active entities" to ``None``, which is correct for a display lookup but
+    wrong for a read/write scope: on a multi-company deployment it would
+    serve the caller the global, unscoped result — one company's book mixed
+    with another's. An explicit ``entity_id`` wins (and must name an ACTIVE
+    entity); otherwise exactly one active entity resolves; zero keeps the
+    legacy unscoped behaviour; more than one refuses instead of guessing.
+    """
+    from src.services.entity_service import (
+        AmbiguousEntityError,
+        EntityNotFoundError,
+        require_active_entity,
+        resolve_entity_scope,
+    )
+
+    explicit = (params or {}).get("entity_id")
+    if explicit:
+        try:
+            parsed = uuid.UUID(str(explicit))
+        except (TypeError, ValueError) as exc:
+            raise ToolExecutorError("entity_id must be a UUID") from exc
+        try:
+            await require_active_entity(db, parsed)
+        except EntityNotFoundError as exc:
+            raise ToolExecutorError(exc.message) from exc
+        return parsed
+    try:
+        return await resolve_entity_scope(db)
+    except AmbiguousEntityError as exc:
+        raise ToolExecutorError(exc.message) from exc
 
 
 # ---------------------------------------------------------------------------
@@ -184,21 +289,45 @@ def tool_access(skill_id: str) -> str:
 #: pair does — and this check is an authorisation boundary, so it runs
 #: regardless of ``PERMISSION_MODE`` (that switch governs the module matrix,
 #: not "may this role perform this act at all").
-_ADMIN_ONLY_TOOLS: frozenset[str] = frozenset({"report.schedule"})
+_ADMIN_ONLY_TOOLS: frozenset[str] = frozenset(
+    {
+        "report.schedule",
+        # A cutover is an administrative act, not bookkeeping: staging,
+        # committing or rolling back a migration batch replaces (or unwinds)
+        # a company's opening balances. ``tools:write`` is held by
+        # accountants, so without this the chat path let an accountant do it.
+        "migration.stage_bundle",
+        "migration.commit",
+        "migration.rollback",
+    }
+)
 _ADMIN_ROLES: frozenset[str] = frozenset({"owner", "admin"})
 
 
 # Tools whose handler takes the authenticated user as a third argument.
 # Everything that moves money is in here: the handler can then apply the
-# posting gate and attribute the draft (review finding 20).
+# posting gate and attribute the draft (review finding 20). ``memory.search``
+# is here because its results are per-user memory: the handler must be told
+# WHOSE memory to read, or it cannot scope the query at all.
 _USER_AWARE: set[str] = {
     "gl.record_expense",
     "gl.record_income",
     "gl.record_transfer",
     "gl.journal_entry",
+    # A reversal is a new posting; it needs the actor for the same approval
+    # gate every other posting passes.
+    "gl.undo_transaction",
+    "recon.create_and_match",
     "migration.commit",
     "migration.rollback",
+    "memory.search",
 }
+
+#: Reads that are still unsafe without an identity. A read cannot change the
+#: book, but ``memory.search`` reads a person's remembered conversations; with
+#: nobody behind the call there is no "whose" to scope to, and the Katra
+#: endpoint it talks to would answer with everyone's events.
+_IDENTITY_REQUIRED_READS: frozenset[str] = frozenset({"memory.search"})
 
 
 async def _post_with_approval(
@@ -351,8 +480,20 @@ class ToolExecutor:
         access = tool_access(skill_id)
 
         # A READ passes. It cannot change the book, and both doors to this
-        # executor already required a session.
+        # executor already required a session — except for the reads that are
+        # themselves personal data (M18): ``memory.search`` has no meaning
+        # without a caller, and an unscoped call reads every user's events.
         if access == "read":
+            if skill_id in _IDENTITY_REQUIRED_READS and user_id is None:
+                return {
+                    "success": False,
+                    "error": (
+                        f"{skill_id} reads the caller's own memory and needs "
+                        "an authenticated user; an anonymous call has no "
+                        "identity to scope the search to"
+                    ),
+                    "type": "unauthenticated_tool",
+                }
             return None
 
         # A write with nobody behind it is not attributable, and every money
@@ -500,7 +641,10 @@ class ToolExecutor:
             logger.exception("Tool %s failed: %s", skill_id, exc)
             failure: dict[str, Any] = {
                 "success": False,
-                "error": str(exc),
+                # The catalogued refusal keeps its text; anything internal —
+                # a driver error, a DSN, a library ValueError — becomes one
+                # generic sentence. The detail is in the log above.
+                "error": client_error_message(exc),
             }
             # A service refusal carries a stable type (``duplicate``,
             # ``approval_required``, ...); keep it on the answer so the chat
@@ -900,10 +1044,19 @@ async def _gl_list_transactions(db: AsyncSession, params: dict) -> Any:
     date_to = date.fromisoformat(params["end_date"]) if params.get("end_date") else None
     contact_id = uuid.UUID(params["contact_id"]) if params.get("contact_id") else None
     limit = int(params.get("limit", 50))
+    # The listing is one company's book. Without this the chat answered a
+    # multi-company deployment with every company's transactions summed
+    # together (and an ambiguous deployment is refused, not guessed).
+    entity_id = await _scoped_entity(db, params)
 
     from src.services.formatting import render_table
     items, total = await TransactionService.list_transactions(
-        db, date_from=date_from, date_to=date_to, contact_id=contact_id, limit=limit,
+        db,
+        date_from=date_from,
+        date_to=date_to,
+        contact_id=contact_id,
+        entity_id=entity_id,
+        limit=limit,
     )
     rows = []
     for t in items:
@@ -927,11 +1080,17 @@ async def _gl_transaction_detail(db: AsyncSession, params: dict) -> Any:
     from src.services.formatting import render_table
 
     tx_id = params.get("transaction_id") or params.get("ref")
+    # A detail read is scoped to one company's book: a row stamped with
+    # another entity (or the legacy NULL scope) is "not found", never a
+    # read that confirms the id exists elsewhere (Kolega H13).
+    entity_id = await _scoped_entity(db, params)
     tx = None
     if tx_id:
         # Try UUID first
         try:
-            tx = await TransactionService.get_transaction(db, uuid.UUID(str(tx_id)))
+            tx = await TransactionService.get_transaction(
+                db, uuid.UUID(str(tx_id)), entity_id=entity_id
+            )
         except (ValueError, TypeError):
             pass
         # Fallback: look up by reference string
@@ -939,6 +1098,8 @@ async def _gl_transaction_detail(db: AsyncSession, params: dict) -> Any:
             from src.models.transaction import Transaction
             from sqlalchemy import select
             stmt = select(Transaction).where(Transaction.reference == str(tx_id))
+            if entity_id is not None:
+                stmt = stmt.where(Transaction.entity_id == entity_id)
             result = await db.execute(stmt)
             tx = result.scalar_one_or_none()
     if tx is None:
@@ -968,9 +1129,53 @@ async def _gl_transaction_detail(db: AsyncSession, params: dict) -> Any:
     )
 
 
-async def _gl_undo_transaction(db: AsyncSession, params: dict) -> Any:
-    from src.services.transaction_service import TransactionService
-    reversed_tx = await TransactionService.reverse_transaction(db, uuid.UUID(params["transaction_id"]))
+async def _gl_undo_transaction(
+    db: AsyncSession, params: dict, user_id: uuid.UUID | None = None,
+) -> Any:
+    """Reverse a posted transaction — the same gate the REST route uses.
+
+    A reversal is a new journal entry, so it is a posting like any other:
+    the row is loaded with the request's entity scope (a row in another
+    company's book is "not found", never reversed), an invoice's journal is
+    refused because the invoice owns its lifecycle, and the posting gate must
+    be satisfied by the authenticated actor before anything is written.
+    """
+    from src.services.orchestrator import ensure_approved
+    from src.services.transaction_service import (
+        TransactionNotFoundError,
+        TransactionOwnedByInvoiceError,
+        TransactionService,
+    )
+
+    try:
+        tx_id = uuid.UUID(str(params["transaction_id"]))
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ToolExecutorError(
+            "gl.undo_transaction needs a transaction_id (the UUID of the "
+            "posted transaction to reverse)"
+        ) from exc
+
+    entity_id = await _scoped_entity(db, params)
+    original = await TransactionService.get_transaction(
+        db, tx_id, entity_id=entity_id
+    )
+    if original is None:
+        raise TransactionNotFoundError(tx_id)
+
+    invoice_id = await TransactionService._invoice_owner_id(db, tx_id)
+    if invoice_id is not None:
+        raise TransactionOwnedByInvoiceError(tx_id, invoice_id)
+
+    if user_id is None:
+        raise ToolExecutorError(
+            "gl.undo_transaction posts a reversing entry and needs an "
+            "authenticated user; the chat path cannot reverse anonymously"
+        )
+    await ensure_approved(db, tx_id, user_id)
+
+    reversed_tx = await TransactionService.reverse_transaction(
+        db, tx_id, entity_id=entity_id
+    )
     return TransactionService._transaction_to_response(reversed_tx).model_dump()
 
 
@@ -1065,15 +1270,106 @@ async def _contact_archive(db: AsyncSession, params: dict) -> Any:
 
 # ── Bank ─────────────────────────────────────────────────────────────
 
+#: Parameter names a caller may use to hand over statement BYTES. The tool
+#: never accepts a filesystem path: ``BankService`` takes uploaded content,
+#: and a path from an LLM is an SSRF/local-file probe, not an upload.
+_BANK_CONTENT_PARAMS = ("file_content_base64", "content_base64")
+_BANK_PATH_PARAMS = ("file_path", "path", "local_path")
+
+
+async def _bank_statement_bytes(db: AsyncSession, params: dict, tool: str) -> bytes:
+    """Resolve the statement content from the upload, never from disk.
+
+    Three accepted forms, in this order:
+
+    * ``file_content_base64`` / ``content_base64`` — the uploaded bytes,
+      base64-encoded (the gateway has no multipart channel).
+    * ``document_id`` — a document already stored through the upload route;
+      its bytes are read from the row (entity-scoped, not from the disk).
+    * anything naming a local path — refused outright. A traversal or an
+      absolute path is exactly the shape that used to reach
+      ``BankService.import_csv(file_content: bytes)`` as a string.
+    """
+    import base64
+    import binascii
+
+    for name in _BANK_PATH_PARAMS:
+        if params.get(name):
+            raise ToolExecutorError(
+                f"{tool} does not read local files; upload the statement and "
+                "pass its content as file_content_base64, or pass a "
+                "document_id from the upload route"
+            )
+
+    for name in _BANK_CONTENT_PARAMS:
+        encoded = params.get(name)
+        if encoded:
+            if not isinstance(encoded, str):
+                raise ToolExecutorError(
+                    f"{tool}: {name} must be a base64-encoded string"
+                )
+            try:
+                content = base64.b64decode("".join(encoded.split()), validate=True)
+            except (binascii.Error, ValueError) as exc:
+                raise ToolExecutorError(
+                    f"{tool}: {name} is not valid base64"
+                ) from exc
+            if not content:
+                raise ToolExecutorError(f"{tool}: the uploaded statement is empty")
+            return content
+
+    document_id = params.get("document_id")
+    if document_id:
+        from src.services.document_service import DocumentService
+
+        try:
+            parsed_id = uuid.UUID(str(document_id))
+        except (TypeError, ValueError) as exc:
+            raise ToolExecutorError(
+                f"{tool}: document_id is not a UUID"
+            ) from exc
+        entity_id, _currency = await _active_entity_scope(db)
+        document = await DocumentService.get_document_raw(
+            db, parsed_id, entity_id=entity_id
+        )
+        if document is None:
+            raise ToolExecutorError(
+                f"{tool}: document {document_id} was not found in this book"
+            )
+        content = getattr(document, "content", None)
+        if not content:
+            raise ToolExecutorError(
+                f"{tool}: document {document_id} has no stored content; "
+                "upload it again"
+            )
+        return content
+
+    raise ToolExecutorError(
+        f"{tool} needs the uploaded statement: pass file_content_base64, or a "
+        "document_id from the upload route. A local file path is not accepted."
+    )
+
+
 async def _bank_import_csv(db: AsyncSession, params: dict) -> Any:
     from src.services.bank_service import BankService
-    result = await BankService.import_csv(db, uuid.UUID(params["bank_account_id"]), params.get("file_path", ""))
+
+    content = await _bank_statement_bytes(db, params, "bank.import_csv")
+    result = await BankService.import_csv(
+        db,
+        uuid.UUID(params["bank_account_id"]),
+        content,
+        template_name=params.get("template_name"),
+    )
     return {"imported": result.get("imported", 0), "skipped": result.get("skipped", 0)}
 
 
 async def _bank_import_ofx(db: AsyncSession, params: dict) -> Any:
     from src.services.bank_service import BankService
-    result = await BankService.import_ofx(db, uuid.UUID(params["bank_account_id"]), params.get("file_path", ""))
+
+    content = await _bank_statement_bytes(db, params, "bank.import_ofx")
+    result = await BankService.import_ofx(
+        db, uuid.UUID(params["bank_account_id"]), content
+    )
     return {"imported": result.get("imported", 0), "skipped": result.get("skipped", 0)}
 
 
@@ -1163,15 +1459,89 @@ async def _recon_match(db: AsyncSession, params: dict) -> Any:
     return result.model_dump() if result else None
 
 
-async def _recon_create_and_match(db: AsyncSession, params: dict) -> Any:
+async def _recon_create_and_match(
+    db: AsyncSession, params: dict, user_id: uuid.UUID | None = None,
+) -> Any:
+    """Create the missing ledger entry and match it to a bank line.
+
+    ``create_and_match`` takes a ``CreateAndMatchRequest`` — both legs of the
+    entry — and the authenticated actor, not the four loose kwargs this
+    handler used to send (which raised ``TypeError`` on every call). The
+    caller may name both legs; with the registry's single ``account_id`` the
+    named account is the non-bank leg and the bank side is the book's Bank
+    asset account, exactly as ``gl.record_expense`` resolves its own bank leg.
+    """
+    from src.services.coa_service import CoaService
     from src.services.reconciliation_service import ReconciliationService
-    result = await ReconciliationService.create_and_match(
-        db, uuid.UUID(params["reconciliation_id"]),
-        uuid.UUID(params["bank_transaction_id"]),
-        description=params.get("description"),
-        amount=int(params.get("amount", 0)),
+    from src.validators.reconciliation import CreateAndMatchRequest
+
+    debit_account_id = params.get("debit_account_id")
+    credit_account_id = params.get("credit_account_id")
+    account_id = params.get("account_id")
+
+    if not debit_account_id or not credit_account_id:
+        if not account_id:
+            raise ToolExecutorError(
+                "recon.create_and_match needs the account to post the other "
+                "side of the entry to: pass account_id (with both "
+                "debit_account_id and credit_account_id when you know them)"
+            )
+        try:
+            named = uuid.UUID(str(account_id))
+        except (TypeError, ValueError) as exc:
+            raise ToolExecutorError("account_id must be a UUID") from exc
+        if debit_account_id:
+            credit_account_id = named
+        elif credit_account_id:
+            debit_account_id = named
+        else:
+            # Direction follows the money: a statement debit (money out) is
+            # expensed, a statement credit (money in) is income.
+            bank_tx_id = uuid.UUID(str(params["bank_transaction_id"]))
+            bank_tx = await ReconciliationService._get_bank_transaction(
+                db, bank_tx_id
+            )
+            amount = int(getattr(bank_tx, "amount", 0) or 0)
+            all_accounts = await CoaService.list_accounts(db)
+            bank_account = next(
+                (
+                    a
+                    for a in all_accounts
+                    if a.category == "Asset" and a.type == "Bank"
+                ),
+                None,
+            )
+            if bank_account is None:
+                raise ToolExecutorError(
+                    "No bank account found in the chart of accounts — add a "
+                    "Bank asset account before reconciling"
+                )
+            if amount < 0:
+                debit_account_id, credit_account_id = named, bank_account.id
+            else:
+                debit_account_id, credit_account_id = bank_account.id, named
+
+    try:
+        amount = int(params["amount"])
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ToolExecutorError(
+            "recon.create_and_match needs amount (positive pence)"
+        ) from exc
+
+    data = CreateAndMatchRequest(
+        bank_transaction_id=uuid.UUID(str(params["bank_transaction_id"])),
+        description=str(params.get("description") or "Reconciliation entry"),
+        debit_account_id=uuid.UUID(str(debit_account_id)),
+        credit_account_id=uuid.UUID(str(credit_account_id)),
+        amount=amount,
         vat_rate=params.get("vat_rate"),
-        account_id=uuid.UUID(params["account_id"]) if params.get("account_id") else None,
+    )
+    result = await ReconciliationService.create_and_match(
+        db,
+        uuid.UUID(str(params["reconciliation_id"])),
+        data,
+        user_id=user_id,
+        entity_id=await _scoped_entity(db, params),
     )
     return result.model_dump()
 
@@ -1263,6 +1633,9 @@ async def _invoice_list(db: AsyncSession, params: dict) -> Any:
         db,
         status=params.get("status", "all"),
         contact_id=uuid.UUID(params["contact_id"]) if params.get("contact_id") else None,
+        # The Invoices panel is one company's; the chat listing must be too.
+        # An ambiguous deployment is refused rather than shown every book.
+        entity_id=await _scoped_entity(db, params),
     )
     rows = []
     for inv in items:
@@ -1495,12 +1868,46 @@ async def _business_set_profile(db: AsyncSession, params: dict) -> Any:
 
 # ── Memory ─────────────────────────────────────────────────────────
 
-async def _memory_search(db: AsyncSession, params: dict) -> Any:
-    import httpx, os
+#: The identity a call with no authenticated user is scoped to. It is a
+#: namespace of its own, never the ABSENCE of one: Katra treats an omitted
+#: user_id as "everybody", so an unscoped read must not look like that.
+_MEMORY_ANONYMOUS_IDENTITY = "anonymous"
+
+
+async def _memory_search(
+    db: AsyncSession, params: dict, user_id: uuid.UUID | None = None,
+) -> Any:
+    """Search the caller's episodic memory, scoped to the caller.
+
+    The tool used to send ``?limit=N`` to Katra's episodic-events endpoint:
+    the query was ignored (every call returned recent events, ranked by
+    nothing) and, because the admin key is trusted, no ``user_id`` meant
+    every user's events. This now asks the memory-search endpoint, which
+    honours a keyword query, and always carries an identity — the ledger
+    user's uuid — so two users cannot see each other's history.
+
+    Without an identity the search is scoped to :data:`_MEMORY_ANONYMOUS_IDENTITY`,
+    an empty namespace, rather than to everyone. The executor additionally
+    refuses an unauthenticated ``memory.search`` before reaching here.
+    """
+    import os
+    from urllib.parse import urlencode
+
+    import httpx
+
     katra_url = os.getenv("KATRA_MCP_URL", "http://accounting-katra-server:3113")
-    admin_url = katra_url.replace("/mcp", "").replace(":3113", ":9013") + "/api/v1/memory/episodic/events"
-    query = params.get("query", "")
-    limit = int(params.get("limit", 5))
+    admin_url = (
+        katra_url.replace("/mcp", "").replace(":3113", ":9013")
+        + "/api/v1/admin/memory-search"
+    )
+    query = str(params.get("query") or "").strip()
+    try:
+        limit = max(1, min(int(params.get("limit", 5)), 50))
+    except (TypeError, ValueError):
+        limit = 5
+    scope = (
+        str(user_id) if user_id is not None else _MEMORY_ANONYMOUS_IDENTITY
+    )
     # No hardcoded credential (review finding 32): the key comes from the
     # environment. Unset means the tool is not configured — say so instead
     # of sending a guess to whatever host KATRA_MCP_URL points at.
@@ -1514,10 +1921,18 @@ async def _memory_search(db: AsyncSession, params: dict) -> Any:
                 "(or KATRA_API_KEY) in the API environment"
             ),
         }
+    parameters = urlencode(
+        [
+            ("limit", limit),
+            ("query", query),
+            ("collection", "episodic"),
+            ("user_id", scope),
+        ]
+    )
     try:
         async with httpx.AsyncClient(timeout=10) as client:
             resp = await client.get(
-                f"{admin_url}?limit={limit}",
+                f"{admin_url}?{parameters}",
                 headers={"Authorization": f"Bearer {katra_key}"},
             )
             resp.raise_for_status()
@@ -1526,12 +1941,24 @@ async def _memory_search(db: AsyncSession, params: dict) -> Any:
             return {
                 "found": len(results),
                 "events": [
-                    {"timestamp": e.get("timestamp",""), "content": e.get("content",""), "session_id": e.get("session_id","")}
+                    {
+                        "timestamp": e.get("timestamp", ""),
+                        "content": e.get("content", ""),
+                        "session_id": e.get("session_id", ""),
+                    }
                     for e in (results if isinstance(results, list) else [results])
                 ],
             }
     except Exception as exc:
-        return {"found": 0, "events": [], "error": str(exc)}
+        # The endpoint URL and the provider's error body are internal; the
+        # caller gets an empty result and one generic reason, the detail goes
+        # to the log (a transport error can echo the request, key included).
+        logger.warning("memory.search failed: %s", exc, exc_info=True)
+        return {
+            "found": 0,
+            "events": [],
+            "error": client_error_message(exc),
+        }
 
 
 # ── Reports ─────────────────────────────────────────────────────────
@@ -1767,9 +2194,11 @@ async def _report_run(db: AsyncSession, params: dict) -> Any:
     end_date = date.fromisoformat(params["end_date"]) if params.get("end_date") else date.today()
     as_at = date.fromisoformat(params["as_at_date"]) if params.get("as_at_date") else end_date
 
-    # One lookup per request; no entity (legacy) or an ambiguous deployment
-    # keeps today's unscoped behaviour.
-    entity_id, _ = await _active_entity_scope(db)
+    # One book per answer: the strict resolver refuses an ambiguous
+    # deployment instead of returning ``None`` and letting the report sum
+    # every company's postings together. Zero active entities keeps the
+    # legacy unscoped behaviour.
+    entity_id = await _scoped_entity(db, params)
 
     if report_type == "profit_and_loss":
         report = await ReportService.run_pl(
@@ -1886,17 +2315,34 @@ async def _migration_stage_bundle(db: AsyncSession, params: dict) -> Any:
     """Open a staged cutover batch and commit the batch row.
 
     ``entity_id`` is optional only when the deployment has exactly one active
-    entity: the scope helper collapses "none" and "several" to ``None``, and
-    guessing a company for a cutover is exactly what must not happen.
+    entity: several active entities is a refusal (the resolver does not guess
+    a book for a cutover), and an explicit id must name an active company.
     """
     from src.services.opening_item_service import OpeningItemService
     from src.validators.migration import MigrationBatchCreate
 
     supplied_entity = params.get("entity_id")
     if supplied_entity:
-        entity_id: uuid.UUID | None = uuid.UUID(str(supplied_entity))
+        try:
+            entity_id: uuid.UUID | None = uuid.UUID(str(supplied_entity))
+        except (TypeError, ValueError) as exc:
+            raise ToolExecutorError(
+                "migration.stage_bundle: entity_id must be a UUID"
+            ) from exc
+        # An explicit id must name an ACTIVE company: staging a cutover into
+        # a deleted/inactive book would create opening balances nobody can
+        # read. The resolver enforces the same rule for the implicit path.
+        from src.services.entity_service import (
+            EntityNotFoundError,
+            require_active_entity,
+        )
+
+        try:
+            await require_active_entity(db, entity_id)
+        except EntityNotFoundError as exc:
+            raise ToolExecutorError(exc.message) from exc
     else:
-        entity_id, _ = await _active_entity_scope(db)
+        entity_id = await _scoped_entity(db)
     if entity_id is None:
         raise ToolExecutorError(
             "migration.stage_bundle needs entity_id, or exactly one active "

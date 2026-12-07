@@ -586,6 +586,7 @@ async def test_create_and_match_success(
                 mock_db,
                 session_id=sample_session.id,
                 data=data,
+                user_id=uuid.uuid4(),
             )
 
             assert result.match_type == "new_entry"

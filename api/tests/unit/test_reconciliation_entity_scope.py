@@ -10,23 +10,30 @@ from __future__ import annotations
 
 import uuid
 from datetime import date, datetime, timezone
-from unittest.mock import AsyncMock, MagicMock
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
 from src.models.bank_account import BankAccount, BankTransaction
 from src.models.reconciliation import ReconciliationMatch, ReconciliationSession
 from src.models.transaction import Transaction
+from src.services.orchestrator import ApprovalRequiredError
 from src.services.reconciliation_service import (
     BankTransactionNotFoundError,
     ReconciliationService,
     ReconciliationServiceError,
+    SessionNotFoundError,
     TransactionNotFoundError,
 )
-from src.validators.reconciliation import CreateAndMatchRequest
+from src.validators.reconciliation import (
+    CreateAndMatchRequest,
+    ReconciliationMatchResponse,
+)
 
 ENTITY_A = uuid.uuid4()
 ENTITY_B = uuid.uuid4()
+USER_ID = uuid.uuid4()
 NOW = datetime(2026, 12, 6, 12, 0, 0, tzinfo=timezone.utc)
 
 
@@ -296,3 +303,131 @@ async def test_match_within_one_book_still_succeeds() -> None:
     assert match.match_type == "one_to_one"
     assert match.transaction_id == ledger.id
     assert line.status == "reconciled"
+
+
+# ---------------------------------------------------------------------------
+# create_and_match — request scope + the posting gate (financial-idor-approval)
+# ---------------------------------------------------------------------------
+
+
+def _create_data(line: BankTransaction) -> CreateAndMatchRequest:
+    return CreateAndMatchRequest(
+        bank_transaction_id=line.id,
+        description="Office supplies",
+        debit_account_id=uuid.uuid4(),
+        credit_account_id=uuid.uuid4(),
+        amount=5_000,
+    )
+
+
+@pytest.mark.asyncio
+async def test_create_and_match_refuses_a_session_from_another_entity() -> None:
+    """A session on company A's bank account is a 404 under company B's scope."""
+    account = _bank_account(ENTITY_A)
+    session = _session(account)
+    line = _bank_transaction(account)
+
+    db = AsyncMock()
+    db.get.return_value = account
+    db.execute.side_effect = [_result(session), _result(line)]
+
+    with pytest.raises(SessionNotFoundError):
+        await ReconciliationService.create_and_match(
+            db, session.id, _create_data(line), entity_id=ENTITY_B
+        )
+
+
+@pytest.mark.asyncio
+async def test_create_and_match_runs_the_posting_gate_before_posting() -> None:
+    """The entry a reconciliation creates is still a ledger posting.
+
+    At ef29aa0 create_and_match called ``post_transaction`` directly: a bank
+    line above the approval threshold produced a posted journal with no
+    approval request at all. The gate now runs with the authenticated actor.
+    """
+    account = _bank_account(ENTITY_A)
+    session = _session(account)
+    line = _bank_transaction(account)
+    created = SimpleNamespace(id=uuid.uuid4())
+    approval_id = uuid.uuid4()
+
+    db = AsyncMock()
+    db.get.side_effect = lambda model, pk, **kwargs: (
+        account if model is BankAccount else SimpleNamespace(currency="GBP")
+    )
+    db.execute.side_effect = [_result(session), _result(line)]
+
+    with patch(
+        "src.services.reconciliation_service.TransactionService.create_transaction",
+        new_callable=AsyncMock,
+        return_value=created,
+    ) as creating, patch(
+        "src.services.orchestrator.ensure_approved",
+        new_callable=AsyncMock,
+        side_effect=ApprovalRequiredError(approval_id),
+    ) as gate, patch(
+        "src.services.reconciliation_service.TransactionService.post_transaction",
+        new_callable=AsyncMock,
+    ) as posting:
+        with pytest.raises(ReconciliationServiceError) as exc_info:
+            await ReconciliationService.create_and_match(
+                db, session.id, _create_data(line), user_id=USER_ID
+            )
+
+    assert exc_info.value.status_code == 409
+    # The draft is created but never posted without the decision.
+    assert creating.await_args.kwargs["commit"] is False
+    assert gate.await_args.args[1] == created.id
+    assert gate.await_args.args[2] == USER_ID
+    posting.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_the_create_and_match_route_passes_actor_and_entity() -> None:
+    from httpx import ASGITransport, AsyncClient
+
+    from src.config.database import get_db
+    from src.index import app
+    from src.middleware.auth import get_current_user
+
+    match = ReconciliationMatchResponse(
+        id=uuid.uuid4(),
+        session_id=uuid.uuid4(),
+        bank_transaction_id=uuid.uuid4(),
+        transaction_id=uuid.uuid4(),
+        match_type="new_entry",
+        amount_difference=0,
+        created_at=NOW,
+    )
+    app.dependency_overrides[get_current_user] = lambda: SimpleNamespace(
+        id=USER_ID, role="bookkeeper", is_active=True
+    )
+    app.dependency_overrides[get_db] = lambda: SimpleNamespace()
+    try:
+        with patch.object(
+            ReconciliationService,
+            "create_and_match",
+            new_callable=AsyncMock,
+            return_value=match,
+        ) as calling:
+            async with AsyncClient(
+                transport=ASGITransport(app=app), base_url="http://test"
+            ) as client:
+                response = await client.post(
+                    f"/api/v1/reconciliation/{match.session_id}/create-and-match",
+                    params={"entity_id": str(ENTITY_A)},
+                    json={
+                        "bank_transaction_id": str(match.bank_transaction_id),
+                        "description": "Office supplies",
+                        "debit_account_id": str(uuid.uuid4()),
+                        "credit_account_id": str(uuid.uuid4()),
+                        "amount": 5_000,
+                    },
+                )
+    finally:
+        app.dependency_overrides.pop(get_current_user, None)
+        app.dependency_overrides.pop(get_db, None)
+
+    assert response.status_code == 201
+    assert calling.await_args.kwargs["user_id"] == USER_ID
+    assert calling.await_args.kwargs["entity_id"] == ENTITY_A

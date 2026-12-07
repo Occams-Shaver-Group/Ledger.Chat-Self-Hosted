@@ -43,10 +43,14 @@ class _Result:
         self._rows = list(rows)
 
     def scalar_one_or_none(self):
-        return self._scalar
+        if self._scalar is not None:
+            return self._scalar
+        return self._rows[0] if self._rows else None
 
     def scalar_one(self):
-        return self._scalar
+        if self._scalar is not None:
+            return self._scalar
+        return self._rows[0] if self._rows else None
 
     def scalars(self):
         return self
@@ -83,6 +87,23 @@ class _FakeSession:
         self.rolled_back = False
 
     async def execute(self, stmt):
+        # The route now resolves the request scope when ?entity_id= is
+        # omitted. Answer that lookup explicitly instead of letting it
+        # consume one of the canned reference/idempotency results.
+        sql = str(stmt)
+        if "FROM entities" in sql:
+            return _Result(rows=[self.entity])
+        # The route now loads the invoice (and its settlement) before the
+        # credit-note service runs; answer those lookups explicitly so they
+        # do not consume the reference/idempotency sequence.
+        if "FROM invoice_settlements" in sql:
+            return _Result(scalar=None)
+        if "FROM credit_notes" in sql and "count" in sql.lower():
+            return _Result(scalar=0)
+        if "FROM accounts" in sql:
+            return _Result(rows=self.accounts)
+        if "FROM transactions" in sql:
+            return _Result(scalar=None)
         self.execute_calls += 1
         if self.invoice.status != "draft":
             # credit note: 1) CN reference count, 2) idempotency, 3) accounts
@@ -101,6 +122,8 @@ class _FakeSession:
             return self.invoice
         if model is Transaction:
             return self.tx
+        if model is Account:
+            return next((a for a in self.accounts if a.id == pk), None)
         return self.entity
 
     def add(self, obj):

@@ -16,8 +16,13 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any, Callable
 
+from src.services import chat_gate_service
 from src.services.llm_router import LLMRouter
-from src.services.tool_executor import ToolExecutor
+from src.services.tool_executor import (
+    ToolExecutor,
+    client_error_message,
+    redact_internal_detail,
+)
 from src.services.skill_registry import SkillRegistry
 from src.services.instrument import log_event, new_correlation_id, get_correlation_id
 from src.services.prompt_assembler import assemble_system_prompt
@@ -320,6 +325,30 @@ class ChatService:
         on_tool_start: "Callable | None" = None,
     ) -> dict[str, Any]:
         cid = new_correlation_id()
+
+        # ── F66: the gate, before anything else ──────────────────────
+        # The orchestrator path screens every message; this pipeline (WS and
+        # REST chat) did not, so an instruction-shaped message went straight
+        # to the routing LLM and from there to the tool executor. The gate
+        # runs on the RAW user text — the app-generated [SYSTEM INSTRUCTION]
+        # prefixes below are ours and must never be what gets scored.
+        # Failure is closed: ChatGateError propagates to both routes.
+        if not isinstance(message, str) or not message.strip():
+            raise chat_gate_service.ChatGateError(
+                422, "invalid_message", "A chat message must be non-empty text."
+            )
+        if len(message) > chat_gate_service.MAX_MESSAGE_CHARS:
+            raise chat_gate_service.ChatGateError(
+                422,
+                "message_too_long",
+                (
+                    "This message is longer than "
+                    f"{chat_gate_service.MAX_MESSAGE_CHARS:,} characters; "
+                    "shorten it and try again."
+                ),
+            )
+        await chat_gate_service.screen_message(message)
+
         state = await self.get_conversation_state(session_id, user_id=user_id)
         history: list[dict[str, Any]] = state.get("history", [])
         context: dict[str, Any] = state.get("context", {})
@@ -412,8 +441,15 @@ class ChatService:
                 else:
                     tool_result = {"success": False, "error": "Database unavailable"}
             except Exception as exc:
+                # ``get_db`` failures carry the driver's message, DSN
+                # included. The traceback goes to the log; the tool result
+                # (which the socket echoes and the response prompt quotes)
+                # gets one generic sentence.
                 logger.exception("Tool %s failed", skill_id)
-                tool_result = {"success": False, "error": str(exc)}
+                tool_result = {
+                    "success": False,
+                    "error": client_error_message(exc),
+                }
 
             tc = {
                 "skill_id": skill_id, "params": params, "skill": skill,
@@ -498,7 +534,13 @@ class ChatService:
                 data_str = json.dumps(result_data, default=str)
                 parts.append(f"The user's request was successful. Tool result: {data_str[:8000]}")
             else:
-                parts.append(f"The user's request FAILED. Error: {tool_result.get('error', 'unknown')}")
+                # Defence in depth: the executor already sanitises, but this
+                # prompt is a second path to the client — never quote a
+                # credential-shaped fragment even if one arrives here.
+                detail = redact_internal_detail(
+                    str(tool_result.get("error", "unknown"))
+                )
+                parts.append(f"The user's request FAILED. Error: {detail}")
         elif "tool" in route_result:
             parts.append(f"The LLM selected tool '{route_result['tool']}' with params {route_result.get('params', {})} but it was not executed.")
         elif "response" in route_result:

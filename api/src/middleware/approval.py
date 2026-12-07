@@ -3,6 +3,14 @@
 Provides `require_approval` dependency that auto-approves small amounts
 and creates approval requests for amounts above the threshold.
 
+**NOT A LIVE ROUTE DEPENDENCY.** No router in ``api/src`` imports this module
+or names ``require_approval`` in a route signature; the only callers are the
+unit tests that pin its contract. It is retained as a vetted building block
+for a future approval-gated write, but nothing in the running application is
+gated by it today. Do not read its presence as "large writes require
+approval", and do not attach it to a route without an owner decision (the
+approval request would change that route's response contract to 202).
+
 The amount is read from the referenced record in the server's own database,
 inside the dependency. There is no parameter through which a route can supply
 money — not a literal, not a callback — so ``payload.total_amount`` cannot be
@@ -27,6 +35,11 @@ from src.services.approval_service import (
     ApprovalServiceError,
 )
 from src.validators.approval import ApprovalCreate
+
+#: This module is a building block, not a gate wired into the app. Any route
+#: that wants it must depend on ``require_approval`` explicitly; the flag is
+#: here so the fact is greppable and testable rather than folklore.
+IS_ROUTE_DEPENDENCY = False
 
 # ---------------------------------------------------------------------------
 # Threshold constants (imported from service for single source of truth)

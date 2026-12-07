@@ -11,12 +11,16 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import ipaddress
 import json
 import logging
 import os
+import re
+import socket
 import sys
 import time
 from pathlib import Path
+from urllib.parse import urlsplit
 from contextvars import ContextVar
 
 import httpx
@@ -41,7 +45,8 @@ if str(_API_SERVICES_DIR) not in sys.path:
 import llm_vault  # noqa: E402
 from currency import currency_for, format_money  # noqa: E402
 
-API_BASE_URL = os.getenv("API_BASE_URL", "http://accounting-api:8000")
+API_BASE_URL_DEFAULT = "http://accounting-api:8000"
+API_BASE_URL = os.getenv("API_BASE_URL", API_BASE_URL_DEFAULT)
 
 
 # ── Sandbox (F1) ───────────────────────────────────────────────────────────
@@ -99,10 +104,31 @@ app = FastAPI(title="Agentic Accounting Chat UI", version="0.2.0")
 _session_token_var: ContextVar[str] = ContextVar("aa_session_token", default="")
 _PUBLIC_PATHS = {"/", "/api/login", "/api/logout", "/api/health", "/favicon.ico"}
 
+#: A bug report is JSON with a bounded screenshot; the API caps the fields,
+#: but FastAPI would have parsed the whole body first. Refuse a declared
+#: oversize body before that parse (the per-route field caps still apply).
+_BUG_REPORT_MAX_BYTES = 4 * 1024 * 1024 + 64 * 1024
+
 
 @app.middleware("http")
 async def _require_session(request: Request, call_next):
     path = request.url.path
+    if path == "/api/bug-reports":
+        declared = request.headers.get("content-length")
+        if declared:
+            try:
+                size = int(declared)
+            except ValueError:
+                size = 0
+            if size > _BUG_REPORT_MAX_BYTES:
+                return JSONResponse(
+                    status_code=413,
+                    content={
+                        "status": "error",
+                        "type": "request_too_large",
+                        "message": "bug report is too large",
+                    },
+                )
     if path.startswith("/api/") and path not in _PUBLIC_PATHS:
         token = request.cookies.get("aa_session", "")
         if not token:
@@ -613,6 +639,113 @@ async def account():
 # ---------------------------------------------------------------------------
 # LLM Configuration — stored in memory, initialized from env
 # ---------------------------------------------------------------------------
+
+#: A provider URL is short. Longer input is not a provider URL.
+LLM_API_URL_MAX = 2048
+
+#: Names that are never a chat-completions provider, whatever DNS says.
+_BLOCKED_LLM_HOSTS = frozenset(
+    {
+        "localhost",
+        "localhost.localdomain",
+        "metadata",
+        "metadata.google.internal",
+        "metadata.goog",
+        "instance-data",
+        "instance-data.ec2.internal",
+        # Docker Desktop's aliases resolve to the operator's own machine.
+        "host.docker.internal",
+        "gateway.docker.internal",
+    }
+)
+
+#: Names under these suffixes are private-network names by definition:
+#: mDNS/avahi (``.local``) and the ICANN private-use TLD (``.internal``).
+_BLOCKED_LLM_SUFFIXES = (".localhost", ".local", ".internal")
+_CONTROL_OR_SPACE = re.compile(r"[\s\x00-\x1f\x7f]")
+
+
+def _llm_host_is_public(host: str) -> bool:
+    """False for loopback, private, link-local, metadata and single-label hosts."""
+    if not host.isascii():
+        # Normalise look-alike dots (U+3002 etc.) before classification; a
+        # name the codec cannot canonicalise is refused.
+        try:
+            host = host.encode("idna").decode("ascii")
+        except UnicodeError:
+            return False
+    if host in _BLOCKED_LLM_HOSTS or host.endswith(_BLOCKED_LLM_SUFFIXES):
+        return False
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        try:
+            # A resolver also accepts these legacy spellings; ``127.1`` and
+            # ``2130706433`` are loopback even though they are not dotted quads.
+            ipaddress.ip_address(socket.inet_aton(host))
+        except OSError:
+            # A single-label name is a compose/k8s service on this
+            # deployment's private network; a public provider has a
+            # registrable domain.
+            return "." in host
+    # The shared helper unwraps IPv4-mapped, NAT64 and IPv4-compatible IPv6:
+    # ``64:ff9b::127.0.0.1`` carries loopback in its low 32 bits.
+    return llm_vault.is_public_ip(host)
+
+
+def _validate_llm_api_url(raw: str) -> tuple[str | None, dict | None]:
+    """Refuse a runtime LLM endpoint that could reach this host or its network.
+
+    The settings modal writes a process global that every later prompt — and
+    the deployment's provider key — is sent to.  A self-hosted deployment may
+    still name a local provider through ``LLM_API_URL`` at start-up; a
+    RUNTIME change is validated here so it cannot point the process at
+    loopback, a private network, a link-local address or a cloud metadata
+    service (SSRF).
+    """
+    if not isinstance(raw, str):
+        return None, _invalid_api_url("api_url must be a string")
+    url = raw.strip()
+    if not url:
+        return None, _invalid_api_url("api_url must not be empty")
+    if len(url) > LLM_API_URL_MAX:
+        return None, _invalid_api_url("api_url is too long")
+    if _CONTROL_OR_SPACE.search(url):
+        return None, _invalid_api_url(
+            "api_url must not contain whitespace or control characters"
+        )
+    try:
+        parsed = urlsplit(url)
+        parsed.port  # noqa: B018 — raises on a malformed port
+    except ValueError:
+        return None, _invalid_api_url("api_url is not a valid URL")
+    if parsed.scheme not in ("http", "https"):
+        return None, _invalid_api_url("api_url must use http or https")
+    if not parsed.hostname:
+        return None, _invalid_api_url("api_url must name a host")
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        return None, _invalid_api_url("api_url must not carry credentials")
+    host = parsed.hostname.lower().rstrip(".")
+    if not _llm_host_is_public(host):
+        return None, _invalid_api_url(
+            "api_url must target a public host, not loopback, a private "
+            "network, a link-local address or a metadata service"
+        )
+    # Resolve the name and hold every answer to the same rule: a
+    # public-looking name (``127.0.0.1.nip.io``, ``localtest.me``) must not
+    # resolve onto this host or its network.  A resolver failure is not a
+    # refusal here — there is no address to trust yet, and the shared LLM
+    # transport re-checks at use (resolve-and-pin) before connecting.
+    protocol_port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    for address in llm_vault.resolve_addresses(host, protocol_port):
+        if not llm_vault.is_public_ip(address):
+            return None, _invalid_api_url(
+                "api_url resolves to a loopback, private, link-local or "
+                "metadata address"
+            )
+    return url, None
+
+
 LLM_CONFIG = {
     "api_url": os.getenv("LLM_API_URL", "https://api.deepseek.com/v1/chat/completions"),
     "model": os.getenv("LLM_MODEL", "deepseek-flash"),
@@ -647,13 +780,26 @@ async def get_llm_config():
 
 @app.post("/api/llm-config")
 async def update_llm_config(data: dict):
-    """Update LLM configuration; a key is refused while the vault owns it."""
+    """Update LLM configuration; a key is refused while the vault owns it.
+
+    ``api_url`` is validated before anything is applied: an administrator can
+    change where every later prompt and the provider key go, so the target
+    must be a public ``http(s)`` endpoint (no loopback, private network,
+    link-local address or metadata service). A refused value leaves the
+    previous configuration untouched.
+    """
     if _sandbox_mode():
         # F2 — global credentials are administration, not a demo action.
         return _sandbox_read_only()
     refusal = await _require_admin()
     if refusal is not None:
         return refusal
+    candidate_url = data.get("api_url")
+    if candidate_url:
+        validated_url, url_error = _validate_llm_api_url(candidate_url)
+        if url_error is not None:
+            return JSONResponse(status_code=400, content=url_error)
+        data = {**data, "api_url": validated_url}
     global LLM_CONFIG
     source = llm_vault.key_source()
     ignored: list[str] = []
@@ -666,17 +812,23 @@ async def update_llm_config(data: dict):
         LLM_CONFIG[field] = data[field]
     if source == "katra-vault":
         LLM_CONFIG["api_key"] = ""
-    # Push to accounting API so the LLM chat can use the new config
-    if LLM_CONFIG["api_key"] or LLM_CONFIG["api_url"] or LLM_CONFIG["model"]:
+    # Push to accounting API so the LLM chat can use the new config.  Only the
+    # fields THIS request supplied travel: an env-configured local provider URL
+    # (legitimate at start-up) must not be re-sent on a model-only save and
+    # refused there, and the key is not re-transmitted for no reason.
+    push = {
+        field: data[field]
+        for field in ("api_url", "model", "api_key")
+        if data.get(field)
+    }
+    if source == "katra-vault":
+        push.pop("api_key", None)
+    if push:
         try:
             async with httpx.AsyncClient(timeout=5.0) as client:
                 await client.post(
                     f"{API_BASE_URL}/api/v1/chat/llm-config",
-                    json={
-                        "api_url": LLM_CONFIG["api_url"],
-                        "model": LLM_CONFIG["model"],
-                        "api_key": LLM_CONFIG["api_key"],
-                    },
+                    json=push,
                     # The API route requires a signed-in user; without this the
                     # push is a 401 and the config never reaches the chat.
                     headers=_session_auth_headers(),
@@ -937,14 +1089,7 @@ async def _forward_orchestrator(
         else:
             resp = await client.post(url, json=body, params=params)
     except httpx.HTTPError as exc:
-        return JSONResponse(
-            status_code=502,
-            content={
-                "status": "error",
-                "type": "upstream_unreachable",
-                "message": f"Accounting API unreachable: {exc}",
-            },
-        )
+        return _admin_unreachable(exc)
     try:
         payload = resp.json()
     except ValueError:
@@ -1039,14 +1184,7 @@ async def orchestrator_document(request: Request):
             url, content=body, headers=headers, params=dict(request.query_params)
         )
     except httpx.HTTPError as exc:
-        return JSONResponse(
-            status_code=502,
-            content={
-                "status": "error",
-                "type": "upstream_unreachable",
-                "message": f"Accounting API unreachable: {exc}",
-            },
-        )
+        return _admin_unreachable(exc)
     try:
         payload = resp.json()
     except ValueError:
@@ -1118,14 +1256,7 @@ async def entities():
         client = _get_upstream_client()
         resp = await client.get(url)
     except httpx.HTTPError as exc:
-        return JSONResponse(
-            status_code=502,
-            content={
-                "status": "error",
-                "type": "upstream_unreachable",
-                "message": f"Accounting API unreachable: {exc}",
-            },
-        )
+        return _admin_unreachable(exc)
     try:
         payload = resp.json()
     except ValueError:
@@ -1276,14 +1407,67 @@ async def _admin_auth_headers() -> dict[str, str]:
     return {"Authorization": f"Bearer {token}"} if token else {}
 
 
+#: Anything that reads as an endpoint or host:port.  The client gets a reason,
+#: never the deployment's topology.
+_UPSTREAM_URLISH_RE = re.compile(r"\b[a-z][a-z0-9+.-]*://[^\s'\"<>]+", re.I)
+_UPSTREAM_HOST_RE = re.compile(
+    r"\b(?:accounting-api|localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\])(?::\d+)?\b",
+    re.I,
+)
+#: Any ``host:port``, whatever the deployment calls itself — not only the
+#: shipped names above.  Requires a dotted/bracketed/single-label host with a
+#: numeric port, so a reason such as ``connection refused`` survives.
+_UPSTREAM_BARE_HOSTPORT_RE = re.compile(
+    r"(?<![A-Za-z0-9_.-])(?:"
+    r"[A-Za-z0-9_.-]*[A-Za-z_][A-Za-z0-9_.-]*|"
+    r"\d{1,3}(?:\.\d{1,3}){3}|"
+    r"\[[0-9A-Fa-f:]+\]"
+    r"):\d{1,5}(?![0-9])",
+    re.I,
+)
+#: ``('[Errno 111] Connect call failed', ('172.18.0.5', 8000))`` — the
+#: tuple-form host/port that httpx reports on some connection errors.
+_UPSTREAM_TUPLE_RE = re.compile(r"\(\s*['\"][^'\"]+['\"]\s*,\s*\d{1,5}\s*\)")
+
+
+def _safe_transport_detail(exc: Exception) -> str:
+    """A bounded, URL-free summary of a transport failure.
+
+    The exception text is useful ("connection refused") but httpx subclasses
+    may embed the request URL; substituting every URL/host keeps the reason
+    while never publishing where this process sends its traffic.
+    """
+    detail = " ".join(str(exc).split())[:300]
+    detail = _UPSTREAM_URLISH_RE.sub("<upstream>", detail)
+    detail = _UPSTREAM_HOST_RE.sub("<upstream>", detail)
+    detail = _UPSTREAM_TUPLE_RE.sub("(<upstream>)", detail)
+    detail = _UPSTREAM_BARE_HOSTPORT_RE.sub("<upstream>", detail)
+    return detail or "transport failure"
+
+
 def _admin_unreachable(exc: httpx.HTTPError) -> JSONResponse:
-    """502 JSON for a transport failure reaching the accounting API."""
+    """502 JSON for a transport failure reaching the accounting API.
+
+    The full exception (including the internal base URL) is logged.  The
+    browser receives the reason only when the base URL is the shipped
+    default: any other base is deployment-specific (a host, a LAN address, a
+    port) and the exception text may embed it verbatim, so the message is
+    generic rather than scrubbed by a pattern that only knows the defaults.
+    """
+    logger.warning("Accounting API transport failure: %r", exc)
+    if API_BASE_URL.rstrip("/") == API_BASE_URL_DEFAULT:
+        message = (
+            "The accounting service is unreachable: "
+            f"{_safe_transport_detail(exc)}"
+        )
+    else:
+        message = "The accounting service is unreachable."
     return JSONResponse(
         status_code=502,
         content={
             "status": "error",
             "type": "upstream_unreachable",
-            "message": f"Accounting API unreachable: {exc}",
+            "message": message,
         },
     )
 
@@ -1751,14 +1935,7 @@ async def forward_formance_report(report_type: str, request: Request):
         client = _get_upstream_client()
         resp = await client.get(url, params=dict(request.query_params))
     except httpx.HTTPError as exc:
-        return JSONResponse(
-            status_code=502,
-            content={
-                "status": "error",
-                "type": "upstream_unreachable",
-                "message": f"Accounting API unreachable: {exc}",
-            },
-        )
+        return _admin_unreachable(exc)
     try:
         payload = resp.json()
     except ValueError:
@@ -1785,14 +1962,7 @@ async def forward_account_transactions(code: str, request: Request):
         client = _get_upstream_client()
         resp = await client.get(url, params=dict(request.query_params))
     except httpx.HTTPError as exc:
-        return JSONResponse(
-            status_code=502,
-            content={
-                "status": "error",
-                "type": "upstream_unreachable",
-                "message": f"Accounting API unreachable: {exc}",
-            },
-        )
+        return _admin_unreachable(exc)
     try:
         payload = resp.json()
     except ValueError:
@@ -1821,14 +1991,7 @@ async def forward_accounts_list(request: Request):
         client = _get_upstream_client()
         resp = await client.get(url, params=dict(request.query_params))
     except httpx.HTTPError as exc:
-        return JSONResponse(
-            status_code=502,
-            content={
-                "status": "error",
-                "type": "upstream_unreachable",
-                "message": f"Accounting API unreachable: {exc}",
-            },
-        )
+        return _admin_unreachable(exc)
     try:
         payload = resp.json()
     except ValueError:
@@ -1846,14 +2009,7 @@ async def forward_account_create(data: dict, request: Request):
             url, json=data, params=dict(request.query_params)
         )
     except httpx.HTTPError as exc:
-        return JSONResponse(
-            status_code=502,
-            content={
-                "status": "error",
-                "type": "upstream_unreachable",
-                "message": f"Accounting API unreachable: {exc}",
-            },
-        )
+        return _admin_unreachable(exc)
     try:
         payload = resp.json()
     except ValueError:
@@ -1869,14 +2025,7 @@ async def forward_account_update(account_id: str, data: dict):
         client = _get_upstream_client()
         resp = await client.patch(url, json=data)
     except httpx.HTTPError as exc:
-        return JSONResponse(
-            status_code=502,
-            content={
-                "status": "error",
-                "type": "upstream_unreachable",
-                "message": f"Accounting API unreachable: {exc}",
-            },
-        )
+        return _admin_unreachable(exc)
     try:
         payload = resp.json()
     except ValueError:
@@ -1892,14 +2041,7 @@ async def forward_account_delete(account_id: str):
         client = _get_upstream_client()
         resp = await client.delete(url)
     except httpx.HTTPError as exc:
-        return JSONResponse(
-            status_code=502,
-            content={
-                "status": "error",
-                "type": "upstream_unreachable",
-                "message": f"Accounting API unreachable: {exc}",
-            },
-        )
+        return _admin_unreachable(exc)
     try:
         payload = resp.json()
     except ValueError:
@@ -2087,10 +2229,16 @@ async def _llm_explain_books(pl: dict, bs: dict, currency: str) -> str:
         content = data["choices"][0]["message"]["content"]
         return str(content).strip()
     except (llm_vault.LLMTransportError, httpx.HTTPError) as exc:
-        raise _BooksLLMError(f"LLM API error: {exc}") from exc
-    except (KeyError, IndexError, TypeError, ValueError) as exc:
+        # The transport error names the provider URL (and with `llm_vault`
+        # possibly the broker's); it belongs in the log, not in the page.
+        logger.warning("LLM transport failure for /api/books: %r", exc)
         raise _BooksLLMError(
-            f"LLM returned an unexpected response format: {exc}"
+            "The language model is unreachable. Try again shortly."
+        ) from exc
+    except (KeyError, IndexError, TypeError, ValueError) as exc:
+        logger.warning("LLM returned an unusable answer: %r", exc)
+        raise _BooksLLMError(
+            "The language model returned an unusable answer."
         ) from exc
 
 
@@ -2124,14 +2272,7 @@ async def books(entity_id: str = ""):
         pl_resp = await client.get(pl_url, params=params)
         bs_resp = await client.get(bs_url, params=params)
     except httpx.HTTPError as exc:
-        return JSONResponse(
-            status_code=502,
-            content={
-                "status": "error",
-                "type": "upstream_unreachable",
-                "message": f"Accounting API unreachable: {exc}",
-            },
-        )
+        return _admin_unreachable(exc)
     if pl_resp.status_code != 200 or bs_resp.status_code != 200:
         return JSONResponse(
             status_code=502,
@@ -2164,14 +2305,7 @@ async def books(entity_id: str = ""):
     try:
         currency = await _entity_currency(client, entity_id)
     except httpx.HTTPError as exc:
-        return JSONResponse(
-            status_code=502,
-            content={
-                "status": "error",
-                "type": "upstream_unreachable",
-                "message": f"Accounting API unreachable: {exc}",
-            },
-        )
+        return _admin_unreachable(exc)
     if currency is None:
         return JSONResponse(
             status_code=502,
@@ -2193,12 +2327,13 @@ async def books(entity_id: str = ""):
             content={"status": "error", "type": "llm_error", "message": str(exc)},
         )
     except Exception as exc:  # noqa: BLE001 — never leak a traceback to the UI
+        logger.warning("LLM explanation failed: %r", exc, exc_info=True)
         return JSONResponse(
             status_code=502,
             content={
                 "status": "error",
                 "type": "llm_error",
-                "message": f"LLM explanation failed: {exc.__class__.__name__}: {exc}",
+                "message": "The explanation could not be generated.",
             },
         )
 

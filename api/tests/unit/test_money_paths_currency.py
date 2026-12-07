@@ -159,9 +159,15 @@ async def _create_and_match(
         "src.services.reconciliation_service.TransactionService.post_transaction",
         new_callable=AsyncMock,
         return_value=created,
-    ):
+    ), patch(
+        # The posting gate is not what these tests exercise; the anonymous
+        # service call here would otherwise be refused (F-approval).
+        "src.services.orchestrator.ensure_approved",
+        new_callable=AsyncMock,
+    ) as mock_gate:
         await ReconciliationService.create_and_match(db, session.id, data)
 
+    mock_gate.assert_awaited_once()
     return mock_create.await_args.args[1], mock_create.await_args.kwargs
 
 

@@ -75,7 +75,7 @@ async def _issued_invoice(world) -> Invoice:
             lines=[_line()],
         ),
     )
-    outcome = await InvoiceService.approve_invoice(world.db, created.id, None)
+    outcome = await InvoiceService.approve_invoice(world.db, created.id, None, system_reason="test")
     assert outcome["status"] == "posted"
     invoice = await world.db.get(Invoice, created.id)
     invoice.status = "sent"
@@ -304,7 +304,7 @@ async def test_an_invoice_issued_after_the_period_end_is_not_revalued(world) -> 
             lines=[_line()],
         ),
     )
-    await InvoiceService.approve_invoice(world.db, created.id, None)
+    await InvoiceService.approve_invoice(world.db, created.id, None, system_reason="test")
     invoice = await world.db.get(Invoice, created.id)
     invoice.status = "sent"
     await world.db.commit()

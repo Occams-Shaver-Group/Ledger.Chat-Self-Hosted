@@ -756,6 +756,8 @@ async def test_store_document_default_still_commits_for_f47_callers() -> None:
 async def test_pdf_route_reports_rendered_for_a_draft(world: SimpleNamespace) -> None:
     """A never-sent draft renders on demand and says so in the header."""
     invoice_id = world.invoice.id
+    world.invoice.entity_id = world.entity.id
+    await world.db.flush()
     app.dependency_overrides[get_db] = lambda: world.db
     try:
         transport = ASGITransport(app=app)
@@ -780,6 +782,8 @@ async def test_pdf_route_serves_the_archived_copy_after_send(
 ) -> None:
     """After send the route serves the stored bytes and says ``archived``."""
     invoice_id = world.invoice.id
+    world.invoice.entity_id = world.entity.id
+    await world.db.flush()
     await _approve(world)
     with patch(
         "src.services.invoice_service.render_pdf_bytes",

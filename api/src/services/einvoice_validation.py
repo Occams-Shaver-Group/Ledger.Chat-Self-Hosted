@@ -14,6 +14,7 @@ report says so.
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import threading
 import uuid
@@ -21,6 +22,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional
 
+from anyio import to_thread
 from lxml import etree
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -201,7 +203,19 @@ class EInvoiceValidationService:
         # exactly the invoices it exists to diagnose.
         document = await EInvoiceService.assemble(db, invoice_id, profile=profile)
         payload = EInvoiceService.render(document, syntax)
-        return cls.validate_payload(payload, syntax=syntax, profile=profile)
+
+        # XSD compilation/validation and the Saxon Schematron transform are
+        # CPU-bound and run for seconds on a real invoice.  Executed inline
+        # they blocked the event loop for every other request in the process;
+        # ``validate_payload`` is synchronous and thread-safe (its locks guard
+        # the shared schema/processor), so it runs in a worker thread while the
+        # loop keeps serving.  The route still awaits one coroutine and its
+        # answer is unchanged.
+        return await to_thread.run_sync(
+            functools.partial(
+                cls.validate_payload, payload, syntax=syntax, profile=profile
+            )
+        )
 
     @classmethod
     def validate_payload(

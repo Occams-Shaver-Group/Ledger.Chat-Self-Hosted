@@ -81,7 +81,7 @@ async def _issued_foreign_invoice(world, *, rate: str = "0.85") -> Invoice:
             lines=[_line()],
         ),
     )
-    outcome = await InvoiceService.approve_invoice(world.db, created.id, None)
+    outcome = await InvoiceService.approve_invoice(world.db, created.id, None, system_reason="test")
     assert outcome["status"] == "posted"
     invoice = await world.db.get(Invoice, created.id)
     # Issued, without rendering a PDF (WeasyPrint cannot run here).
@@ -198,7 +198,7 @@ async def test_a_same_currency_invoice_has_no_settlement(world) -> None:
             lines=[_line()],
         ),
     )
-    await InvoiceService.approve_invoice(world.db, created.id, None)
+    await InvoiceService.approve_invoice(world.db, created.id, None, system_reason="test")
     invoice = await world.db.get(Invoice, created.id)
     invoice.status = "sent"
     await world.db.commit()
@@ -365,7 +365,7 @@ async def test_a_cancelled_invoice_cannot_be_settled(world) -> None:
             lines=[_line()],
         ),
     )
-    await InvoiceService.approve_invoice(world.db, created.id, None)
+    await InvoiceService.approve_invoice(world.db, created.id, None, system_reason="test")
     invoice = await world.db.get(Invoice, created.id)
     await InvoiceService.cancel_invoice(world.db, invoice.id)
 

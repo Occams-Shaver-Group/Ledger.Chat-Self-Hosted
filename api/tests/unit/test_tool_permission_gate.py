@@ -170,3 +170,58 @@ def test_an_invalid_permission_mode_is_loud(monkeypatch: pytest.MonkeyPatch) -> 
     monkeypatch.setenv("PERMISSION_MODE", "warn")
     with pytest.raises(ValueError):
         permissions.permission_mode()
+
+
+# ---------------------------------------------------------------------------
+# M23 — migration administration is owner/admin, not bookkeeping
+# ---------------------------------------------------------------------------
+
+MIGRATION_ADMIN_TOOLS = [
+    "migration.stage_bundle",
+    "migration.commit",
+    "migration.rollback",
+]
+
+
+@pytest.mark.parametrize("skill", MIGRATION_ADMIN_TOOLS)
+@pytest.mark.asyncio
+async def test_an_accountant_cannot_run_a_migration_admin_tool(skill: str) -> None:
+    """Staging, committing or rolling back a cutover replaces (or unwinds)
+    a company's opening balances. ``tools:write`` alone must not permit it."""
+    refusal = await _gate(_db(), skill, user_id=uuid.uuid4(), role="accountant")
+
+    assert refusal is not None
+    assert refusal["success"] is False
+    assert refusal["type"] == "permission_denied"
+    assert "owner or admin" in refusal["error"]
+
+
+@pytest.mark.parametrize("skill", MIGRATION_ADMIN_TOOLS)
+@pytest.mark.asyncio
+async def test_an_owner_may_run_a_migration_admin_tool(skill: str) -> None:
+    refusal = await _gate(_db("owner"), skill, user_id=uuid.uuid4(), role="owner")
+    assert refusal is None
+
+
+@pytest.mark.parametrize("skill", MIGRATION_ADMIN_TOOLS)
+@pytest.mark.asyncio
+async def test_a_viewer_cannot_run_a_migration_admin_tool(skill: str) -> None:
+    """The stronger admin rule must not replace the ordinary write gate."""
+    refusal = await _gate(_db("viewer"), skill, user_id=uuid.uuid4(), role="viewer")
+    assert refusal["type"] == "permission_denied"
+
+
+@pytest.mark.asyncio
+async def test_off_mode_does_not_disable_the_admin_rule(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """PERMISSION_MODE=off switches off the module matrix, not "may this
+    role perform this act at all"."""
+    monkeypatch.setenv("PERMISSION_MODE", "off")
+    refusal = await _gate(
+        _db("accountant"),
+        "migration.commit",
+        user_id=uuid.uuid4(),
+        role="accountant",
+    )
+    assert refusal["type"] == "permission_denied"

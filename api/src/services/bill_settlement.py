@@ -220,9 +220,27 @@ class BillSettlementService:
         db: AsyncSession,
         bill_id: uuid.UUID,
         data: BillSettle,
+        *,
+        user_id: Optional[uuid.UUID] = None,
+        entity_id: Optional[uuid.UUID] = None,
     ) -> BillSettlementResponse:
-        """Settle a foreign supplier bill in full and post the difference."""
+        """Settle a foreign supplier bill in full and post the difference.
+
+        ``user_id`` is the authenticated actor: the settlement creates and
+        posts a payment journal, so it passes the same approval gate
+        (``ensure_approved``) as every other posting path. ``entity_id`` is
+        the request's book scope: a bill stamped with another company is a
+        404, and a settlement can never pay one company's bill from another
+        company's bank account.
+        """
         bill = await cls._load_bill(db, bill_id)
+
+        if entity_id is not None and bill.entity_id != entity_id:
+            raise BillSettlementError(
+                f"No bill {bill_id} exists in this entity's book.",
+                status_code=404,
+                error_type="bill_not_found",
+            )
 
         # Identity first (contract A.4 step 2), then the stored allocation:
         # a reversed or malformed journal reports what is wrong with it, not
@@ -430,6 +448,47 @@ class BillSettlementService:
             ) from exc
 
         if payment.status == "draft":
+            # The settlement payment is a ledger posting; the threshold gate
+            # applies to it exactly as it does to any other entry. There is
+            # no "it is only the cash side" exemption: a large payment out of
+            # the bank is the kind of movement the gate exists to review.
+            from src.services.orchestrator import (
+                ApprovalRequiredError,
+                CounterpartyRequiredError,
+                DuplicateDocumentError,
+                SystemActorRequiredError,
+                ensure_approved,
+            )
+
+            try:
+                await ensure_approved(db, payment.id, user_id)
+            except ApprovalRequiredError as exc:
+                raise BillSettlementError(
+                    f"the settlement payment needs approval request "
+                    f"{exc.approval_id} to be approved before it can post. "
+                    f"The payment draft {payment.id} is stored; approve it "
+                    "and settle again.",
+                    status_code=409,
+                    error_type="approval_required",
+                ) from exc
+            except SystemActorRequiredError as exc:
+                raise BillSettlementError(
+                    str(exc),
+                    status_code=409,
+                    error_type="system_actor_required",
+                ) from exc
+            except CounterpartyRequiredError as exc:
+                raise BillSettlementError(
+                    str(exc),
+                    status_code=exc.status_code,
+                    error_type="counterparty_required",
+                ) from exc
+            except DuplicateDocumentError as exc:
+                raise BillSettlementError(
+                    str(exc),
+                    status_code=exc.status_code,
+                    error_type="duplicate_document",
+                ) from exc
             try:
                 await TransactionService.post_transaction(
                     db, payment.id, entity_id=entity_id
@@ -467,8 +526,16 @@ class BillSettlementService:
 
     @staticmethod
     async def get_settlement(
-        db: AsyncSession, bill_id: uuid.UUID
+        db: AsyncSession,
+        bill_id: uuid.UUID,
+        *,
+        entity_id: Optional[uuid.UUID] = None,
     ) -> Optional[BillSettlementResponse]:
+        """The stored allocation for a bill, or None.
+
+        ``entity_id`` is the request's book scope: an allocation stamped with
+        another company reads as absent, not as a cross-book disclosure.
+        """
         row = (
             await db.execute(
                 select(BillSettlement).where(
@@ -477,5 +544,7 @@ class BillSettlementService:
             )
         ).scalar_one_or_none()
         if row is None:
+            return None
+        if entity_id is not None and row.entity_id != entity_id:
             return None
         return _to_response(row)

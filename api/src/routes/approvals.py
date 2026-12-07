@@ -67,8 +67,24 @@ async def create_approval(
 
     A request with no ``transaction_id``/``invoice_id``/``vat_return_id``
     has no row to read an amount from; it keeps the caller's
-    ``threshold_amount`` as an explicit policy exception.
+    ``threshold_amount`` as an explicit policy exception. Kolega APR-3: that
+    exception is owner/admin only — otherwise any authenticated user could
+    mint an approval for an arbitrary amount (and, at level 1, decide it).
+    The internal posting gate and orchestrator call the service directly with
+    no ``actor`` and are unaffected.
     """
+    linked = any(
+        ident is not None
+        for ident in (data.transaction_id, data.invoice_id, data.vat_return_id)
+    )
+    if not linked and current_user.role not in ("owner", "admin"):
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                "an approval request that names no transaction, invoice or "
+                "VAT return may only be raised by an owner or admin"
+            ),
+        )
     try:
         return await ApprovalService.create_request(
             db,
@@ -142,8 +158,15 @@ async def get_approval(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> ApprovalResponse:
-    """Return an approval request with all its steps."""
-    result = await ApprovalService.get_request(db, approval_id)
+    """Return an approval request with all its steps.
+
+    Kolega APR-1: the detail is scoped to the requester, an approver of the
+    request, a role that may decide its current level, or owner/admin; anyone
+    else answers 404 (never the row's amount or comment).
+    """
+    result = await ApprovalService.get_request(
+        db, approval_id, actor=current_user
+    )
     if result is None:
         raise HTTPException(
             status_code=404,

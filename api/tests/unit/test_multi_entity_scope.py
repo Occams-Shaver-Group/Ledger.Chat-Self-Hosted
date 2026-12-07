@@ -427,7 +427,7 @@ async def test_approve_entry_uses_tx_entity_ledger_and_scoped_parity(
             AsyncMock(return_value="main"),
         ) as mock_active_ledger,
     ):
-        result = await approve_entry(db, draft.id)
+        result = await approve_entry(db, draft.id, system_reason="test")
 
     assert result.parity_ok is True
     mock_active_ledger.assert_not_awaited()
@@ -465,7 +465,7 @@ async def test_approve_entry_explicit_entity_id_overrides_parity_scope(
             AsyncMock(return_value=parity),
         ) as mock_parity,
     ):
-        await approve_entry(db, draft.id, entity_id=ENTITY_B)
+        await approve_entry(db, draft.id, entity_id=ENTITY_B, system_reason="test")
 
     # The route's resolved scope is passed through and wins for parity.
     assert mock_parity.await_args.kwargs["entity_id"] == ENTITY_B
@@ -482,7 +482,7 @@ async def test_approve_entry_rejects_a_mismatched_entity_scope(monkeypatch) -> N
     db.execute.side_effect = [make_result(scalar=draft)]
 
     with pytest.raises(EntityScopeMismatchError):
-        await approve_entry(db, draft.id, entity_id=ENTITY_B)
+        await approve_entry(db, draft.id, entity_id=ENTITY_B, system_reason="test")
 
 
 @pytest.mark.asyncio
@@ -509,7 +509,7 @@ async def test_approve_entry_null_entity_scope_is_null(monkeypatch) -> None:
             AsyncMock(return_value=parity),
         ) as mock_parity,
     ):
-        result = await approve_entry(db, draft.id)
+        result = await approve_entry(db, draft.id, system_reason="test")
 
     assert result.parity_ok is True
     assert mock_parity.await_args.args[1] == "main"
@@ -1060,7 +1060,7 @@ async def test_approve_entry_unknown_entity_raises(monkeypatch) -> None:
     ]
 
     with pytest.raises(EntityNotFoundError):
-        await approve_entry(db, draft.id)
+        await approve_entry(db, draft.id, system_reason="test")
 
 
 @pytest.mark.asyncio

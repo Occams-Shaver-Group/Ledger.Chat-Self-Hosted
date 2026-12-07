@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import uuid
 from typing import Optional
 
@@ -30,6 +31,8 @@ from src.validators.vat import (
 )
 
 router = APIRouter(prefix="/api/v1/vat", tags=["VAT"])
+
+logger = logging.getLogger(__name__)
 
 
 async def _resolve_scope(
@@ -62,6 +65,15 @@ async def _resolve_scope(
             await require_active_entity(db, entity_id)
         except EntityNotFoundError as exc:
             raise HTTPException(status_code=exc.status_code, detail=exc.message)
+        except Exception as exc:  # noqa: BLE001 — never fail open
+            logger.exception("VAT explicit entity lookup failed")
+            raise HTTPException(
+                status_code=503,
+                detail=(
+                    "Entity scope could not be resolved; refusing an "
+                    "unscoped VAT request"
+                ),
+            ) from exc
         return entity_id
 
     try:
@@ -74,11 +86,25 @@ async def _resolve_scope(
         # deployment, where NULL is the only book) from "companies exist but
         # all are inactive" (where NULL is nobody's book).  Refuse the
         # second: retrieving it unscoped is the M29 leak.
+        #
+        # FAIL CLOSED (Kolega VAT-2): if the probe itself cannot answer — the
+        # database is down, the entities table is unreadable — the request is
+        # refused with a 503. The old code treated "I could not check" as "no
+        # companies exist" and served an unscoped book.
         try:
             result = await db.execute(select(Entity.id).limit(1))
-            entity_rows_exist = result.scalars().first() is not None
-        except Exception:  # noqa: BLE001 — a schema without the table is legacy
-            entity_rows_exist = False
+            entity_rows_exist = bool(result.scalars().all())
+        except Exception as exc:  # noqa: BLE001 — surface, never fail open
+            logger.exception(
+                "VAT entity scope probe failed; refusing unscoped request"
+            )
+            raise HTTPException(
+                status_code=503,
+                detail=(
+                    "Entity scope could not be resolved; refusing an "
+                    "unscoped VAT request"
+                ),
+            ) from exc
         if entity_rows_exist:
             raise HTTPException(
                 status_code=409,
@@ -241,6 +267,11 @@ async def calculate_return(
         raise HTTPException(status_code=exc.status_code, detail=exc.message)
     except VatReturnExistsError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message)
+    except VatServiceError as exc:
+        # A filed return refuses recalculation (409): HMRC's record must not
+        # be overwritten by a local recalculation without an authorised
+        # correction. The base class last maps it instead of a 500.
+        raise HTTPException(status_code=exc.status_code, detail=exc.message)
 
 
 # ---------------------------------------------------------------------------
@@ -272,7 +303,16 @@ async def get_return(
 ) -> VatReturnResponse:
     """Return a single VAT return with its 9-box figures."""
     scope = await _resolve_scope(db, entity_id)
-    vat_return = await VatService.get_return(db, return_id, entity_id=scope)
+    try:
+        vat_return = await VatService.get_return(
+            db, return_id, entity_id=scope
+        )
+    except VatServiceError as exc:
+        # A return detached from its period's company is refused (409),
+        # never served with figures that belong to another book.
+        raise HTTPException(
+            status_code=exc.status_code, detail=exc.message
+        ) from exc
     if vat_return is None:
         raise HTTPException(
             status_code=404,
@@ -320,6 +360,8 @@ async def get_audit_trail(
     except VatReturnNotFoundError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message)
     except VatPeriodNotFoundError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message)
+    except VatServiceError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message)
 
 

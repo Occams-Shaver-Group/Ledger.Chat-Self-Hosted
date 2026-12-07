@@ -202,6 +202,92 @@ async def _resolve_entity(
         return None
 
 
+async def _validate_explicit_entity(
+    db: AsyncSession,
+    entity_id: uuid.UUID,
+) -> uuid.UUID:
+    """An explicitly named company must exist AND be active (Kolega RPT-1)."""
+    try:
+        entity = await db.get(Entity, entity_id)
+    except Exception as exc:  # noqa: BLE001 — fail closed
+        raise ReportServiceError(
+            "Entity scope could not be resolved; refusing an unscoped "
+            "report",
+            status_code=503,
+        ) from exc
+    if entity is None or not getattr(entity, "is_active", False):
+        error = ReportServiceError(
+            "entity not found or inactive", status_code=404
+        )
+        error.code = "entity_not_found"  # type: ignore[attr-defined]
+        raise error
+    return entity_id
+
+
+async def _require_report_scope(
+    db: AsyncSession,
+    entity_id: Optional[uuid.UUID],
+) -> Optional[uuid.UUID]:
+    """The company a report request may read, or ``None`` for the legacy book.
+
+    Kolega RPT-1: an ``entity_id`` in the request body was never checked
+    against the caller's scope. It is now authoritative-but-validated:
+
+    * explicit ``entity_id`` → must exist AND be active (404 ``entity_not_found``);
+    * omitted → the single active entity (409 when several are active);
+    * companies exist but none is active → 409 (an unattributed report would
+      read no active company's book);
+    * no company rows at all → ``None``, the legacy single-ledger scope;
+    * a store that cannot answer → 503. "I could not check" is never
+      "unscoped", which is what would pool every company's transactions.
+
+    Returning the RESOLVED id (not the raw body value) is what closes the
+    unscoped all-companies report for an ordinary single-entity deployment.
+    """
+    from sqlalchemy.exc import OperationalError, ProgrammingError
+
+    from src.services.entity_service import AmbiguousEntityError
+
+    if entity_id is not None:
+        return await _validate_explicit_entity(db, entity_id)
+
+    try:
+        from src.services.entity_service import get_active_entity
+
+        active = await get_active_entity(db)
+    except AmbiguousEntityError as exc:
+        raise ReportServiceError(exc.message, status_code=409) from exc
+    except Exception as exc:  # noqa: BLE001 — fail closed
+        raise ReportServiceError(
+            "Entity scope could not be resolved; refusing an unscoped report",
+            status_code=503,
+        ) from exc
+
+    if active is not None:
+        return active.id
+
+    # "No active entity" and "no companies at all" are different facts. Only
+    # the second is the legacy deployment; the first must not read an
+    # unattributed book. A pre-F11 schema has no entities table and is the
+    # legacy deployment too.
+    try:
+        rows = (await db.execute(select(Entity.id).limit(1))).scalars().all()
+    except (ProgrammingError, OperationalError):
+        return None
+    except Exception as exc:  # noqa: BLE001 — fail closed
+        raise ReportServiceError(
+            "Entity scope could not be resolved; refusing an unscoped report",
+            status_code=503,
+        ) from exc
+    if rows:
+        raise ReportServiceError(
+            "No active entity — every company is inactive; an explicit "
+            "active entity_id is required",
+            status_code=409,
+        )
+    return None
+
+
 def _presentation_facts(entity: Optional[Entity]) -> tuple[str, str]:
     """Return ``(framework, basis)`` the report states, with legacy defaults."""
     framework = getattr(entity, "framework", None)
@@ -436,8 +522,10 @@ class ReportService:
         """Fetch all posted transactions with postings, accounts, and VAT lines
         within the given date range.
 
-        ``entity_id`` (Contract F20) scopes the query to one entity's rows;
-        ``None`` keeps the legacy unfiltered query.
+        ``entity_id`` (Contract F20) scopes the query to one entity's rows.
+        ``None`` means the LEGACY NULL book, not "no filter": an unscoped
+        deployment's rows are the ones with no company, and a report must
+        never sum every company's book into one statement.
         """
         stmt = (
             select(Transaction)
@@ -461,7 +549,9 @@ class ReportService:
             )
             .order_by(Transaction.effective_date)
         )
-        if entity_id is not None:
+        if entity_id is None:
+            stmt = stmt.where(Transaction.entity_id.is_(None))
+        else:
             stmt = stmt.where(Transaction.entity_id == entity_id)
         result = await db.execute(stmt)
         return list(result.scalars().all())
@@ -474,8 +564,9 @@ class ReportService:
     ) -> list[Transaction]:
         """Fetch all posted transactions up to the given date for balance sheet.
 
-        ``entity_id`` (Contract F20) scopes the query to one entity's rows;
-        ``None`` keeps the legacy unfiltered query.
+        ``entity_id`` (Contract F20) scopes the query to one entity's rows.
+        ``None`` means the LEGACY NULL book, never "every company" — a
+        balance sheet must not pool two companies' postings.
         """
         stmt = (
             select(Transaction)
@@ -490,7 +581,9 @@ class ReportService:
                 ) <= as_of_date,
             )
         )
-        if entity_id is not None:
+        if entity_id is None:
+            stmt = stmt.where(Transaction.entity_id.is_(None))
+        else:
             stmt = stmt.where(Transaction.entity_id == entity_id)
         result = await db.execute(stmt)
         return list(result.scalars().all())
@@ -1269,7 +1362,11 @@ class ReportService:
             )
             .order_by(Transaction.effective_date)
         )
-        if entity_id is not None:
+        if entity_id is None:
+            # The legacy NULL book only: an unscoped report must not age
+            # every company's payables in one list.
+            stmt = stmt.where(Transaction.entity_id.is_(None))
+        else:
             stmt = stmt.where(Transaction.entity_id == entity_id)
         result = await db.execute(stmt)
         transactions = list(result.scalars().all())
@@ -1438,13 +1535,39 @@ class ReportService:
     async def run(
         db: AsyncSession,
         data: ReportRunRequest,
+        *,
+        require_entity_scope: bool = False,
     ) -> ReportRunResponse:
         """Run any report by template_name.
 
         Dispatches to the appropriate sub-method based on template_name.
+
+        ``require_entity_scope`` (Kolega RPT-1) is the HTTP door's contract:
+        an omitted ``entity_id`` must resolve the single active company and
+        refuse ambiguity (409) or an unreadable store (503). Without it — the
+        scheduler path — an explicit id is still validated, but an omitted
+        one keeps the legacy unscoped behaviour (F63-6 H3).
         """
         # Stage 1: validate
         ReportService._validate_params(data)
+
+        # Kolega RPT-1 — the body's entity_id is a claim, not a scope: validate
+        # it here, and dispatch with the resolved value.
+        #
+        # ``require_entity_scope`` is what the HTTP route passes: an omitted
+        # id must resolve the single active company (and refuse ambiguity /
+        # an unreadable store) instead of pooling every company's book. The
+        # scheduler resolves the entity itself and deliberately KEEPS the
+        # legacy unscoped run when none or several are active (F63-6 H3), so
+        # it calls with the default and only the explicit id is validated.
+        if require_entity_scope:
+            scope = await _require_report_scope(db, data.entity_id)
+        elif data.entity_id is not None:
+            scope = await _validate_explicit_entity(db, data.entity_id)
+        else:
+            scope = None
+        if scope != data.entity_id:
+            data = data.model_copy(update={"entity_id": scope})
 
         template_name = data.template_name
 

@@ -104,6 +104,18 @@ class AmbiguousEntityError(EntityServiceError):
         self.active_ids = active_ids or []
 
 
+class NoActiveEntityError(EntityServiceError):
+    """Company rows exist but none is active — fail closed, never unscoped."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            "No active entity: activate or select an entity before reading "
+            "or writing this resource",
+            status_code=409,
+            error_type="no_active_entity",
+        )
+
+
 class EntityService:
     """Stateless service for Entity CRUD."""
 
@@ -534,6 +546,31 @@ async def resolve_entity_scope(
         )
         return None
     return active.id if active is not None else None
+
+
+async def resolve_required_entity_scope(
+    db: AsyncSession,
+    entity_id: Optional[uuid.UUID] = None,
+) -> Optional[uuid.UUID]:
+    """Resolve a scope for a resource route, failing closed.
+
+    ``resolve_entity_scope`` deliberately returns None for a deployment with
+    no company at all (legacy global book). It also returns None when every
+    company row is inactive — but in that state a route must not fall through
+    to an unscoped read/write that can reach an entity-owned row. Distinguish
+    the two: any company row at all means the caller must activate/select one.
+    """
+    scope = await resolve_entity_scope(db, entity_id)
+    if scope is not None:
+        return scope
+    try:
+        existing = await db.execute(select(Entity.id).limit(1))
+        row = existing.scalar_one_or_none()
+    except Exception:  # noqa: BLE001 — same best-effort rule as the resolver
+        return None
+    if isinstance(row, (uuid.UUID, str)):
+        raise NoActiveEntityError()
+    return None
 
 
 async def require_active_entity(

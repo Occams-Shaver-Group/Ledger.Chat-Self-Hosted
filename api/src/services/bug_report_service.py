@@ -19,6 +19,7 @@ problem: it is a disclosure.
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import os
 import re
@@ -214,15 +215,34 @@ def _redacted_meta_value(value: Any, *, limit: Optional[int] = None) -> Any:
     return text
 
 
+#: Deployment secret for the PUBLIC reporter identifier.  A bare SHA-256 of an
+#: email address is reversible by dictionary attack (the address space of work
+#: emails is small), so an unsalted digest is still a personal identifier.  The
+#: key lives only in the deployment; with it unset the field is omitted
+#: entirely rather than published unsalted.
+REPORTER_HMAC_ENV = "BUG_REPORT_REPORTER_SECRET"
+
+
 def _reporter_fingerprint(email: Optional[str]) -> Optional[str]:
     """A stable, non-reversible reporter identifier for the PUBLIC issue.
 
     The email itself is a personal identifier and the repository is public
-    (M5); the stored row still attributes the report to a user.
+    (M5); the stored row still attributes the report to a user.  This is an
+    HMAC under a deployment secret, not a bare hash: without the secret an
+    observer cannot test candidate addresses offline.  When no secret is
+    configured the field is OMITTED — an unsalted digest is not an
+    acceptable substitute.
     """
     if not email:
         return None
-    return hashlib.sha256(email.strip().lower().encode("utf-8")).hexdigest()[:32]
+    secret = (os.getenv(REPORTER_HMAC_ENV) or "").strip()
+    if not secret:
+        return None
+    return hmac.new(
+        secret.encode("utf-8"),
+        email.strip().lower().encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()[:32]
 
 
 def build_issue(

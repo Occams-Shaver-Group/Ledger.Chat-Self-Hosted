@@ -23,6 +23,7 @@ from fastapi.testclient import TestClient
 from src.index import app
 from src.middleware.auth import get_current_user
 from src.routes import chat as chat_routes
+from src.services import chat_gate_service
 from src.services.chat_service import ChatService, ChatSessionOwnershipError
 
 
@@ -185,6 +186,17 @@ async def test_a_state_stamped_with_another_owner_is_refused(
 
 
 def test_rest_rejects_a_session_owned_by_another_user(monkeypatch) -> None:
+    # The gate runs first now; this test is about the ownership refusal, so
+    # it answers the gate benignly rather than reaching JEV.
+    monkeypatch.setattr(
+        chat_gate_service,
+        "screen_message",
+        AsyncMock(
+            return_value=chat_gate_service.ChatScreening(
+                chat_gate_service.REQUEST_TX, 0.0
+            )
+        ),
+    )
     monkeypatch.setattr(
         chat_routes._chat_service,
         "get_conversation_state",

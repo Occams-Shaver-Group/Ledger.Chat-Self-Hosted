@@ -67,7 +67,12 @@ def test_every_metadata_value_is_redacted() -> None:
     assert "<redacted" in meta["entity_id"]
 
 
-def test_the_reporter_email_is_not_published_when_the_service_files_it() -> None:
+def test_the_reporter_email_is_not_published_when_the_service_files_it(
+    monkeypatch,
+) -> None:
+    # The public identifier is an HMAC under this deployment secret; without
+    # one the field is omitted entirely (an unsalted digest is reversible).
+    monkeypatch.setenv(svc.REPORTER_HMAC_ENV, "test-deployment-secret")
     payload = svc.build_issue(
         _report(),
         _verdict(),
@@ -126,7 +131,8 @@ async def test_submit_stores_the_redacted_context() -> None:
 
 
 @pytest.mark.asyncio
-async def test_submit_publishes_a_hashed_reporter_not_the_email() -> None:
+async def test_submit_publishes_a_hashed_reporter_not_the_email(monkeypatch) -> None:
+    monkeypatch.setenv(svc.REPORTER_HMAC_ENV, "test-deployment-secret")
     db = FakeDB()
     captured: list[dict] = []
 

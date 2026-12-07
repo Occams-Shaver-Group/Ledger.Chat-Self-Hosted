@@ -79,6 +79,18 @@ COA_CROSS_CHECK_NOTE = (
 )
 
 
+class ReportScopeError(Exception):
+    """The report's company could not be resolved; answer {type, message}."""
+
+    def __init__(
+        self, message: str, *, status_code: int, error_type: str
+    ) -> None:
+        self.message = message
+        self.status_code = status_code
+        self.error_type = error_type
+        super().__init__(message)
+
+
 async def _resolve_scope(
     db: AsyncSession,
     entity_id: Optional[uuid.UUID],
@@ -88,11 +100,66 @@ async def _resolve_scope(
     Contract F20: an explicit ``entity_id`` must exist AND be active —
     else :class:`EntityNotFoundError` (the route answers 404
     {type: entity_not_found}) instead of silently degrading to 'main'.
+
+    Kolega RPT-2: resolution FAILS CLOSED. ``resolve_entity_scope`` treats an
+    unreadable store as "no entity" and answers ``None``; here that would
+    mean an unscoped report across every company's ledger. The probe below
+    distinguishes the legacy deployment (no company rows) from a lost
+    scope (companies exist but none is active → 409) and from a store that
+    could not answer at all (→ 503).
     """
     if entity_id is not None:
         await require_active_entity(db, entity_id)
-    scope_id = await resolve_entity_scope(db, entity_id)
+    try:
+        scope_id = await resolve_entity_scope(db, entity_id)
+    except AmbiguousEntityError:
+        # The route maps this to 409 {type: ambiguous_entity}; it is a
+        # refusal, not an unreadable store.
+        raise
+    except Exception as exc:  # noqa: BLE001 — surface, never fail open
+        raise ReportScopeError(
+            "Entity scope could not be resolved; refusing an unscoped report",
+            status_code=503,
+            error_type="entity_scope_unavailable",
+        ) from exc
     if scope_id is None:
+        from sqlalchemy import select
+
+        from src.models.entity import Entity
+
+        from sqlalchemy.exc import OperationalError, ProgrammingError
+
+        try:
+            rows = (await db.execute(select(Entity.id).limit(1))).scalars().all()
+        except (OperationalError, ProgrammingError) as exc:
+            # A pre-F11 schema has no entities table at all: that is the
+            # legacy "main" deployment, not a scope failure. A real database
+            # fault still refuses.
+            text = str(exc).lower()
+            if "entities" in text and (
+                "no such table" in text or "does not exist" in text
+            ):
+                return None, "main"
+            raise ReportScopeError(
+                "Entity scope could not be resolved; refusing an unscoped "
+                "report",
+                status_code=503,
+                error_type="entity_scope_unavailable",
+            ) from exc
+        except Exception as exc:  # noqa: BLE001 — surface, never fail open
+            raise ReportScopeError(
+                "Entity scope could not be resolved; refusing an unscoped "
+                "report",
+                status_code=503,
+                error_type="entity_scope_unavailable",
+            ) from exc
+        if rows:
+            raise ReportScopeError(
+                "No active entity — every company is inactive; an explicit "
+                "active entity_id is required",
+                status_code=409,
+                error_type="no_active_entity",
+            )
         return None, "main"
     return scope_id, await get_ledger_for_entity(db, scope_id)
 
@@ -377,6 +444,11 @@ async def formance_report(
                 "type": exc.error_type or "entity_not_found",
                 "message": exc.message,
             },
+        )
+    except ReportScopeError as exc:
+        return JSONResponse(
+            status_code=exc.status_code,
+            content={"type": exc.error_type, "message": exc.message},
         )
 
     # Contract F37 — aged receivables/payables take as_at only (like the

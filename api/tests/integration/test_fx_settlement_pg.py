@@ -82,7 +82,7 @@ async def _issued_invoice(db, entity, contact):
     from src.services.invoice_service import InvoiceService
 
     created = await _issue_eur_invoice(db, entity, contact)
-    outcome = await InvoiceService.approve_invoice(db, created.id, None)
+    outcome = await InvoiceService.approve_invoice(db, created.id, None, system_reason="test")
     assert outcome["status"] == "posted"
     invoice = await db.get(Invoice, created.id)
     invoice.status = "sent"

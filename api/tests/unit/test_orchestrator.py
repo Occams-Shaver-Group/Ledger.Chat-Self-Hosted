@@ -890,7 +890,7 @@ async def test_approve_posts_mirrors_and_runs_parity(
             AsyncMock(return_value=parity),
         ) as mock_parity,
     ):
-        result = await approve_entry(mock_db, draft.id)
+        result = await approve_entry(mock_db, draft.id, system_reason="test")
 
     assert result.transaction.status == "posted"
     assert result.transaction.reference == "JE-2026-0001"
@@ -937,7 +937,7 @@ async def test_approve_parity_drift_flagged_but_result_returned(
             AsyncMock(return_value=drift),
         ),
     ):
-        result = await approve_entry(mock_db, draft.id)
+        result = await approve_entry(mock_db, draft.id, system_reason="test")
 
     # Posting already happened — parity flags drift, it does not roll back.
     assert result.transaction.status == "posted"
@@ -963,17 +963,18 @@ async def test_approve_non_draft_raises(
         patch("src.services.orchestrator.verify_parity", AsyncMock()) as mock_parity,
         pytest.raises(TransactionNotDraftError),
     ):
-        await approve_entry(mock_db, posted.id)
+        await approve_entry(mock_db, posted.id, system_reason="test")
 
     mock_parity.assert_not_called()
 
 
 @pytest.mark.asyncio
 async def test_approve_missing_transaction_raises(mock_db: AsyncMock) -> None:
+    mock_db.get.return_value = None
     mock_db.execute.return_value = _result(scalar=None)
 
     with pytest.raises(TransactionNotFoundError):
-        await approve_entry(mock_db, uuid.uuid4())
+        await approve_entry(mock_db, uuid.uuid4(), system_reason="test")
 
 
 # ---------------------------------------------------------------------------

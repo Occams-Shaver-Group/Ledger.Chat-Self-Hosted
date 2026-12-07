@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import uuid
-from datetime import date
+from datetime import date, datetime, timezone
 from typing import Optional
 
 from fastapi import (
@@ -29,6 +29,11 @@ from src.services.e_invoice_import import (
     EInvoiceImportError,
     EInvoiceImportService,
 )
+from src.services.entity_service import (
+    AmbiguousEntityError,
+    NoActiveEntityError,
+    resolve_required_entity_scope,
+)
 from src.services.invoice_service import (
     ContactNotFoundError,
     InvoiceLifecycleError,
@@ -50,6 +55,87 @@ from src.validators.invoice import (
 )
 
 router = APIRouter(prefix="/api/v1/invoices", tags=["Invoices"])
+
+
+async def _resolve_scope(
+    db: AsyncSession,
+    entity_id: Optional[uuid.UUID],
+) -> Optional[uuid.UUID]:
+    """The company an invoice request acts on (Contract F19).
+
+    An explicit ``entity_id`` wins; an omitted one resolves the single active
+    company, and several active companies is a 409 — the caller must say
+    which book. A request that omitted the scope must never fall through to
+    another company's invoice.
+    """
+    try:
+        return await resolve_required_entity_scope(db, entity_id)
+    except (AmbiguousEntityError, NoActiveEntityError) as exc:
+        raise HTTPException(
+            status_code=exc.status_code, detail=exc.message
+        ) from exc
+
+
+async def _require_scoped_invoice(
+    db: AsyncSession,
+    invoice_id: uuid.UUID,
+    entity_id: Optional[uuid.UUID],
+) -> None:
+    """Refuse an operation addressed to another company's invoice as a 404.
+
+    The invoice service's per-operation lookups are by id; this pre-read
+    applies the request's resolved book first, so a cross-entity id answers
+    404 exactly like a missing one (never a 403 that confirms it exists).
+    Only a resolved (non-NULL) scope needs the read: the legacy book has no
+    other company's rows to disclose.
+    """
+    if entity_id is None:
+        return
+    invoice = await InvoiceService.get_invoice(
+        db, invoice_id, entity_id=entity_id
+    )
+    if invoice is None:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Invoice '{invoice_id}' not found",
+        )
+
+
+async def _check_overdue_scoped(
+    db: AsyncSession,
+    entity_id: uuid.UUID,
+) -> list[InvoiceResponse]:
+    """Mark only this company's past-due invoices overdue.
+
+    ``InvoiceService.check_overdue`` sweeps the whole invoice table; with a
+    resolved company the sweep must be that company's book only. The
+    transition and its response shape are the service's (a status write,
+    committed once), applied to the scoped rows.
+    """
+    from sqlalchemy import select
+    from sqlalchemy.orm import selectinload
+
+    from src.models.invoice import Invoice
+    from src.services.invoice_service import _invoice_to_response
+
+    today = date.today()
+    result = await db.execute(
+        select(Invoice)
+        .options(selectinload(Invoice.lines))
+        .where(
+            Invoice.entity_id == entity_id,
+            Invoice.due_date < today,
+            Invoice.status.in_(["sent", "viewed"]),
+        )
+    )
+    overdue = list(result.scalars().all())
+    now = datetime.now(timezone.utc)
+    for invoice in overdue:
+        invoice.status = "overdue"
+        invoice.updated_at = now
+    if overdue:
+        await db.commit()
+    return [_invoice_to_response(invoice) for invoice in overdue]
 
 
 def _invoice_error(exc: InvoiceServiceError) -> HTTPException:
@@ -103,6 +189,9 @@ async def create_invoice(
     ``entity_id`` in the body scopes the invoice (and its posting); omitted,
     the single active entity is used and several active entities are a 409.
     """
+    scope = await _resolve_scope(db, data.entity_id)
+    if scope != data.entity_id:
+        data = data.model_copy(update={"entity_id": scope})
     try:
         return await InvoiceService.create_invoice(db, data)
     except ContactNotFoundError as exc:
@@ -128,6 +217,13 @@ async def create_invoice(
 )
 async def send_invoice(
     invoice_id: uuid.UUID,
+    entity_id: Optional[uuid.UUID] = Query(
+        None,
+        description=(
+            "The company whose invoice is sent. Another company's invoice "
+            "answers 404."
+        ),
+    ),
     db: AsyncSession = Depends(get_db),
 ) -> InvoiceResponse:
     """Send an approved invoice: Draft → Sent.
@@ -136,6 +232,8 @@ async def send_invoice(
     (422 ``invoice_not_approved``), archives the PDF that is issued, and
     enforces immutability. Refused when the seller cannot be named (422).
     """
+    scope = await _resolve_scope(db, entity_id)
+    await _require_scoped_invoice(db, invoice_id, scope)
     try:
         return await InvoiceService.send_invoice(db, invoice_id)
     except InvoiceNotFoundError as exc:
@@ -163,6 +261,13 @@ async def send_invoice(
 )
 async def preview_invoice(
     invoice_id: uuid.UUID,
+    entity_id: Optional[uuid.UUID] = Query(
+        None,
+        description=(
+            "The company whose invoice is previewed. Another company's "
+            "invoice answers 404."
+        ),
+    ),
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> InvoicePreviewResponse:
@@ -171,6 +276,8 @@ async def preview_invoice(
     ``balanced`` is computed from the legs and must be true — a preview that
     needs a plug leg is a bug, not a warning.
     """
+    scope = await _resolve_scope(db, entity_id)
+    await _require_scoped_invoice(db, invoice_id, scope)
     try:
         return await InvoiceService.preview_invoice(db, invoice_id)
     except InvoiceNotFoundError as exc:
@@ -198,6 +305,13 @@ async def preview_invoice(
 )
 async def approve_invoice(
     invoice_id: uuid.UUID,
+    entity_id: Optional[uuid.UUID] = Query(
+        None,
+        description=(
+            "The company whose invoice is approved. Another company's "
+            "invoice answers 404."
+        ),
+    ),
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> InvoiceApprovalResponse:
@@ -208,6 +322,8 @@ async def approve_invoice(
     decision first. Calling approve again after that decision is granted
     posts it — exactly once, because the journal draft is reused.
     """
+    scope = await _resolve_scope(db, entity_id)
+    await _require_scoped_invoice(db, invoice_id, scope)
     try:
         return await InvoiceService.approve_invoice(db, invoice_id, current_user.id)
     except InvoiceNotFoundError as exc:
@@ -235,6 +351,13 @@ async def approve_invoice(
 )
 async def reject_invoice(
     invoice_id: uuid.UUID,
+    entity_id: Optional[uuid.UUID] = Query(
+        None,
+        description=(
+            "The company whose draft is rejected. Another company's invoice "
+            "answers 404."
+        ),
+    ),
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> Response:
@@ -243,6 +366,8 @@ async def reject_invoice(
     A posted journal is append-only: rejecting a posted invoice is refused
     with 422 ``invoice_already_posted`` and nothing is deleted.
     """
+    scope = await _resolve_scope(db, entity_id)
+    await _require_scoped_invoice(db, invoice_id, scope)
     try:
         await InvoiceService.reject_invoice(db, invoice_id)
     except InvoiceNotFoundError as exc:
@@ -296,6 +421,7 @@ async def list_invoices(
     db: AsyncSession = Depends(get_db),
 ) -> InvoiceListResponse:
     """List invoices with optional status, contact, date and company filters."""
+    scope = await _resolve_scope(db, entity_id)
     items, total = await InvoiceService.list_invoices(
         db,
         status=status_filter,
@@ -304,7 +430,7 @@ async def list_invoices(
         date_to=date_to,
         limit=limit,
         offset=offset,
-        entity_id=entity_id,
+        entity_id=scope,
     )
     return InvoiceListResponse(invoices=items, total=total)
 
@@ -321,13 +447,24 @@ async def list_invoices(
     status_code=status.HTTP_200_OK,
 )
 async def check_overdue(
+    entity_id: Optional[uuid.UUID] = Query(
+        None,
+        description=(
+            "The company whose past-due invoices are marked. Omitted "
+            "resolves the single active company; another company's invoices "
+            "are never touched."
+        ),
+    ),
     db: AsyncSession = Depends(get_db),
 ) -> list[InvoiceResponse]:
     """Auto-detect and mark invoices past their due date as overdue.
 
     Returns the list of newly overdue invoices.
     """
-    return await InvoiceService.check_overdue(db)
+    scope = await _resolve_scope(db, entity_id)
+    if scope is None:
+        return await InvoiceService.check_overdue(db)
+    return await _check_overdue_scoped(db, scope)
 
 
 # ---------------------------------------------------------------------------
@@ -344,10 +481,20 @@ async def check_overdue(
 )
 async def get_invoice(
     invoice_id: uuid.UUID,
+    entity_id: Optional[uuid.UUID] = Query(
+        None,
+        description=(
+            "The company whose invoice book is read. An invoice belonging to "
+            "another company answers 404."
+        ),
+    ),
     db: AsyncSession = Depends(get_db),
 ) -> InvoiceResponse:
     """Return a single invoice with its line items."""
-    invoice = await InvoiceService.get_invoice(db, invoice_id)
+    scope = await _resolve_scope(db, entity_id)
+    invoice = await InvoiceService.get_invoice(
+        db, invoice_id, entity_id=scope
+    )
     if invoice is None:
         raise HTTPException(
             status_code=404,
@@ -374,6 +521,13 @@ async def get_invoice(
 async def update_invoice(
     invoice_id: uuid.UUID,
     data: InvoiceUpdate,
+    entity_id: Optional[uuid.UUID] = Query(
+        None,
+        description=(
+            "The company whose draft is edited. Another company's invoice "
+            "answers 404."
+        ),
+    ),
     db: AsyncSession = Depends(get_db),
 ) -> InvoiceResponse:
     """Correct a draft invoice in place instead of rejecting and re-running.
@@ -385,6 +539,8 @@ async def update_invoice(
     the response carries ``contact_name`` so a caller that only knows the
     contact id can name the customer.
     """
+    scope = await _resolve_scope(db, entity_id)
+    await _require_scoped_invoice(db, invoice_id, scope)
     try:
         return await InvoiceService.update_invoice(db, invoice_id, data)
     except (InvoiceNotFoundError, ContactNotFoundError) as exc:
@@ -416,9 +572,18 @@ async def update_invoice(
 )
 async def mark_as_viewed(
     invoice_id: uuid.UUID,
+    entity_id: Optional[uuid.UUID] = Query(
+        None,
+        description=(
+            "The company whose invoice is marked viewed. Another company's "
+            "invoice answers 404."
+        ),
+    ),
     db: AsyncSession = Depends(get_db),
 ) -> InvoiceResponse:
     """Mark invoice as viewed: Sent → Viewed."""
+    scope = await _resolve_scope(db, entity_id)
+    await _require_scoped_invoice(db, invoice_id, scope)
     try:
         return await InvoiceService.mark_as_viewed(db, invoice_id)
     except InvoiceNotFoundError as exc:
@@ -444,9 +609,18 @@ async def mark_as_viewed(
 )
 async def mark_as_paid(
     invoice_id: uuid.UUID,
+    entity_id: Optional[uuid.UUID] = Query(
+        None,
+        description=(
+            "The company whose invoice is marked paid. Another company's "
+            "invoice answers 404."
+        ),
+    ),
     db: AsyncSession = Depends(get_db),
 ) -> InvoiceResponse:
     """Mark invoice as paid: Sent/Viewed/Overdue → Paid."""
+    scope = await _resolve_scope(db, entity_id)
+    await _require_scoped_invoice(db, invoice_id, scope)
     try:
         return await InvoiceService.mark_as_paid(db, invoice_id)
     except InvoiceNotFoundError as exc:
@@ -471,10 +645,19 @@ async def mark_as_paid(
 async def settle_invoice(
     invoice_id: uuid.UUID,
     data: InvoiceSettle,
+    entity_id: Optional[uuid.UUID] = Query(
+        None,
+        description=(
+            "The company whose invoice is settled. Another company's "
+            "invoice answers 404."
+        ),
+    ),
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> InvoiceSettlementResponse:
     """F64-3b: full settlement at the cash the bank actually received."""
+    scope = await _resolve_scope(db, entity_id)
+    await _require_scoped_invoice(db, invoice_id, scope)
     try:
         return await InvoiceService.settle_invoice(db, invoice_id, data)
     except (InvoiceNotFoundError, InvoiceServiceError) as exc:
@@ -489,8 +672,17 @@ async def settle_invoice(
 )
 async def get_settlement(
     invoice_id: uuid.UUID,
+    entity_id: Optional[uuid.UUID] = Query(
+        None,
+        description=(
+            "The company whose settlement is read. Another company's "
+            "settlement answers 404."
+        ),
+    ),
     db: AsyncSession = Depends(get_db),
 ) -> InvoiceSettlementResponse:
+    scope = await _resolve_scope(db, entity_id)
+    await _require_scoped_invoice(db, invoice_id, scope)
     settlement = await InvoiceService.get_settlement(db, invoice_id)
     if settlement is None:
         raise HTTPException(
@@ -516,6 +708,13 @@ async def get_settlement(
 )
 async def cancel_invoice(
     invoice_id: uuid.UUID,
+    entity_id: Optional[uuid.UUID] = Query(
+        None,
+        description=(
+            "The company whose draft is cancelled. Another company's "
+            "invoice answers 404."
+        ),
+    ),
     db: AsyncSession = Depends(get_db),
 ) -> InvoiceResponse:
     """Cancel a draft invoice. Sent invoices require a credit note instead.
@@ -524,6 +723,8 @@ async def cancel_invoice(
     posted; the service posts the reversing journal, so a COA problem is a
     typed 422 here rather than a 500.
     """
+    scope = await _resolve_scope(db, entity_id)
+    await _require_scoped_invoice(db, invoice_id, scope)
     try:
         return await InvoiceService.cancel_invoice(db, invoice_id)
     except InvoiceNotFoundError as exc:
@@ -555,12 +756,21 @@ async def create_credit_note(
         None,
         description="Reason for issuing credit note",
     ),
+    entity_id: Optional[uuid.UUID] = Query(
+        None,
+        description=(
+            "The company whose invoice is credited. Another company's "
+            "invoice answers 404."
+        ),
+    ),
     db: AsyncSession = Depends(get_db),
 ) -> CreditNoteResponse:
     """Create a credit note for a sent/viewed/paid/overdue invoice.
 
     Marks the original invoice as cancelled.
     """
+    scope = await _resolve_scope(db, entity_id)
+    await _require_scoped_invoice(db, invoice_id, scope)
     try:
         return await InvoiceService.create_credit_note(
             db,
@@ -599,6 +809,13 @@ async def create_credit_note(
 )
 async def generate_pdf(
     invoice_id: uuid.UUID,
+    entity_id: Optional[uuid.UUID] = Query(
+        None,
+        description=(
+            "The company whose invoice book is read. An invoice belonging to "
+            "another company answers 404 — no document bytes are served."
+        ),
+    ),
     db: AsyncSession = Depends(get_db),
 ) -> StreamingResponse:
     """Download the invoice PDF.
@@ -606,16 +823,25 @@ async def generate_pdf(
     F53: the archived copy of the document that was actually sent is served
     when it exists (``X-Invoice-PDF-Source: archived``); only a draft that has
     never been sent is rendered on demand (``rendered``).
+
+    The request's entity scope is applied before anything is read: a PDF is
+    the customer-facing document, and another company's copy must answer 404
+    like a missing id, not leak its bytes.
     """
     try:
-        pdf_bytes, source = await InvoiceService.get_invoice_pdf(db, invoice_id)
+        scope = await _resolve_scope(db, entity_id)
+        pdf_bytes, source = await InvoiceService.get_invoice_pdf(
+            db, invoice_id, entity_id=scope
+        )
     except InvoiceNotFoundError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message)
     except InvoiceServiceError as exc:
         raise _invoice_error(exc) from exc
 
     # Get invoice for filename
-    invoice = await InvoiceService.get_invoice(db, invoice_id)
+    invoice = await InvoiceService.get_invoice(
+        db, invoice_id, entity_id=scope
+    )
     raw_ref = invoice.reference if invoice and invoice.reference else str(invoice_id)
     ref = "".join(
         c for c in raw_ref if c.isascii() and (c.isalnum() or c in "-_")
@@ -682,6 +908,13 @@ async def generate_e_invoice(
     dry_run: bool = Query(
         False, description="Return the validation report instead of the document"
     ),
+    entity_id: Optional[uuid.UUID] = Query(
+        None,
+        description=(
+            "The company whose invoice is exported. Another company's "
+            "invoice answers 404 — no document bytes are produced."
+        ),
+    ),
     db: AsyncSession = Depends(get_db),
 ) -> Response:
     """Generate the e-invoice, or validate without generating it.
@@ -690,6 +923,8 @@ async def generate_e_invoice(
     can show every rule the invoice breaks before anything is produced.
     """
     try:
+        scope = await _resolve_scope(db, entity_id)
+        await _require_scoped_invoice(db, invoice_id, scope)
         if dry_run:
             document, violations = await EInvoiceService.validate_only(
                 db, invoice_id, profile=profile
@@ -773,6 +1008,13 @@ async def generate_factur_x(
             "audit as JSON instead of the PDF"
         ),
     ),
+    entity_id: Optional[uuid.UUID] = Query(
+        None,
+        description=(
+            "The company whose invoice is exported. Another company's "
+            "invoice answers 404 — no document bytes are produced."
+        ),
+    ),
     db: AsyncSession = Depends(get_db),
 ) -> Response:
     """F64-2c/2d: the hybrid document, or its validation report.
@@ -784,6 +1026,8 @@ async def generate_factur_x(
     from src.services.factur_x import FacturXService
 
     try:
+        scope = await _resolve_scope(db, entity_id)
+        await _require_scoped_invoice(db, invoice_id, scope)
         payload, document = await FacturXService.build(
             db, invoice_id, store=not dry_run
         )

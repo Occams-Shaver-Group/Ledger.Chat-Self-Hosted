@@ -258,11 +258,19 @@ The reporter is `POST /api/v1/bug-reports`. `api.env` carries its wiring:
 | `GITHUB_VAULT_*` | issue creation through the same broker, service `GITHUB` |
 | `AGENTMAIL_INBOX` | `support@ledger-chat.com`, the address the copy is mailed from and to |
 | `BUG_REPORT_GITHUB_REPO` / `BUG_REPORT_EMAIL` | target repo and recipient |
+| `BUG_REPORT_REPORTER_SECRET` | HMAC key for the reporter fingerprint on the PUBLIC issue. Unset, the fingerprint is omitted: an unsalted digest of an email address is reversible, so it is never published. Generate with `openssl rand -hex 32`. |
 
 **`JEV_VAULT_SERVICE="JEV API"` must keep its quotes.** systemd's
 EnvironmentFile parses the space fine either way, but `set -a; . api.env` in a
 probe script does not — it ran the word `API` as a command and silently
 dropped the rest of the file.
+
+The formance-mcp gateway (and any streamable-http bind) is authenticated by
+`MCP_AUTH_TOKEN`, optionally replaced by the per-client registry
+`MCP_AUTH_TOKENS=name:token:scope,...` (scopes `read`/`write`/`owner`; a
+malformed entry fails startup). `run_script` is **owner-only**: `write` may
+post a validated transaction but raw Numscript bypasses posting validation,
+so only a token deliberately given `owner` scope may run a script.
 
 The worker has its own env file and **its own clone**:
 

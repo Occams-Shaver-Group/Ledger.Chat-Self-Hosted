@@ -32,6 +32,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -62,6 +63,130 @@ def neutralise_fences(text: str) -> str:
     if not text:
         return ""
     return _FENCE_RUN.sub(lambda match: "\u200b".join(match.group(0)), text)
+
+
+#: A credential word anywhere inside a NAME.  ``_`` is a word character, so
+#: the previous ``\b(password|...)\b`` never matched the names the worker
+#: actually sees: ``DB_PASSWORD``, ``POSTGRES_PASSWORD``,
+#: ``AWS_SECRET_ACCESS_KEY``, ``OPENAI_API_KEY`` and ``MCP_AUTH_TOKENS`` all
+#: put the keyword after/between underscores.
+_SECRET_NAME = re.compile(
+    r"(?i)(?:password|passwd|pwd|secret|credential|api[_-]?key|"
+    r"access[_-]?key|access[_-]?token|auth[_-]?token|private[_-]?key|tokens?)"
+)
+
+#: ``NAME=`` / ``NAME:`` / ``"NAME":`` — only the name and the separator.
+#: Matching the value here would consume the rest of a line that contains a
+#: NON-secret assignment and hide a later secret one; the value is redacted
+#: to the end of the line by :func:`_redact_secret_assignments`.
+_ASSIGNMENT = re.compile(
+    r"(?i)\b([A-Za-z_][A-Za-z0-9_.-]{0,63})\\?[\"']?\s*[:=]"
+)
+
+#: Cheap pre-filter: if none of these appears, no name can match
+#: :data:`_SECRET_NAME`, so the line is not scanned at all.
+_SECRET_WORDS = (
+    "password",
+    "passwd",
+    "pwd",
+    "secret",
+    "credential",
+    "api",
+    "token",
+    "private",
+    "access",
+)
+
+
+def _redact_secret_assignments(text: str) -> str:
+    """Redact the value of every assignment whose NAME is secret-like.
+
+    The value is everything to the end of the line.  A registry such as
+    ``MCP_AUTH_TOKENS=a:tok1:read,b:tok2:write`` is one value; stopping at a
+    comma or a quote would publish every token after the first.
+    """
+    pieces: list[str] = []
+    last = 0
+    lowered = text.lower()
+    if not any(word in lowered for word in _SECRET_WORDS):
+        # No credential word anywhere: skip the scan on a long, harmless
+        # line (the worker redacts arbitrary agent output).
+        return text
+    for match in _ASSIGNMENT.finditer(text):
+        if match.start() < last:
+            continue
+        if _SECRET_NAME.search(match.group(1)) is None:
+            continue
+        end = text.find("\n", match.end())
+        if end < 0:
+            end = len(text)
+        # A shell/JSON continuation can put the value on the next line:
+        # ``DB_PASSWORD=\`` then ``hunter2``. Redact the continuation too.
+        while end < len(text) and text[match.end() : end].rstrip().endswith("\\"):
+            next_end = text.find("\n", end + 1)
+            end = len(text) if next_end < 0 else next_end
+        pieces.append(text[last : match.start(1)])
+        pieces.append(f"{match.group(1)}=<redacted>")
+        last = end
+    if not pieces:
+        return text
+    pieces.append(text[last:])
+    return "".join(pieces)
+
+
+#: What must never appear in a public PR body or issue comment.  The worker
+#: copies the agent's stdout/stderr and its own exception text into both, and
+#: those carry the model key, broker answers, git paths and whatever a test
+#: printed — the repository is public.
+_REDACTIONS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (
+        re.compile(
+            r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b"
+        ),
+        "<redacted-jwt>",
+    ),
+    (
+        re.compile(r"(?i)\b(authorization\s*[:=]\s*)(bearer\s+)?[^\s,;]+"),
+        r"\1\2<redacted>",
+    ),
+    (re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._\-]{8,}"), "Bearer <redacted>"),
+    (re.compile(r"\bsk-[A-Za-z0-9]{16,}\b"), "<redacted-key>"),
+    (re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}\b"), "<redacted-github-token>"),
+    # userinfo in a URL (a vault URL may embed a key)
+    (re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://)[^/\s:@]+:[^/\s@]+@"), r"\1<redacted>@"),
+    # the worker user's home path (git stderr prints it on every failure)
+    (re.compile(r"(?<![\w.-])/(?:home|Users)/[A-Za-z0-9._-]+"), "<home>"),
+)
+
+
+def redact_public(text: Any) -> str:
+    """Strip credential shapes and local paths before publishing ``text``."""
+    if text is None:
+        return ""
+    result = str(text)
+    for pattern, replacement in _REDACTIONS:
+        result = pattern.sub(replacement, result)
+    return _redact_secret_assignments(result)
+
+
+def valid_report_id(value: Any) -> Optional[str]:
+    """The canonical UUID string, or None when ``value`` is not one.
+
+    ``report_id`` is read from the issue's metadata fence and interpolated
+    into the deployment API's URL.  Without this check a crafted value could
+    traverse the path (``../admin``), inject a query/fragment, or point the
+    request at another host via ``@``/``//`` — before any fetch happens.
+    """
+    if not isinstance(value, str):
+        return None
+    candidate = value.strip()
+    if not candidate:
+        return None
+    try:
+        return str(uuid.UUID(candidate))
+    except (ValueError, AttributeError, TypeError):
+        return None
+
 
 DEFAULT_REPO = "Occams-Shaver-Group/Ledger.Chat-Self-Hosted"
 DEFAULT_LABEL = "auto-fix"
@@ -438,20 +563,22 @@ def build_goal(issue: dict[str, Any], brief_path: Path, branch: str) -> str:
 
 
 def pr_body(issue: dict[str, Any], report: Report, attempt: int) -> str:
-    return "\n".join(
-        [
-            f"Fixes #{issue.get('number')}.",
-            "",
-            "Opened by the bug-fix worker from an in-app bug report. **Not merged",
-            "automatically** — a human reviews and merges.",
-            "",
-            f"- attempt: {attempt}",
-            f"- report: {report.report_id or 'unknown'}",
-            f"- app version at report time: {report.app_version or 'unknown'}",
-            f"- triage score: {report.risk_score}",
-            "",
-            "Checks expected on this branch: `api` pytest and `chat-ui` pytest.",
-        ]
+    return redact_public(
+        "\n".join(
+            [
+                f"Fixes #{issue.get('number')}.",
+                "",
+                "Opened by the bug-fix worker from an in-app bug report. **Not merged",
+                "automatically** — a human reviews and merges.",
+                "",
+                f"- attempt: {attempt}",
+                f"- report: {report.report_id or 'unknown'}",
+                f"- app version at report time: {report.app_version or 'unknown'}",
+                f"- triage score: {report.risk_score}",
+                "",
+                "Checks expected on this branch: `api` pytest and `chat-ui` pytest.",
+            ]
+        )
     )
 
 
@@ -543,7 +670,12 @@ class Broker:
             "POST",
             f"/repos/{repo_slug()}/pulls",
             {
-                "title": f"fix: {issue.get('title', 'bug report').removeprefix('[bug] ').strip()[:90]}",
+                "title": redact_public(
+                    "fix: "
+                    + str(issue.get("title", "bug report"))
+                    .removeprefix("[bug] ")
+                    .strip()[:90]
+                ),
                 "head": head,
                 "base": "main",
                 "body": pr_body(issue, report, attempt),
@@ -571,29 +703,42 @@ async def fetch_stored_report(report_id: Optional[str]) -> Optional[dict[str, An
     is public. The full console ring buffer, every failed request and the
     screenshot stay in ``bug_reports``; this is how the fixer gets them
     without being handed database credentials.
+
+    ``report_id`` comes from the ISSUE, so it is validated as a UUID before it
+    is put in the path: anything else is refused before a socket is opened.
     """
-    if not report_id or not accounting_api_token():
+    if not accounting_api_token():
         return None
-    url = f"{accounting_api_url()}/api/v1/bug-reports/{report_id}"
+    safe_id = valid_report_id(report_id)
+    if safe_id is None:
+        if report_id:
+            raise ReportUnavailable(
+                "report_id in the issue metadata is not a UUID; refusing to fetch"
+            )
+        return None
+    url = f"{accounting_api_url()}/api/v1/bug-reports/{safe_id}"
     async with httpx.AsyncClient(timeout=30.0) as client:
         response = await client.get(url, headers=_worker_headers())
     if response.status_code != 200:
-        raise ReportUnavailable(f"GET bug-reports/{report_id} -> {response.status_code}")
+        raise ReportUnavailable(f"GET bug-reports/{safe_id} -> {response.status_code}")
     try:
         return response.json()
     except ValueError as exc:
-        raise ReportUnavailable(f"unreadable report body for {report_id}") from exc
+        raise ReportUnavailable(f"unreadable report body for {safe_id}") from exc
 
 
 async def fetch_screenshot(report_id: str, destination: Path) -> bool:
     """Write the screenshot beside the brief. False when none was stored."""
-    url = f"{accounting_api_url()}/api/v1/bug-reports/{report_id}/screenshot"
+    safe_id = valid_report_id(report_id)
+    if safe_id is None:
+        raise ReportUnavailable("screenshot report_id is not a UUID; refusing to fetch")
+    url = f"{accounting_api_url()}/api/v1/bug-reports/{safe_id}/screenshot"
     async with httpx.AsyncClient(timeout=60.0) as client:
         response = await client.get(url, headers=_worker_headers())
     if response.status_code == 404:
         return False
     if response.status_code != 200:
-        raise ReportUnavailable(f"GET screenshot {report_id} -> {response.status_code}")
+        raise ReportUnavailable(f"GET screenshot {safe_id} -> {response.status_code}")
     destination.write_bytes(response.content)
     destination.chmod(0o600)
     return True
@@ -867,7 +1012,7 @@ async def handle(issue: dict, *, dry_run: bool) -> None:
                 number,
                 f"Bug-fix worker: attempt {attempt} produced no commits "
                 f"(agent exit {code}). Leaving this for the next attempt or a human.\n\n"
-                f"```text\n{tail[-1200:]}\n```",
+                f"```text\n{redact_public(tail)[-1200:]}\n```",
             )
             await broker.add_label(number, next_attempt_label(labels))
             if attempt >= max_attempts():
@@ -898,10 +1043,14 @@ async def handle(issue: dict, *, dry_run: bool) -> None:
             number,
             "Bug-fix worker: could not prepare or push the branch — this is the "
             f"worker's infrastructure, not the report. No attempt was consumed.\n\n"
-            f"```text\n{str(exc)[-800:]}\n```",
+            f"```text\n{redact_public(str(exc))[-800:]}\n```",
         )
     except Exception as exc:  # noqa: BLE001 — one issue must not stop the pass
-        await broker.comment(number, f"Bug-fix worker: attempt {attempt} failed before a PR: `{exc}`")
+        await broker.comment(
+            number,
+            f"Bug-fix worker: attempt {attempt} failed before a PR: "
+            f"`{redact_public(exc)}`",
+        )
         await broker.add_label(number, next_attempt_label(labels))
         if attempt >= max_attempts():
             await broker.add_label(number, NEEDS_HUMAN)

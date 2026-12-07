@@ -17,6 +17,8 @@ from src.models.reconciliation import (
 from src.models.transaction import Transaction, Posting
 from src.services.transaction_service import (
     AccountNotFoundError,
+    IdempotencyConflictError,
+    TransactionNotDraftError,
     TransactionService,
     TransactionServiceError,
 )
@@ -433,16 +435,30 @@ class ReconciliationService:
         db: AsyncSession,
         session_id: uuid.UUID,
         data: CreateAndMatchRequest,
+        *,
+        user_id: Optional[uuid.UUID] = None,
+        entity_id: Optional[uuid.UUID] = None,
     ) -> ReconciliationMatchResponse:
         """Create a new GL transaction via TransactionService and match it to a bank line.
 
         The bank_transaction_id must be a bank line that is not yet reconciled.
         The system creates a new double-entry transaction, posts it, and creates
         a match record.
+
+        ``user_id`` is the authenticated actor: the created entry is a ledger
+        posting like any other, so it passes the same approval gate
+        (``ensure_approved``) before it may post. Without this, reconciling a
+        line was a second door around the threshold gate. ``entity_id`` is the
+        request's book scope; a session on another company's bank account is
+        a 404, never a cross-book reconciliation.
         """
         session = await ReconciliationService._get_open_session(db, session_id)
         bt = await ReconciliationService._get_bank_transaction(db, data.bank_transaction_id)
         ReconciliationService._assert_line_in_session(session, bt)
+
+        session_entity = await ReconciliationService._session_entity_id(db, session)
+        if entity_id is not None and session_entity != entity_id:
+            raise SessionNotFoundError(session_id)
 
         # Build TransactionCreate with debit/credit postings
         # The bank amount indicates direction: negative = money out (debit), positive = money in (credit)
@@ -486,23 +502,90 @@ class ReconciliationService:
             entry_currency = raw_currency
         entry_currency = entry_currency or "GBP"
 
+        # A retry must not mint a second draft for the same bank line. The
+        # key is derived from (session, bank line), so an attempt after a
+        # refused approval finds the first draft instead of duplicating it —
+        # the old ``uuid4()`` made every retry a fresh orphan.
+        idempotency_key = uuid.uuid5(
+            uuid.NAMESPACE_URL,
+            f"reconciliation:{session_id}:{data.bank_transaction_id}",
+        )
+
         txn_data = TransactionCreate(
             description=data.description,
             currency=entry_currency,
             effective_date=bt.date,
             postings=[posting1, posting2],
-            idempotency_key=uuid.uuid4(),
+            idempotency_key=idempotency_key,
         )
 
+        # Import before the try: the except arms reference these names, and a
+        # failure inside create_transaction must not become an
+        # UnboundLocalError instead of the intended 404/422.
+        from src.services.orchestrator import (
+            ApprovalRequiredError,
+            SystemActorRequiredError,
+            ensure_approved,
+        )
+
+        adopted = False
         try:
-            transaction = await TransactionService.create_transaction(
-                db, txn_data, entity_id=entry_entity_id
-            )
-            # Post the transaction
-            transaction = await TransactionService.post_transaction(db, transaction.id)
+            # ``commit=False`` keeps the draft uncommitted until the gate has
+            # decided. It is NOT a single atomic unit, though: the threshold
+            # gate's ``ApprovalService.create_request`` commits the session,
+            # because a pending request must survive this call for the user
+            # to approve it. So on a refusal the draft AND its pending
+            # request are committed together — the draft is not an orphan,
+            # it is the thing the request points at. The deterministic
+            # idempotency key makes the retry adopt that same draft.
+            try:
+                transaction = await TransactionService.create_transaction(
+                    db, txn_data, entity_id=entry_entity_id, commit=False
+                )
+            except IdempotencyConflictError as exc:
+                # This bank line was already drafted by an earlier attempt
+                # (typically one that returned "needs approval"). Reuse it —
+                # but only if it belongs to this book; anything else is a
+                # genuine conflict and is re-raised.
+                existing = await db.get(Transaction, exc.existing_transaction_id)
+                if existing is None or getattr(
+                    existing, "entity_id", None
+                ) != entry_entity_id:
+                    raise
+                transaction = existing
+                adopted = True
+            # The same gate every posting path uses: a reconciliation
+            # entry above the auto-approval threshold needs an approved
+            # request before it may post. There is no "but it came from
+            # the bank screen" exemption.
+            await ensure_approved(db, transaction.id, user_id)
+            try:
+                # Post the transaction — scoped to the entry's own book.
+                transaction = await TransactionService.post_transaction(
+                    db, transaction.id, entity_id=entry_entity_id
+                )
+            except TransactionNotDraftError:
+                # The adopted row was already posted by the attempt that got
+                # this far (the match, not the posting, is what failed), so
+                # this retry only has to complete the match. Any other
+                # non-draft state is a genuine refusal.
+                if not adopted or getattr(transaction, "status", None) != "posted":
+                    raise
+        except ApprovalRequiredError as exc:
+            await db.rollback()
+            raise ReconciliationServiceError(
+                f"the reconciliation entry needs approval request "
+                f"{exc.approval_id} to be approved before it can post",
+                status_code=409,
+            ) from exc
+        except SystemActorRequiredError as exc:
+            await db.rollback()
+            raise ReconciliationServiceError(str(exc), status_code=409) from exc
         except AccountNotFoundError as exc:
+            await db.rollback()
             raise ReconciliationServiceError(exc.message, status_code=exc.status_code)
         except TransactionServiceError as exc:
+            await db.rollback()
             raise ReconciliationServiceError(exc.message, status_code=exc.status_code)
 
         # Calculate amount difference

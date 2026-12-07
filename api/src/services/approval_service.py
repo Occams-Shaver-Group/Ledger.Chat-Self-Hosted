@@ -673,12 +673,18 @@ class ApprovalService:
         """Approve the current level of an approval request.
 
         Moves to the next level if available, otherwise marks request as fully approved.
+
+        Kolega APR-2: the request row is locked (``FOR UPDATE``) for the
+        read-decide-write, so two approvers clicking at the same moment
+        cannot both observe a pending step and both decide it.
         """
-        # Load request with steps
+        # Load request with steps — FOR UPDATE closes the read-then-write
+        # race between two decisions on the same level.
         stmt = (
             select(ApprovalRequest)
             .where(ApprovalRequest.id == approval_id)
             .options(selectinload(ApprovalRequest.steps))
+            .with_for_update()
         )
         result = await db.execute(stmt)
         approval_request = result.scalar_one_or_none()
@@ -800,12 +806,17 @@ class ApprovalService:
         """Reject the current level of an approval request.
 
         Sets the request status to 'rejected' and cancels all remaining steps.
+
+        Kolega APR-2: same row lock as :meth:`approve_step` — a reject racing
+        an approve must not both decide the same level.
         """
-        # Load request with steps
+        # Load request with steps — FOR UPDATE closes the read-then-write
+        # race between a decision and a concurrent one.
         stmt = (
             select(ApprovalRequest)
             .where(ApprovalRequest.id == approval_id)
             .options(selectinload(ApprovalRequest.steps))
+            .with_for_update()
         )
         result = await db.execute(stmt)
         approval_request = result.scalar_one_or_none()
@@ -920,8 +931,18 @@ class ApprovalService:
     async def get_request(
         db: AsyncSession,
         approval_id: uuid.UUID,
+        *,
+        actor: Optional[User] = None,
     ) -> Optional[ApprovalResponse]:
-        """Get a single approval request by ID with all steps."""
+        """Get a single approval request by ID with all steps.
+
+        Kolega APR-1: the detail is not public to every authenticated user.
+        When ``actor`` is given, the request is visible to its requester, to
+        anyone who has decided a level, to a role that could decide the
+        current level (the same predicate ``pending`` uses, so the list and
+        the detail agree), and to owner/admin. Anyone else gets ``None`` —
+        the route answers 404, indistinguishable from a missing id.
+        """
         stmt = (
             select(ApprovalRequest)
             .where(ApprovalRequest.id == approval_id)
@@ -929,11 +950,23 @@ class ApprovalService:
         )
         result = await db.execute(stmt)
         approval_request = result.scalar_one_or_none()
-        return (
-            ApprovalService._request_to_response(approval_request)
-            if approval_request
-            else None
-        )
+        if approval_request is None:
+            return None
+        if actor is not None:
+            role = getattr(actor, "role", None)
+            if role not in ("owner", "admin"):
+                participants = {approval_request.requested_by}
+                participants.update(
+                    step.approver_id
+                    for step in (approval_request.steps or [])
+                    if step.approver_id is not None
+                )
+                decidable = LEVEL_ROLES.get(approval_request.current_level, ())
+                if getattr(actor, "id", None) not in participants and (
+                    role not in decidable
+                ):
+                    return None
+        return ApprovalService._request_to_response(approval_request)
 
     @staticmethod
     async def list_requests(

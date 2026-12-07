@@ -432,7 +432,7 @@ async def _seed_scenario(ctx) -> dict:
         db, "Opening balances as at 2026-01-01", llm=llm
     )
     assert opening.status == "preview", opening.error
-    post = await approve_entry(db, opening.transaction_id)
+    post = await approve_entry(db, opening.transaction_id, system_reason="test")
     assert post.parity_ok is True
 
     sales = await orchestrate_message(
@@ -442,7 +442,7 @@ async def _seed_scenario(ctx) -> dict:
     # F57: the sale is an invoice draft; it posts through the invoice flow.
     assert sales.invoice_id is not None
     assert sales.transaction_id is None
-    outcome = await InvoiceService.approve_invoice(db, sales.invoice_id, None)
+    outcome = await InvoiceService.approve_invoice(db, sales.invoice_id, None, system_reason="test")
     assert outcome["status"] == "posted"
     sales_transaction_id = str(outcome["transaction_id"])
 
@@ -450,14 +450,14 @@ async def _seed_scenario(ctx) -> dict:
         db, "supplier invoice INV-3001 from Beta Office Ltd", llm=llm
     )
     assert supplier.status == "preview", supplier.error
-    post = await approve_entry(db, supplier.transaction_id)
+    post = await approve_entry(db, supplier.transaction_id, system_reason="test")
     assert post.parity_ok is True
 
     depreciation = await orchestrate_message(
         db, "depreciation for the month on the computer equipment", llm=llm
     )
     assert depreciation.status == "preview", depreciation.error
-    post = await approve_entry(db, depreciation.transaction_id)
+    post = await approve_entry(db, depreciation.transaction_id, system_reason="test")
     assert post.parity_ok is True
 
     # Loan drawdown — no dedicated constructor skill; direct TransactionService.
@@ -650,14 +650,14 @@ async def test_mini_scenario_bs_current_profit_matches_pl(ctx) -> None:
         db, "Opening balances as at 2026-01-01", llm=llm
     )
     assert opening.status == "preview", opening.error
-    post = await approve_entry(db, opening.transaction_id)
+    post = await approve_entry(db, opening.transaction_id, system_reason="test")
     assert post.parity_ok is True
 
     supplier = await orchestrate_message(
         db, "supplier invoice INV-3002 from Beta Office Ltd", llm=llm
     )
     assert supplier.status == "preview", supplier.error
-    post = await approve_entry(db, supplier.transaction_id)
+    post = await approve_entry(db, supplier.transaction_id, system_reason="test")
     assert post.parity_ok is True
 
     pl = await generate_pl(db, "main", START, END)
@@ -783,7 +783,7 @@ async def _seed_partial_receipt(ctx):
         db, "customer receipt from Acme Corp", llm=llm
     )
     assert receipt.status == "preview", receipt.error
-    post = await approve_entry(db, receipt.transaction_id)
+    post = await approve_entry(db, receipt.transaction_id, system_reason="test")
     assert post.parity_ok is True
     return receipt
 

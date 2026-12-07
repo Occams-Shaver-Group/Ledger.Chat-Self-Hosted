@@ -3,6 +3,12 @@
 The two write paths a cutover needs: commit the whole batch in one database
 transaction, or reverse a committed batch in one. Both return the typed
 ``MigrationCommitResult`` with the recomputed verify proof.
+
+Kolega MIG-1: a cutover posts an opening trial balance for a whole company
+and a rollback reverses it. Both are owner/admin operations (the
+``migration:write`` gate the module matrix names as admin): a viewer or an
+accountant has no business rewriting the opening ledger, and the routes used
+to carry only the router's authentication.
 """
 
 from __future__ import annotations
@@ -13,7 +19,7 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.config.database import get_db
-from src.middleware.auth import get_current_user
+from src.middleware.auth import require_role
 from src.models.user import User
 from src.services.migration_batch_service import (
     MigrationBatchError,
@@ -41,6 +47,7 @@ def _http_error(exc: MigrationBatchError) -> HTTPException:
     responses={
         200: {"description": "Batch posted (or already posted) and verified"},
         401: {"description": "Unauthenticated"},
+        403: {"description": "Commit is owner/admin only"},
         404: {"description": "Unknown batch"},
         409: {"description": "Wrong batch state (e.g. reversed)"},
         422: {"description": "Validation, approval or atomicity refusal"},
@@ -49,10 +56,13 @@ def _http_error(exc: MigrationBatchError) -> HTTPException:
 async def commit_batch(
     batch_id: uuid.UUID,
     data: MigrationCommitRequest,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_role("owner", "admin")),
     db: AsyncSession = Depends(get_db),
 ) -> MigrationCommitResult:
-    """Post the opening TB, items and schedules in exactly one transaction."""
+    """Post the opening TB, items and schedules in exactly one transaction.
+
+    Kolega MIG-1: owner/admin only.
+    """
     try:
         return await MigrationBatchService.commit_batch(
             db, batch_id, data, user_id=current_user.id
@@ -69,6 +79,7 @@ async def commit_batch(
     responses={
         200: {"description": "Batch reversed (or already reversed) and verified"},
         401: {"description": "Unauthenticated"},
+        403: {"description": "Rollback is owner/admin only"},
         404: {"description": "Unknown batch"},
         409: {"description": "Wrong batch state (not posted)"},
         422: {"description": "Validation or rollback refusal"},
@@ -77,10 +88,14 @@ async def commit_batch(
 async def rollback_batch(
     batch_id: uuid.UUID,
     data: MigrationRollbackRequest,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_role("owner", "admin")),
     db: AsyncSession = Depends(get_db),
 ) -> MigrationCommitResult:
-    """Reverse the batch's journals and void its items in one transaction."""
+    """Reverse the batch's journals and void its items in one transaction.
+
+    Kolega MIG-1: owner/admin only — a reversal is as large a write as the
+    commit it undoes.
+    """
     try:
         return await MigrationBatchService.rollback_batch(
             db, batch_id, data, user_id=current_user.id

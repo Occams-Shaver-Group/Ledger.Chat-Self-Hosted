@@ -9,6 +9,7 @@ from typing import Optional
 from sqlalchemy import (
     Boolean,
     DateTime,
+    ForeignKey,
     Integer,
     String,
     Text,
@@ -35,6 +36,16 @@ class BankRule(Base):
         UUID(as_uuid=True),
         primary_key=True,
         server_default=text("gen_random_uuid()"),
+    )
+    entity_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("entities.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+        comment=(
+            "Company whose bank transactions this rule may categorize "
+            "(Kolega BR-1); NULL = legacy/unattributed rule"
+        ),
     )
     name: Mapped[str] = mapped_column(
         String(255),

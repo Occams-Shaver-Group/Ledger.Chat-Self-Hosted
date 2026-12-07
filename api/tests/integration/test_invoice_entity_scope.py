@@ -501,19 +501,18 @@ async def test_a_company_with_no_invoices_starts_empty(world) -> None:
     assert body["total"] == 0
 
 
-async def test_an_unscoped_listing_keeps_the_legacy_global_behaviour(
+async def test_an_unscoped_listing_is_refused_when_several_books_exist(
     world,
 ) -> None:
-    """No ``entity_id`` at all is the pre-#5 listing: every invoice.
+    """No ``entity_id`` on a multi-entity deployment is a 409, not every row.
 
-    A deployment or client that never formed a company keeps working, and
-    the legacy NULL scope is not silently claimed by whichever company
-    happens to exist.
+    The legacy NULL scope is still available in a deployment with no
+    company at all; once two active companies exist, an unscoped read must
+    not span both books.
     """
-    body = await _listed(world.client)
+    resp = await world.client.get("/api/v1/invoices/")
 
-    assert body["total"] == 2
-    assert {inv["id"] for inv in body["invoices"]} == {
-        str(world.uk_invoice.id),
-        str(world.us_invoice.id),
-    }
+    assert resp.status_code == 409
+    detail = resp.json()["detail"]
+    message = detail["message"] if isinstance(detail, dict) else str(detail)
+    assert "Multiple active entities" in message

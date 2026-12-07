@@ -317,3 +317,196 @@ def test_the_agent_state_directory_is_disposable(monkeypatch) -> None:
 
     assert seen["existed_during_run"] is True
     assert seen["state_dir"].exists() is False
+
+
+# ---------------------------------------------------------------------------
+# The report id from the issue is a UUID before it becomes part of a URL
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "../admin",
+        "r1",
+        "1/2",
+        "id?next=http://evil.test",
+        "http://evil.test/x",
+        "..%2fadmin",
+        "' or 1=1 --",
+        "0f8fad5b-d9cb-469f-a165-70867728950e/../../admin",
+    ],
+)
+def test_a_non_uuid_report_id_is_refused_before_any_socket(
+    bad: str, monkeypatch
+) -> None:
+    import asyncio
+
+    opened: list[str] = []
+
+    class _Client:
+        def __init__(self, *args, **kwargs):
+            opened.append("client")
+
+    monkeypatch.setenv("BUGFIX_API_TOKEN", "service-token")
+    monkeypatch.setattr(worker.httpx, "AsyncClient", _Client)
+
+    with pytest.raises(worker.ReportUnavailable, match="UUID"):
+        asyncio.run(worker.fetch_stored_report(bad))
+
+    assert opened == []
+
+
+def test_a_valid_uuid_report_id_reaches_the_canonical_url(monkeypatch) -> None:
+    import asyncio
+    import uuid
+
+    captured: dict[str, str] = {}
+    report_id = uuid.uuid4()
+
+    class _Response:
+        status_code = 200
+
+        def json(self):
+            return {"id": str(report_id)}
+
+    class _Client:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc_info):
+            return False
+
+        async def get(self, url, headers=None):
+            captured["url"] = url
+            return _Response()
+
+    monkeypatch.setenv("BUGFIX_API_TOKEN", "service-token")
+    monkeypatch.setattr(worker.httpx, "AsyncClient", _Client)
+
+    detail = asyncio.run(worker.fetch_stored_report(str(report_id).upper()))
+
+    assert detail == {"id": str(report_id)}
+    assert captured["url"].endswith(f"/api/v1/bug-reports/{report_id}")
+
+
+def test_a_missing_report_id_is_not_fetched(monkeypatch) -> None:
+    import asyncio
+
+    opened: list[str] = []
+
+    class _Client:
+        def __init__(self, *args, **kwargs):
+            opened.append("client")
+
+    monkeypatch.setenv("BUGFIX_API_TOKEN", "service-token")
+    monkeypatch.setattr(worker.httpx, "AsyncClient", _Client)
+
+    assert asyncio.run(worker.fetch_stored_report(None)) is None
+    assert opened == []
+
+
+# ---------------------------------------------------------------------------
+# What the agent printed, and what the worker raised, is not published raw
+# ---------------------------------------------------------------------------
+
+
+def test_worker_output_is_redacted_before_it_becomes_public() -> None:
+    leaked = (
+        "Authorization: Bearer abcdef1234567890abcdef\n"
+        "export DEEPSEEK_API_KEY=sk-0123456789abcdef\n"
+        "token=ghp_abcdefghijklmnopqrstuvwxyz0123456789\n"
+        "running in /home/johnpellew/aa-work/clone"
+    )
+
+    out = worker.redact_public(leaked)
+
+    assert "abcdef1234567890abcdef" not in out
+    assert "sk-0123456789abcdef" not in out
+    assert "ghp_abcdefghijklmnopqrstuvwxyz0123456789" not in out
+    assert "johnpellew" not in out
+    assert "<redacted" in out
+
+
+@pytest.mark.asyncio
+async def test_a_failed_attempt_comment_never_publishes_the_agent_output(
+    tmp_path, monkeypatch
+) -> None:
+    """The no-commit comment copied the agent's tail into a public issue."""
+    comments: list[str] = []
+
+    class _Broker:
+        async def add_label(self, number, label):
+            return None
+
+        async def remove_label(self, number, label):
+            return None
+
+        async def comment(self, number, body):
+            comments.append(body)
+
+    async def no_report(report_id):
+        return None
+
+    monkeypatch.setattr(worker, "brief_dir", lambda: tmp_path)
+    monkeypatch.setattr(worker, "fetch_stored_report", no_report)
+    monkeypatch.setattr(worker, "Broker", _Broker)
+    monkeypatch.setattr(worker, "prepare_checkout", lambda *a, **k: None)
+    monkeypatch.setattr(
+        worker,
+        "run_agent",
+        lambda *a, **k: (
+            0,
+            "leaked sk-0123456789abcdef and Authorization: Bearer abcdef1234567890",
+        ),
+    )
+    monkeypatch.setattr(worker, "commit_work", lambda *a, **k: 0)
+
+    await worker.handle(_issue(0.03), dry_run=False)
+
+    published = "\n".join(comments)
+    assert "produced no commits" in published
+    assert "sk-0123456789abcdef" not in published
+    assert "abcdef1234567890" not in published
+    assert "<redacted" in published
+
+
+@pytest.mark.asyncio
+async def test_a_worker_error_comment_never_publishes_paths_or_secrets(
+    tmp_path, monkeypatch
+) -> None:
+    comments: list[str] = []
+
+    class _Broker:
+        async def add_label(self, number, label):
+            return None
+
+        async def remove_label(self, number, label):
+            return None
+
+        async def comment(self, number, body):
+            comments.append(body)
+
+    async def no_report(report_id):
+        return None
+
+    def _broken_checkout(*args, **kwargs):
+        raise RuntimeError(
+            "git failed in /home/johnpellew/aa-work/clone: password=hunter2secret"
+        )
+
+    monkeypatch.setattr(worker, "brief_dir", lambda: tmp_path)
+    monkeypatch.setattr(worker, "fetch_stored_report", no_report)
+    monkeypatch.setattr(worker, "Broker", _Broker)
+    monkeypatch.setattr(worker, "prepare_checkout", _broken_checkout)
+
+    await worker.handle(_issue(0.03), dry_run=False)
+
+    published = "\n".join(comments)
+    assert "worker's infrastructure" in published
+    assert "johnpellew" not in published
+    assert "hunter2secret" not in published
+    assert "<redacted" in published

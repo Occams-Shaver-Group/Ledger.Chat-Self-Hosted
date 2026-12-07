@@ -368,6 +368,20 @@ class SchedulerService:
         buffer = io.StringIO()
         writer = csv.writer(buffer)
 
+        def cell(value: Any) -> Any:
+            """Neutralise a spreadsheet formula in an attacker-named string.
+
+            Account names, contact names and report labels reach this export
+            from the books.  Excel/LibreOffice execute a cell that begins with
+            ``=``, ``+``, ``-`` or ``@`` when the file is opened, so such a
+            string is prefixed with an apostrophe (the cell then shows the
+            literal text and is not evaluated).  Numbers pass through
+            unchanged: only strings are formula syntax.
+            """
+            if isinstance(value, str) and value.startswith(("=", "+", "-", "@")):
+                return "'" + value
+            return value
+
         def flatten(value: Any, prefix: str = "") -> None:
             if isinstance(value, dict):
                 for key, inner in value.items():
@@ -376,7 +390,7 @@ class SchedulerService:
                 for index, inner in enumerate(value):
                     flatten(inner, f"{prefix}{index}.")
             else:
-                writer.writerow([prefix.rstrip("."), value])
+                writer.writerow([cell(prefix.rstrip(".")), cell(value)])
 
         flatten(payload)
         return buffer.getvalue()

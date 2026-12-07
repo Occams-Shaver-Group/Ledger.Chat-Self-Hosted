@@ -406,10 +406,12 @@ class _ApiDb:
                     break
 
 
-def _account():
+def _account(entity_id=None):
     from types import SimpleNamespace
 
-    return SimpleNamespace(id=uuid.uuid4(), is_active=True)
+    return SimpleNamespace(
+        id=uuid.uuid4(), is_active=True, entity_id=entity_id
+    )
 
 
 def _install_api_db(db) -> None:
@@ -592,3 +594,289 @@ def test_the_cookie_docs_scope_it_to_the_websocket_handshake() -> None:
     assert "Cookie the API reads for the session and the WebSocket" not in deployment
     assert "chat WebSocket handshake **only**" in deployment
     assert "no cookie path for HTTP auth" in deployment
+
+
+# ---------------------------------------------------------------------------
+# Kolega REC-2 — a template's accounts belong to the template's company
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_a_template_cannot_bind_another_companys_account() -> None:
+    """Company A's template must not post through company B's chart."""
+    named = _entity("GBP")
+    other = _entity("USD")
+    debit = _account(other.id)
+    credit = _account(other.id)
+    db = _ApiDb(entities=[named, other], accounts=[debit, credit])
+
+    _install_api_db(db)
+    try:
+        response = TestClient(app).post(
+            "/api/v1/recurring/templates",
+            json=_template_body(debit.id, credit.id, named.id),
+        )
+    finally:
+        _clear_api_db()
+
+    assert response.status_code == 409, response.text
+    assert not any(isinstance(obj, RecurringTemplate) for obj in db.added)
+
+
+@pytest.mark.asyncio
+async def test_a_patch_cannot_rebind_another_companys_account() -> None:
+    """The same rule holds on update, not only on create."""
+    named = _entity("GBP")
+    other = _entity("USD")
+    template, _detail = _template_and_detail(entity_id=named.id)
+    debit = _account(other.id)
+    credit = _account(other.id)
+    db = _ApiDb(
+        templates=[template],
+        entities=[named, other],
+        accounts=[debit, credit],
+    )
+
+    _install_api_db(db)
+    try:
+        response = TestClient(app).patch(
+            f"/api/v1/recurring/templates/{template.id}",
+            json=_template_body(debit.id, credit.id, named.id),
+        )
+    finally:
+        _clear_api_db()
+
+    assert response.status_code == 409, response.text
+    assert template.recurring_transaction.debit_account_id != debit.id
+
+
+# ---------------------------------------------------------------------------
+# Kolega REC-1 — POST /process is scoped to the caller's company
+# ---------------------------------------------------------------------------
+
+
+class _ScopedTemplatesDb(_ProcessDb):
+    """A session that evaluates the due-template entity predicate."""
+
+    async def execute(self, stmt):
+        from sqlalchemy.dialects import postgresql
+
+        sql = str(stmt)
+        if "FROM recurring_templates" in sql:
+            if "recurring_templates.entity_id = " in sql:
+                params = stmt.compile(dialect=postgresql.dialect()).params
+                wanted = {
+                    value
+                    for value in params.values()
+                    if isinstance(value, uuid.UUID)
+                }
+                return _Result(
+                    [t for t in self.templates if t.entity_id in wanted]
+                )
+            return _Result(self.templates)
+        if "FROM entities" in sql:
+            return _Result(self.entities)
+        return _Result([])
+
+
+@pytest.mark.asyncio
+async def test_process_due_templates_can_be_scoped_to_one_company() -> None:
+    """A scoped pass advances only that company's series."""
+    a, b = _entity(), _entity()
+    template_a, _ = _template_and_detail(entity_id=a.id)
+    template_b, _ = _template_and_detail(entity_id=b.id)
+    db = _ScopedTemplatesDb([template_a, template_b], [a, b], named_entity=a)
+
+    result = await RecurringService.process_due_templates(db, entity_id=a.id)
+
+    assert result.processed == 1
+    assert template_a.next_run_date > RUN_DATE
+    assert template_b.next_run_date == RUN_DATE
+    transactions = [obj for obj in db.added if isinstance(obj, Transaction)]
+    assert len(transactions) == 1
+    assert transactions[0].entity_id == a.id
+
+
+def test_a_bookkeeper_processes_only_their_companys_due_templates() -> None:
+    """REC-1: the HTTP door resolves the caller's company first."""
+    from types import SimpleNamespace
+
+    from src.middleware.auth import get_current_user
+    from src.services.recurring_service import RecurringProcessResult
+
+    only = _entity("GBP")
+    db = _ApiDb(entities=[only])
+    _install_api_db(db)
+    app.dependency_overrides[get_current_user] = lambda: SimpleNamespace(
+        id=uuid.uuid4(), role="bookkeeper", is_active=True
+    )
+    run = AsyncMock(return_value=RecurringProcessResult())
+    try:
+        with patch.object(RecurringService, "process_due_templates", run):
+            response = TestClient(app).post("/api/v1/recurring/process")
+    finally:
+        app.dependency_overrides.pop(get_current_user, None)
+        _clear_api_db()
+
+    assert response.status_code == 200, response.text
+    assert run.await_args.kwargs["entity_id"] == only.id
+
+
+def test_an_owner_runs_the_global_recurring_pass() -> None:
+    """An owner/admin is the account's timer: every due series runs."""
+    from types import SimpleNamespace
+
+    from src.middleware.auth import get_current_user
+    from src.services.recurring_service import RecurringProcessResult
+
+    db = _ApiDb(entities=[_entity("GBP")])
+    _install_api_db(db)
+    app.dependency_overrides[get_current_user] = lambda: SimpleNamespace(
+        id=uuid.uuid4(), role="owner", is_active=True
+    )
+    run = AsyncMock(return_value=RecurringProcessResult())
+    try:
+        with patch.object(RecurringService, "process_due_templates", run):
+            response = TestClient(app).post("/api/v1/recurring/process")
+    finally:
+        app.dependency_overrides.pop(get_current_user, None)
+        _clear_api_db()
+
+    assert response.status_code == 200, response.text
+    assert "entity_id" not in run.await_args.kwargs
+
+
+# ---------------------------------------------------------------------------
+# REC-3 — a template's accounts are checked even when no entity is named
+# ---------------------------------------------------------------------------
+# ``entity_id=None`` used to pass the ``_ALL_ENTITIES`` sentinel, which
+# skipped account ownership entirely. The single active company is resolved
+# for the check now, a NULL rebind is refused, and the run path enforces the
+# same rule every period.
+
+
+@pytest.mark.asyncio
+async def test_create_without_an_entity_still_checks_the_accounts_company() -> None:
+    """An omitted entity must not turn the account ownership check off."""
+    named = _entity("GBP")
+    other = _entity("USD")
+    debit = _account(other.id)
+    credit = _account(other.id)
+    db = _ApiDb(entities=[named], accounts=[debit, credit])
+
+    _install_api_db(db)
+    try:
+        response = TestClient(app).post(
+            "/api/v1/recurring/templates",
+            json=_template_body(debit.id, credit.id),
+        )
+    finally:
+        _clear_api_db()
+
+    assert response.status_code == 409, response.text
+    assert not any(isinstance(obj, RecurringTemplate) for obj in db.added)
+
+
+@pytest.mark.asyncio
+async def test_patch_without_an_entity_still_checks_the_accounts_company() -> None:
+    """A legacy template's PATCH is validated against the active company."""
+    named = _entity("GBP")
+    other = _entity("USD")
+    template, _detail = _template_and_detail()
+    debit = _account(other.id)
+    credit = _account(other.id)
+    db = _ApiDb(
+        templates=[template],
+        entities=[named],
+        accounts=[debit, credit],
+    )
+
+    _install_api_db(db)
+    try:
+        response = TestClient(app).patch(
+            f"/api/v1/recurring/templates/{template.id}",
+            json=_template_body(debit.id, credit.id),
+        )
+    finally:
+        _clear_api_db()
+
+    assert response.status_code == 409, response.text
+    assert template.recurring_transaction.debit_account_id != debit.id
+
+
+@pytest.mark.asyncio
+async def test_patch_cannot_clear_the_templates_company() -> None:
+    """``entity_id: null`` would un-scope the template under its accounts."""
+    named = _entity("GBP")
+    template, _detail = _template_and_detail(entity_id=named.id)
+    debit = _account(named.id)
+    credit = _account(named.id)
+    db = _ApiDb(templates=[template], entities=[named], accounts=[debit, credit])
+
+    _install_api_db(db)
+    try:
+        response = TestClient(app).patch(
+            f"/api/v1/recurring/templates/{template.id}",
+            json=_template_body(debit.id, credit.id, entity_id=None),
+        )
+    finally:
+        _clear_api_db()
+
+    assert response.status_code == 409, response.text
+    assert template.entity_id == named.id
+
+
+@pytest.mark.asyncio
+async def test_the_run_path_refuses_another_companys_account() -> None:
+    """A template drafted into company B's chart never creates the entry."""
+    named = _entity("GBP")
+    other = _entity("USD")
+    template, detail = _template_and_detail(entity_id=named.id)
+    debit = _account(other.id)
+    credit = _account(other.id)
+    detail.debit_account_id = debit.id
+    detail.credit_account_id = credit.id
+    db = _ApiDb(entities=[named], accounts=[debit, credit])
+
+    with pytest.raises(RecurringServiceError) as exc_info:
+        await RecurringService._create_transaction_from_template(
+            db, template, detail
+        )
+
+    assert exc_info.value.status_code == 409
+    assert "another company" in exc_info.value.message
+    assert not any(isinstance(obj, Transaction) for obj in db.added)
+
+
+class _InactiveOnlyDb(_ApiDb):
+    """Reports that company rows exist while none of them is active."""
+
+    async def execute(self, stmt):
+        sql = str(stmt)
+        if "FROM entities" in sql and "entities.id" in sql and (
+            "entities.name" not in sql
+        ):
+            return _Result([e.id for e in self.entities])
+        return await super().execute(stmt)
+
+
+@pytest.mark.asyncio
+async def test_create_without_an_entity_refuses_an_all_inactive_deployment() -> None:
+    """Every company inactive is nobody's book — not a licence to bind NULL."""
+    inactive = _entity("GBP")
+    inactive.is_active = False
+    debit = _account()
+    credit = _account()
+    db = _InactiveOnlyDb(entities=[inactive], accounts=[debit, credit])
+
+    _install_api_db(db)
+    try:
+        response = TestClient(app).post(
+            "/api/v1/recurring/templates",
+            json=_template_body(debit.id, credit.id),
+        )
+    finally:
+        _clear_api_db()
+
+    assert response.status_code == 409, response.text
+    assert not any(isinstance(obj, RecurringTemplate) for obj in db.added)

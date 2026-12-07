@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import uuid
 
 import pytest
 
@@ -137,3 +138,70 @@ async def test_an_unknown_request_type_fails_closed(monkeypatch) -> None:
         await chat_gate_service.screen_message("How should I set up my COA?")
 
     assert exc.value.status_code == 503
+
+
+# ---------------------------------------------------------------------------
+# The REST chat door maps the gate's verdict (and hides internals)
+# ---------------------------------------------------------------------------
+def _post_chat(monkeypatch, side_effect):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from fastapi.testclient import TestClient
+
+    from src.index import app
+    from src.middleware.auth import get_current_user
+    from src.routes import chat as chat_routes
+
+    monkeypatch.setattr(
+        chat_routes._chat_service, "process_message", AsyncMock(side_effect=side_effect)
+    )
+    owner = SimpleNamespace(id=uuid.uuid4(), role="owner", is_active=True)
+    previous = app.dependency_overrides.get(get_current_user)
+    app.dependency_overrides[get_current_user] = lambda: owner
+    try:
+        return TestClient(app).post(
+            "/api/v1/chat/message",
+            json={"session_id": "gate", "message": "hello"},
+        )
+    finally:
+        app.dependency_overrides.pop(get_current_user, None)
+        if previous is not None:
+            app.dependency_overrides[get_current_user] = previous
+
+
+def test_the_rest_door_returns_422_for_prompt_injection(monkeypatch) -> None:
+    resp = _post_chat(
+        monkeypatch,
+        chat_gate_service.ChatGateError(
+            422, "prompt_injection", chat_gate_service.INJECTION_MESSAGE
+        ),
+    )
+
+    assert resp.status_code == 422
+    assert resp.json()["detail"]["type"] == "prompt_injection"
+
+
+def test_the_rest_door_returns_503_when_the_gate_is_unavailable(monkeypatch) -> None:
+    resp = _post_chat(
+        monkeypatch,
+        chat_gate_service.ChatGateError(
+            503, "security_check_unavailable", chat_gate_service.UNAVAILABLE_MESSAGE
+        ),
+    )
+
+    assert resp.status_code == 503
+    assert resp.json()["detail"]["type"] == "security_check_unavailable"
+
+
+def test_the_rest_door_does_not_leak_internal_exception_detail(monkeypatch) -> None:
+    resp = _post_chat(
+        monkeypatch,
+        RuntimeError("postgresql://ledger:secret@db.internal/ledger"),
+    )
+
+    assert resp.status_code == 502
+    body = resp.json()
+    assert body["detail"] == "LLM processing failed"
+    assert "secret" not in json.dumps(body)
+    assert "db.internal" not in json.dumps(body)

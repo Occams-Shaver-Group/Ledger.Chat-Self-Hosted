@@ -289,7 +289,7 @@ async def test_edit_refuses_once_a_draft_journal_exists(world) -> None:
 async def test_edit_refuses_a_posted_journal(world) -> None:
     """A posted journal is append-only: the invoice is refused, not edited."""
     created = await _create(world)
-    outcome = await InvoiceService.approve_invoice(world.db, created.id, None)
+    outcome = await InvoiceService.approve_invoice(world.db, created.id, None, system_reason="test")
     assert outcome["status"] == "posted"
 
     with pytest.raises(InvoiceServiceError) as caught:

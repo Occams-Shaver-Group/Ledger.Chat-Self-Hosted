@@ -16,11 +16,12 @@ This is a pure ASGI middleware because a ``BaseHTTPMiddleware`` cannot wrap
   the only response;
 * leaves requests for unlisted paths completely untouched.
 
-Only the multipart uploads the review named are listed: the chat's document
-preview accepts 10MB and the Documents panel accepts 25MB.  The multipart
-framing around the file is allowed for on top of the file cap, matching the
-handlers' own ``Content-Length`` guard, so a legal file of exactly the cap is
-not refused for its boundary.
+Only the upload/JSON routes the review named are listed: the chat's document
+preview accepts 10MB, the Documents panel accepts 25MB, a bank statement
+imports at 10MB and a bug report (bounded screenshot + context) at 6MB.  The
+multipart framing around a file is allowed for on top of the file cap,
+matching the handlers' own ``Content-Length`` guard, so a legal file of
+exactly the cap is not refused for its boundary.
 """
 
 from __future__ import annotations
@@ -38,9 +39,26 @@ ORCHESTRATOR_DOCUMENT_PATH = "/api/v1/orchestrator/document"
 #: The Documents panel's upload route — 25MB of file.
 DOCUMENTS_UPLOAD_PATH = "/api/v1/documents/upload"
 
+#: Bank statements are capped at 10 MiB by the import handlers; the cap is
+#: applied here too, before Starlette's multipart parser can spool the body.
+BANK_STATEMENT_MAX_BYTES = 10 * 1024 * 1024
+BANK_IMPORT_PATHS: tuple[str, ...] = (
+    "/api/v1/bank/import/csv",
+    "/api/v1/bank/import/ofx",
+)
+
+#: The bug-report form: a bounded base64 screenshot (4.1MB of characters),
+#: a 64KB context object and 8KB of notes.  6 MiB covers all three with
+#: JSON framing; the Pydantic field caps stay as the second line.
+BUG_REPORT_PATH = "/api/v1/bug-reports"
+BUG_REPORT_BODY_MAX_BYTES = 6 * 1024 * 1024
+
 DEFAULT_BODY_LIMITS: tuple[tuple[str, int], ...] = (
     (ORCHESTRATOR_DOCUMENT_PATH, 10 * 1024 * 1024),
     (DOCUMENTS_UPLOAD_PATH, 25 * 1024 * 1024),
+    (BANK_IMPORT_PATHS[0], BANK_STATEMENT_MAX_BYTES),
+    (BANK_IMPORT_PATHS[1], BANK_STATEMENT_MAX_BYTES),
+    (BUG_REPORT_PATH, BUG_REPORT_BODY_MAX_BYTES),
 )
 
 ASGIReceive = Callable[[], Awaitable[dict[str, Any]]]

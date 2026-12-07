@@ -64,6 +64,7 @@ from src.services.orchestrator import (
     orchestrate_document,
     orchestrate_message,
     reject_entry,
+    sanitise_document_filename,
 )
 from src.services.transaction_service import (
     TransactionNotDraftError,
@@ -459,7 +460,10 @@ async def document(
     only logs a warning — the entry matters more than the copy.  Nothing
     posts here.
     """
-    filename = file.filename or ""
+    # The uploaded name is text from outside the app and is interpolated
+    # into the system prompt: reduce it to a basename with no control
+    # characters before anything (type check, storage, prompt) uses it.
+    filename = sanitise_document_filename(file.filename)
     if not _document_type_supported(filename, file.content_type or ""):
         return JSONResponse(
             status_code=415,
@@ -713,6 +717,7 @@ async def reject(
     entity_id: Optional[uuid.UUID] = Query(
         None, description="Entity scope (required when several are active)"
     ),
+    current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> dict[str, Any]:
     """Discard the draft. Posted rows are append-only — never deleted.
@@ -720,6 +725,9 @@ async def reject(
     The resolved entity scope passes through to ``reject_entry``: a draft
     stamped with a different entity is refused (404 entity_mismatch) —
     never a cross-entity discard (Contract F20).
+
+    The authenticated actor is passed through and recorded: a discard
+    destroys a draft, so "who discarded it" is part of the audit trail.
     """
     try:
         scope_id = await _resolve_scope(db, entity_id)
@@ -728,7 +736,13 @@ async def reject(
     except EntityNotFoundError as exc:
         return _entity_not_found_response(exc)
     try:
-        result = await reject_entry(db, data.transaction_id, entity_id=scope_id)
+        result = await reject_entry(
+            db,
+            data.transaction_id,
+            entity_id=scope_id,
+            user_id=current_user.id,
+            user_role=current_user.role,
+        )
     except TransactionNotFoundError as exc:
         raise HTTPException(status_code=404, detail=exc.message)
     except TransactionNotDraftError as exc:

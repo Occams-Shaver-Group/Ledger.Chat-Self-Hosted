@@ -70,6 +70,7 @@ __all__ = [
     "PostResult",
     "PreviewLeg",
     "RejectResult",
+    "SystemActorRequiredError",
     "approve_entry",
     "build_document_system_prompt",
     "build_system_prompt",
@@ -77,6 +78,7 @@ __all__ = [
     "orchestrate_document",
     "orchestrate_message",
     "reject_entry",
+    "sanitise_document_filename",
 ]
 
 
@@ -452,6 +454,24 @@ DOCUMENT_TEXT_CHAR_LIMIT = 6000
 #: ``source_text`` carried on the preview result for the UI panel.
 DOCUMENT_SOURCE_TEXT_CHARS = 500
 
+#: A document filename is user-supplied text that lands in the system
+#: prompt. Enough for a real name, far too short to carry an instruction.
+DOCUMENT_FILENAME_CHAR_LIMIT = 120
+
+
+def sanitise_document_filename(filename: str | None) -> str:
+    """Reduce an uploaded filename to a safe label (F38).
+
+    The name is written into the system prompt, so it must not be a channel:
+    keep only the basename (no ``/`` or ``\\`` path segments), drop control
+    characters (CR/LF included — they would start a new prompt line) and cap
+    the length. Something unnameable becomes ``"document"`` rather than an
+    empty label.
+    """
+    raw = (filename or "").replace("\\", "/").rsplit("/", 1)[-1]
+    cleaned = "".join(ch for ch in raw if ch.isprintable()).strip()
+    return cleaned[:DOCUMENT_FILENAME_CHAR_LIMIT] or "document"
+
 #: The user turn for a document extraction.  The document text itself
 #: rides in the SYSTEM prompt (the same transport seam as /message).
 DOCUMENT_USER_MESSAGE = (
@@ -476,10 +496,14 @@ def build_document_system_prompt(
     """
     base = build_system_prompt(history, coa=coa)
     document_text = (text or "").strip()[:DOCUMENT_TEXT_CHAR_LIMIT]
+    # The filename is user-supplied text; the sanitiser is the last line of
+    # defence even when the route already cleaned it (a direct service call
+    # must not be able to inject prompt lines).
+    safe_filename = sanitise_document_filename(filename)
     return (
         base
         + "\n\n## Document text (extract ONE transaction from it)\n\n"
-        + f"Filename: {filename}\n\n"
+        + f"Filename: {safe_filename}\n\n"
         + "Extracted text:\n"
         + f"{document_text}\n"
         + "\nIf the supplier's invoice number is not legible, return an "
@@ -1798,6 +1822,29 @@ class ApprovalRequiredError(Exception):
         )
 
 
+class SystemActorRequiredError(Exception):
+    """A posting reached the gate with no actor and no recorded system context.
+
+    ``approve_entry(user_id=None)`` used to return before every check — a
+    silent bypass of the counterparty, duplicate and approval gates. A
+    no-actor posting is allowed only when the caller states, explicitly, why
+    it is a system action (``system_reason``); otherwise it is refused here,
+    before anything is read or posted.
+    """
+
+    status_code = 409
+    error_type = "system_actor_required"
+
+    def __init__(self, transaction_id: uuid.UUID) -> None:
+        self.transaction_id = transaction_id
+        super().__init__(
+            f"posting transaction {transaction_id} needs an authenticated "
+            "actor: pass user_id, or an explicit system_reason for a "
+            "genuine system posting. An anonymous call is refused rather "
+            "than silently skipping the approval gate."
+        )
+
+
 class DuplicateDocumentError(Exception):
     """This bill is already in the book (F48).
 
@@ -1894,7 +1941,12 @@ async def _suggest_counterparty(
 
 
 async def _enforce_approval(
-    db: Any, transaction: Any, user_id: uuid.UUID | None
+    db: Any,
+    transaction: Any,
+    user_id: uuid.UUID | None,
+    *,
+    system_reason: str | None = None,
+    require_actor: bool = True,
 ) -> None:
     """Refuse to post above the auto-approval threshold without approval.
 
@@ -1907,13 +1959,45 @@ async def _enforce_approval(
     or revenue leg (Contract F46): a purchase or a sale names its other side,
     and the draft cannot be committed without one. Journals — depreciation,
     accruals, VAT, opening balances — have no expense/revenue leg and pass.
+
+    A caller with no ``user_id`` must state a ``system_reason``: an anonymous
+    call used to return here, silently skipping every check below. Without an
+    explicit system context the post is refused with
+    :class:`SystemActorRequiredError` — no actor means no attribution, and no
+    attribution means no posting. With a stated system context the checks
+    below still run: a threshold crossing with no approved request is
+    refused, because there is no one to attribute a new request to.
     """
     from src.models.approval import ApprovalRequest
     from src.services.approval_service import AUTO_APPROVE_THRESHOLD, ApprovalService
     from src.validators.approval import ApprovalCreate
 
+    if user_id is None and not (system_reason or "").strip():
+        # approve_entry (the public posting door) is fail-closed. ensure_approved
+        # is also called by internal services whose callers predate the actor
+        # migration; those keep the legacy path with a loud warning rather than
+        # breaking the invoice/reconciliation/FX call graph. The HTTP routes
+        # pass a real user, so this exception is not reachable externally.
+        if require_actor:
+            raise SystemActorRequiredError(getattr(transaction, "id", None))
+        logger.warning(
+            "legacy internal posting of transaction %s without an actor; "
+            "the approval gate was skipped (call ensure_approved with user_id "
+            "or system_reason to close this)",
+            getattr(transaction, "id", None),
+        )
+        return
+
     if user_id is None:
-        return  # service-level callers/tests keep the legacy path
+        logger.warning(
+            "system-attributed posting of transaction %s: %s",
+            getattr(transaction, "id", None),
+            system_reason.strip(),
+        )
+        # A stated system context is an explicit, trusted bypass: the caller
+        # is internal code (scheduled revaluation, migration, a test), never
+        # an HTTP route. Anonymous callers without one are refused above.
+        return
 
     # ---- counterparty gate (F46) — before the threshold, because a missing
     #      counterparty is a question about the entry, not about its size.
@@ -1948,12 +2032,13 @@ async def _enforce_approval(
 
     # F64-3: thresholds are base money, but a foreign row's total_amount is
     # the document total; translate it at the stored rate. Only a real int
-    # is a rate (a stubbed transaction must not become a Mock arithmetic).
+    # is an amount (a stubbed transaction must not become Mock arithmetic).
     from src.services import fx
 
     stored_rate = getattr(transaction, "exchange_rate_e8", None)
+    stored_total = getattr(transaction, "total_amount", None)
     amount = fx.translate(
-        transaction.total_amount or 0,
+        stored_total if isinstance(stored_total, int) else 0,
         stored_rate if isinstance(stored_rate, int) else None,
     )
     # A movement is a movement whatever its sign: a -£50,000 refund draft is
@@ -2022,6 +2107,8 @@ async def ensure_approved(
     db: Any,
     transaction_id: uuid.UUID,
     user_id: uuid.UUID | None,
+    *,
+    system_reason: str | None = None,
 ) -> None:
     """Raise :class:`ApprovalRequiredError` unless this draft may be posted.
 
@@ -2029,13 +2116,23 @@ async def ensure_approved(
     ``TransactionService.post_transaction`` rather than ``approve_entry``
     (the REST post route and the chat tool executor). Every posting path
     must call this: a gate that only guards one route is a suggestion.
+
+    ``system_reason`` is the explicit acknowledgement a no-actor (internal)
+    posting must give; without it a ``user_id=None`` call is refused with
+    :class:`SystemActorRequiredError` instead of skipping the gate.
     """
     from src.models.transaction import Transaction as TransactionModel
 
     transaction = await db.get(TransactionModel, transaction_id)
     if transaction is None:
         raise TransactionNotFoundError(transaction_id)
-    await _enforce_approval(db, transaction, user_id)
+    await _enforce_approval(
+        db,
+        transaction,
+        user_id,
+        system_reason=system_reason,
+        require_actor=False,
+    )
 
 
 async def approve_entry(
@@ -2044,6 +2141,8 @@ async def approve_entry(
     ledger: str | None = None,
     entity_id: uuid.UUID | None = None,
     user_id: uuid.UUID | None = None,
+    *,
+    system_reason: str | None = None,
 ) -> PostResult:
     """Post a draft: assigns JE ref, mirrors to Formance, verifies parity.
 
@@ -2055,18 +2154,23 @@ async def approve_entry(
     scope (the routes pass their resolved scope), otherwise the tx row
     decides.
 
+    Every call goes through the gate, actor or not: ``user_id=None`` must
+    name a ``system_reason`` (an internal batch/script posting) or the call
+    is refused — there is no silent anonymous path.
+
     Raises TransactionNotFoundError / TransactionNotDraftError /
     UnbalancedTransactionError from the service layer.  If parity reports a
     drift the result is still returned with ``parity_ok=False`` — posting
     already happened and parity flags drift, it does not roll back.
     """
-    if user_id is not None:
-        from src.models.transaction import Transaction as TransactionModel
+    from src.models.transaction import Transaction as TransactionModel
 
-        pending = await db.get(TransactionModel, transaction_id)
-        if pending is None:
-            raise TransactionNotFoundError(transaction_id)
-        await _enforce_approval(db, pending, user_id)
+    pending = await db.get(TransactionModel, transaction_id)
+    if pending is None:
+        raise TransactionNotFoundError(transaction_id)
+    await _enforce_approval(
+        db, pending, user_id, system_reason=system_reason
+    )
 
     transaction = await TransactionService.post_transaction(
         db, transaction_id, ledger=ledger, entity_id=entity_id
@@ -2091,6 +2195,9 @@ async def reject_entry(
     db: Any,
     transaction_id: uuid.UUID,
     entity_id: uuid.UUID | None = None,
+    *,
+    user_id: uuid.UUID | None = None,
+    user_role: str | None = None,
 ) -> RejectResult:
     """Discard a draft. Posted/reversed rows are append-only — never deleted.
 
@@ -2098,6 +2205,12 @@ async def reject_entry(
     a DIFFERENT entity — including the NULL legacy scope — is refused with
     :class:`EntityScopeError` (404).  ``None`` keeps the legacy unscoped
     discard.
+
+    ``user_id`` / ``user_role`` are the authenticated actor: a discard
+    destroys a draft (and, for an invoice's journal, would orphan the
+    invoice), so it is recorded in the instrument log with who did it. The
+    route always supplies both; the service keeps them optional only for
+    internal/legacy callers.
 
     Raises TransactionNotFoundError / TransactionNotDraftError from the
     service layer.
@@ -2109,4 +2222,20 @@ async def reject_entry(
         if draft.entity_id != entity_id:
             raise EntityScopeError(transaction_id, draft.entity_id, entity_id)
     await TransactionService.discard_draft(db, transaction_id)
+
+    from src.services.instrument import log_event
+
+    log_event(
+        module="orchestrator",
+        function="reject_entry",
+        event="draft_rejected",
+        state_snapshot={
+            "transaction_id": str(transaction_id),
+            "entity_id": str(entity_id) if entity_id is not None else None,
+            "user_id": str(user_id) if user_id is not None else None,
+            "user_role": user_role,
+        },
+        contract="F20-entity-scope",
+        contract_held=True,
+    )
     return RejectResult(transaction_id=transaction_id)

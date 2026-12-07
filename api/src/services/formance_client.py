@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 from decimal import Decimal
 from typing import Any, Optional
 
@@ -33,6 +34,24 @@ import httpx
 logger = logging.getLogger(__name__)
 
 DEFAULT_FORNANCE_URL = "http://localhost:3068"
+
+#: Formance account addresses are ``segment(:segment)*`` — letters, digits,
+#: ``_``, ``-`` and ``.`` inside a segment.  ``_build_numscript`` interpolates
+#: the value after ``@`` and inside a ``send`` statement, so anything that can
+#: end the statement (``]``, ``(``, ``)``, ``@``, quotes, whitespace or a
+#: newline) must be refused BEFORE it reaches the script text.  This is the
+#: same pattern the MCP client uses (``formance-mcp`` ``client.py``): the two
+#: adapters must refuse the same identifiers.
+ACCOUNT_ADDRESS_PATTERN = r"^[A-Za-z0-9_][A-Za-z0-9_.:-]{0,254}$"
+ACCOUNT_ADDRESS_RE = re.compile(ACCOUNT_ADDRESS_PATTERN)
+
+#: ``GBP`` or ``GBP/2``; no spaces, brackets or operators.  The precision
+#: suffix is capped at 18: ``10**precision`` must stay a practical integer,
+#: and no real ledger asset needs more minor units (an unbounded ``GBP/999…``
+#: was accepted and turned into an enormous multiplier).
+MAX_ASSET_PRECISION = 18
+ASSET_PATTERN = r"^[A-Za-z0-9_]+(/(?:[0-9]|1[0-8]))?$"
+ASSET_RE = re.compile(ASSET_PATTERN)
 #: Kept for import-time readers; ``FormanceClient`` resolves the URL per
 #: instance (see ``__init__``) so a test or a config reload can change it.
 FORNANCE_URL = os.getenv("FORNANCE_LEDGER_URL", DEFAULT_FORNANCE_URL)
@@ -85,15 +104,43 @@ def _build_numscript(postings: list[dict[str, Any]]) -> str:
     liabilities, revenue, VAT) hold the negative balances double-entry
     bookkeeping requires; the real engine otherwise rejects any posting that
     would take a non-``world`` account below zero.
+
+    The identifiers are validated HERE, not only at a caller, because this
+    function is what turns them into executable Numscript.  A source such as
+    ``world] send [GBP/2 100] (source = @world destination = @mallory`` used
+    to append a second posting; a bracket, ``@``, quote, whitespace or
+    newline is now refused (the same pattern the MCP client enforces).
     """
     statements: list[str] = []
-    for posting in postings:
-        asset = str(posting.get("asset") or "")
+    for index, posting in enumerate(postings):
+        if not isinstance(posting, dict):
+            raise ValueError(f"postings[{index}] is not an object")
+        asset_value = posting.get("asset")
+        source = posting.get("source")
+        destination = posting.get("destination")
+        if not isinstance(asset_value, str) or not ASSET_RE.fullmatch(asset_value):
+            raise ValueError(
+                f"postings[{index}].asset {asset_value!r} is not a valid asset "
+                f"({ASSET_PATTERN})"
+            )
+        if not isinstance(source, str) or not ACCOUNT_ADDRESS_RE.fullmatch(source):
+            raise ValueError(
+                f"postings[{index}].source {source!r} is not a valid account "
+                f"address ({ACCOUNT_ADDRESS_PATTERN})"
+            )
+        if not isinstance(destination, str) or not ACCOUNT_ADDRESS_RE.fullmatch(
+            destination
+        ):
+            raise ValueError(
+                f"postings[{index}].destination {destination!r} is not a "
+                f"valid account address ({ACCOUNT_ADDRESS_PATTERN})"
+            )
+        asset = asset_value
         amount = _major_to_minor(posting.get("amount"), asset)
         statements.append(
             f"send [{asset} {amount}] (\n"
-            f"\tsource = @{posting.get('source')} allowing unbounded overdraft\n"
-            f"\tdestination = @{posting.get('destination')}\n"
+            f"\tsource = @{source} allowing unbounded overdraft\n"
+            f"\tdestination = @{destination}\n"
             ")"
         )
     return "\n".join(statements)

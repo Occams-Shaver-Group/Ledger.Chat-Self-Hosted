@@ -877,3 +877,539 @@ async def test_a_vat_tool_refuses_an_ambiguous_deployment(
     assert result["success"] is False
     assert "Multiple active entities" in result["error"]
     calculate.assert_not_awaited()
+
+
+# ---------------------------------------------------------------------------
+# Kolega VAT-2 — entity resolution fails CLOSED
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_resolve_vat_scope_fails_closed_when_the_store_cannot_answer() -> None:
+    """`I could not check` is not `there are no companies` (VAT-2).
+
+    The probe used to swallow every exception and answer None — the legacy
+    scope — so a database outage turned a scoped read/write into an
+    unscoped one. It must answer 503 instead.
+    """
+    db = AsyncMock()
+    db.execute = AsyncMock(side_effect=RuntimeError("store unavailable"))
+
+    with pytest.raises(VatServiceError) as exc_info:
+        await resolve_vat_scope(db, None)
+
+    assert exc_info.value.status_code == 503
+
+
+def test_the_vat_routes_fail_closed_when_the_scope_probe_errors() -> None:
+    """The HTTP door answers 503, never an unscoped book."""
+
+    class _BrokenDb:
+        async def execute(self, *args, **kwargs):
+            raise RuntimeError("store unavailable")
+
+    async def _fake_get_db():
+        yield _BrokenDb()
+
+    app.dependency_overrides[get_db] = _fake_get_db
+    try:
+        response = TestClient(app).get("/api/v1/vat/periods")
+    finally:
+        _clear_db()
+
+    assert response.status_code == 503, response.text
+
+
+# ---------------------------------------------------------------------------
+# Kolega VAT-4 — a filed return is HMRC's record; adjustments are refused
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_a_submitted_return_refuses_adjustments() -> None:
+    """Amending a submitted return would make the book disagree with HMRC."""
+    from src.validators.vat import VatAdjustmentCreate
+
+    period = _period(None)
+    vat_return = VatReturn(
+        id=uuid.uuid4(),
+        period_id=period.id,
+        period=period,
+        entity_id=None,
+        submission_id="SUB-2026-0001",
+        created_at=NOW,
+    )
+    db = AsyncMock()
+    db.get = AsyncMock(return_value=vat_return)
+    db.commit = AsyncMock()
+
+    with pytest.raises(VatServiceError) as exc_info:
+        await VatService.add_adjustment(
+            db,
+            vat_return.id,
+            VatAdjustmentCreate(box_number=4, amount=100, reason="late invoice"),
+            entity_id=None,
+        )
+
+    assert exc_info.value.status_code == 409
+    assert "submitted" in exc_info.value.message
+    db.commit.assert_not_awaited()
+
+
+# ---------------------------------------------------------------------------
+# Kolega VAT-3 — the ON DELETE SET NULL re-parenting is refused at load time
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_a_return_detached_from_its_periods_company_is_refused() -> None:
+    """A SET NULL on one FK must not re-parent the row relative to its period.
+
+    `vat_returns.entity_id` is denormalised from `vat_periods.entity_id`; if
+    the return is unattributed while its period names a company, the row was
+    detached underneath it and is refused (409), never served or amended.
+    """
+    a = _entity("alpha")
+    period = _period(a.id)
+    vat_return = VatReturn(
+        id=uuid.uuid4(),
+        period_id=period.id,
+        period=period,
+        entity_id=None,
+        created_at=NOW,
+    )
+    db = AsyncMock()
+    db.get = AsyncMock(return_value=vat_return)
+
+    with pytest.raises(VatServiceError) as exc_info:
+        await VatService._get_return(db, vat_return.id, None)
+
+    assert exc_info.value.status_code == 409
+    assert "scope mismatch" in exc_info.value.message
+
+
+# ---------------------------------------------------------------------------
+# Kolega MTD-1 — a shared HMRC VRN does not share the book
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_mtd_refuses_to_file_another_companys_return() -> None:
+    """Company A's caller cannot file company B's return under the shared VRN."""
+    from src.services.mtd_service import MtdService
+    from src.services.mtd_service import (
+        VatReturnNotFoundError as MtdVatReturnNotFoundError,
+    )
+
+    a, b = _entity("alpha"), _entity("beta")
+    period = _period(b.id)
+    vat_return = VatReturn(
+        id=uuid.uuid4(),
+        period_id=period.id,
+        period=period,
+        entity_id=b.id,
+        created_at=NOW,
+    )
+    db = AsyncMock()
+    db.get = AsyncMock(return_value=vat_return)
+
+    with patch.object(
+        MtdService, "_get_access_token", new_callable=AsyncMock
+    ) as token:
+        with pytest.raises(MtdVatReturnNotFoundError):
+            await MtdService.submit_vat_return(db, vat_return.id, entity_id=a.id)
+
+    token.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_the_duplicate_submission_check_takes_a_row_lock() -> None:
+    """Two concurrent filings must not both pass the already-submitted check."""
+    from src.services.mtd_service import MtdService
+    from src.services.mtd_service import (
+        VatReturnAlreadySubmittedError as MtdAlreadySubmitted,
+    )
+
+    period = _period(None)
+    vat_return = VatReturn(
+        id=uuid.uuid4(),
+        period_id=period.id,
+        period=period,
+        entity_id=None,
+        submission_id="SUB-2026-0001",
+        created_at=NOW,
+    )
+    db = AsyncMock()
+    db.get = AsyncMock(return_value=vat_return)
+
+    with pytest.raises(MtdAlreadySubmitted):
+        await MtdService.submit_vat_return(db, vat_return.id, entity_id=None)
+
+    assert db.get.await_args.kwargs["with_for_update"] is True
+
+
+def test_the_vrn_is_validated_and_quoted() -> None:
+    """The VRN becomes a URL path segment: only the registered shapes pass."""
+    from src.services.mtd_service import (
+        MtdValidationError,
+        _url_vrn,
+        normalise_vrn,
+    )
+
+    assert normalise_vrn("GB 123 456 789") == "123456789"
+    assert normalise_vrn("gb123456789") == "123456789"
+    assert normalise_vrn("123456789012") == "123456789012"
+    assert _url_vrn("GB123456789") == "123456789"
+
+    for unsafe in ("12345", "GB12", "123456789/../../returns", "12345678a"):
+        with pytest.raises(MtdValidationError):
+            normalise_vrn(unsafe)
+
+
+def test_the_submission_rate_limiter_bounds_a_burst() -> None:
+    """A second filing inside the window is a 429, not a second HMRC call."""
+    from src.services.mtd_service import (
+        MtdRateLimitedError,
+        MtdSubmissionRateLimiter,
+    )
+
+    MtdSubmissionRateLimiter.reset()
+    try:
+        MtdSubmissionRateLimiter.acquire("user:1:legacy", now=0.0)
+        with pytest.raises(MtdRateLimitedError) as exc_info:
+            MtdSubmissionRateLimiter.acquire("user:1:legacy", now=1.0)
+        assert exc_info.value.status_code == 429
+        assert exc_info.value.retry_after_seconds >= 1
+        # After the window the operator may file again.
+        MtdSubmissionRateLimiter.acquire(
+            "user:1:legacy",
+            now=MtdSubmissionRateLimiter.MIN_INTERVAL_SECONDS + 1,
+        )
+    finally:
+        MtdSubmissionRateLimiter.reset()
+
+
+def test_the_submit_route_rate_limits_a_second_filing() -> None:
+    """The HTTP submission door answers 429 inside the window (MTD-1)."""
+    from types import SimpleNamespace
+
+    from src.middleware.auth import get_current_user
+    from src.services.mtd_service import MtdSubmissionRateLimiter
+    from src.validators.mtd import SubmitResponse
+
+    entity = _entity("alpha")
+    entity.jurisdiction = "GB"
+    user = SimpleNamespace(id=uuid.uuid4(), role="accountant", is_active=True)
+    return_id = uuid.uuid4()
+    accepted = SubmitResponse(
+        vat_return_id=return_id,
+        submission_id="BANK",
+        correlation_id="corr-1",
+        status="accepted",
+        processing_date=datetime(2026, 6, 27, tzinfo=timezone.utc),
+    )
+
+    class _Db:
+        async def execute(self, *args, **kwargs):
+            return _Result([entity])
+
+    async def _fake_get_db():
+        yield _Db()
+
+    app.dependency_overrides[get_db] = _fake_get_db
+    app.dependency_overrides[get_current_user] = lambda: user
+    MtdSubmissionRateLimiter.reset()
+    try:
+        with patch(
+            "src.routes.mtd.MtdService.submit_vat_return",
+            new_callable=AsyncMock,
+            return_value=accepted,
+        ) as submit:
+            http = TestClient(app)
+            first = http.post(f"/api/v1/mtd/submit/{return_id}")
+            second = http.post(f"/api/v1/mtd/submit/{return_id}")
+    finally:
+        app.dependency_overrides.pop(get_db, None)
+        app.dependency_overrides.pop(get_current_user, None)
+        MtdSubmissionRateLimiter.reset()
+
+    assert first.status_code == 200, first.text
+    assert second.status_code == 429, second.text
+    assert "Retry-After" in second.headers
+    assert submit.await_count == 1
+
+
+# ---------------------------------------------------------------------------
+# A filed return is HMRC's record — recalculation must not overwrite it
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_a_filed_return_refuses_recalculation() -> None:
+    """``submission_id`` stays set while the boxes were rewritten in place.
+
+    The recalculation amended the return row without reopening it, so the
+    local 9-box figures silently diverged from what HMRC holds. A filed
+    return (submission_id / submitted_at) must refuse the amendment.
+    """
+    period = _period(None)
+    filed = VatReturn(
+        id=uuid.uuid4(),
+        period_id=period.id,
+        entity_id=None,
+        box1=123,
+        box2=0,
+        box3=123,
+        box4=0,
+        box5=123,
+        box6=0,
+        box7=0,
+        box8=0,
+        box9=0,
+        submission_id="SUB-2026-0001",
+        submitted_at=NOW,
+        created_at=NOW,
+    )
+    period.returns = [filed]
+    db = _Session(transactions=[_journal(uuid.uuid4(), None)], period=period)
+
+    with pytest.raises(VatServiceError) as exc_info:
+        await VatService.calculate_return(db, period.id)
+
+    assert exc_info.value.status_code == 409
+    assert "filed" in exc_info.value.message
+    assert filed.box1 == 123, "the filed boxes were overwritten"
+    assert db.commits == 0
+
+
+def test_the_calculate_route_maps_a_filed_return_refusal_to_409() -> None:
+    """The refusal is a typed 409, not an unhandled 500 from the base class."""
+    entity = _entity("alpha")
+    _install_db([entity])
+    try:
+        with patch.object(
+            VatService,
+            "calculate_return",
+            new_callable=AsyncMock,
+            side_effect=VatServiceError("filed with HMRC", status_code=409),
+        ):
+            response = TestClient(app).post(
+                f"/api/v1/vat/periods/{uuid.uuid4()}/calculate"
+            )
+    finally:
+        _clear_db()
+
+    assert response.status_code == 409, response.text
+
+
+# ---------------------------------------------------------------------------
+# A return's company must still match its period's on the READ paths
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_get_return_refuses_a_return_detached_from_its_periods_company() -> None:
+    """VAT-3's guard covered ``_get_return``; the plain read skipped it."""
+    a = _entity("alpha")
+    period = _period(a.id)
+    vat_return = VatReturn(
+        id=uuid.uuid4(),
+        period_id=period.id,
+        period=period,
+        entity_id=None,
+        created_at=NOW,
+    )
+    db = AsyncMock()
+    db.get = AsyncMock(return_value=vat_return)
+
+    with pytest.raises(VatServiceError) as exc_info:
+        await VatService.get_return(db, vat_return.id, entity_id=None)
+
+    assert exc_info.value.status_code == 409
+    assert "scope mismatch" in exc_info.value.message
+
+
+class _FirstRow:
+    def __init__(self, value) -> None:
+        self._value = value
+
+    def scalars(self):
+        return self
+
+    def first(self):
+        return self._value
+
+
+@pytest.mark.asyncio
+async def test_get_return_for_period_refuses_a_detached_return() -> None:
+    a = _entity("alpha")
+    period = _period(a.id)
+    vat_return = VatReturn(
+        id=uuid.uuid4(),
+        period_id=period.id,
+        period=period,
+        entity_id=None,
+        created_at=NOW,
+    )
+    db = AsyncMock()
+    db.execute = AsyncMock(return_value=_FirstRow(vat_return))
+
+    with pytest.raises(VatServiceError) as exc_info:
+        await VatService.get_return_for_period(
+            db, period.id, entity_id=None
+        )
+
+    assert exc_info.value.status_code == 409
+    assert "scope mismatch" in exc_info.value.message
+
+
+# ---------------------------------------------------------------------------
+# MTD scope resolution fails CLOSED on a database error (no legacy None)
+# ---------------------------------------------------------------------------
+
+
+def test_mtd_scope_fails_closed_on_a_database_error() -> None:
+    """`ProgrammingError`/`OperationalError` used to mean "legacy global".
+
+    A database error is "I could not check", not "there are no companies":
+    the route must refuse (503) and never call HMRC.
+    """
+    from sqlalchemy.exc import OperationalError
+
+    class _BrokenDb:
+        async def execute(self, *args, **kwargs):
+            raise OperationalError("select 1", {}, Exception("store down"))
+
+    async def _fake_get_db():
+        yield _BrokenDb()
+
+    app.dependency_overrides[get_db] = _fake_get_db
+    try:
+        with patch(
+            "src.routes.mtd.MtdService.get_obligations",
+            new_callable=AsyncMock,
+        ) as obligations:
+            response = TestClient(app).get("/api/v1/mtd/obligations")
+    finally:
+        app.dependency_overrides.pop(get_db, None)
+
+    assert response.status_code == 503, response.text
+    obligations.assert_not_awaited()
+
+
+# ---------------------------------------------------------------------------
+# A refused filing must not consume the submission window
+# ---------------------------------------------------------------------------
+
+
+def _gb_entity():
+    entity = _entity("alpha")
+    entity.jurisdiction = "GB"
+    return entity
+
+
+def _mtd_client(db) -> TestClient:
+    from src.middleware.auth import get_current_user
+
+    # One operator across both requests: the limiter is keyed by user id, so
+    # a fresh id per request would hide the behaviour under test.
+    user_id = uuid.uuid4()
+    app.dependency_overrides[get_db] = lambda: db
+    app.dependency_overrides[get_current_user] = lambda: SimpleNamespace(
+        id=user_id, role="accountant", is_active=True
+    )
+    return TestClient(app)
+
+
+def test_a_foreign_return_does_not_consume_the_submission_window() -> None:
+    """A 404 is not a filing: the next real submit must not be a 429."""
+    from src.services.mtd_service import (
+        MtdSubmissionRateLimiter,
+        VatReturnNotFoundError as MtdVatReturnNotFound,
+    )
+    from src.validators.mtd import SubmitResponse
+
+    entity = _gb_entity()
+    return_id = uuid.uuid4()
+    accepted = SubmitResponse(
+        vat_return_id=return_id,
+        submission_id="BANK",
+        correlation_id="corr-1",
+        status="accepted",
+        processing_date=datetime(2026, 6, 27, tzinfo=timezone.utc),
+    )
+
+    class _Db:
+        async def execute(self, *args, **kwargs):
+            return _Result([entity])
+
+    MtdSubmissionRateLimiter.reset()
+    try:
+        client = _mtd_client(_Db())
+        with patch(
+            "src.routes.mtd.MtdService.submit_vat_return",
+            new_callable=AsyncMock,
+            side_effect=[
+                MtdVatReturnNotFound(return_id),
+                accepted,
+            ],
+        ) as submit:
+            first = client.post(f"/api/v1/mtd/submit/{return_id}")
+            second = client.post(f"/api/v1/mtd/submit/{return_id}")
+    finally:
+        app.dependency_overrides.pop(get_db, None)
+        from src.middleware.auth import get_current_user
+
+        app.dependency_overrides.pop(get_current_user, None)
+        MtdSubmissionRateLimiter.reset()
+
+    assert first.status_code == 404, first.text
+    assert second.status_code == 200, second.text
+    assert submit.await_count == 2
+
+
+def test_a_duplicate_filing_does_not_consume_the_submission_window() -> None:
+    """A 409 is not a filing either; the ownership check runs before HMRC."""
+    from src.services.mtd_service import (
+        MtdSubmissionRateLimiter,
+        VatReturnAlreadySubmittedError,
+    )
+    from src.validators.mtd import SubmitResponse
+
+    entity = _gb_entity()
+    return_id = uuid.uuid4()
+    accepted = SubmitResponse(
+        vat_return_id=return_id,
+        submission_id="BANK",
+        correlation_id="corr-1",
+        status="accepted",
+        processing_date=datetime(2026, 6, 27, tzinfo=timezone.utc),
+    )
+
+    class _Db:
+        async def execute(self, *args, **kwargs):
+            return _Result([entity])
+
+    MtdSubmissionRateLimiter.reset()
+    try:
+        client = _mtd_client(_Db())
+        with patch(
+            "src.routes.mtd.MtdService.submit_vat_return",
+            new_callable=AsyncMock,
+            side_effect=[
+                VatReturnAlreadySubmittedError(return_id),
+                accepted,
+            ],
+        ) as submit:
+            first = client.post(f"/api/v1/mtd/submit/{return_id}")
+            second = client.post(f"/api/v1/mtd/submit/{return_id}")
+    finally:
+        app.dependency_overrides.pop(get_db, None)
+        from src.middleware.auth import get_current_user
+
+        app.dependency_overrides.pop(get_current_user, None)
+        MtdSubmissionRateLimiter.reset()
+
+    assert first.status_code == 409, first.text
+    assert second.status_code == 200, second.text
+    assert submit.await_count == 2

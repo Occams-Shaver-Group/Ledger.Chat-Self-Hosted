@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import uuid
 from datetime import UTC, date, datetime
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -198,7 +199,7 @@ async def test_approve_entry_resolves_entity_ledger_for_post_and_parity(
             AsyncMock(return_value=parity),
         ) as mock_parity,
     ):
-        result = await approve_entry(db, draft.id)
+        result = await approve_entry(db, draft.id, system_reason="test")
 
     assert result.parity_ok is True
     mock_create.assert_called_once()
@@ -233,7 +234,7 @@ async def test_approve_entry_no_entity_uses_main(monkeypatch) -> None:
             AsyncMock(return_value=parity),
         ) as mock_parity,
     ):
-        result = await approve_entry(db, draft.id)
+        result = await approve_entry(db, draft.id, system_reason="test")
 
     assert result.parity_ok is True
     assert mock_create.call_args.kwargs["ledger"] == "main"
@@ -268,7 +269,7 @@ async def test_approve_entry_explicit_ledger_wins(monkeypatch) -> None:
             AsyncMock(return_value=parity),
         ) as mock_parity,
     ):
-        await approve_entry(db, draft.id, ledger="custom-ledger")
+        await approve_entry(db, draft.id, ledger="custom-ledger", system_reason="test")
 
     assert mock_create.call_args.kwargs["ledger"] == "custom-ledger"
     mock_parity.assert_awaited_once()
@@ -309,7 +310,7 @@ async def test_approve_entry_never_consults_get_active_ledger(
             AsyncMock(return_value="entity-abc123"),
         ) as mock_resolve,
     ):
-        result = await approve_entry(db, draft.id)
+        result = await approve_entry(db, draft.id, system_reason="test")
 
     assert result.parity_ok is True
     mock_resolve.assert_not_awaited()
@@ -476,3 +477,167 @@ async def test_entity_status_parity_uses_entity_ledger(monkeypatch) -> None:
     assert status.parity == "ok"
     mock_parity.assert_awaited_once()
     assert mock_parity.await_args.kwargs["ledger"] == "entity-acme123"
+
+
+# ---------------------------------------------------------------------------
+# Reconciliation create_and_match — the gate's commit is not an orphan
+# ---------------------------------------------------------------------------
+# ``ApprovalService.create_request`` commits the session (a pending request
+# must survive the call so the user can approve it), so ``commit=False`` does
+# not make the draft + gate one atomic unit. These tests pin what the service
+# actually promises instead: a failure is a typed refusal, the transaction is
+# rolled back, and a retry after a refused approval reuses the SAME draft
+# (deterministic idempotency key) rather than orphaning a second one.
+
+
+def _recon_harness(*, entity_id=None):
+    """A fake session/execute pair for ``create_and_match``.
+
+    Returns ``(db, session, bank_line)``. ``db.get`` answers the bank account
+    lookup (for the session's entity) and, when asked, a Transaction.
+    """
+    from src.models.bank_account import BankAccount
+    from src.models.reconciliation import ReconciliationSession
+
+    session = ReconciliationSession(
+        id=uuid.uuid4(),
+        bank_account_id=uuid.uuid4(),
+        status="open",
+        start_date=date(2026, 11, 1),
+        end_date=date(2026, 11, 30),
+    )
+    bank_line = SimpleNamespace(
+        id=uuid.uuid4(),
+        bank_account_id=session.bank_account_id,
+        date=date(2026, 11, 20),
+        description="Card sale",
+        amount=5_000,
+        status="imported",
+        matched_transaction_id=None,
+    )
+    bank_account = SimpleNamespace(entity_id=entity_id, currency="GBP")
+
+    db = AsyncMock()
+    db.add = MagicMock()
+    db.execute.side_effect = [
+        # Each create_and_match attempt loads the session and then the line.
+        _result(scalar=session),    # _get_open_session (attempt 1)
+        _result(scalar=bank_line),  # _get_bank_transaction (attempt 1)
+        _result(scalar=session),    # _get_open_session (attempt 2)
+        _result(scalar=bank_line),  # _get_bank_transaction (attempt 2)
+    ]
+
+    async def _get(model, pk, **kwargs):
+        from src.models.transaction import Transaction as TransactionModel
+
+        if model is TransactionModel:
+            return getattr(db, "existing_transaction", None)
+        if model is BankAccount:
+            return bank_account
+        return None
+
+    db.get = AsyncMock(side_effect=_get)
+    return db, session, bank_line
+
+
+def _recon_request(bank_line) -> "CreateAndMatchRequest":
+    from src.validators.reconciliation import CreateAndMatchRequest
+
+    return CreateAndMatchRequest(
+        bank_transaction_id=bank_line.id,
+        description="Card sale",
+        debit_account_id=uuid.uuid4(),
+        credit_account_id=uuid.uuid4(),
+        amount=5_000,
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_create_transaction_failure_is_a_typed_refusal_and_rolls_back() -> None:
+    """A failure inside create_transaction must become a 404, not an
+    UnboundLocalError from an except arm that references an unbound name."""
+    from src.services.reconciliation_service import (
+        ReconciliationService,
+        ReconciliationServiceError,
+    )
+    from src.services.transaction_service import AccountNotFoundError
+
+    db, session, bank_line = _recon_harness()
+    missing_account = uuid.uuid4()
+
+    with patch(
+        "src.services.reconciliation_service.TransactionService.create_transaction",
+        AsyncMock(side_effect=AccountNotFoundError(missing_account)),
+    ), patch(
+        "src.services.reconciliation_service.TransactionService.post_transaction",
+        AsyncMock(),
+    ) as post:
+        with pytest.raises(ReconciliationServiceError) as excinfo:
+            await ReconciliationService.create_and_match(
+                db, session.id, _recon_request(bank_line), user_id=uuid.uuid4()
+            )
+
+    assert excinfo.value.status_code == 404
+    assert str(missing_account) in excinfo.value.message
+    db.rollback.assert_awaited()
+    post.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_refused_approval_reuses_the_same_draft_on_retry() -> None:
+    """The approval service commits the draft and its pending request
+    together, so the draft is not an orphan — it is what the request points
+    at. What must NOT happen is a second draft on the retry: the key is
+    deterministic, so the retry adopts the first one."""
+    from src.models.transaction import Transaction
+    from src.services.orchestrator import ApprovalRequiredError
+    from src.services.reconciliation_service import (
+        ReconciliationService,
+        ReconciliationServiceError,
+    )
+    from src.services.transaction_service import IdempotencyConflictError
+
+    approval_id = uuid.uuid4()
+    db, session, bank_line = _recon_harness()
+    draft = Transaction(
+        id=uuid.uuid4(),
+        description="Card sale",
+        currency="GBP",
+        status="draft",
+        effective_date=bank_line.date,
+        total_amount=5_000,
+        entity_id=None,
+    )
+    db.existing_transaction = draft
+    keys: list[uuid.UUID] = []
+
+    async def _create(_db, data, **kwargs):
+        keys.append(data.idempotency_key)
+        if len(keys) == 1:
+            return draft
+        # The real service refuses a duplicate key: the retry must adopt the
+        # existing draft rather than mint a second one.
+        raise IdempotencyConflictError(data.idempotency_key, draft.id)
+
+    with patch(
+        "src.services.reconciliation_service.TransactionService.create_transaction",
+        AsyncMock(side_effect=_create),
+    ), patch(
+        "src.services.orchestrator.ensure_approved",
+        AsyncMock(side_effect=ApprovalRequiredError(approval_id)),
+    ), patch(
+        "src.services.reconciliation_service.TransactionService.post_transaction",
+        AsyncMock(),
+    ) as post:
+        for attempt in range(2):
+            with pytest.raises(ReconciliationServiceError) as excinfo:
+                await ReconciliationService.create_and_match(
+                    db, session.id, _recon_request(bank_line), user_id=uuid.uuid4()
+                )
+            assert str(approval_id) in excinfo.value.message, attempt
+            assert excinfo.value.status_code == 409
+
+    assert len(keys) == 2
+    # Same key on both attempts ⇒ same draft; no duplicate retry draft.
+    assert keys[0] == keys[1]
+    post.assert_not_awaited()

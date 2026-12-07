@@ -65,7 +65,7 @@ async def _issued_invoice(world, *, buyer_reference: str = "PO-2026-0042") -> In
             ],
         ),
     )
-    outcome = await InvoiceService.approve_invoice(world.db, created.id, None)
+    outcome = await InvoiceService.approve_invoice(world.db, created.id, None, system_reason="test")
     assert outcome["status"] == "posted"
     invoice = await world.db.get(Invoice, created.id)
     invoice.status = "sent"

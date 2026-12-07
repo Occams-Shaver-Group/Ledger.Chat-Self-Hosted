@@ -13,8 +13,13 @@ from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.config.database import get_db
-from src.middleware.auth import get_current_user
+from src.middleware.auth import get_current_user, require_role
 from src.models.user import User
+from src.services.entity_service import (
+    AmbiguousEntityError,
+    NoActiveEntityError,
+    resolve_required_entity_scope,
+)
 from src.services.orchestrator import (
     ApprovalRequiredError,
     CounterpartyRequiredError,
@@ -27,6 +32,7 @@ from src.services.transaction_service import (
     IdempotencyConflictError,
     TransactionNotFoundError,
     TransactionNotDraftError,
+    TransactionOwnedByInvoiceError,
     TransactionService,
     TransactionServiceError,
     UnbalancedTransactionError,
@@ -44,6 +50,47 @@ from src.validators.transaction import (
 # composite itself carries no prefix.
 transactions_router = APIRouter(prefix="/api/v1/transactions", tags=["Transactions"])
 accounts_router = APIRouter(prefix="/api/v1/accounts", tags=["Accounts"])
+
+
+async def _resolve_scope(
+    db: AsyncSession,
+    entity_id: Optional[uuid.UUID],
+) -> Optional[uuid.UUID]:
+    """The book a transaction request acts on (Contract F19).
+
+    An explicit ``entity_id`` wins; an omitted one resolves the single active
+    company. Several active companies is a 409 — the caller must say which
+    book — never an unscoped read/write that can reach another company's row.
+    """
+    try:
+        return await resolve_required_entity_scope(db, entity_id)
+    except (AmbiguousEntityError, NoActiveEntityError) as exc:
+        raise HTTPException(
+            status_code=exc.status_code, detail=exc.message
+        ) from exc
+
+
+async def _require_scoped_transaction(
+    db: AsyncSession,
+    transaction_id: uuid.UUID,
+    entity_id: Optional[uuid.UUID],
+) -> None:
+    """Refuse a write addressed to another company's transaction as a 404.
+
+    Only a resolved (non-NULL) scope needs the pre-read: the legacy book has
+    no other company's rows to disclose. A row outside the scope answers 404,
+    the same as a missing id — never a 403 that confirms it exists.
+    """
+    if entity_id is None:
+        return
+    transaction = await TransactionService.get_transaction(
+        db, transaction_id, entity_id=entity_id
+    )
+    if transaction is None:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Transaction '{transaction_id}' not found",
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -69,9 +116,10 @@ async def create_transaction(
     db: AsyncSession = Depends(get_db),
 ) -> TransactionResponse:
     """Create a transaction in Draft status. Requires idempotency_key."""
+    scope = await _resolve_scope(db, entity_id)
     try:
         transaction = await TransactionService.create_transaction(
-            db, data, entity_id=entity_id
+            db, data, entity_id=scope
         )
         return TransactionService._transaction_to_response(transaction)
     except IdempotencyConflictError as exc:
@@ -117,9 +165,11 @@ async def post_transaction(
     a second door around the gate.
     """
     try:
+        scope = await _resolve_scope(db, entity_id)
+        await _require_scoped_transaction(db, transaction_id, scope)
         await ensure_approved(db, transaction_id, current_user.id)
         transaction = await TransactionService.post_transaction(
-            db, transaction_id, entity_id=entity_id
+            db, transaction_id, entity_id=scope
         )
         return TransactionService._transaction_to_response(transaction)
     except CounterpartyRequiredError as exc:
@@ -158,6 +208,17 @@ async def post_transaction(
         raise HTTPException(status_code=exc.status_code, detail=exc.message)
     except EntityScopeMismatchError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message)
+    except TransactionOwnedByInvoiceError as exc:
+        # F55: an invoice's journal is posted by the invoice flow, never by
+        # the generic posting route.
+        raise HTTPException(
+            status_code=exc.status_code,
+            detail={
+                "type": "transaction_owned_by_invoice",
+                "invoice_id": str(exc.invoice_id),
+                "message": exc.message,
+            },
+        )
     except TransactionServiceError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message)
 
@@ -177,17 +238,26 @@ async def list_transactions(
     date_from: Optional[date] = None,
     date_to: Optional[date] = None,
     contact_id: Optional[uuid.UUID] = None,
+    entity_id: Optional[uuid.UUID] = Query(
+        None,
+        description=(
+            "The company whose book is read. A scoped listing returns only "
+            "that company's rows; omitted keeps the legacy unscoped read."
+        ),
+    ),
     limit: int = Query(50, ge=1, le=200),
     offset: int = Query(0, ge=0),
     db: AsyncSession = Depends(get_db),
 ) -> TransactionListResponse:
     """List transactions, optionally filtered by status, date range, or contact."""
+    scope = await _resolve_scope(db, entity_id)
     transactions, total = await TransactionService.list_transactions(
         db,
         status=status_filter,
         date_from=date_from,
         date_to=date_to,
         contact_id=contact_id,
+        entity_id=scope,
         limit=limit,
         offset=offset,
     )
@@ -213,10 +283,20 @@ async def list_transactions(
 )
 async def get_transaction(
     transaction_id: uuid.UUID,
+    entity_id: Optional[uuid.UUID] = Query(
+        None,
+        description=(
+            "The company whose book is read. A row belonging to another "
+            "company answers 404 — the id is not confirmed across books."
+        ),
+    ),
     db: AsyncSession = Depends(get_db),
 ) -> TransactionResponse:
     """Return a single transaction with its postings and account details."""
-    transaction = await TransactionService.get_transaction(db, transaction_id)
+    scope = await _resolve_scope(db, entity_id)
+    transaction = await TransactionService.get_transaction(
+        db, transaction_id, entity_id=scope
+    )
     if transaction is None:
         raise HTTPException(status_code=404, detail=f"Transaction '{transaction_id}' not found")
     return TransactionService._transaction_to_response(transaction)
@@ -239,20 +319,64 @@ async def get_transaction(
 async def reverse_transaction(
     transaction_id: uuid.UUID,
     entity_id: Optional[uuid.UUID] = Query(
-        None, description="Entity scope; a mismatched scope is a 403"
+        None, description="Entity scope; a row in another book answers 404"
     ),
+    current_user: User = Depends(require_role("owner", "admin", "accountant")),
     db: AsyncSession = Depends(get_db),
 ) -> TransactionResponse:
-    """Reverse a Posted transaction — creates a compensating entry and marks original as reversed."""
+    """Reverse a Posted transaction — creates a compensating entry and marks original as reversed.
+
+    A reversal is a new journal entry, so it is an accountant action
+    (owner/admin/accountant) and it goes through the same approval gate as
+    every other posting — the original was posted under it, and reversing it
+    must not be a quieter second door. The row is loaded with the request's
+    entity scope first: a transaction in another company's book is a 404,
+    never a 403 that confirms the id exists.
+    """
     try:
+        scope = await _resolve_scope(db, entity_id)
+        original = await TransactionService.get_transaction(
+            db, transaction_id, entity_id=scope
+        )
+        if original is None:
+            raise TransactionNotFoundError(transaction_id)
+        await ensure_approved(db, transaction_id, current_user.id)
         reversing = await TransactionService.reverse_transaction(
-            db, transaction_id, entity_id=entity_id
+            db, transaction_id, entity_id=scope
         )
         return TransactionService._transaction_to_response(reversing)
     except TransactionNotFoundError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message)
     except TransactionNotDraftError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message)
+    except ApprovalRequiredError as exc:
+        raise HTTPException(
+            status_code=exc.status_code,
+            detail={
+                "type": "approval_required",
+                "approval_id": str(exc.approval_id),
+                "message": str(exc),
+            },
+        )
+    except CounterpartyRequiredError as exc:
+        raise HTTPException(
+            status_code=exc.status_code,
+            detail={
+                "type": "counterparty_required",
+                "transaction_id": str(exc.transaction_id),
+                "suggestion": exc.suggestion,
+                "message": str(exc),
+            },
+        )
+    except DuplicateDocumentError as exc:
+        raise HTTPException(
+            status_code=exc.status_code,
+            detail={
+                "type": "duplicate_document",
+                "transaction_id": str(exc.existing_id),
+                "message": str(exc),
+            },
+        )
     except TransactionServiceError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message)
 
@@ -269,10 +393,20 @@ async def reverse_transaction(
 )
 async def get_audit_trail(
     transaction_id: uuid.UUID,
+    entity_id: Optional[uuid.UUID] = Query(
+        None,
+        description=(
+            "The company whose book is read; a row in another company's "
+            "book answers 404."
+        ),
+    ),
     db: AsyncSession = Depends(get_db),
 ) -> dict:
     """Return the full audit trail for a transaction (creation, posting, any reversals)."""
-    transaction = await TransactionService.get_transaction(db, transaction_id)
+    scope = await _resolve_scope(db, entity_id)
+    transaction = await TransactionService.get_transaction(
+        db, transaction_id, entity_id=scope
+    )
     if transaction is None:
         raise HTTPException(status_code=404, detail=f"Transaction '{transaction_id}' not found")
 
@@ -343,7 +477,7 @@ async def list_account_transactions(
     result = await TransactionService.list_for_account(
         db,
         code,
-        entity_id=entity_id,
+        entity_id=await _resolve_scope(db, entity_id),
         date_from=date_from,
         date_to=date_to,
         limit=limit,
@@ -422,6 +556,13 @@ class CounterpartyUpdate(BaseModel):
 async def set_counterparty(
     transaction_id: uuid.UUID,
     data: CounterpartyUpdate,
+    entity_id: Optional[uuid.UUID] = Query(
+        None,
+        description=(
+            "The company whose transaction is repaired. A row in another "
+            "company's book answers 404."
+        ),
+    ),
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> JSONResponse:
@@ -435,7 +576,10 @@ async def set_counterparty(
     from src.services.contact_service import ContactServiceError, resolve_counterparty
     from src.services.instrument import log_event
 
-    transaction = await TransactionService.get_transaction(db, transaction_id)
+    scope = await _resolve_scope(db, entity_id)
+    transaction = await TransactionService.get_transaction(
+        db, transaction_id, entity_id=scope
+    )
     if transaction is None:
         raise HTTPException(status_code=404, detail="Transaction not found")
 

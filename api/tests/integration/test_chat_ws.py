@@ -13,6 +13,7 @@ from fastapi.testclient import TestClient
 from fastapi.websockets import WebSocketDisconnect
 
 from src.index import app
+from src.services import chat_gate_service
 from src.services.chat_service import ChatService
 from src.services.llm_router import LLMRouter
 from src.services.skill_registry import SkillRegistry
@@ -42,6 +43,13 @@ def _mock_chat_pipeline(route_results: list[dict]) -> Iterator[None]:
     The intent of the WS tests is routing behaviour through the WebSocket
     layer (which skill_id is selected for a given message), so the network
     dependencies are mocked rather than skipped.
+
+    The F66 gate is one of those dependencies: the pipeline screens every
+    message with JEV before the LLM, and these tests run without a provider.
+    The gate itself is NOT weakened — ``test_chat_service`` and
+    ``test_chat_gate_service`` exercise the real gate; here the screening call
+    is stubbed with the verdict a clean provider would give, so the socket
+    underneath it is what is under test.
     """
     fake_redis = AsyncMock()
     fake_redis.get = AsyncMock(return_value=None)
@@ -50,6 +58,16 @@ def _mock_chat_pipeline(route_results: list[dict]) -> Iterator[None]:
         patch.object(ChatService, "_get_redis", AsyncMock(return_value=fake_redis)),
         patch.object(ChatService, "_get_memory", return_value=_FakeMemory()),
         patch.object(ChatService, "_get_account_count", AsyncMock(return_value=1)),
+        patch.object(
+            chat_gate_service,
+            "screen_message",
+            AsyncMock(
+                return_value=chat_gate_service.ChatScreening(
+                    request_type=chat_gate_service.REQUEST_TX,
+                    injection_score=0.0,
+                )
+            ),
+        ),
         patch.object(LLMRouter, "route", AsyncMock(side_effect=list(route_results))),
         patch.object(
             ToolExecutor,

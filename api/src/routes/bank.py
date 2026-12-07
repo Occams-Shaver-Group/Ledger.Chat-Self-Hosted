@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import uuid
 from datetime import date
+from pathlib import Path
 from typing import Optional
 
 from fastapi import (
@@ -34,6 +35,92 @@ from src.validators.bank import (
 )
 
 router = APIRouter(prefix="/api/v1/bank", tags=["Bank Statement Import"])
+
+#: Statements are read in bounded chunks; the handler never calls the
+#: unbounded ``file.read()``.  10 MiB is far above a real statement and far
+#: below what an authenticated caller could previously make the process
+#: buffer in memory.
+STATEMENT_CHUNK_BYTES = 1024 * 1024
+MAX_STATEMENT_BYTES = 10 * 1024 * 1024
+
+#: A generic type says nothing about the content, so the extension decides;
+#: a specific type must be one this route can actually parse.
+_GENERIC_UPLOAD_TYPES = frozenset(
+    {"", "application/octet-stream", "binary/octet-stream"}
+)
+_CSV_CONTENT_TYPES = frozenset(
+    {
+        "text/csv",
+        "application/csv",
+        "text/plain",
+        "application/vnd.ms-excel",
+    }
+)
+_CSV_EXTENSIONS = frozenset({".csv"})
+_OFX_CONTENT_TYPES = frozenset(
+    {
+        "application/x-ofx",
+        "application/ofx",
+        "text/xml",
+        "application/xml",
+        "text/plain",
+    }
+)
+_OFX_EXTENSIONS = frozenset({".ofx", ".qfx"})
+
+
+def _upload_suffix(filename: Optional[str]) -> str:
+    return Path(filename or "").suffix.lower()
+
+
+async def _read_statement_upload(
+    file: UploadFile,
+    *,
+    kind: str,
+    extensions: frozenset[str],
+    content_types: frozenset[str],
+) -> bytes:
+    """Read one statement upload with a type check and a streaming cap.
+
+    The handler used ``await file.read()``: the whole multipart part was
+    loaded before any size was considered, so a caller could make the
+    process buffer arbitrary memory.  The chunks are counted here and the
+    upload is refused at the cap; the filename extension and (when specific)
+    the declared content type must match what the importer can parse.
+    """
+    suffix = _upload_suffix(file.filename)
+    if suffix not in extensions:
+        allowed = ", ".join(sorted(extensions))
+        raise HTTPException(
+            status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
+            detail=f"{kind} uploads must use one of: {allowed}",
+        )
+    declared = (file.content_type or "").split(";", 1)[0].strip().lower()
+    if declared not in _GENERIC_UPLOAD_TYPES and declared not in content_types:
+        raise HTTPException(
+            status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
+            detail=f"{kind} upload has an unsupported content type ({declared})",
+        )
+
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = await file.read(STATEMENT_CHUNK_BYTES)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > MAX_STATEMENT_BYTES:
+            raise HTTPException(
+                status_code=getattr(
+                    status, "HTTP_413_CONTENT_TOO_LARGE", 413
+                ),
+                detail=(
+                    f"{kind} upload is larger than the "
+                    f"{MAX_STATEMENT_BYTES // (1024 * 1024)} MiB limit"
+                ),
+            )
+        chunks.append(chunk)
+    return b"".join(chunks)
 
 
 # ---------------------------------------------------------------------------
@@ -139,7 +226,12 @@ async def import_csv(
     Auto-detects columns if no template specified. Duplicates are detected
     via SHA-256 hash and skipped automatically.
     """
-    file_content = await file.read()
+    file_content = await _read_statement_upload(
+        file,
+        kind="CSV statement",
+        extensions=_CSV_EXTENSIONS,
+        content_types=_CSV_CONTENT_TYPES,
+    )
     try:
         return await BankService.import_csv(
             db,
@@ -177,7 +269,12 @@ async def import_ofx(
 
     Duplicates are detected via FITID and skipped automatically.
     """
-    file_content = await file.read()
+    file_content = await _read_statement_upload(
+        file,
+        kind="OFX statement",
+        extensions=_OFX_EXTENSIONS,
+        content_types=_OFX_CONTENT_TYPES,
+    )
     try:
         return await BankService.import_ofx(
             db,

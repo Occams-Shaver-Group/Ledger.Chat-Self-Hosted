@@ -452,7 +452,7 @@ async def test_supplier_invoice_vat_roundtrip(ctx) -> None:
     assert await _posted_count(db) == 0
     assert fake.transactions == []
 
-    post = await approve_entry(db, preview.transaction_id)
+    post = await approve_entry(db, preview.transaction_id, system_reason="test")
 
     assert post.transaction.status == "posted"
     assert post.transaction.reference == "JE-2026-0001"
@@ -520,7 +520,7 @@ async def test_card_purchase_roundtrip(ctx) -> None:
     assert await _posted_count(db) == 0
     assert fake.transactions == []
 
-    post = await approve_entry(db, preview.transaction_id)
+    post = await approve_entry(db, preview.transaction_id, system_reason="test")
 
     assert post.transaction.status == "posted"
     assert post.transaction.reference == "JE-2026-0001"
@@ -641,7 +641,7 @@ async def test_customer_receipt_roundtrip(ctx) -> None:
     ]
     assert await _posted_count(db) == 0
 
-    post = await approve_entry(db, preview.transaction_id)
+    post = await approve_entry(db, preview.transaction_id, system_reason="test")
 
     assert post.transaction.status == "posted"
     assert post.transaction.reference == "JE-2026-0001"
@@ -701,11 +701,11 @@ async def test_sabotage_drop_mirror_flags_parity_drift(ctx) -> None:
     )
 
     a = await orchestrate_message(db, "supplier invoice INV-1001", llm=llm)
-    post_a = await approve_entry(db, a.transaction_id)
+    post_a = await approve_entry(db, a.transaction_id, system_reason="test")
     assert post_a.parity_ok is True
 
     b = await orchestrate_message(db, "customer Acme Corp paid", llm=llm)
-    post_b = await approve_entry(db, b.transaction_id)
+    post_b = await approve_entry(db, b.transaction_id, system_reason="test")
     assert post_b.parity_ok is True
 
     # Sabotage: drop the mirror recorded for transaction A.
@@ -715,7 +715,7 @@ async def test_sabotage_drop_mirror_flags_parity_drift(ctx) -> None:
     # The next approve runs verify_parity and flags the drift — but the
     # posting itself already happened and is NOT rolled back.
     c = await orchestrate_message(db, "supplier invoice INV-1002 folders", llm=llm)
-    post_c = await approve_entry(db, c.transaction_id)
+    post_c = await approve_entry(db, c.transaction_id, system_reason="test")
 
     assert post_c.transaction.status == "posted"
     assert post_c.parity_ok is False
@@ -802,7 +802,7 @@ async def test_entity_scoped_orchestration_roundtrip(ctx) -> None:
         assert draft_row is not None
         assert draft_row.entity_id == entity.id
 
-        post = await approve_entry(db, preview.transaction_id)
+        post = await approve_entry(db, preview.transaction_id, system_reason="test")
 
     assert post.transaction.status == "posted"
     assert post.parity_ok is True, post.parity_report.summary
@@ -893,7 +893,7 @@ async def test_sales_invoice_becomes_an_invoice_draft(ctx) -> None:
     assert total_after == 1
 
     # Approve through the INVOICE flow: numbered, posted once.
-    outcome = await InvoiceService.approve_invoice(db, preview.invoice_id, None)
+    outcome = await InvoiceService.approve_invoice(db, preview.invoice_id, None, system_reason="test")
     assert outcome["status"] == "posted"
     assert re.fullmatch(r"INV-\d{4}-\d{4}", outcome["reference"]), outcome
     posted = (
@@ -931,7 +931,7 @@ async def test_query_trial_balance_and_account_match_the_real_ledger(ctx) -> Non
     llm = make_fake_llm({"supplier invoice INV-1001": SUPPLIER_RAW})
     preview = await orchestrate_message(db, "supplier invoice INV-1001", llm=llm)
     assert preview.status == "preview", preview.error
-    post = await approve_entry(db, preview.transaction_id)
+    post = await approve_entry(db, preview.transaction_id, system_reason="test")
     assert post.parity_ok is True
 
     query_llm = make_fake_llm(

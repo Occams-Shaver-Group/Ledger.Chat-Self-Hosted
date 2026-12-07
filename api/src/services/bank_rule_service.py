@@ -14,7 +14,7 @@ from sqlalchemy import and_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.models.bank_rule import BankRule
-from src.models.bank_account import BankTransaction
+from src.models.bank_account import BankAccount, BankTransaction
 from src.validators.bank_rule import (
     MAX_REGEX_INPUT_LENGTH,
     BankRuleCreate,
@@ -35,6 +35,22 @@ logger = logging.getLogger(__name__)
 #: package is a declared dependency (M22), not an optional import: the bound
 #: must exist in every deployment, not only where someone installed it.
 REGEX_TIMEOUT_SECONDS = 0.05
+
+#: Sentinel for "do not filter by company" on the write/list paths. NULL is a
+#: real scope (the legacy/unattributed rule), so ``None`` cannot double as
+#: "every company".
+_ALL_ENTITIES = object()
+
+
+def _entity_filter(entity_id: Any):
+    """SQL predicate "rules of this company's book".
+
+    ``None`` selects the legacy/unattributed rules only — never every
+    company's.
+    """
+    if entity_id is None:
+        return BankRule.entity_id.is_(None)
+    return BankRule.entity_id == entity_id
 
 
 def _regex_matches(pattern: str, text: Any) -> bool:
@@ -203,6 +219,21 @@ class BankRuleService:
     # ------------------------------------------------------------------
 
     @staticmethod
+    async def _transaction_entity(
+        db: AsyncSession,
+        tx: BankTransaction,
+    ) -> Optional[uuid.UUID]:
+        """The company whose rules may categorize ``tx`` (Kolega BR-1).
+
+        The account is loaded by id, never through the relationship: an
+        async session cannot lazy-load ``tx.bank_account``.
+        """
+        account = await db.get(BankAccount, tx.bank_account_id)
+        if account is None:
+            return None
+        return getattr(account, "entity_id", None)
+
+    @staticmethod
     async def apply_rules(
         db: AsyncSession,
         bank_transaction_id: uuid.UUID,
@@ -229,10 +260,16 @@ class BankRuleService:
         if tx.status != "imported":
             return BankRuleService._transaction_to_response(tx)
 
+        # Kolega BR-1: a rule belongs to one company's book. The transaction
+        # is categorized by the rules of ITS bank account's company — a rule
+        # written for company A must never categorize company B's statement.
+        account_entity = await BankRuleService._transaction_entity(db, tx)
+
         # Load all active rules ordered by priority (lowest first = highest priority)
         rules_stmt = (
             select(BankRule)
             .where(BankRule.is_active == True)  # noqa: E712
+            .where(_entity_filter(account_entity))
             .order_by(BankRule.priority.asc())
         )
         rules_result = await db.execute(rules_stmt)
@@ -279,10 +316,19 @@ class BankRuleService:
 
         Returns the count of transactions categorized.
         """
+        # Kolega BR-1: the account names the company whose rules apply.
+        account = await db.get(BankAccount, bank_account_id)
+        account_entity = (
+            getattr(account, "entity_id", None)
+            if account is not None
+            else None
+        )
+
         # Load all active rules ordered by priority
         rules_stmt = (
             select(BankRule)
             .where(BankRule.is_active == True)  # noqa: E712
+            .where(_entity_filter(account_entity))
             .order_by(BankRule.priority.asc())
         )
         rules_result = await db.execute(rules_stmt)
@@ -334,8 +380,10 @@ class BankRuleService:
     async def create_rule(
         db: AsyncSession,
         data: BankRuleCreate,
+        *,
+        entity_id: Optional[uuid.UUID] = None,
     ) -> BankRuleResponse:
-        """Create a new bank rule.
+        """Create a new bank rule for one company's book (Kolega BR-1).
 
         The schema already validates the condition; this re-check is the
         defence for callers that construct the model without validation
@@ -349,6 +397,7 @@ class BankRuleService:
         except ValueError as exc:
             raise BankRuleServiceError(str(exc), status_code=422) from exc
         rule = BankRule(
+            entity_id=entity_id,
             name=data.name,
             condition_field=data.condition_field,
             condition_operator=data.condition_operator,
@@ -367,11 +416,20 @@ class BankRuleService:
     async def list_rules(
         db: AsyncSession,
         include_inactive: bool = False,
+        *,
+        entity_id: Any = _ALL_ENTITIES,
     ) -> list[BankRuleResponse]:
-        """List all bank rules ordered by priority."""
+        """List bank rules ordered by priority.
+
+        ``entity_id`` scopes the listing to one company's rules (Kolega
+        BR-1); the sentinel default keeps an unfiltered listing for callers
+        that must see every rule (an operator view).
+        """
         stmt = select(BankRule).order_by(BankRule.priority.asc(), BankRule.name.asc())
         if not include_inactive:
             stmt = stmt.where(BankRule.is_active == True)  # noqa: E712
+        if entity_id is not _ALL_ENTITIES:
+            stmt = stmt.where(_entity_filter(entity_id))
         result = await db.execute(stmt)
         rules = list(result.scalars().all())
         return [BankRuleService._rule_to_response(r) for r in rules]
@@ -381,9 +439,17 @@ class BankRuleService:
         db: AsyncSession,
         rule_id: uuid.UUID,
         data: BankRuleUpdate,
+        *,
+        entity_id: Any = _ALL_ENTITIES,
     ) -> BankRuleResponse:
-        """Update an existing bank rule (partial update)."""
+        """Update an existing bank rule (partial update).
+
+        ``entity_id`` scopes the write (Kolega BR-1): another company's rule
+        answers 404 like a missing one.
+        """
         stmt = select(BankRule).where(BankRule.id == rule_id)
+        if entity_id is not _ALL_ENTITIES:
+            stmt = stmt.where(_entity_filter(entity_id))
         result = await db.execute(stmt)
         rule = result.scalar_one_or_none()
 
@@ -421,9 +487,13 @@ class BankRuleService:
     async def delete_rule(
         db: AsyncSession,
         rule_id: uuid.UUID,
+        *,
+        entity_id: Any = _ALL_ENTITIES,
     ) -> None:
-        """Delete a bank rule by ID."""
+        """Delete a bank rule by ID (scoped to the caller's company)."""
         stmt = select(BankRule).where(BankRule.id == rule_id)
+        if entity_id is not _ALL_ENTITIES:
+            stmt = stmt.where(_entity_filter(entity_id))
         result = await db.execute(stmt)
         rule = result.scalar_one_or_none()
 
@@ -453,15 +523,18 @@ class BankRuleService:
     @staticmethod
     async def load_default_rules(
         db: AsyncSession,
+        *,
+        entity_id: Optional[uuid.UUID] = None,
     ) -> BankRuleLoadDefaultsResponse:
-        """Load pre-built rules from rules.json into the database.
+        """Load pre-built rules from rules.json into ONE company's book.
 
-        Skips rules that already exist (matched by name).
+        Skips rules that already exist for that company (matched by name).
         """
         rules_data = BankRuleService._load_rules_json()
 
-        # Get existing rule names for dedup
-        existing_stmt = select(BankRule.name)
+        # Get existing rule names for dedup, within the same company only:
+        # two companies may both want a "TESCO" rule.
+        existing_stmt = select(BankRule.name).where(_entity_filter(entity_id))
         existing_result = await db.execute(existing_stmt)
         existing_names: set[str] = set(existing_result.scalars().all())
 
@@ -474,6 +547,7 @@ class BankRuleService:
                 continue
 
             rule = BankRule(
+                entity_id=entity_id,
                 name=rule_data["name"],
                 condition_field=rule_data["condition_field"],
                 condition_operator=rule_data["condition_operator"],

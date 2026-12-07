@@ -17,14 +17,32 @@ from src.models.user import User  # noqa: F401 — ensure models are loaded
 # Alembic Config object
 config = context.config
 
-# Override sqlalchemy.url from environment or alembic.ini
-config.set_main_option(
-    "sqlalchemy.url",
-    os.getenv(
-        "DATABASE_URL",
-        "postgresql+asyncpg://accounting:accounting@localhost:5432/accounting",
-    ),
-)
+#: The ONLY source of the migration URL.  A repository default (a known user
+#: and password pointing at localhost) is a credential committed in plaintext:
+#: every clone carried it, and a deployment that forgot to export
+#: DATABASE_URL silently tried that account first.  There is no fallback — a
+#: missing variable is a loud configuration error, not a guess.
+DATABASE_URL_ENV = "DATABASE_URL"
+
+
+def database_url() -> str:
+    """The migration URL from ``DATABASE_URL``; refuse to invent one.
+
+    ``%`` must be escaped for ConfigParser interpolation, otherwise a
+    password containing one breaks ``async_engine_from_config``.
+    """
+    value = (os.getenv(DATABASE_URL_ENV) or "").strip()
+    if not value:
+        raise RuntimeError(
+            f"{DATABASE_URL_ENV} is not set. Alembic needs an explicit "
+            "database URL (for example "
+            "postgresql+asyncpg://user:password@host:5432/dbname); it will "
+            "not fall back to credentials committed in the repository."
+        )
+    return value.replace("%", "%%")
+
+
+config.set_main_option("sqlalchemy.url", database_url())
 
 # Interpret the config file for Python logging
 if config.config_file_name is not None:

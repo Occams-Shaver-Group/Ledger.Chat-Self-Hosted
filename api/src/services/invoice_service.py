@@ -840,6 +840,7 @@ class InvoiceService:
             raise ContactNotFoundError(data.contact_id)
 
         entity_id = await InvoiceService._entity_scope_for(db, data.entity_id)
+        InvoiceService._assert_contact_entity(contact, entity_id)
         tax_system = await InvoiceService._entity_tax_system(db, entity_id)
         # One company, one set of books (owner decision): the invoice carries
         # F64-3: a document may be in another currency, but only with the
@@ -1021,6 +1022,10 @@ class InvoiceService:
             contact = await db.get(Contact, data.contact_id)
             if contact is None:
                 raise ContactNotFoundError(data.contact_id)
+            InvoiceService._assert_contact_entity(
+                contact,
+                await InvoiceService._invoice_entity_scope(db, invoice),
+            )
 
         issue_date = (
             data.issue_date if data.issue_date is not None else invoice.issue_date
@@ -1153,6 +1158,29 @@ class InvoiceService:
         await db.refresh(invoice)
 
         return _invoice_to_response(invoice)
+
+    @staticmethod
+    def _assert_contact_entity(
+        contact: Contact,
+        entity_id: Optional[uuid.UUID],
+    ) -> None:
+        """An invoice's customer must belong to the invoice's own book.
+
+        A contact stamped with another company (or any company when the
+        invoice is the legacy NULL scope) would put one company's customer on
+        another company's invoice — and the AR ledger would follow it. A NULL
+        contact scope is the legacy/global book and stays allowed.
+        """
+        contact_entity = getattr(contact, "entity_id", None)
+        if isinstance(contact_entity, uuid.UUID) and contact_entity != entity_id:
+            raise InvoiceServiceError(
+                f"contact {getattr(contact, 'id', None)} belongs to entity "
+                f"{contact_entity}, not to the invoice's entity "
+                f"{entity_id}: a company's invoices cannot name another "
+                "company's customer.",
+                status_code=422,
+                error_type="contact_entity_mismatch",
+            )
 
     @staticmethod
     async def _entity_scope_for(
@@ -1670,6 +1698,8 @@ class InvoiceService:
         db: AsyncSession,
         invoice_id: uuid.UUID,
         user_id: Optional[uuid.UUID],
+        *,
+        system_reason: Optional[str] = None,
     ) -> dict:
         """Approve a draft invoice: number it, then post through the gate (F55).
 
@@ -1741,7 +1771,7 @@ class InvoiceService:
 
         # ── 4. The one gate every posting path uses ────────────────
         try:
-            await ensure_approved(db, tx.id, user_id)
+            await ensure_approved(db, tx.id, user_id, system_reason=system_reason)
         except ApprovalRequiredError as exc:
             return {
                 "status": "pending_approval",
@@ -1757,7 +1787,9 @@ class InvoiceService:
 
         # ── 5. Post, once ──────────────────────────────────────────
         try:
-            posted = await TransactionService.post_transaction(db, tx.id)
+            posted = await TransactionService.post_transaction(
+                db, tx.id, allow_invoice_owned=True
+            )
         except TransactionServiceError as exc:
             raise InvoiceServiceError(
                 exc.message,
@@ -1995,14 +2027,24 @@ class InvoiceService:
     async def get_invoice(
         db: AsyncSession,
         invoice_id: uuid.UUID,
+        *,
+        entity_id: Optional[uuid.UUID] = None,
     ) -> Optional[InvoiceResponse]:
-        """Return a single invoice with its lines, or None if not found."""
+        """Return a single invoice with its lines, or None if not found.
+
+        ``entity_id`` is the request's resolved book scope. A row stamped
+        with another company answers ``None`` (the route's 404): an id from
+        another book is not disclosed, and a scoped read never falls back to
+        the whole table.
+        """
         invoice = await db.get(
             Invoice,
             invoice_id,
             options=[selectinload(Invoice.lines).selectinload(InvoiceLine.tax_jurisdiction)],
         )
         if invoice is None:
+            return None
+        if entity_id is not None and invoice.entity_id != entity_id:
             return None
         try:
             settlement = (
@@ -2824,6 +2866,20 @@ class InvoiceService:
             # Default: full reversal of original invoice total
             cn_total = -invoice.total
 
+        # A credit note can never give back more than the invoice charged:
+        # the caller could otherwise price arbitrary lines and mint money on
+        # the customer's account. The default full reversal is exactly the
+        # invoice total, so it always passes.
+        if -cn_total > invoice.total:
+            raise InvoiceServiceError(
+                f"credit note total {-cn_total} (negative pence) exceeds "
+                f"invoice {invoice_id} total {invoice.total}: an invoice "
+                "cannot be credited for more than it charged. Reduce the "
+                "credit lines to the invoice's own total.",
+                status_code=422,
+                error_type="credit_note_exceeds_invoice",
+            )
+
         reference = await InvoiceService._generate_cn_reference(db)
 
         credit_note = CreditNote(
@@ -2971,6 +3027,8 @@ class InvoiceService:
     async def get_invoice_pdf(
         db: AsyncSession,
         invoice_id: uuid.UUID,
+        *,
+        entity_id: Optional[uuid.UUID] = None,
     ) -> tuple[bytes, str]:
         """Return ``(bytes, source)`` for the invoice's PDF (F53).
 
@@ -2980,11 +3038,17 @@ class InvoiceService:
         rendered on demand (``"rendered"``). A sent invoice with no archived
         copy is refused rather than silently re-rendered into a document that
         is not the one that went out.
+
+        ``entity_id`` is the request's book scope: an invoice belonging to
+        another company is reported as not found, before any document bytes
+        are read or rendered.
         """
         from src.models.document import Document
 
         invoice = await db.get(Invoice, invoice_id)
         if invoice is None:
+            raise InvoiceNotFoundError(str(invoice_id))
+        if entity_id is not None and invoice.entity_id != entity_id:
             raise InvoiceNotFoundError(str(invoice_id))
 
         result = await db.execute(

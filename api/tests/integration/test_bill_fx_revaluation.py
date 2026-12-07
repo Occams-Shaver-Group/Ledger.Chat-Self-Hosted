@@ -375,7 +375,7 @@ async def test_skipped_lists_bills_only_not_foreign_invoices(world) -> None:
     )
     from src.models.invoice import Invoice
 
-    outcome = await InvoiceService.approve_invoice(world.db, invoice.id, None)
+    outcome = await InvoiceService.approve_invoice(world.db, invoice.id, None, system_reason="test")
     assert outcome["status"] == "posted"
     stored = await world.db.get(Invoice, invoice.id)
     stored.status = "sent"

@@ -6,11 +6,13 @@ import asyncio
 import json
 import os
 import platform
+import re
 import socket
 import time
 import uuid
 from datetime import datetime, timezone
 from typing import Any, Optional
+from urllib.parse import quote
 
 import httpx
 from sqlalchemy import select
@@ -105,6 +107,121 @@ class VatReturnAlreadySubmittedError(MtdServiceError):
             f"VAT return '{return_id}' already submitted to HMRC",
             status_code=409,
         )
+
+
+class MtdRateLimitedError(MtdServiceError):
+    """A second HMRC submission arrived inside the minimum interval."""
+
+    def __init__(self, retry_after_seconds: int) -> None:
+        super().__init__(
+            "HMRC submissions are rate limited; "
+            f"retry in {retry_after_seconds}s",
+            status_code=429,
+        )
+        self.retry_after_seconds = retry_after_seconds
+
+
+# ---------------------------------------------------------------------------
+# VRN validation
+# ---------------------------------------------------------------------------
+
+#: A UK VAT Registration Number: nine digits, optionally prefixed with ``GB``
+#: and optionally carrying the three-digit branch suffix (12 digits in all).
+#: Spaces and hyphens are presentation, not part of the number.
+_VRN_RE = re.compile(r"^(?:GB)?(?P<digits>\d{9}(?:\d{3})?)$")
+
+
+def normalise_vrn(vrn: str) -> str:
+    """Return the digits of a UK VRN, or raise :class:`MtdValidationError`.
+
+    The value goes into an HMRC URL path, so an unvalidated string is both a
+    wrong filing and a path-injection surface. Only the registered shapes are
+    accepted: ``123456789``, ``GB123456789`` or either with a three-digit
+    branch suffix (``123456789012``).
+    """
+    compact = re.sub(r"[\s-]", "", str(vrn or "")).upper()
+    match = _VRN_RE.match(compact)
+    if match is None:
+        raise MtdValidationError(
+            "VRN must be nine digits, optionally GB-prefixed and with an "
+            "optional three-digit branch suffix"
+        )
+    return match.group("digits")
+
+
+def _url_vrn(vrn: Optional[str] = None) -> str:
+    """The VRN to place in the HMRC path, validated and percent-quoted.
+
+    An empty configured VRN keeps the legacy behaviour (the caller's
+    deployment has not set ``HMRC_VRN``); anything present must be a real VRN
+    and is quoted so it cannot alter the path.
+    """
+    raw = (vrn if vrn is not None else HMRC_VRN) or ""
+    if not raw.strip():
+        return ""
+    return quote(normalise_vrn(raw), safe="")
+
+
+# ---------------------------------------------------------------------------
+# Submission rate limiting
+# ---------------------------------------------------------------------------
+
+
+class MtdSubmissionRateLimiter:
+    """A minimum interval between HMRC submissions for one (entity, VRN).
+
+    HMRC rate-limits its APIs and answers a burst with 429s that leave the
+    caller unsure whether the return was filed. This is the local guard in
+    front of that: one submission per key per interval. The interval is
+    intentionally generous (a VAT return is filed quarterly, not in a loop)
+    and configurable for tests/operators via ``HMRC_SUBMIT_MIN_INTERVAL``.
+    """
+
+    MIN_INTERVAL_SECONDS = float(
+        os.getenv("HMRC_SUBMIT_MIN_INTERVAL_SECONDS", "10")
+    )
+
+    _last_submission: dict[str, float] = {}
+
+    @classmethod
+    def acquire(
+        cls,
+        key: str,
+        *,
+        now: Optional[float] = None,
+    ) -> float:
+        """Record a submission attempt, or raise :class:`MtdRateLimitedError`.
+
+        ``now`` is injectable so the window is testable without sleeping; in
+        production it is :func:`time.monotonic`. Returns the recorded moment
+        so a caller whose pre-flight checks (ownership, duplicate) fail can
+        hand it back to :meth:`release` and leave the window unconsumed.
+        """
+        moment = time.monotonic() if now is None else now
+        last = cls._last_submission.get(key)
+        if last is not None:
+            elapsed = moment - last
+            if elapsed < cls.MIN_INTERVAL_SECONDS:
+                retry_after = max(1, int(cls.MIN_INTERVAL_SECONDS - elapsed))
+                raise MtdRateLimitedError(retry_after)
+        cls._last_submission[key] = moment
+        return moment
+
+    @classmethod
+    def release(cls, key: str, moment: float) -> None:
+        """Give back a slot recorded by :meth:`acquire`.
+
+        Only the attempt that is still the newest for ``key`` is removed; a
+        later real submission (or another request's) is left intact, so a
+        failed pre-flight check never un-throttles someone else's filing.
+        """
+        if cls._last_submission.get(key) == moment:
+            cls._last_submission.pop(key, None)
+
+    @classmethod
+    def reset(cls) -> None:
+        """Forget every window (tests, and an operator unblock)."""
+        cls._last_submission.clear()
 
 
 # ---------------------------------------------------------------------------
@@ -289,8 +406,18 @@ class MtdService:
     async def _get_vat_return(
         db: AsyncSession,
         return_id: uuid.UUID,
+        *,
+        entity_id: Optional[uuid.UUID] = None,
+        for_update: bool = False,
     ) -> VatReturn:
-        """Fetch a VatReturn or raise VatReturnNotFoundError."""
+        """Fetch a VatReturn or raise VatReturnNotFoundError.
+
+        ``entity_id`` is the caller's resolved company: a return that belongs
+        to another company answers 404, exactly like a missing id (Kolega
+        MTD-1 — one HMRC VRN may be shared, but the book is still one
+        company's). ``for_update`` takes the row lock that makes the
+        duplicate-submission check safe against two concurrent filings.
+        """
         vat_return = await db.get(
             VatReturn,
             return_id,
@@ -298,8 +425,11 @@ class MtdService:
                 selectinload(VatReturn.period),
                 selectinload(VatReturn.adjustments),
             ],
+            with_for_update=for_update,
         )
         if vat_return is None:
+            raise VatReturnNotFoundError(return_id)
+        if vat_return.entity_id != entity_id:
             raise VatReturnNotFoundError(return_id)
         return vat_return
 
@@ -370,26 +500,42 @@ class MtdService:
     async def submit_vat_return(
         db: AsyncSession,
         vat_return_id: uuid.UUID,
+        *,
+        entity_id: Optional[uuid.UUID] = None,
     ) -> SubmitResponse:
         """Submit a 9-box VAT return to HMRC.
 
         Steps:
-        1. Fetch VAT return from local DB.
+        1. Lock and fetch the VAT return from local DB, scoped to the
+           caller's company.
         2. Validate MTD digital link integrity.
-        3. Check not already submitted.
+        3. Check not already submitted (under the row lock, so two
+           concurrent filings cannot both pass).
         4. Obtain OAuth 2.0 access token.
         5. Build HMRC-compliant payload (pence → GBP).
         6. Submit with fraud-prevention headers.
         7. Store submission receipt (correlation_id, submission_id).
         8. Return SubmitResponse.
 
+        ``entity_id`` is the caller's resolved company (Kolega MTD-1): a
+        return filed under a shared HMRC VRN still belongs to one company,
+        and another company's return is refused as a 404 before any HMRC
+        call. ``HMRC_VRN`` is validated and percent-quoted before it becomes
+        a URL path segment.
+
         Raises:
-            VatReturnNotFoundError if return not found.
+            VatReturnNotFoundError if return not found (or another company's).
             VatReturnAlreadySubmittedError if already submitted.
-            MtdValidationError if digital link validation fails.
+            MtdRateLimitedError if a submission arrived inside the window.
+            MtdValidationError if the digital link or VRN is not valid.
             MtdSubmissionError on HMRC rejection.
         """
-        vat_return = await MtdService._get_vat_return(db, vat_return_id)
+        # Row lock: the duplicate check below must be the only one that can
+        # see a pending submission, so a double-click (or two operators)
+        # cannot file the same return twice against HMRC.
+        vat_return = await MtdService._get_vat_return(
+            db, vat_return_id, entity_id=entity_id, for_update=True
+        )
 
         # Check not already submitted
         if vat_return.submission_id is not None:
@@ -397,6 +543,10 @@ class MtdService:
 
         # MTD digital link validation
         MtdService._validate_digital_link(vat_return)
+
+        # Validate the VRN before it is used as a URL path segment. The
+        # helper quotes it, so it cannot alter the path.
+        vrn_path = _url_vrn()
 
         # OAuth token
         token = await MtdService._get_access_token()
@@ -410,8 +560,9 @@ class MtdService:
         # Correlation ID
         correlation_id = str(uuid.uuid4())
 
-        # Build URL
-        url = f"{HMRC_API_URL}{API_PATH_SUBMIT.format(vrn=HMRC_VRN)}"
+        # Build URL — the VRN was validated above and is quoted, never
+        # interpolated raw into the path.
+        url = f"{HMRC_API_URL}{API_PATH_SUBMIT.format(vrn=vrn_path)}"
 
         async def _do_submit() -> httpx.Response:
             async with httpx.AsyncClient(timeout=30.0) as client:
@@ -484,11 +635,14 @@ class MtdService:
             MtdServiceError on API failure.
         """
         effective_vrn = vrn or HMRC_VRN
-        if not effective_vrn:
+        if not effective_vrn or not str(effective_vrn).strip():
             raise MtdServiceError(
                 "VRN is required (provide or set HMRC_VRN env)",
                 status_code=400,
             )
+
+        # Validated and quoted before it becomes a path segment.
+        vrn_path = _url_vrn(effective_vrn)
 
         token = await MtdService._get_access_token()
 
@@ -497,7 +651,7 @@ class MtdService:
         from_date = f"{today.year}-01-01"
         to_date = f"{today.year}-12-31"
 
-        url = f"{HMRC_API_URL}{API_PATH_OBLIGATIONS.format(vrn=effective_vrn)}"
+        url = f"{HMRC_API_URL}{API_PATH_OBLIGATIONS.format(vrn=vrn_path)}"
 
         async def _do_get() -> httpx.Response:
             async with httpx.AsyncClient(timeout=30.0) as client:
@@ -542,6 +696,8 @@ class MtdService:
     async def get_submission_status(
         db: AsyncSession,
         submission_id: str,
+        *,
+        entity_id: Optional[uuid.UUID] = None,
     ) -> SubmissionStatusResponse:
         """Check the status of an HMRC MTD submission.
 
@@ -550,6 +706,9 @@ class MtdService:
         Args:
             db: Database session.
             submission_id: HMRC submission ID.
+            entity_id: The caller's resolved company. The receipt is only
+                returned when it belongs to that book; another company's
+                receipt answers 404 like a missing one.
 
         Returns:
             SubmissionStatusResponse with current status.
@@ -557,9 +716,16 @@ class MtdService:
         Raises:
             VatReturnNotFoundError if no local record found.
         """
-        # Check local DB first
+        # Check local DB first — scoped to the caller's company, so a shared
+        # HMRC VRN cannot be used to read another company's receipt.
+        entity_filter = (
+            VatReturn.entity_id.is_(None)
+            if entity_id is None
+            else VatReturn.entity_id == entity_id
+        )
         stmt = select(VatReturn).where(
             VatReturn.submission_id == submission_id,
+            entity_filter,
         )
         result = await db.execute(stmt)
         vat_return = result.scalar_one_or_none()

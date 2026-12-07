@@ -244,7 +244,7 @@ async def test_the_trial_balance_balances_and_the_einvoice_stays_eur(db) -> None
 
     entity, contact, _, _ = await _seed(db)
     created = await _issue_eur_invoice(db, entity, contact)
-    outcome = await InvoiceService.approve_invoice(db, created.id, None)
+    outcome = await InvoiceService.approve_invoice(db, created.id, None, system_reason="test")
     assert outcome["status"] == "posted"
     invoice = await db.get(Invoice, created.id)
     assert invoice.transaction_id is not None

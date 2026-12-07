@@ -5,7 +5,9 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import time
 import uuid
+from collections import deque
 from typing import Any, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, WebSocket, WebSocketDisconnect
@@ -17,6 +19,7 @@ from pydantic import BaseModel
 from src.middleware.auth import get_current_user, require_module_access
 from src.models.user import User
 from src.services import llm_config as llm_cfg
+from src.services.chat_gate_service import ChatGateError, MAX_MESSAGE_CHARS
 from src.services.chat_service import ChatService, ChatSessionOwnershipError
 from src.services.skill_registry import SkillRegistry
 from src.validators.chat import (
@@ -51,6 +54,30 @@ def _query_token_allowed() -> bool:
     re-opens it for a development harness that cannot set a header or cookie.
     """
     return os.getenv("WS_ALLOW_QUERY_TOKEN", "0").strip() == "1"
+
+
+#: Per-connection inbound rate limit for user messages. One socket could
+#: otherwise push an unbounded number of messages, each one an LLM call and
+#: possibly a tool run. The window is a sliding one; ``0`` disables the cap.
+WS_RATE_LIMIT_MESSAGES = int(os.getenv("WS_RATE_LIMIT_MESSAGES", "20"))
+WS_RATE_LIMIT_WINDOW_SECONDS = float(os.getenv("WS_RATE_LIMIT_WINDOW_SECONDS", "60"))
+
+
+def _rate_limited(recent: "deque[float]") -> bool:
+    """Record a message and say whether this one is over the limit.
+
+    ``recent`` is the connection's own timestamps, so one noisy socket cannot
+    throttle another. The timestamp is recorded only when the message is
+    allowed, so a client that retries after a refusal does not extend its own
+    ban until it succeeds at the boundary again.
+    """
+    now = time.monotonic()
+    while recent and now - recent[0] >= WS_RATE_LIMIT_WINDOW_SECONDS:
+        recent.popleft()
+    if WS_RATE_LIMIT_MESSAGES > 0 and len(recent) >= WS_RATE_LIMIT_MESSAGES:
+        return True
+    recent.append(now)
+    return False
 
 
 # ---------------------------------------------------------------------------
@@ -122,6 +149,7 @@ async def chat_websocket(websocket: WebSocket, session_id: str) -> None:
 
     try:
         cancel_event: "asyncio.Event | None" = None
+        recent_messages: "deque[float]" = deque()
 
         while True:
             raw = await websocket.receive_text()
@@ -151,11 +179,34 @@ async def chat_websocket(websocket: WebSocket, session_id: str) -> None:
                 }))
                 continue
 
-            if not content or msg_type != "user_message":
+            if not content or msg_type != "user_message" or not isinstance(content, str):
                 err = ErrorMessage(
                     session_id=session_id,
                     code="BAD_REQUEST",
                     message="Expected a 'user_message' with non-empty 'content'.",
+                )
+                await websocket.send_text(err.model_dump_json())
+                continue
+
+            # ── Bounded input: size, then rate ───────────────────────
+            # Both refusals are structured and cheap: neither reaches the
+            # gate, the LLM or the tool executor.
+            if len(content) > MAX_MESSAGE_CHARS:
+                err = ErrorMessage(
+                    session_id=session_id,
+                    code="MESSAGE_TOO_LONG",
+                    message=(
+                        "Messages are limited to "
+                        f"{MAX_MESSAGE_CHARS:,} characters."
+                    ),
+                )
+                await websocket.send_text(err.model_dump_json())
+                continue
+            if _rate_limited(recent_messages):
+                err = ErrorMessage(
+                    session_id=session_id,
+                    code="RATE_LIMITED",
+                    message="Too many messages; wait a moment and try again.",
                 )
                 await websocket.send_text(err.model_dump_json())
                 continue
@@ -196,12 +247,30 @@ async def chat_websocket(websocket: WebSocket, session_id: str) -> None:
                     "content": "Processing stopped.",
                 }))
                 continue
-            except Exception as exc:
-                logger.error("Chat processing failed (session %s): %s", session_id, exc)
-                await websocket.send_text(json.dumps({
-                    "type": "error",
-                    "content": f"LLM processing failed: {exc}",
-                }))
+            except ChatGateError as exc:
+                # F66 — the gate's verdict is user-facing; its mapping is the
+                # same one the REST door returns (422 injection, 503 gate
+                # unavailable, 422-too-long). Nothing internal is added.
+                err = ErrorMessage(
+                    session_id=session_id,
+                    code=exc.error_type,
+                    message=exc.message,
+                )
+                await websocket.send_text(err.model_dump_json())
+                continue
+            except Exception:
+                # The detail (driver messages, DSNs, stack text) belongs in the
+                # log, not on the wire; the client gets a stable code.
+                logger.exception("Chat processing failed (session %s)", session_id)
+                err = ErrorMessage(
+                    session_id=session_id,
+                    code="chat_processing_failed",
+                    message=(
+                        "The assistant could not process that message. "
+                        "Please try again."
+                    ),
+                )
+                await websocket.send_text(err.model_dump_json())
                 continue
 
             # Send response — may be a text reply or a tool call
@@ -310,15 +379,26 @@ async def chat_message(
         result = await _chat_service.process_message(
             body.session_id, body.message, user_id=current_user.id
         )
+    except ChatGateError as exc:
+        # F66 — the same gate the orchestrator uses. ``ChatGateError`` carries
+        # its own HTTP mapping (422 prompt_injection / message_too_long,
+        # 503 security_check_unavailable); the message is the gate's own
+        # user-facing text, so nothing internal travels with it.
+        raise HTTPException(
+            status_code=exc.status_code,
+            detail={"type": exc.error_type, "message": exc.message},
+        )
     except ChatSessionOwnershipError:
         # H1 — another user already owns this client-supplied session id.
         raise HTTPException(
             status_code=403,
             detail="Chat session belongs to another user",
         )
-    except Exception as exc:
-        logger.error("Chat processing failed (session %s): %s", body.session_id, exc)
-        raise HTTPException(status_code=502, detail=f"LLM processing failed: {exc}")
+    except Exception:
+        # Driver text, DSNs and stack details stay in the log. The client gets
+        # a stable 502 and a message it can act on.
+        logger.exception("Chat processing failed (session %s)", body.session_id)
+        raise HTTPException(status_code=502, detail="LLM processing failed")
     return ChatMessageResponse(
         session_id=result["session_id"],
         message=result["message"],
@@ -400,19 +480,31 @@ async def update_llm_config(
     SEC-F3 — the same scope correction as the read, plus a WARNING when the
     URL moves: every later LLM call now goes there and the deployment's
     provider key rides along.
+
+    The URL is validated BEFORE it is applied (SSRF): http/https only, no
+    credentials in the authority, and no loopback/private/link-local/metadata
+    target. ``llm_config.update_config`` enforces the same rule for callers
+    that do not come through this route.
     """
     previous_url = llm_cfg.get_api_url()
-    llm_cfg.update_config(
-        {
-            k: v
-            for k, v in {
-                "api_url": body.api_url,
-                "model": body.model,
-                "api_key": body.api_key,
-            }.items()
-            if v
-        }
-    )
+    fields = {
+        k: v
+        for k, v in {
+            "api_url": body.api_url,
+            "model": body.model,
+            "api_key": body.api_key,
+        }.items()
+        if v
+    }
+    if fields.get("api_url"):
+        try:
+            llm_cfg.validate_api_url(fields["api_url"])
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc))
+    try:
+        llm_cfg.update_config(fields)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
     new_url = llm_cfg.get_api_url()
     if new_url != previous_url:
         logger.warning(

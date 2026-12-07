@@ -6,10 +6,12 @@ import asyncio
 import logging
 import os
 from contextlib import asynccontextmanager, suppress
-from typing import AsyncGenerator
+from typing import AsyncGenerator, Optional
+from urllib.parse import urlsplit
 
 from fastapi import Depends, FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 
 from src.config.database import close_db_connection
 from src.routes.approvals import router as approvals_router
@@ -48,7 +50,7 @@ from src.routes.vat import router as vat_router
 from src.services.ledger_outbox import LedgerOutboxService
 from src.services import llm_vault
 from src.services.egress_policy import validate_llm_endpoint
-from src.services.llm_config import get_api_url
+from src.services.llm_config import InvalidLLMConfig, get_api_url
 from src.services.tax_jurisdiction_seed import seed_tax_jurisdictions_safely
 from src.scheduler.service import (
     run_forever as run_scheduled_reports,
@@ -57,6 +59,42 @@ from src.scheduler.service import (
 )
 
 logger = logging.getLogger(__name__)
+
+#: The name this application reads for the Formance ledger.  It is misspelled
+#: (``FORNANCE``) for historical reasons and every module uses it; the
+#: correctly spelled name is checked below so the typo cannot silently turn
+#: ledger-outbox replay off.
+LEDGER_URL_ENV = "FORNANCE_LEDGER_URL"
+LEDGER_URL_CORRECT_SPELLING = "FORMANCE_LEDGER_URL"
+
+
+def ledger_replay_target() -> Optional[str]:
+    """The configured ledger URL, or None when ledger features are off.
+
+    Before this, startup asked ``os.getenv("FORNANCE_LEDGER_URL")`` for
+    truthiness: a deployment that set the CORRECT spelling
+    (``FORMANCE_LEDGER_URL``) silently replayed nothing, and a value such as
+    ``yes`` or a bare ``formance:3068`` looked "configured" while the client
+    could not use it.  A misspelled name and an unusable value are startup
+    errors now, not a silent no-op.
+    """
+    raw = (os.getenv(LEDGER_URL_ENV) or "").strip()
+    if not raw:
+        mistaken = (os.getenv(LEDGER_URL_CORRECT_SPELLING) or "").strip()
+        if mistaken:
+            raise RuntimeError(
+                f"{LEDGER_URL_CORRECT_SPELLING} is set but the application "
+                f"reads {LEDGER_URL_ENV}: ledger-outbox replay would be "
+                f"silently disabled. Rename the variable to {LEDGER_URL_ENV}."
+            )
+        return None
+    parsed = urlsplit(raw)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise RuntimeError(
+            f"{LEDGER_URL_ENV}={raw!r} is not an absolute http(s) URL; "
+            "ledger-outbox replay is refused rather than silently skipped."
+        )
+    return raw
 
 
 @asynccontextmanager
@@ -70,7 +108,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     """
     # F68: an air-gapped deployment must not boot pointed at a public LLM.
     validate_llm_endpoint(get_api_url(), vault_enabled=llm_vault.vault_enabled())
-    if os.getenv("FORNANCE_LEDGER_URL"):
+    if ledger_replay_target():
         await LedgerOutboxService.replay_pending_safely()
     # The default tax rates are a service, not a migration. Seed them on boot
     # so a fresh install can create a US/EU company without a manual step;
@@ -103,6 +141,18 @@ app = FastAPI(
     version="0.1.0",
     lifespan=lifespan,
 )
+
+
+@app.exception_handler(InvalidLLMConfig)
+async def invalid_llm_config_handler(request, exc: InvalidLLMConfig) -> JSONResponse:
+    """A refused runtime LLM value is a client error, not a server crash.
+
+    ``llm_config.update_config`` raises before applying anything; without
+    this handler FastAPI would answer 500 and hide the reason. The message
+    names the rule, never the deployment's current provider or key.
+    """
+    return JSONResponse(status_code=422, content={"detail": str(exc)})
+
 
 # ---- CORS ------------------------------------------------------------------
 #: Comma-separated browser origins the API answers. Unset means none: a

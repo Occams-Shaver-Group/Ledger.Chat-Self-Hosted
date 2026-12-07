@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import os
 import asyncio
+import inspect
 import uuid
 from collections.abc import Mapping
 from datetime import date, datetime, timezone
@@ -133,9 +134,9 @@ class TransactionOwnedByInvoiceError(TransactionServiceError):
         self.invoice_id = invoice_id
         super().__init__(
             f"Transaction '{transaction_id}' is the journal of invoice "
-            f"{invoice_id}; the invoice owns it. Reject or cancel the invoice "
-            "(its card, or POST /api/v1/invoices/{id}/reject or /cancel) — a "
-            "generic draft discard must not delete an invoice's journal.",
+            f"{invoice_id}; the invoice owns it. Use the invoice flow "
+            "(POST /api/v1/invoices/{id}/approve, /reject or /cancel) — a "
+            "generic draft action must not bypass the invoice's lifecycle.",
             status_code=422,
         )
         self.error_type = "transaction_owned_by_invoice"
@@ -388,6 +389,42 @@ class TransactionService:
     # ------------------------------------------------------------------
 
     @staticmethod
+    async def _invoice_owner_id(
+        db: AsyncSession,
+        transaction_id: uuid.UUID,
+    ) -> Optional[uuid.UUID]:
+        """The id of the invoice whose journal this transaction is, or None.
+
+        One read, scalar API first (``AsyncSession.scalars``). A session-like
+        double that only implements ``execute`` is supported: the guard must
+        never be the reason a legitimate posting fails with an AttributeError.
+        Only a real UUID is an owner — a stubbed/absent row is not one.
+        """
+        from sqlalchemy.exc import OperationalError, ProgrammingError
+
+        from src.models.invoice import Invoice
+
+        stmt = select(Invoice.id).where(Invoice.transaction_id == transaction_id)
+        try:
+            scalars = getattr(db, "scalars", None)
+            if scalars is not None:
+                result = await scalars(stmt)
+                candidate = result.one_or_none()
+                if inspect.isawaitable(candidate):
+                    # A session double may model the scalar result itself as
+                    # async; awaiting it keeps the guard harmless there.
+                    candidate = await candidate
+            else:  # pragma: no cover — duck-typed session without the scalar API
+                result = await db.execute(stmt)
+                candidate = result.scalar_one_or_none()
+        except (OperationalError, ProgrammingError):
+            # A reduced/legacy schema (or a test double) may not carry the
+            # invoices table at all. The guard is an extra safety net, not a
+            # reason a legitimate posting should fail.
+            return None
+        return candidate if isinstance(candidate, uuid.UUID) else None
+
+    @staticmethod
     async def create_transaction(
         db: AsyncSession,
         data: TransactionCreate,
@@ -626,6 +663,7 @@ class TransactionService:
         entity_id: Optional[uuid.UUID] = None,
         commit: bool = True,
         mirror: bool = True,
+        allow_invoice_owned: bool = False,
     ) -> Transaction:
         """Post a Draft transaction — validates, assigns JE ref, sets status.
 
@@ -642,8 +680,14 @@ class TransactionService:
         and a caller that owns the commit also owns the after-commit mirror —
         mirroring an uncommitted row would prove nothing.
 
+        An invoice's journal is refused (F55): the invoice owns that draft,
+        numbers it and posts it through its own approval flow. Posting it
+        here would bypass the invoice lifecycle (and leave the invoice
+        ``draft`` with a posted journal). Only the invoice service itself
+        may post its journal, by passing ``allow_invoice_owned=True``.
+
         Raises TransactionNotFoundError, TransactionNotDraftError,
-        or UnbalancedTransactionError.
+        TransactionOwnedByInvoiceError or UnbalancedTransactionError.
         """
         # ---- Load transaction with postings ----
         stmt = (
@@ -668,6 +712,17 @@ class TransactionService:
         # must not post entity B's draft.
         if entity_id is not None and transaction.entity_id != entity_id:
             raise EntityScopeMismatchError(transaction_id)
+
+        # F55: an invoice owns its journal draft. The generic posting path
+        # (the REST /post route, the chat tool executor, ...) must not post
+        # it — the invoice numbers and posts it through its own approval
+        # flow. The invoice service is the only caller allowed to post it.
+        if not allow_invoice_owned:
+            owner_id = await TransactionService._invoice_owner_id(
+                db, transaction.id
+            )
+            if owner_id is not None:
+                raise TransactionOwnedByInvoiceError(transaction.id, owner_id)
 
         # ---- Validate postings ----
         total_debits = sum(p.debit_amount for p in transaction.postings)
@@ -761,8 +816,17 @@ class TransactionService:
     async def get_transaction(
         db: AsyncSession,
         transaction_id: uuid.UUID,
+        *,
+        entity_id: Optional[uuid.UUID] = None,
     ) -> Optional[Transaction]:
-        """Get a transaction by ID, including postings and their account details."""
+        """Get a transaction by ID, including postings and their account details.
+
+        ``entity_id`` is the request's resolved book scope. When it is set, a
+        row stamped with another entity (or the legacy NULL scope) is
+        reported as not found — a cross-entity read must disclose nothing,
+        not a 403 that confirms the id exists (Kolega H13 discipline).
+        ``None`` keeps the legacy unscoped read for internal callers.
+        """
         stmt = (
             select(Transaction)
             .where(Transaction.id == transaction_id)
@@ -774,7 +838,12 @@ class TransactionService:
             )
         )
         result = await db.execute(stmt)
-        return result.scalar_one_or_none()
+        transaction = result.scalar_one_or_none()
+        if transaction is None:
+            return None
+        if entity_id is not None and transaction.entity_id != entity_id:
+            return None
+        return transaction
 
     @staticmethod
     async def list_transactions(

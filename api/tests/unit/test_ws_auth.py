@@ -13,6 +13,7 @@ unexpired JWT could still open a socket and run tools.
 
 from __future__ import annotations
 
+import json
 import uuid
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -23,6 +24,7 @@ from fastapi.websockets import WebSocketDisconnect
 
 from src.index import app
 from src.routes import chat as chat_routes
+from src.services.chat_gate_service import ChatGateError, MAX_MESSAGE_CHARS
 from src.services.chat_service import ChatSessionOwnershipError
 
 client = TestClient(app)
@@ -185,3 +187,95 @@ def test_a_session_owned_by_another_user_closes_with_4403(monkeypatch) -> None:
             pass
 
     assert excinfo.value.code == 4403
+
+
+# ---------------------------------------------------------------------------
+# Bounded input — message size and per-connection rate
+# ---------------------------------------------------------------------------
+def _stub_chat_pipeline(monkeypatch, *, side_effect=None):
+    """Authenticate the socket and answer process_message from a stub."""
+    user = SimpleNamespace(id=uuid.uuid4(), role="owner", is_active=True)
+    monkeypatch.setattr(
+        chat_routes, "_authenticate_websocket", AsyncMock(return_value=user)
+    )
+    monkeypatch.setattr(chat_routes._chat_service, "claim_session", AsyncMock())
+    result = {
+        "session_id": "stub",
+        "message": {"text": "ok", "persona": "professional"},
+        "tool_call": None,
+        "tool_calls": [],
+        "history": [],
+    }
+    if side_effect is None:
+        process = AsyncMock(return_value=result)
+    else:
+        process = AsyncMock(side_effect=side_effect)
+    monkeypatch.setattr(chat_routes._chat_service, "process_message", process)
+    return process
+
+
+def test_an_oversized_message_is_refused_without_processing(monkeypatch) -> None:
+    process = _stub_chat_pipeline(monkeypatch)
+
+    with _connect("/api/v1/ws/chat/oversize") as ws:
+        ws.send_json(
+            {"type": "user_message", "content": "x" * (MAX_MESSAGE_CHARS + 1)}
+        )
+        reply = json.loads(ws.receive_text())
+
+    assert reply["type"] == "error"
+    assert reply["code"] == "MESSAGE_TOO_LONG"
+    process.assert_not_called()
+
+
+def test_a_connection_is_rate_limited(monkeypatch) -> None:
+    monkeypatch.setattr(chat_routes, "WS_RATE_LIMIT_MESSAGES", 2)
+    process = _stub_chat_pipeline(monkeypatch)
+
+    with _connect("/api/v1/ws/chat/rate") as ws:
+        for _ in range(2):
+            ws.send_json({"type": "user_message", "content": "hello"})
+            assert json.loads(ws.receive_text())["type"] == "assistant_message"
+        ws.send_json({"type": "user_message", "content": "hello"})
+        reply = json.loads(ws.receive_text())
+
+    assert reply["type"] == "error"
+    assert reply["code"] == "RATE_LIMITED"
+    assert process.await_count == 2
+
+
+# ---------------------------------------------------------------------------
+# The gate's verdict and internal failures on the wire
+# ---------------------------------------------------------------------------
+def test_the_gate_refusal_arrives_as_a_structured_error(monkeypatch) -> None:
+    _stub_chat_pipeline(
+        monkeypatch,
+        side_effect=ChatGateError(
+            422, "prompt_injection", "This message looks like an instruction."
+        ),
+    )
+
+    with _connect("/api/v1/ws/chat/gate") as ws:
+        ws.send_json({"type": "user_message", "content": "hello"})
+        reply = json.loads(ws.receive_text())
+
+    assert reply["type"] == "error"
+    assert reply["code"] == "prompt_injection"
+    assert reply["message"] == "This message looks like an instruction."
+
+
+def test_the_socket_does_not_leak_internal_exception_detail(monkeypatch) -> None:
+    _stub_chat_pipeline(
+        monkeypatch,
+        side_effect=RuntimeError("postgresql://ledger:secret@db.internal/ledger"),
+    )
+
+    with _connect("/api/v1/ws/chat/boom") as ws:
+        ws.send_json({"type": "user_message", "content": "hello"})
+        raw = ws.receive_text()
+
+    reply = json.loads(raw)
+    assert reply["type"] == "error"
+    assert reply["code"] == "chat_processing_failed"
+    assert "secret" not in raw
+    assert "db.internal" not in raw

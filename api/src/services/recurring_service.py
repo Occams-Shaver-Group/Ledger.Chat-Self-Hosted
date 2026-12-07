@@ -77,6 +77,15 @@ class TemplateNotActiveError(RecurringServiceError):
         )
 
 
+#: Distinguishes "the attribute is absent" (a session double that does not
+#: model the column) from a real ``None`` (the legacy/unattributed scope).
+_MISSING = object()
+
+#: ``process_due_templates(entity_id=...)`` sentinel: no company filter —
+#: the scheduler's pass runs every due template.
+_ALL_ENTITIES = object()
+
+
 @dataclass
 class RecurringProcessResult:
     """What one processing pass did — including what it could not do.
@@ -213,11 +222,23 @@ class RecurringService:
         # ---- Validate detail references ----
         if data.template_type == "transaction" and data.transaction_detail:
             detail = data.transaction_detail
+            # Kolega REC-2 — a template that names accounts must post
+            # through ONE company's chart. An omitted entity used to skip
+            # the ownership check entirely (_ALL_ENTITIES), so a legacy
+            # template could bind any company's account. Resolve the single
+            # active company instead; ambiguity is refused, and a legacy
+            # deployment resolves None, which refuses a company-owned
+            # account rather than accepting it unchecked.
+            account_scope = data.entity_id
+            if account_scope is None:
+                account_scope = await RecurringService._resolve_account_scope(
+                    db
+                )
             await RecurringService._validate_account(
-                db, detail.debit_account_id
+                db, detail.debit_account_id, entity_id=account_scope
             )
             await RecurringService._validate_account(
-                db, detail.credit_account_id
+                db, detail.credit_account_id, entity_id=account_scope
             )
             if detail.contact_id:
                 await RecurringService._validate_contact(db, detail.contact_id)
@@ -281,7 +302,11 @@ class RecurringService:
     # ------------------------------------------------------------------
 
     @staticmethod
-    async def process_due_templates(db: AsyncSession) -> RecurringProcessResult:
+    async def process_due_templates(
+        db: AsyncSession,
+        *,
+        entity_id: Any = _ALL_ENTITIES,
+    ) -> RecurringProcessResult:
         """Process all active templates whose next_run_date <= today.
 
         For each due template:
@@ -289,6 +314,11 @@ class RecurringService:
           2. Update next_run_date based on frequency
           3. Update run_count and last_run_date
           4. Handle end conditions (deactivate if expired)
+
+        ``entity_id`` (Kolega REC-1) narrows the pass to one company's
+        templates — what a non-admin caller of ``POST /recurring/process``
+        gets. The sentinel default keeps the scheduler's global pass
+        unchanged: the scheduler is the system's own timer, not a caller.
 
         Returns the pass's :class:`RecurringProcessResult`: how many templates
         were processed and, for every template that failed, its id and the
@@ -311,6 +341,11 @@ class RecurringService:
             )
             .order_by(RecurringTemplate.next_run_date)
         )
+        if entity_id is not _ALL_ENTITIES:
+            if entity_id is None:
+                stmt = stmt.where(RecurringTemplate.entity_id.is_(None))
+            else:
+                stmt = stmt.where(RecurringTemplate.entity_id == entity_id)
         result = await db.execute(stmt)
         templates = list(result.scalars().all())
 
@@ -587,6 +622,39 @@ class RecurringService:
         entity_named = "entity_id" in data.model_fields_set
         if entity_named:
             await RecurringService._require_active_entity(db, data.entity_id)
+            # Kolega REC-3 — a NULL rebind would silently move the template
+            # out of its company, where the account checks no longer have a
+            # chart to compare against. Refuse to unbind a scoped template.
+            if data.entity_id is None and template.entity_id is not None:
+                raise RecurringServiceError(
+                    "Refusing to clear the recurring template's company: "
+                    "an unattributed template could bind any company's "
+                    "accounts. Name an active entity instead.",
+                    status_code=409,
+                )
+
+        # Kolega REC-2/REC-3 — a PATCH that rebinds the accounts must keep
+        # them in the company the template will run as (the newly named one,
+        # the one already stored, or the single active one for a legacy
+        # template). Validated before any field is written.
+        effective_entity = (
+            data.entity_id if entity_named else template.entity_id
+        )
+        if effective_entity is None:
+            effective_entity = await RecurringService._resolve_account_scope(
+                db
+            )
+        if (
+            data.template_type == "transaction"
+            and data.transaction_detail
+        ):
+            detail = data.transaction_detail
+            await RecurringService._validate_account_entity(
+                db, detail.debit_account_id, effective_entity
+            )
+            await RecurringService._validate_account_entity(
+                db, detail.credit_account_id, effective_entity
+            )
 
         # Update template fields
         template.name = data.name
@@ -685,14 +753,121 @@ class RecurringService:
             )
 
     @staticmethod
+    async def _resolve_account_scope(
+        db: AsyncSession,
+    ) -> Optional[uuid.UUID]:
+        """The company a template's accounts must belong to (Kolega REC-2/3).
+
+        Used when the request names no company but names accounts: the
+        single active company is the only chart the template can use. Several
+        active companies is a 409 (the caller must say which book). A store
+        that cannot answer leaves the legacy NULL scope, which still refuses
+        any company-owned account — never the old unchecked ``_ALL_ENTITIES``
+        validation that accepted anyone's account.
+        """
+        from src.services.entity_service import (
+            AmbiguousEntityError,
+            get_active_entity,
+        )
+
+        try:
+            entity = await get_active_entity(db)
+        except AmbiguousEntityError as exc:
+            raise RecurringServiceError(exc.message, status_code=409) from exc
+        except Exception:  # noqa: BLE001 — legacy scope, still checked
+            # A session/store that cannot answer leaves the legacy NULL
+            # scope. This is NOT the old unchecked path: validating against
+            # ``None`` still refuses any account owned by a company, so the
+            # cross-company binding this gate exists for stays closed.
+            return None
+        if entity is not None:
+            return entity.id
+
+        # "No active entity" and "no companies at all" are different facts.
+        # Only the second is the legacy book; the first must not bind an
+        # unattributed template, so it is refused like the VAT/M29 paths.
+        try:
+            rows = (await db.execute(select(Entity.id).limit(1))).scalars().all()
+        except Exception:  # noqa: BLE001 — legacy scope, still checked
+            return None
+        if rows:
+            raise RecurringServiceError(
+                "No active entity — every company is inactive; name an "
+                "active entity before binding a template's accounts",
+                status_code=409,
+            )
+        return None
+
+    @staticmethod
     async def _validate_account(
         db: AsyncSession,
         account_id: uuid.UUID,
+        *,
+        entity_id: Any = _ALL_ENTITIES,
     ) -> None:
-        """Verify an account exists and is active."""
+        """Verify an account exists and is active.
+
+        ``entity_id`` (Kolega REC-2) additionally requires the account to
+        belong to that company's chart. The sentinel default (and a session
+        double that does not model the column) skips the ownership check;
+        the legacy NULL template keeps the old behaviour because it has no
+        company to compare against until the run resolves one.
+        """
         account = await db.get(Account, account_id)
         if account is None or not account.is_active:
             raise AccountNotFoundError(account_id)
+        if entity_id is not _ALL_ENTITIES:
+            RecurringService._assert_account_entity(
+                account, account_id, entity_id
+            )
+
+    @staticmethod
+    def _assert_account_entity(
+        account: Account,
+        account_id: uuid.UUID,
+        entity_id: Any,
+    ) -> None:
+        """Refuse an account that names a DIFFERENT company than the template.
+
+        Kolega REC-2. ``NULL`` is the legacy/unattributed account, not proof
+        that it is another company's (the same rule every other scoped module
+        uses), so only a non-NULL, different owner is refused.
+        """
+        account_entity = getattr(account, "entity_id", _MISSING)
+        if account_entity is _MISSING:
+            return
+        # A session double that does not model the column hands back a mock;
+        # it is not evidence of another company's ownership.
+        if account_entity is not None and not isinstance(
+            account_entity, uuid.UUID
+        ):
+            return
+        if account_entity is not None and account_entity != entity_id:
+            raise RecurringServiceError(
+                f"Account '{account_id}' belongs to another company's "
+                "chart of accounts; a recurring template can only post "
+                "through its own company's accounts",
+                status_code=409,
+            )
+
+    @staticmethod
+    async def _validate_account_entity(
+        db: AsyncSession,
+        account_id: uuid.UUID,
+        entity_id: Optional[uuid.UUID],
+    ) -> None:
+        """Ownership-only check for the UPDATE path (Kolega REC-2).
+
+        An account that the session does not return keeps the pre-existing
+        update behaviour (the update route has never validated existence);
+        one it does return must belong to the template's company. ``None`` is
+        the legacy/unattributed scope: an account already owned by a company
+        is refused there, because the template has no chart that owns it.
+        """
+        account = await db.get(Account, account_id)
+        if account is None:
+            return
+        RecurringService._assert_account_entity(account, account_id, entity_id)
 
     @staticmethod
     async def _validate_contact(
@@ -777,6 +952,22 @@ class RecurringService:
         entity = await RecurringService._resolve_template_entity(db, template)
 
         entity_id = entity.id if entity is not None else None
+
+        # Kolega REC-4 — the run path must enforce the same chart-ownership
+        # rule the create/update paths do. The template's accounts were
+        # validated when they were bound, but a template created before that
+        # gate (or edited around it) could otherwise draft one company's
+        # journal into another company's accounts every period.
+        for account_id in (rt.debit_account_id, rt.credit_account_id):
+            account = await db.get(Account, account_id)
+            # Only a real account row carries an owner; an unmodelled
+            # session (or a deleted row) leaves the run path's historic
+            # behaviour and the FK/insert is the backstop.
+            if account is not None:
+                RecurringService._assert_account_entity(
+                    account, account_id, entity_id
+                )
+
         currency = (entity.currency if entity is not None else None) or "GBP"
 
         # Create the draft transaction

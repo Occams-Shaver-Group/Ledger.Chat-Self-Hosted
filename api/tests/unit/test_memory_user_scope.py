@@ -232,3 +232,123 @@ async def test_agmt_read_with_a_user_filters_by_identity(monkeypatch) -> None:
 
     assert seen["identity"].startswith(str(USER))
     assert events[0]["content"] == "hi"
+
+
+# ---------------------------------------------------------------------------
+# memory.search: the tool's query is honoured and its results are per-user
+# ---------------------------------------------------------------------------
+class _RecordingMemoryHttp:
+    """Records the URLs the memory tool asks Katra for."""
+
+    def __init__(self) -> None:
+        self.urls: list[str] = []
+        self.headers: list[dict | None] = []
+
+    async def __aenter__(self) -> "_RecordingMemoryHttp":
+        return self
+
+    async def __aexit__(self, *exc: object) -> bool:
+        return False
+
+    async def get(self, url: str, headers: dict | None = None, **kwargs):
+        self.urls.append(url)
+        self.headers.append(headers)
+        scope = "nobody"
+        for part in url.split("?", 1)[-1].split("&"):
+            if part.startswith("user_id="):
+                scope = part.split("=", 1)[1]
+        response = MagicMock()
+        response.raise_for_status = MagicMock()
+        response.json.return_value = {
+            "success": True,
+            "results": [
+                {"content": f"remembered event for {scope}", "timestamp": "2026-01-01"}
+            ],
+        }
+        return response
+
+
+@pytest.fixture
+def memory_http(monkeypatch: pytest.MonkeyPatch) -> _RecordingMemoryHttp:
+    recorder = _RecordingMemoryHttp()
+    monkeypatch.setattr(httpx, "AsyncClient", lambda *a, **k: recorder)
+    monkeypatch.setenv("KATRA_ADMIN_KEY", "admin-key")
+    return recorder
+
+
+async def test_memory_search_cannot_read_two_users_into_each_other(
+    memory_http: _RecordingMemoryHttp,
+) -> None:
+    from src.services.tool_executor import _memory_search
+
+    alice = await _memory_search(None, {"query": "holiday plans"}, user_id=USER)
+    bob_id = uuid.uuid4()
+    bob = await _memory_search(None, {"query": "holiday plans"}, user_id=bob_id)
+
+    assert f"user_id={USER}" in memory_http.urls[0]
+    assert f"user_id={bob_id}" in memory_http.urls[1]
+    assert memory_http.urls[0] != memory_http.urls[1]
+    assert alice["events"] != bob["events"]
+    assert str(USER) in alice["events"][0]["content"]
+    assert str(USER) not in bob["events"][0]["content"]
+
+
+async def test_memory_search_sends_the_query_it_was_asked_for(
+    memory_http: _RecordingMemoryHttp,
+) -> None:
+    from src.services.tool_executor import _memory_search
+
+    await _memory_search(None, {"query": "holiday plans", "limit": 3}, user_id=USER)
+
+    url = memory_http.urls[0]
+    assert "memory-search" in url
+    assert "query=holiday+plans" in url
+    assert "collection=episodic" in url
+    assert "?limit=3" in url
+
+
+async def test_a_direct_memory_search_without_identity_is_not_unscoped(
+    memory_http: _RecordingMemoryHttp,
+) -> None:
+    """No identity must not mean "every user": it means an empty namespace."""
+    from src.services.tool_executor import _memory_search
+
+    await _memory_search(None, {"query": "anything"})
+
+    assert "user_id=anonymous" in memory_http.urls[0]
+
+
+async def test_the_dispatcher_refuses_an_unauthenticated_memory_search() -> None:
+    from src.services.tool_executor import ToolExecutor
+
+    result = await ToolExecutor.execute(
+        AsyncMock(), "memory.search", {"query": "anything"}, user_id=None
+    )
+
+    assert result["success"] is False
+    assert result["type"] == "unauthenticated_tool"
+
+
+async def test_the_dispatcher_threads_the_user_into_memory_search(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from src.services import tool_executor as te
+    from src.services.tool_executor import ToolExecutor
+
+    seen: dict = {}
+
+    async def _handler(db, params, user_id):
+        seen["user_id"] = user_id
+        return {"found": 0, "events": []}
+
+    monkeypatch.setitem(te._HANDLERS, "memory.search", _handler)
+    monkeypatch.setattr(te, "_request_display", AsyncMock(return_value=("GBP", {})))
+    db = AsyncMock()
+    db.get.return_value = SimpleNamespace(role="owner")
+
+    result = await ToolExecutor.execute(
+        db, "memory.search", {"query": "anything"}, user_id=USER
+    )
+
+    assert result["success"] is True
+    assert seen["user_id"] == USER

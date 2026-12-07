@@ -373,7 +373,7 @@ async def test_entity_setup_e2e(monkeypatch) -> None:
 
             # ---- approve via the orchestrator (entity present): the mirror
             #      goes to the ENTITY's ledger, not "main" ----
-            approval = await approve_entry(db, draft.id)
+            approval = await approve_entry(db, draft.id, system_reason="test")
             assert approval.transaction.status == "posted"
             assert approval.transaction.reference == "JE-2026-0001"
             assert approval.parity_ok is True, approval.parity_report.summary

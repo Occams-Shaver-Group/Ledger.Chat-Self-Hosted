@@ -100,8 +100,10 @@ async def get_template(
     summary="Run a financial report",
     status_code=status.HTTP_200_OK,
     responses={
-        404: {"description": "Report template not found"},
+        404: {"description": "Report template or entity not found"},
+        409: {"description": "Several active entities need an explicit entity_id"},
         422: {"description": "Invalid parameters"},
+        503: {"description": "Entity scope could not be resolved"},
     },
 )
 async def run_report(
@@ -122,18 +124,16 @@ async def run_report(
     - format: json (default), csv, html, pdf
     - comparison: include prior period comparison (P&L only)
     - parameters: additional report-specific parameters
-    """
-    if data.entity_id is not None:
-        from src.services.entity_service import EntityService
 
-        entity = await EntityService.get_entity(db, data.entity_id)
-        if entity is None or not entity.is_active:
-            raise HTTPException(
-                status_code=404,
-                detail={"type": "entity_not_found", "message": "entity not found or inactive"},
-            )
+    Kolega RPT-1: ``entity_id`` is validated and resolved by the service
+    before any query runs — an explicit id must name an active company, and
+    an omitted id resolves the single active entity instead of pooling every
+    company's transactions into one report.
+    """
     try:
-        return await ReportService.run(db, data)
+        return await ReportService.run(
+            db, data, require_entity_scope=True
+        )
     except ReportTemplateNotFoundError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message)
     except InvalidReportParameterError as exc:

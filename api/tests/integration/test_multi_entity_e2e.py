@@ -953,7 +953,7 @@ async def test_f19_approve_scoped_parity_and_pending_isolation(monkeypatch) -> N
 
             # A's draft approved with NO explicit scope — the tx row decides:
             # A's ledger (never 'main') + A's scoped parity, all green.
-            post_a = await approve_entry(db, draft_a.id)
+            post_a = await approve_entry(db, draft_a.id, system_reason="test")
             assert post_a.parity_ok is True, post_a.parity_report.summary
             assert fake.transactions[-1]["ledger"] == entity_a.ledger_name
             assert fake.transactions[-1]["ledger"] != "main"
@@ -1340,6 +1340,7 @@ async def test_f20_reject_cross_entity_refused(monkeypatch) -> None:
                 TransactionRef(transaction_id=draft_b.id),
                 entity_id=entity_a.id,
                 db=db,
+                current_user=owner,
             )
             assert resp.status_code == 404
             body = json.loads(resp.body)
@@ -1352,6 +1353,7 @@ async def test_f20_reject_cross_entity_refused(monkeypatch) -> None:
                 TransactionRef(transaction_id=draft_b.id),
                 entity_id=entity_b.id,
                 db=db,
+                current_user=owner,
             )
             assert resp["status"] == "discarded"
             assert resp["transaction_id"] == str(draft_b.id)
@@ -1404,6 +1406,7 @@ async def test_f20_unknown_entity_id_404(monkeypatch) -> None:
                 TransactionRef(transaction_id=draft_a.id),
                 entity_id=unknown,
                 db=db,
+                current_user=owner,
             )
             assert resp.status_code == 404
             assert json.loads(resp.body)["type"] == "entity_not_found"

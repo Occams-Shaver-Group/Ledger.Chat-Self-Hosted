@@ -41,8 +41,12 @@ MAX_PAGINATION_PAGES = 1000
 ACCOUNT_ADDRESS_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.:-]{0,254}$")
 ACCOUNT_ADDRESS_PATTERN = ACCOUNT_ADDRESS_RE.pattern
 
-#: ``GBP`` or ``GBP/2``; no spaces, brackets or operators.
-ASSET_RE = re.compile(r"^[A-Za-z0-9_]+(/[0-9]+)?$")
+#: ``GBP`` or ``GBP/2``; no spaces, brackets or operators.  The precision
+#: suffix is capped at 18: ``10**precision`` must stay a practical integer,
+#: and no real ledger asset needs more minor units.  This is the same rule
+#: the API's adapter enforces (``api/src/services/formance_client.py``).
+MAX_ASSET_PRECISION = 18
+ASSET_RE = re.compile(r"^[A-Za-z0-9_]+(/(?:[0-9]|1[0-8]))?$")
 ASSET_PATTERN = ASSET_RE.pattern
 
 

@@ -327,6 +327,7 @@ async def test_full_reconciliation_workflow() -> None:
                 db,
                 session_id=session_id,
                 data=cam_data,
+                user_id=uuid.uuid4(),
             )
 
             assert cam_res.match_type == "new_entry"

@@ -14,6 +14,7 @@ Two boundary gaps pinned here:
 from __future__ import annotations
 
 import json
+import socket
 import sys
 import uuid
 from pathlib import Path
@@ -224,3 +225,274 @@ async def test_document_forwards_a_legal_body_unchanged(tiny_cap, monkeypatch) -
     assert response.status_code == 200
     assert len(captured) == 1
     assert captured[0].content == payload
+
+
+# ---------------------------------------------------------------------------
+# SSRF — the runtime LLM endpoint must be a public http(s) URL
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def admin_settings(monkeypatch):
+    """Bypass the admin lookup and snapshot/restore the process-global config."""
+    async def _admin() -> None:
+        return None
+
+    monkeypatch.setattr(server, "_require_admin", _admin)
+    original = dict(server.LLM_CONFIG)
+    yield
+    server.LLM_CONFIG.clear()
+    server.LLM_CONFIG.update(original)
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://127.0.0.1:11434/v1",
+        "http://localhost:11434/v1",
+        "http://[::1]:8000/v1",
+        "http://10.0.0.5/v1",
+        "http://192.168.1.4/v1",
+        "http://169.254.169.254/latest/meta-data/",
+        "http://metadata.google.internal/v1",
+        "http://host.docker.internal:11434/v1",
+        "http://printer.local/v1",
+        "http://metadata.internal/v1",
+        "http://2130706433/v1",
+        "file:///etc/passwd",
+        "ftp://example.com/v1",
+        "https://user:secret@example.com/v1",
+        "http://example.com/v1\r\nX-Injected: yes",
+    ],
+)
+def test_the_runtime_llm_url_cannot_target_the_host_or_its_network(
+    client: TestClient, admin_settings, url: str
+) -> None:
+    before = server.LLM_CONFIG["api_url"]
+
+    resp = client.post("/api/llm-config", json={"api_url": url})
+
+    assert resp.status_code == 400
+    assert resp.json()["type"] == "invalid_api_url"
+    assert server.LLM_CONFIG["api_url"] == before
+
+
+def test_a_public_llm_url_is_accepted_and_pushed_upstream(
+    client: TestClient, admin_settings, monkeypatch
+) -> None:
+    pushed: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        pushed.append(request)
+        return httpx.Response(200, json={"status": "ok"})
+
+    monkeypatch.setattr(
+        server,
+        "_upstream_client",
+        httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+    )
+    # The push uses its own short-lived client, not the seam.
+    real_client = httpx.AsyncClient
+
+    class _PushClient:
+        def __init__(self, *args, **kwargs):
+            self._inner = real_client(
+                transport=httpx.MockTransport(handler), timeout=5.0
+            )
+
+        async def __aenter__(self):
+            return self._inner
+
+        async def __aexit__(self, *exc_info):
+            await self._inner.aclose()
+            return False
+
+    monkeypatch.setattr(server.httpx, "AsyncClient", _PushClient)
+
+    resp = client.post(
+        "/api/llm-config", json={"api_url": "https://api.deepseek.com/v1"}
+    )
+
+    assert resp.status_code == 200
+    assert server.LLM_CONFIG["api_url"] == "https://api.deepseek.com/v1"
+    assert len(pushed) == 1
+    assert pushed[0].url.path == "/api/v1/chat/llm-config"
+
+
+# ---------------------------------------------------------------------------
+# Upstream transport failures must not publish the internal base URL
+# ---------------------------------------------------------------------------
+
+
+def test_a_transport_failure_returns_a_url_free_reason(
+    client: TestClient, monkeypatch, caplog
+) -> None:
+    secret_topology = "http://accounting-api:8000/api/v1/entities/"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError(
+            f"cannot reach {secret_topology} for {request.url}", request=request
+        )
+
+    async def _admin_headers() -> dict[str, str]:
+        return {"Authorization": "Bearer test-token"}
+
+    monkeypatch.setattr(
+        server,
+        "_upstream_client",
+        httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+    )
+    monkeypatch.setattr(server, "_admin_auth_headers", _admin_headers)
+
+    with caplog.at_level("WARNING"):
+        resp = client.get("/api/entities")
+
+    assert resp.status_code == 502
+    body = resp.json()
+    assert body["type"] == "upstream_unreachable"
+    assert "accounting-api" not in body["message"]
+    assert "http://" not in body["message"]
+    assert "8000" not in body["message"]
+    # The reason survives; only the topology is removed.
+    assert "cannot reach" in body["message"]
+    # The operator still gets the full detail in the log.
+    assert "accounting-api:8000" in caplog.text
+
+
+def test_a_non_default_api_base_is_not_published_in_a_502(
+    client: TestClient, monkeypatch
+) -> None:
+    """A deployment-specific host:port is topology too, and is not scrubbed
+    by a pattern that only knows the shipped defaults."""
+    monkeypatch.setattr(server, "API_BASE_URL", "http://192.168.1.5:8123")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError(
+            "cannot reach 192.168.1.5:8123", request=request
+        )
+
+    async def _admin_headers() -> dict[str, str]:
+        return {"Authorization": "Bearer test-token"}
+
+    monkeypatch.setattr(
+        server,
+        "_upstream_client",
+        httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+    )
+    monkeypatch.setattr(server, "_admin_auth_headers", _admin_headers)
+
+    resp = client.get("/api/entities")
+
+    assert resp.status_code == 502
+    message = resp.json()["message"]
+    assert "192.168.1.5" not in message
+    assert "8123" not in message
+    assert message == "The accounting service is unreachable."
+
+
+def test_a_bare_hostport_is_scrubbed_from_the_transport_reason() -> None:
+    """The scrubber is not limited to the names the deployment ships with."""
+    detail = server._safe_transport_detail(
+        Exception("connect to 192.168.1.5:8123 failed")
+    )
+
+    assert "192.168.1.5" not in detail
+    assert "8123" not in detail
+    assert "connect to" in detail
+    # A reason with no topology is unchanged.
+    assert server._safe_transport_detail(Exception("connection refused")) == (
+        "connection refused"
+    )
+
+
+# ---------------------------------------------------------------------------
+# SSRF — a public-looking name that resolves private is refused
+# ---------------------------------------------------------------------------
+
+
+def _fake_getaddrinfo(addresses: list[str]):
+    def resolve(host, port, *args, **kwargs):
+        results = []
+        for address in addresses:
+            if ":" in address:
+                results.append(
+                    (
+                        socket.AF_INET6,
+                        socket.SOCK_STREAM,
+                        6,
+                        "",
+                        (address, port, 0, 0),
+                    )
+                )
+            else:
+                results.append(
+                    (socket.AF_INET, socket.SOCK_STREAM, 6, "", (address, port))
+                )
+        return results
+
+    return resolve
+
+
+@pytest.mark.parametrize(
+    ("name", "addresses"),
+    [
+        ("127.0.0.1.nip.io", ["127.0.0.1"]),
+        ("169.254.169.254.nip.io", ["169.254.169.254"]),
+        ("localtest.me", ["127.0.0.1", "::1"]),
+        ("10.0.0.9.sslip.io", ["10.0.0.9"]),
+    ],
+)
+def test_the_runtime_llm_name_is_resolved_not_trusted(
+    admin_settings, monkeypatch, name: str, addresses: list[str]
+) -> None:
+    monkeypatch.setattr(socket, "getaddrinfo", _fake_getaddrinfo(addresses))
+
+    url, error = server._validate_llm_api_url(f"http://{name}:11434/v1")
+
+    assert url is None
+    assert error is not None
+    assert error["type"] == "invalid_api_url"
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://[64:ff9b::127.0.0.1]/v1",
+        "http://[64:ff9b::169.254.169.254]/latest/meta-data/",
+        "http://[::127.0.0.1]/v1",
+    ],
+)
+def test_a_nat64_or_ipv4_embedded_llm_literal_is_refused(
+    admin_settings, url: str
+) -> None:
+    validated, error = server._validate_llm_api_url(url)
+
+    assert validated is None
+    assert error is not None
+    assert error["type"] == "invalid_api_url"
+
+
+def test_a_bug_report_body_over_the_cap_is_refused_before_parse() -> None:
+    client = TestClient(server.app)
+    client.cookies.set("aa_session", "not-checked-here")
+    resp = client.post(
+        "/api/bug-reports",
+        content=b"x" * (5 * 1024 * 1024),
+        headers={"content-type": "application/json"},
+    )
+    assert resp.status_code == 413
+    assert resp.json()["type"] == "request_too_large"
+
+
+def test_underscore_and_tuple_hostports_are_scrubbed() -> None:
+    for text in (
+        "cannot reach accounting_api:8000",
+        "connect to db_internal:5432 failed",
+        "connect to a:1 failed",
+        "Connect call failed ('172.18.0.5', 8000)",
+    ):
+        detail = server._safe_transport_detail(Exception(text))
+        assert "accounting_api" not in detail
+        assert "db_internal" not in detail
+        assert "172.18.0.5" not in detail
+        assert "8000" not in detail

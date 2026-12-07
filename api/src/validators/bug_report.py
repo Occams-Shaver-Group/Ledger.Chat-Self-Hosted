@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import json
 import uuid
 from datetime import datetime
 from typing import Any, Optional
@@ -19,6 +20,21 @@ NOTES_MIN = 10
 #: screenshot of this application.
 SCREENSHOT_MAX_BYTES = 3_000_000
 
+#: Base64 expands 3 bytes to 4 characters; the field is bounded BEFORE it is
+#: decoded, so a caller cannot make Pydantic hold a 100MB string on the way to
+#: the decoded-size check.  The small allowance covers a ``data:`` prefix.
+SCREENSHOT_BASE64_MAX = 4_100_000
+
+#: The browser context (route, versions, console ring buffer, failed
+#: requests) is evidence, not a document store.  64KB is far above a real
+#: capture and small enough that a JSON body cannot be used as a memory
+#: amplifier.
+CONTEXT_MAX_BYTES = 64_000
+
+
+def _context_size(value: Any) -> int:
+    return len(json.dumps(value, separators=(",", ":")).encode("utf-8"))
+
 
 class BugReportCreate(BaseModel):
     """What the browser sends. Everything but ``notes`` is optional."""
@@ -26,7 +42,9 @@ class BugReportCreate(BaseModel):
     notes: str = Field(..., min_length=NOTES_MIN, max_length=NOTES_MAX)
     context: Optional[dict[str, Any]] = None
     screenshot_base64: Optional[str] = Field(
-        None, description="PNG of the current view, base64-encoded"
+        None,
+        max_length=SCREENSHOT_BASE64_MAX,
+        description="PNG of the current view, base64-encoded",
     )
 
     @field_validator("notes")
@@ -34,6 +52,21 @@ class BugReportCreate(BaseModel):
     def _notes_not_blank(cls, value: str) -> str:
         if not value.strip():
             raise ValueError("notes must describe the problem")
+        return value
+
+    @field_validator("context")
+    @classmethod
+    def _context_is_bounded(cls, value: Optional[dict[str, Any]]) -> Optional[dict[str, Any]]:
+        if value is None:
+            return value
+        try:
+            size = _context_size(value)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("context must be JSON-serialisable") from exc
+        if size > CONTEXT_MAX_BYTES:
+            raise ValueError(
+                f"context is too large ({size} bytes; max {CONTEXT_MAX_BYTES})"
+            )
         return value
 
     def decoded_screenshot(self) -> Optional[bytes]:

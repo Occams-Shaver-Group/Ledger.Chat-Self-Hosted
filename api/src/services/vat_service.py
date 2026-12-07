@@ -26,6 +26,10 @@ from src.validators.vat import (
     VatReturnResponse,
 )
 
+#: Distinguishes "the attribute is absent" (a session double that does not
+#: model the column) from a real ``None`` (the legacy/unattributed scope).
+_UNSET = object()
+
 
 # ---------------------------------------------------------------------------
 # Custom exceptions
@@ -168,8 +172,15 @@ async def resolve_vat_scope(
         try:
             existing = await db.execute(select(Entity.id).limit(1))
             row = existing.scalar_one_or_none()
-        except Exception:  # noqa: BLE001 — same best-effort rule as the resolver
-            row = None
+        except Exception as exc:  # noqa: BLE001 — surface, never fail open
+            # Kolega VAT-2: "I could not check whether companies exist" is
+            # not "there are no companies". The chat/MCP path must refuse an
+            # unscoped read/write rather than serve one.
+            raise VatServiceError(
+                "Entity scope could not be resolved; select an entity "
+                "before reading or writing VAT data",
+                status_code=503,
+            ) from exc
         # A real row is a UUID (or its string form on a driver that does not
         # honour the UUID type).  A session double's MagicMock is neither and
         # must not read as "companies exist".
@@ -372,6 +383,14 @@ class VatService:
         company's return answers 404, never its figures. ``None`` keeps the
         legacy unscoped read for a deployment or client with no company
         scope.
+
+        Kolega VAT-3: a return's company is denormalised from its period, so
+        the two must agree. ``vat_returns.entity_id`` and
+        ``vat_periods.entity_id`` are independent ``ON DELETE SET NULL``
+        foreign keys; if the return is detached from its period's company
+        (an entity row removed underneath it) the row has been re-parented
+        relative to its own statement and is refused (409) rather than served
+        or amended.
         """
         vat_return = await db.get(
             VatReturn,
@@ -385,6 +404,20 @@ class VatService:
             raise VatReturnNotFoundError(return_id)
         if vat_return.entity_id != entity_id:
             raise VatReturnNotFoundError(return_id)
+
+        period = getattr(vat_return, "period", None)
+        period_entity = (
+            getattr(period, "entity_id", _UNSET)
+            if period is not None
+            else _UNSET
+        )
+        if period_entity is not _UNSET and period_entity != vat_return.entity_id:
+            raise VatServiceError(
+                "VAT return/period scope mismatch: the return is no longer "
+                "attributed to its period's company (the entity row may have "
+                "been removed); refusing to serve or amend it",
+                status_code=409,
+            )
         return vat_return
 
     # ------------------------------------------------------------------
@@ -485,6 +518,20 @@ class VatService:
                 key=lambda r: r.created_at
                 or datetime.min.replace(tzinfo=timezone.utc),
             )
+            # A filed return is HMRC's record. Recalculating used to
+            # overwrite its boxes in place while `submission_id` stayed set,
+            # so the local figures silently diverged from what was filed.
+            # Refuse until an authorised correction reopens the period.
+            if (
+                getattr(vat_return, "submission_id", None) is not None
+                or getattr(vat_return, "submitted_at", None) is not None
+            ):
+                raise VatServiceError(
+                    "VAT return has been filed with HMRC; recalculation is "
+                    "refused until the period is reopened with an authorised "
+                    "correction",
+                    status_code=409,
+                )
             for box, value in boxes.items():
                 setattr(vat_return, box, value)
             # The return is the period's statement, so its scope is the
@@ -671,6 +718,34 @@ class VatService:
     # ------------------------------------------------------------------
 
     @staticmethod
+    def _refuse_if_period_scope_differs(
+        vat_return: VatReturn,
+        period: Optional[VatPeriod],
+    ) -> None:
+        """Refuse a return whose company differs from its period's (VAT-3).
+
+        ``vat_returns.entity_id`` is denormalised from the period; the two
+        are independent ``ON DELETE SET NULL`` FKs. If they disagree the row
+        was re-parented underneath its own statement, so it must not be
+        served (409) — an unscoped ``get_return`` used to hand it back.
+        """
+        period_entity = (
+            getattr(period, "entity_id", _UNSET)
+            if period is not None
+            else _UNSET
+        )
+        return_entity = getattr(vat_return, "entity_id", _UNSET)
+        if period_entity is _UNSET or return_entity is _UNSET:
+            return
+        if period_entity != return_entity:
+            raise VatServiceError(
+                "VAT return/period scope mismatch: the return is no longer "
+                "attributed to its period's company (the entity row may have "
+                "been removed); refusing to serve it",
+                status_code=409,
+            )
+
+    @staticmethod
     async def get_return(
         db: AsyncSession,
         return_id: uuid.UUID,
@@ -680,17 +755,25 @@ class VatService:
         """Return a single VAT return, or None if not found.
 
         ``entity_id`` scopes the read to one company (Kolega M29); another
-        company's return is indistinguishable from a missing one.
+        company's return is indistinguishable from a missing one. A return
+        whose entity differs from its period's is refused (409), exactly as
+        the write path's ``_get_return`` does.
         """
         vat_return = await db.get(
             VatReturn,
             return_id,
-            options=[selectinload(VatReturn.adjustments)],
+            options=[
+                selectinload(VatReturn.adjustments),
+                selectinload(VatReturn.period),
+            ],
         )
         if vat_return is None:
             return None
         if vat_return.entity_id != entity_id:
             return None
+        VatService._refuse_if_period_scope_differs(
+            vat_return, getattr(vat_return, "period", None)
+        )
         return _return_to_response(vat_return)
 
     @staticmethod
@@ -712,7 +795,10 @@ class VatService:
             select(VatReturn)
             .where(VatReturn.period_id == period_id)
             .where(VatReturn.entity_id == entity_id)
-            .options(selectinload(VatReturn.adjustments))
+            .options(
+                selectinload(VatReturn.adjustments),
+                selectinload(VatReturn.period),
+            )
         )
         result = await db.execute(stmt)
         vat_return = result.scalars().first()
@@ -722,6 +808,9 @@ class VatService:
             # A session double that ignored the predicate still must not
             # hand another company's return back.
             return None
+        VatService._refuse_if_period_scope_differs(
+            vat_return, getattr(vat_return, "period", None)
+        )
         return _return_to_response(vat_return)
 
     # ------------------------------------------------------------------
@@ -745,8 +834,20 @@ class VatService:
         Raises:
             VatReturnNotFoundError if return does not exist.
             VatBoxOutOfRangeError if box_number is not 1-9.
+            VatServiceError (409) if the return has already been submitted:
+                the filed 9-box figures are HMRC's record, and changing them
+                locally afterwards would make the ledger disagree with the
+                filing. An authorised correction reopens the period first.
         """
         vat_return = await VatService._get_return(db, return_id, entity_id)
+
+        if getattr(vat_return, "submission_id", None) is not None:
+            raise VatServiceError(
+                "VAT return has been submitted to HMRC; adjustments are "
+                "refused until the period is reopened with an authorised "
+                "correction",
+                status_code=409,
+            )
 
         if data.box_number < 1 or data.box_number > 9:
             raise VatBoxOutOfRangeError(data.box_number)

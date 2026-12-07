@@ -605,3 +605,88 @@ def test_a_forged_fence_in_the_title_cannot_reach_the_goal() -> None:
     goal = worker.build_goal(issue, Path("/tmp/b.md"), "bugfix/7-attempt-1")
 
     assert "```" not in goal
+
+
+# ---------------------------------------------------------------------------
+# The PUBLIC reporter identifier is keyed, never a bare hash
+# ---------------------------------------------------------------------------
+
+
+def test_the_reporter_identifier_is_omitted_without_a_deployment_secret(
+    monkeypatch,
+) -> None:
+    """An unsalted SHA-256 of an email is reversible by dictionary attack."""
+    monkeypatch.delenv(svc.REPORTER_HMAC_ENV, raising=False)
+
+    assert svc._reporter_fingerprint("owner@example.com") is None
+
+
+def test_the_reporter_identifier_is_an_hmac_not_a_bare_sha256(monkeypatch) -> None:
+    import hashlib
+
+    monkeypatch.setenv(svc.REPORTER_HMAC_ENV, "deployment-secret")
+    digest = svc._reporter_fingerprint("owner@example.com")
+
+    assert digest is not None
+    assert digest != hashlib.sha256(b"owner@example.com").hexdigest()[:32]
+    # Stable for the same deployment + address...
+    assert digest == svc._reporter_fingerprint("Owner@Example.com")
+    # ...and different under another deployment secret.
+    monkeypatch.setenv(svc.REPORTER_HMAC_ENV, "another-secret")
+    assert svc._reporter_fingerprint("owner@example.com") != digest
+
+
+def test_the_public_issue_never_publishes_the_reporter_address_unsalted(
+    monkeypatch,
+) -> None:
+    monkeypatch.delenv(svc.REPORTER_HMAC_ENV, raising=False)
+    report = _report()
+    user = SimpleNamespace(email="owner@example.com")
+
+    payload = svc.build_issue(report, _verdict(), user=user, hash_reporter=True)
+    meta = _meta_block(payload["body"])
+
+    assert meta["reported_by"] is None
+    assert "owner@example.com" not in payload["body"]
+
+
+# ---------------------------------------------------------------------------
+# Request bounds — the reporter cannot make the API hold an arbitrary body
+# ---------------------------------------------------------------------------
+
+
+def test_an_oversized_screenshot_is_refused_before_it_is_decoded() -> None:
+    from pydantic import ValidationError
+
+    from src.validators.bug_report import SCREENSHOT_BASE64_MAX, BugReportCreate
+
+    with pytest.raises(ValidationError):
+        BugReportCreate(
+            notes="A genuine bug report deserves a look",
+            screenshot_base64="A" * (SCREENSHOT_BASE64_MAX + 1),
+        )
+
+
+def test_an_oversized_context_is_refused() -> None:
+    from pydantic import ValidationError
+
+    from src.validators.bug_report import CONTEXT_MAX_BYTES, BugReportCreate
+
+    with pytest.raises(ValidationError):
+        BugReportCreate(
+            notes="A genuine bug report deserves a look",
+            context={"console": ["x" * CONTEXT_MAX_BYTES]},
+        )
+
+
+def test_a_bounded_screenshot_still_decodes() -> None:
+    import base64
+
+    from src.validators.bug_report import BugReportCreate
+
+    report = BugReportCreate(
+        notes="A genuine bug report deserves a look",
+        screenshot_base64=base64.b64encode(b"\x89PNG\r\n").decode(),
+    )
+
+    assert report.decoded_screenshot() == b"\x89PNG\r\n"
