@@ -91,16 +91,71 @@ def is_blocked(method: str, path: str) -> bool:
     )
 
 
+#: The only blocked writes the nightly seed needs: create the owner,
+#: create the three demo companies, and run each company's setup.  The
+#: bypass used to exempt EVERY blocked write, so one shared header turned
+#: into a general admin door (round-5 finding 4d9bfb21).
+_SEED_OPERATIONS: tuple[tuple[frozenset[str], Pattern[str]], ...] = (
+    (frozenset({"POST"}), re.compile(r"^/api/v1/auth/register/?$")),
+    (frozenset({"POST"}), re.compile(r"^/api/v1/entities/?$")),
+    (frozenset({"POST"}), re.compile(r"^/api/v1/entities/[^/]+/setup/?$")),
+)
+
+#: Values that are configuration samples, not secrets.  A deployment that
+#: copied ``.env.sandbox.example`` without replacing one must fail closed
+#: rather than accept a publicly known bypass secret.
+_WEAK_SEED_SECRETS = frozenset(
+    {"changeme", "change-me", "default", "password", "secret", "replace_me"}
+)
+
+
+def is_seed_operation(method: str, path: str) -> bool:
+    """Whether this request is one the seed script legitimately performs.
+
+    Pure, like :func:`is_blocked`.  The bypass is scoped to this set so the
+    header can never re-enable company deletion, MTD filing, outbound mail or
+    any other write the sandbox contract forbids.
+    """
+    verb = method.upper()
+    return any(
+        verb in methods and pattern.match(path) is not None
+        for methods, pattern in _SEED_OPERATIONS
+    )
+
+
+def seed_secret() -> str:
+    """The configured seed bypass secret, or ``""`` when it is unusable.
+
+    ``SANDBOX_SEED_SECRET`` is the dedicated name; ``SANDBOX_REDEEM_SECRET``
+    remains a fallback because the deployed seed script and chat-ui already
+    use it.  Unset, blank, sample (``REPLACE_ME…``) and obviously weak values
+    all return ``""`` — the middleware then refuses every blocked write,
+    which is the fail-closed direction.
+    """
+    dedicated = (os.getenv("SANDBOX_SEED_SECRET") or "").strip()
+    configured = dedicated or (os.getenv("SANDBOX_REDEEM_SECRET") or "").strip()
+    if not configured:
+        return ""
+    lowered = configured.lower()
+    if lowered in _WEAK_SEED_SECRETS or lowered.startswith("replace_me"):
+        return ""
+    return configured
+
+
 def _seed_bypass(request: Request) -> bool:
     """The nightly seed runs inside the sandbox and must create the companies.
 
-    It presents the same service secret chat-ui holds, and only the host-side
-    seed script knows it. A browser cannot set this header: chat-ui never
-    forwards arbitrary request headers to the API.
+    It presents a service secret only the host-side seed script knows, and
+    only for :data:`_SEED_OPERATIONS`.  A browser cannot set this header:
+    chat-ui never forwards arbitrary request headers to the API.  The check
+    is constant-time, and every failure mode (unset secret, sample secret,
+    wrong secret, non-seed path) returns False.
     """
-    expected = os.getenv("SANDBOX_REDEEM_SECRET", "").strip()
+    expected = seed_secret()
     provided = (request.headers.get("x-sandbox-seed-secret") or "").strip()
     if not expected or not provided:
+        return False
+    if not is_seed_operation(request.method, request.url.path):
         return False
     try:
         return hmac.compare_digest(expected, provided)

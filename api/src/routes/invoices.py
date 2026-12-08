@@ -662,7 +662,15 @@ async def settle_invoice(
     scope = await _resolve_scope(db, entity_id)
     await _require_scoped_invoice(db, invoice_id, scope)
     try:
-        return await InvoiceService.settle_invoice(db, invoice_id, data)
+        # The service carries the same scope: the pre-read above is the
+        # route's 404, this is the write path's own refusal (a direct
+        # service/tool caller cannot settle another company's invoice).
+        # Omitted (not passed as None) for the legacy book, whose call shape
+        # stays exactly what it was.
+        kwargs = {} if scope is None else {"entity_id": scope}
+        return await InvoiceService.settle_invoice(
+            db, invoice_id, data, **kwargs
+        )
     except (InvoiceNotFoundError, InvoiceServiceError) as exc:
         raise _invoice_error(exc) from exc
 
@@ -686,7 +694,12 @@ async def get_settlement(
 ) -> InvoiceSettlementResponse:
     scope = await _resolve_scope(db, entity_id)
     await _require_scoped_invoice(db, invoice_id, scope)
-    settlement = await InvoiceService.get_settlement(db, invoice_id)
+    # Omitted (not passed as None) for the legacy book, whose call shape
+    # stays exactly what it was.
+    settle_kwargs = {} if scope is None else {"entity_id": scope}
+    settlement = await InvoiceService.get_settlement(
+        db, invoice_id, **settle_kwargs
+    )
     if settlement is None:
         raise HTTPException(
             status_code=404, detail="This invoice has no settlement."
@@ -937,7 +950,11 @@ async def generate_e_invoice(
             )
 
             official = await EInvoiceValidationService.validate(
-                db, invoice_id, syntax=format, profile=profile
+                db,
+                invoice_id,
+                syntax=format,
+                profile=profile,
+                entity_id=scope,
             )
             return JSONResponse(
                 status_code=200,
@@ -1044,7 +1061,7 @@ async def generate_factur_x(
         from src.services.einvoice_validation import EInvoiceValidationService
 
         official = await EInvoiceValidationService.validate(
-            db, invoice_id, syntax="cii", profile="facturx"
+            db, invoice_id, syntax="cii", profile="facturx", entity_id=scope
         )
         return JSONResponse(
             status_code=200,

@@ -144,6 +144,56 @@ def _contact_foreign_keys() -> tuple[tuple[str, Any], ...]:
     )
 
 
+def _book_column_scope(model: Any, column: Any, entity_id: Optional[uuid.UUID]) -> Any:
+    """Ship a table's own entity column to one book (NULL is a real book)."""
+    if entity_id is None:
+        return column.is_(None)
+    return column == entity_id
+
+
+def _repoint_scope(model: Any, entity_id: Optional[uuid.UUID]) -> Any:
+    """SQL predicate confining one repointing UPDATE to a single book (F51).
+
+    A merge moves every reference from the retired card to the survivor.
+    ``contact_id`` alone is not a tenant boundary, so the models that carry
+    their own company column are filtered by it here.  The dependent tables
+    (bank transactions, recurring details, credit notes) have no company
+    column of their own; their blast radius is bounded instead by refusing a
+    NULL-book merge as soon as any company exists (see
+    :func:`_refuse_ambiguous_legacy_merge`) — an entity-owned card can only
+    be referenced inside its own book.
+    """
+    if hasattr(model, "entity_id"):
+        return _book_column_scope(model, model.entity_id, entity_id)
+    return None
+
+
+async def _refuse_ambiguous_legacy_merge(db: AsyncSession) -> None:
+    """Refuse a NULL-book merge once any company exists (F51).
+
+    ``None`` is the legacy NULL book, not "all companies": on a deployment
+    where legacy cards were shared by several companies, an unscoped merge
+    would rewrite every company's dependent rows.  A store that cannot
+    answer (pre-F11 schema) is the legacy deployment itself and stays
+    allowed, matching ``resolve_entity_scope``'s best-effort rule.
+    """
+    from sqlalchemy.exc import OperationalError, ProgrammingError
+
+    from src.models.entity import Entity
+
+    try:
+        row = (
+            await db.execute(select(Entity.id).limit(1))
+        ).scalar_one_or_none()
+    except (ProgrammingError, OperationalError):
+        return
+    if row is not None:
+        raise ContactMergeError(
+            "cannot merge legacy unscoped contacts while companies exist: "
+            "specify the company (entity_id)"
+        )
+
+
 # ---------------------------------------------------------------------------
 # Near-duplicate names (Contract F50)
 #
@@ -612,9 +662,11 @@ class ContactService:
         A merge stays INSIDE one company (issue #6): both cards must belong
         to the same book, because the references moved include transactions
         and invoices of every entity — folding a US card into a UK one would
-        repoint the US books at a UK counterparty.  ``entity_id``, when
-        given, also keeps the lookups inside that company (an id from
-        another book is a 404).
+        repoint the US books at a UK counterparty.  ``entity_id`` scopes the
+        lookups AND the repointing UPDATEs that carry their own company
+        column.  ``None`` is the legacy NULL book, not "all companies": a
+        NULL-scoped merge is refused once any company exists, so the shared
+        legacy book cannot be rewritten under a multi-company deployment.
 
         Returns ``{target, source_archived, moved, carried}``; ``moved``
         maps each scanned table to the number of rows repointed (including
@@ -622,16 +674,24 @@ class ContactService:
         names the UNIQUE identity fields (email, VAT number) that moved from
         the retired card to the survivor.
 
-        Raises ContactNotFoundError (404) for an unknown id and
-        ContactMergeError (422) for a self-merge, an archived card, a
-        cross-company merge, or a cross-family merge.  Nothing is committed
-        until every step has succeeded.
+        Raises ContactNotFoundError (404) for an unknown id, including a
+        card that belongs to another company, and ContactMergeError (422)
+        for a self-merge, an archived card, a cross-company merge, or a
+        cross-family merge.  Nothing is committed until every step has
+        succeeded.
         """
-        target_stmt = select(Contact).where(Contact.id == target_id)
-        source_stmt = select(Contact).where(Contact.id == source_id)
-        if entity_id is not None:
-            target_stmt = target_stmt.where(Contact.entity_id == entity_id)
-            source_stmt = source_stmt.where(Contact.entity_id == entity_id)
+        if entity_id is None:
+            # A NULL-scoped card may be shared by several companies in a
+            # legacy deployment; once any company exists the merge is
+            # ambiguous and is refused rather than rewriting other books.
+            await _refuse_ambiguous_legacy_merge(db)
+
+        target_stmt = select(Contact).where(
+            Contact.id == target_id, _book_scope(entity_id)
+        )
+        source_stmt = select(Contact).where(
+            Contact.id == source_id, _book_scope(entity_id)
+        )
         target = (await db.execute(target_stmt)).scalar_one_or_none()
         if target is None:
             raise ContactNotFoundError(str(target_id))
@@ -669,11 +729,14 @@ class ContactService:
         try:
             # ---- 1. Repoint every contact reference (no DELETE anywhere) ----
             for table, model in _contact_foreign_keys():
+                stmt = update(model).where(model.contact_id == source.id)
+                scope_predicate = _repoint_scope(model, entity_id)
+                if scope_predicate is not None:
+                    stmt = stmt.where(scope_predicate)
                 result = await db.execute(
-                    update(model)
-                    .where(model.contact_id == source.id)
-                    .values(contact_id=target.id)
-                    .execution_options(synchronize_session=False)
+                    stmt.values(contact_id=target.id).execution_options(
+                        synchronize_session=False
+                    )
                 )
                 moved[table] = int(result.rowcount or 0)
 

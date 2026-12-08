@@ -5,10 +5,13 @@ The row is the audit trail the plan calls for and the counter the rate limit
 reads, so it exists even when no user was created: ``user_id`` is nullable
 exactly because a tampered or expired link must still be counted.
 
-The visitor's email is **never** stored. ``email_hash`` is the sha256 of the
-lower-cased address — enough to correlate a repeat visitor and the marketing
-site's ``signup_id``, and nothing a reader of the public database can turn
-back into an address.
+The visitor's email is **never** stored. ``email_hash`` is a versioned
+HMAC-SHA256 of the lower-cased address, keyed by a per-deployment secret
+(``SANDBOX_EMAIL_HASH_KEY``, falling back to ``SANDBOX_REDEEM_SECRET``) — see
+``sandbox_service.email_hash``. That is enough to correlate a repeat visitor
+and the marketing site's ``signup_id`` while an unsalted sha256 would be
+enumerable from a leaked table. Rows written before the change keep the
+legacy digest so the same visitor still matches (dual-read).
 """
 
 from __future__ import annotations
@@ -43,7 +46,11 @@ class SandboxRedemption(Base):
     email_hash: Mapped[str] = mapped_column(
         String(64),
         nullable=False,
-        comment="sha256 hex of the lower-cased visitor email; no plaintext",
+        comment=(
+            "v2:<hmac-sha256 hex> of the lower-cased visitor email, keyed by "
+            "SANDBOX_EMAIL_HASH_KEY/SANDBOX_REDEEM_SECRET; legacy rows hold "
+            "an unsalted sha256. No plaintext."
+        ),
     )
     #: The user the link was exchanged for; NULL when the attempt failed.
     user_id: Mapped[Optional[uuid.UUID]] = mapped_column(

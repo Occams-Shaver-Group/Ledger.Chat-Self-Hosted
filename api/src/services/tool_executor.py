@@ -669,7 +669,12 @@ async def _coa_list(db: AsyncSession, params: dict) -> Any:
     from src.services.coa_service import CoaService
     from src.services.formatting import render_table
     include = params.get("include_inactive", False)
-    accounts = await CoaService.list_accounts(db, include_inactive=include)
+    # The listing is one company's chart, never the deployment's (Kolega
+    # fa263106): the same resolved scope the bank and GL tools use.
+    scope = await _scoped_entity(db, params)
+    accounts = await CoaService.list_accounts(
+        db, include_inactive=include, entity_id=scope
+    )
     return render_table(
         [a.model_dump() for a in accounts],
         columns=[
@@ -1538,11 +1543,48 @@ async def _bank_categorize(db: AsyncSession, params: dict) -> Any:
 # ── Reconciliation ──────────────────────────────────────────────────
 
 async def _recon_start(db: AsyncSession, params: dict) -> Any:
+    """Open a reconciliation session in the caller's book.
+
+    The service takes a ``StartReconciliation``; this handler used to pass a
+    bare account id plus ``statement_date``/``statement_balance`` kwargs the
+    service does not accept, so every call raised ``TypeError``. Build the
+    request from the parameters the model did supply — ``statement_date`` is
+    the end of the statement period — and refuse clearly when the period is
+    missing rather than guessing one.
+    """
     from src.services.reconciliation_service import ReconciliationService
+    from src.validators.reconciliation import StartReconciliation
+
+    try:
+        bank_account_id = uuid.UUID(str(params["bank_account_id"]))
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ToolExecutorError("recon.start needs bank_account_id (a UUID)") from exc
+
+    start_date = params.get("start_date")
+    end_date = params.get("end_date") or params.get("statement_date")
+    if not start_date or not end_date:
+        raise ToolExecutorError(
+            "recon.start needs start_date and end_date (ISO dates) for the "
+            "reconciliation period"
+        )
+    try:
+        data = StartReconciliation(
+            bank_account_id=bank_account_id,
+            start_date=date.fromisoformat(str(start_date)),
+            end_date=date.fromisoformat(str(end_date)),
+            opening_balance=int(params.get("opening_balance", 0)),
+            closing_balance=int(
+                params.get("closing_balance", params.get("statement_balance", 0))
+            ),
+        )
+    except ValueError as exc:
+        raise ToolExecutorError(
+            "recon.start needs ISO dates and integer pence amounts: "
+            f"{exc}"
+        ) from exc
+
     session = await ReconciliationService.start_session(
-        db, uuid.UUID(params["bank_account_id"]),
-        statement_date=date.fromisoformat(params["statement_date"]) if params.get("statement_date") else None,
-        statement_balance=int(params["statement_balance"]) if params.get("statement_balance") else None,
+        db, data, entity_id=await _scoped_entity(db, params)
     )
     return session.model_dump()
 
@@ -1553,6 +1595,7 @@ async def _recon_match(db: AsyncSession, params: dict) -> Any:
         db, uuid.UUID(params["reconciliation_id"]),
         uuid.UUID(params["bank_transaction_id"]),
         uuid.UUID(params["transaction_id"]),
+        entity_id=await _scoped_entity(db, params),
     )
     return result.model_dump() if result else None
 
@@ -1646,13 +1689,21 @@ async def _recon_create_and_match(
 
 async def _recon_status(db: AsyncSession, params: dict) -> Any:
     from src.services.reconciliation_service import ReconciliationService
-    status = await ReconciliationService.get_session_status(db, uuid.UUID(params["reconciliation_id"]))
+    status = await ReconciliationService.get_session_status(
+        db,
+        uuid.UUID(params["reconciliation_id"]),
+        entity_id=await _scoped_entity(db, params),
+    )
     return status.model_dump()
 
 
 async def _recon_report(db: AsyncSession, params: dict) -> Any:
     from src.services.reconciliation_service import ReconciliationService
-    report = await ReconciliationService.generate_report(db, uuid.UUID(params["reconciliation_id"]))
+    report = await ReconciliationService.generate_report(
+        db,
+        uuid.UUID(params["reconciliation_id"]),
+        entity_id=await _scoped_entity(db, params),
+    )
     return report.model_dump()
 
 

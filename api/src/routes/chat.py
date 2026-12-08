@@ -47,15 +47,6 @@ _registry = SkillRegistry()
 _SESSION_COOKIE = os.getenv("CHAT_SESSION_COOKIE", "aa_session")
 
 
-def _query_token_allowed() -> bool:
-    """Whether the deprecated ``?token=`` handshake door is open (M19).
-
-    It is closed by default. A bearer token in a URL is written to proxy
-    access logs, browser history and ``Referer`` headers. ``WS_ALLOW_QUERY_TOKEN=1``
-    re-opens it for a development harness that cannot set a header or cookie.
-    """
-    return os.getenv("WS_ALLOW_QUERY_TOKEN", "0").strip() == "1"
-
 
 #: Per-connection inbound rate limit for user messages. One socket could
 #: otherwise push an unbounded number of messages, each one an LLM call and
@@ -179,8 +170,10 @@ async def _authenticate_websocket(websocket: WebSocket) -> "User | None":
     so this endpoint used to accept any socket and run tools for it — the
     same second path around the posting gate as the tool executor (finding
     20). Identity comes from the ``Authorization: Bearer`` header or the
-    HttpOnly session cookie chat-ui sets; the query-string form is closed
-    unless ``WS_ALLOW_QUERY_TOKEN=1`` (M19).
+    HttpOnly session cookie chat-ui sets. The query-string form (``?token=``)
+    is refused unconditionally — not merely disabled by default: a bearer
+    token in a URL lands in proxy access logs, browser history and
+    ``Referer`` headers, so there is no deployment switch that reopens it.
 
     A deactivated user is refused like the HTTP dependency refuses one (M34).
     """
@@ -193,8 +186,6 @@ async def _authenticate_websocket(websocket: WebSocket) -> "User | None":
         token = header[7:].strip()
     if not token:
         token = (websocket.cookies.get(_SESSION_COOKIE) or "").strip()
-    if not token and _query_token_allowed():
-        token = (websocket.query_params.get("token") or "").strip()
     if not token:
         return None
     try:

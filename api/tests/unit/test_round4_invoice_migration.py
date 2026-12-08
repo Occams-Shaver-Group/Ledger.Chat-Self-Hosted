@@ -669,8 +669,7 @@ def test_the_approval_digest_matches_the_documented_canonical_payload() -> None:
     data = _commit_request(batch, approval_hash="a" * 64)
 
     canonical = (
-        '{"approval":{"approver_user_id":null,'
-        '"at":"2026-06-30T17:00:00Z",'
+        '{"approval":{"at":"2026-06-30T17:00:00Z",'
         '"name":"A. Accountant","scope":"entity + batch hash"},'
         '"batch_id":"11111111-1111-1111-1111-111111111111",'
         '"currency":"GBP","cutover_date":"2026-06-30",'
@@ -836,13 +835,10 @@ async def test_a_committer_cannot_also_be_the_cutover_approver() -> None:
     """Four eyes: the authenticated approver must not be the poster."""
     batch = _batch()
     committer = uuid.uuid4()
-    data = _commit_request(batch).model_copy(
-        update={
-            "approval": _commit_request(batch).approval.model_copy(
-                update={"approver_user_id": committer}
-            )
-        }
-    )
+    # The approval was recorded against this same user, as the service's
+    # approve endpoint can be called by the committer.
+    batch.approval_approver_id = committer
+    data = _commit_request(batch)
     approved = _with_approval_hash(batch, data)
     db = _BatchSession(batch)
 

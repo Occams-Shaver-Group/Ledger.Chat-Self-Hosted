@@ -111,10 +111,18 @@ async def create_approval(
 )
 async def pending_approvals(
     current_user: User = Depends(get_current_user),
+    scope: Optional[uuid.UUID] = Depends(entity_scope),
     db: AsyncSession = Depends(get_db),
 ) -> ApprovalListResponse:
-    """Return all pending approval requests where current user can approve."""
-    approvals = await ApprovalService.get_pending_approvals(db, current_user.id)
+    """Return all pending approval requests where current user can approve.
+
+    Round-5 finding 54544a8c: the queue is scoped to the request's resolved
+    company, so a user in one company is never shown another company's
+    pending payments. A request that belongs to a different book is hidden.
+    """
+    approvals = await ApprovalService.get_pending_approvals(
+        db, current_user.id, entity_id=scope
+    )
     return ApprovalListResponse(approvals=approvals, total=len(approvals))
 
 
@@ -133,14 +141,20 @@ async def list_approvals(
     limit: int = Query(50, ge=1, le=200),
     offset: int = Query(0, ge=0),
     current_user: User = Depends(require_role("owner", "admin")),
+    scope: Optional[uuid.UUID] = Depends(entity_scope),
     db: AsyncSession = Depends(get_db),
 ) -> ApprovalListResponse:
-    """List all approval requests. Admin/Owner only."""
+    """List the approval requests of the resolved company. Admin/Owner only.
+
+    Round-5 finding 54544a8c: even an owner only sees the requests of the
+    book the request resolved, never every company's queue.
+    """
     approvals, total = await ApprovalService.list_requests(
         db,
         status_filter=status_filter,
         limit=limit,
         offset=offset,
+        entity_id=scope,
     )
     return ApprovalListResponse(approvals=approvals, total=total)
 

@@ -59,7 +59,7 @@ CREATE_FIELDS = {
     "postcode": "HG1 1AA",
     "country": "United Kingdom",
     "company_number": "01234567",
-    "email": "hello@harrogatejoinery.test",
+    "email": "hello@harrogatejoinery.co.uk",
     "phone": "01423 000000",
 }
 
@@ -70,7 +70,7 @@ UPDATE_FIELDS = {
     "postcode": "YO1 7AA",
     "country": "United Kingdom",
     "company_number": "07654321",
-    "email": "accounts@harrogatejoinery.test",
+    "email": "accounts@harrogatejoinery.co.uk",
     "phone": "01904 111222",
 }
 

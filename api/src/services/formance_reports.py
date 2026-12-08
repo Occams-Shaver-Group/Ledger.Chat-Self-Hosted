@@ -369,11 +369,28 @@ async def _load_coa(
     return class_map, name_map
 
 
-async def _load_scope_ids(db: AsyncSession) -> set[str]:
-    """Postgres transaction ids in the posted/reversed set (the F2 scope)."""
-    result = await db.execute(
-        select(Transaction.id).where(Transaction.status.in_(IN_SCOPE_STATUSES))
+async def _load_scope_ids(
+    db: AsyncSession,
+    entity_id: Optional[uuid.UUID] = None,
+) -> set[str]:
+    """Postgres transaction ids in the posted/reversed set (the F2 scope).
+
+    ``entity_id`` scopes the set to one company's book (round-5 finding
+    0c522ba1). ``None`` is the legacy NULL book (``entity_id IS NULL``),
+    never "every company": the Formance rows are matched by
+    ``metadata.transaction_id`` alone, so a global set would let every
+    company's postings into the report. The report scope must therefore
+    reach this query, exactly as it reaches ``_load_coa`` / ``_aging_legs``.
+    """
+    stmt = select(Transaction.id).where(
+        Transaction.status.in_(IN_SCOPE_STATUSES),
+        (
+            Transaction.entity_id.is_(None)
+            if entity_id is None
+            else Transaction.entity_id == entity_id
+        ),
     )
+    result = await db.execute(stmt)
     return {str(row) for row in result.scalars().all()}
 
 
@@ -542,7 +559,7 @@ async def _pl_net_flows(
     Returns ``(debit, credit, class_map, name_map)``.
     """
     class_map, name_map = await _load_coa(db, entity_id=entity_id)
-    scope_ids = await _load_scope_ids(db)
+    scope_ids = await _load_scope_ids(db, entity_id)
     debit, credit = await _period_flows(
         ledger,
         scope_ids,
@@ -1320,7 +1337,7 @@ async def generate_cash_flow(
     entries inside the period or tax provisions posted outside 3020.
     """
     class_map, name_map = await _load_coa(db, entity_id=entity_id)
-    scope_ids = await _load_scope_ids(db)
+    scope_ids = await _load_scope_ids(db, entity_id)
     debit, credit = await _period_flows(ledger, scope_ids, period_start, period_end)
     _check_flow_codes(debit, credit, class_map)
     balances = await _ledger_balances(ledger, class_map)
@@ -1493,7 +1510,7 @@ async def generate_funds(
     (period net flows). A working-capital DECREASE is presented as a source.
     """
     class_map, name_map = await _load_coa(db, entity_id=entity_id)
-    scope_ids = await _load_scope_ids(db)
+    scope_ids = await _load_scope_ids(db, entity_id)
     debit, credit = await _period_flows(ledger, scope_ids, period_start, period_end)
     _check_flow_codes(debit, credit, class_map)
 

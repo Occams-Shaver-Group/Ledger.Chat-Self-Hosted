@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import ipaddress
 import json
 import logging
@@ -19,6 +20,7 @@ import re
 import socket
 import sys
 import time
+from collections import OrderedDict, deque
 from pathlib import Path
 from urllib.parse import urlsplit
 from contextvars import ContextVar
@@ -348,7 +350,7 @@ async def _require_verified_session() -> JSONResponse | None:
 
 
 @app.post("/api/login")
-async def login(data: dict, response: Response):
+async def login(data: dict, request: Request, response: Response):
     """Exchange owner (or any) credentials for a session cookie."""
     if _sandbox_mode():
         # Invariant 5: the only way into the sandbox is a signed link.
@@ -360,11 +362,22 @@ async def login(data: dict, response: Response):
             status_code=400,
             content={"status": "error", "type": "missing_credentials"},
         )
+    # The API sees this process as the peer for every login, so without the
+    # visitor's address its per-IP throttle counts the whole world in one
+    # bucket and a burst locks everyone out (round-5 finding e64cbd48).
+    # ``_sandbox_client_ip`` honours a forwarded header only from a trusted
+    # proxy and is not affected by a client-supplied spoof from elsewhere;
+    # the API re-checks the same rule before believing it.
+    headers: dict[str, str] = {}
+    visitor_ip = _sandbox_client_ip(request)
+    if _parse_ip(visitor_ip) is not None:
+        headers["X-Forwarded-For"] = visitor_ip
     try:
         async with httpx.AsyncClient(timeout=15.0) as client:
             resp = await client.post(
                 f"{API_BASE_URL}/api/v1/auth/login",
                 json={"email": email, "password": password},
+                headers=headers,
             )
     except httpx.HTTPError:
         return JSONResponse(
@@ -1269,9 +1282,95 @@ async def _forward_orchestrator(
     return JSONResponse(status_code=resp.status_code, content=payload)
 
 
+#: The chat message endpoint runs an LLM classify (and may run a tool), so
+#: one authenticated session could otherwise drive an unbounded, billable
+#: call stream (round-5 finding e4ca63e6).  The window is per session — the
+#: hashed ``aa_session`` token, since one browser is one budget — with a
+#: trusted-proxy-aware client-IP fallback when no session is present.  The
+#: bucket map is hard-bounded so distinct sessions/addresses cannot grow it
+#: without limit.  ``0`` disables the cap.
+CHAT_RATE_LIMIT_REQUESTS = 30
+CHAT_RATE_LIMIT_WINDOW_SECONDS = 60.0
+CHAT_RATE_LIMIT_MAX_BUCKETS = 4096
+_chat_rate_windows: "OrderedDict[str, deque[float]]" = OrderedDict()
+
+
+def _chat_rate_settings() -> tuple[int, float]:
+    """Read the limit at call time so a deployment (or a test) can set it."""
+    try:
+        limit = int(
+            os.getenv("CHAT_RATE_LIMIT_REQUESTS", str(CHAT_RATE_LIMIT_REQUESTS))
+        )
+    except ValueError:
+        limit = CHAT_RATE_LIMIT_REQUESTS
+    try:
+        window = float(
+            os.getenv(
+                "CHAT_RATE_LIMIT_WINDOW_SECONDS",
+                str(CHAT_RATE_LIMIT_WINDOW_SECONDS),
+            )
+        )
+    except ValueError:
+        window = CHAT_RATE_LIMIT_WINDOW_SECONDS
+    return max(limit, 0), max(window, 1.0)
+
+
+def _chat_rate_key(request: Request) -> str:
+    """One budget per session; the IP is only a fallback.
+
+    Keying on the client address alone would collapse every user behind a
+    reverse proxy into one bucket (the same defect as the API's login
+    throttle), so the session token is preferred and merely fingerprinted.
+    """
+    token = _session_token_var.get() or request.cookies.get("aa_session", "")
+    if token:
+        return "session:" + hashlib.sha256(token.encode("utf-8")).hexdigest()[:32]
+    return "ip:" + (_sandbox_client_ip(request) or "unknown")
+
+
+def _chat_rate_limited(request: Request) -> JSONResponse | None:
+    """Record this message, or answer the clear 429 when the window is full."""
+    limit, window = _chat_rate_settings()
+    if limit <= 0:
+        return None
+    now = time.monotonic()
+    key = _chat_rate_key(request)
+    recent = _chat_rate_windows.get(key)
+    if recent is None:
+        while len(_chat_rate_windows) >= CHAT_RATE_LIMIT_MAX_BUCKETS:
+            _chat_rate_windows.popitem(last=False)
+        recent = deque()
+        _chat_rate_windows[key] = recent
+    else:
+        _chat_rate_windows.move_to_end(key)
+    while recent and now - recent[0] >= window:
+        recent.popleft()
+    if len(recent) >= limit:
+        retry_after = max(1, int(window - (now - recent[0])))
+        return JSONResponse(
+            status_code=429,
+            content={
+                "status": "error",
+                "type": "rate_limited",
+                "message": "Too many chat messages; wait a moment and try again.",
+                "retry_after": retry_after,
+            },
+            headers={"Retry-After": str(retry_after)},
+        )
+    recent.append(now)
+    return None
+
+
 @app.post("/api/orchestrator/message")
-async def orchestrator_message(data: dict):
-    """POST → /api/v1/orchestrator/message (LLM classify + construct preview)."""
+async def orchestrator_message(data: dict, request: Request):
+    """POST → /api/v1/orchestrator/message (LLM classify + construct preview).
+
+    Rate-limited before the upstream call so a burst never reaches the
+    billable LLM path.
+    """
+    limited = _chat_rate_limited(request)
+    if limited is not None:
+        return limited
     return await _forward_orchestrator("message", data)
 
 

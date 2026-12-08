@@ -194,6 +194,7 @@ async def match_one_to_one(
             session_id=session_id,
             bank_transaction_id=data.bank_transaction_id,
             transaction_id=data.transaction_ids[0],
+            entity_id=scope,
         )
     except SessionNotFoundError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message)
@@ -249,6 +250,7 @@ async def match_one_to_many(
             session_id=session_id,
             bank_transaction_id=data.bank_transaction_id,
             transaction_ids=data.transaction_ids,
+            entity_id=scope,
         )
     except SessionNotFoundError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message)
@@ -345,11 +347,12 @@ async def get_session_status(
     db: AsyncSession = Depends(get_db),
 ) -> ReconciliationSessionResponse:
     """Return the current status of a reconciliation session with updated counts."""
-    await _require_session_in_scope(
-        db, session_id, await _resolve_scope(db, entity_id)
-    )
+    scope = await _resolve_scope(db, entity_id)
+    await _require_session_in_scope(db, session_id, scope)
     try:
-        return await ReconciliationService.get_session_status(db, session_id)
+        return await ReconciliationService.get_session_status(
+            db, session_id, entity_id=scope
+        )
     except SessionNotFoundError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message)
 
@@ -382,11 +385,12 @@ async def close_session(
     db: AsyncSession = Depends(get_db),
 ) -> ReconciliationSessionResponse:
     """Close a reconciliation session. No further matches can be added."""
-    await _require_session_in_scope(
-        db, session_id, await _resolve_scope(db, entity_id)
-    )
+    scope = await _resolve_scope(db, entity_id)
+    await _require_session_in_scope(db, session_id, scope)
     try:
-        return await ReconciliationService.close_session(db, session_id)
+        return await ReconciliationService.close_session(
+            db, session_id, entity_id=scope
+        )
     except SessionNotFoundError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message)
     except SessionClosedError as exc:
@@ -421,10 +425,11 @@ async def get_report(
     Includes opening/closing balances, matched net amount, difference,
     and all match details.
     """
-    await _require_session_in_scope(
-        db, session_id, await _resolve_scope(db, entity_id)
-    )
+    scope = await _resolve_scope(db, entity_id)
+    await _require_session_in_scope(db, session_id, scope)
     try:
-        return await ReconciliationService.generate_report(db, session_id)
+        return await ReconciliationService.generate_report(
+            db, session_id, entity_id=scope
+        )
     except SessionNotFoundError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message)

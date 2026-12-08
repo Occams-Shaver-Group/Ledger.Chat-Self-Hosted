@@ -57,6 +57,54 @@ class BankTransactionNotFoundError(BankServiceError):
         super().__init__(f"Bank transaction '{identifier}' not found", status_code=404)
 
 
+#: The route streams an upload against this same cap (10 MiB).  The service
+#: repeats it because a service call is a public entry point too (chat tools,
+#: internal scripts) and must never decode an unbounded payload.
+MAX_IMPORT_BYTES = 10 * 1024 * 1024
+#: One import is bounded work: a real statement is thousands of rows, not
+#: millions.  The cap is checked before parsing (CSV) and before the insert
+#: loop (OFX), so an oversized file cannot make the worker do unbounded work.
+MAX_IMPORT_ROWS = 10_000
+#: The response body must stay bounded too: retain the first errors and say
+#: that the rest were omitted, never append one string per bad row.
+MAX_IMPORT_ERRORS = 100
+
+
+def _check_import_size(file_content: bytes, kind: str) -> None:
+    """Refuse an upload above the import byte cap (typed 422)."""
+    if len(file_content) > MAX_IMPORT_BYTES:
+        raise BankServiceError(
+            f"{kind} upload is larger than the "
+            f"{MAX_IMPORT_BYTES // (1024 * 1024)} MiB limit",
+            status_code=422,
+        )
+
+
+def _check_import_rows(row_count: int, kind: str) -> None:
+    """Refuse an import whose row count is above the cap (typed 422)."""
+    if row_count > MAX_IMPORT_ROWS:
+        raise BankServiceError(
+            f"{kind} contains more than {MAX_IMPORT_ROWS} rows; split the "
+            "statement into smaller imports",
+            status_code=422,
+        )
+
+
+def _record_import_error(errors: list[str], message: str) -> None:
+    """Append one row error, keeping the retained list bounded.
+
+    The first :data:`MAX_IMPORT_ERRORS` messages are returned, followed by a
+    single truncation notice.  A malformed file with a million bad rows
+    therefore cannot produce a million-element response body.
+    """
+    if len(errors) < MAX_IMPORT_ERRORS:
+        errors.append(message)
+    elif len(errors) == MAX_IMPORT_ERRORS:
+        errors.append(
+            f"... further errors omitted after {MAX_IMPORT_ERRORS} entries"
+        )
+
+
 # ---------------------------------------------------------------------------
 # Template helpers
 # ---------------------------------------------------------------------------
@@ -402,6 +450,10 @@ class BankService:
         # Verify the account exists AND belongs to the caller's book.
         await BankService._load_account_in_scope(db, account_id, entity_id)
 
+        # The route already streams against this cap; repeat it here so a
+        # direct service caller cannot decode an unbounded payload.
+        _check_import_size(file_content, "CSV")
+
         # Load column mapping from template or auto-detect
         column_mapping: dict[str, Optional[str]] = {}
         date_format: str = "%d/%m/%Y"
@@ -416,6 +468,9 @@ class BankService:
 
         # Decode and parse CSV
         text = file_content.decode("utf-8-sig")
+        # Bound the number of rows BEFORE building the reader: a huge line
+        # count must be refused without first materialising every row.
+        _check_import_rows(text.count("\n"), "CSV statement")
         # Detect delimiter
         sample_line = text.split("\n")[0] if "\n" in text else text
         delimiter = ","
@@ -488,11 +543,14 @@ class BankService:
 
         # Parse rows
         for row_num, row in enumerate(reader, start=2):  # 1-indexed, header=1
+            # Defence in depth for a file whose line endings the cheap
+            # newline pre-check did not see (e.g. a bare CR stream).
+            _check_import_rows(row_num - 1, "CSV statement")
             try:
                 # Parse date
                 date_str = row.get(date_col, "").strip()
                 if not date_str:
-                    errors.append(f"Row {row_num}: missing date")
+                    _record_import_error(errors, f"Row {row_num}: missing date")
                     skipped_count += 1
                     continue
 
@@ -507,14 +565,18 @@ class BankService:
                         continue
 
                 if parsed_date is None:
-                    errors.append(f"Row {row_num}: invalid date '{date_str}'")
+                    _record_import_error(
+                        errors, f"Row {row_num}: invalid date '{date_str}'"
+                    )
                     skipped_count += 1
                     continue
 
                 # Parse description
                 description = row.get(desc_col, "").strip()
                 if not description:
-                    errors.append(f"Row {row_num}: missing description")
+                    _record_import_error(
+                        errors, f"Row {row_num}: missing description"
+                    )
                     skipped_count += 1
                     continue
 
@@ -546,11 +608,15 @@ class BankService:
                         else:
                             amount = 0
                     else:
-                        errors.append(f"Row {row_num}: no amount column found")
+                        _record_import_error(
+                            errors, f"Row {row_num}: no amount column found"
+                        )
                         skipped_count += 1
                         continue
                 except (ValueError, decimal.InvalidOperation) as e:
-                    errors.append(f"Row {row_num}: invalid amount - {e}")
+                    _record_import_error(
+                        errors, f"Row {row_num}: invalid amount - {e}"
+                    )
                     skipped_count += 1
                     continue
 
@@ -585,7 +651,9 @@ class BankService:
                 imported.append(tx)
 
             except Exception as exc:
-                errors.append(f"Row {row_num}: unexpected error - {exc}")
+                _record_import_error(
+                    errors, f"Row {row_num}: unexpected error - {exc}"
+                )
                 skipped_count += 1
                 continue
 
@@ -623,11 +691,23 @@ class BankService:
         # Verify the account exists AND belongs to the caller's book.
         await BankService._load_account_in_scope(db, account_id, entity_id)
 
+        # Same hard cap as the CSV path: a direct service caller must not
+        # hand the OFX parser an unbounded payload.
+        _check_import_size(file_content, "OFX statement")
+
         # Parse OFX
         try:
             text = file_content.decode("utf-8-sig", errors="replace")
+            # Bound the statement BEFORE constructing the parser's object
+            # graph: a 10 MiB file can still hold hundreds of thousands of
+            # tiny <STMTTRN> blocks, and the tag count is a cheap bound.
+            _check_import_rows(
+                text.upper().count("<STMTTRN"), "OFX statement"
+            )
             parser = ofxparse.OfxParser()
             ofx = parser.parse(io.StringIO(text))
+        except BankServiceError:
+            raise
         except Exception as exc:
             raise BankServiceError(
                 f"Failed to parse OFX file: {exc}",
@@ -668,12 +748,19 @@ class BankService:
                 errors=["No transactions found in OFX file"],
             )
 
+        # Refuse an oversized statement before the insert loop: the parser
+        # has already materialised the list, so this is the point where the
+        # rest of the work becomes bounded (or refused).
+        _check_import_rows(len(transactions), "OFX statement")
+
         for tx in transactions:
             try:
                 # Duplicate detection via FITID
                 fitid = getattr(tx, "id", None)
                 if fitid is None:
-                    errors.append("Transaction has no FITID, skipping")
+                    _record_import_error(
+                        errors, "Transaction has no FITID, skipping"
+                    )
                     skipped_count += 1
                     continue
 
@@ -697,7 +784,10 @@ class BankService:
                         pass
 
                 if tx_date is None:
-                    errors.append(f"Could not parse date for FITID {fitid}, skipping")
+                    _record_import_error(
+                        errors,
+                        f"Could not parse date for FITID {fitid}, skipping",
+                    )
                     skipped_count += 1
                     continue
 
@@ -710,7 +800,9 @@ class BankService:
                 try:
                     amount_pence = int(Decimal(str(amount_raw)) * 100)
                 except (ValueError, decimal.InvalidOperation):
-                    errors.append(f"Invalid amount for FITID {fitid}")
+                    _record_import_error(
+                        errors, f"Invalid amount for FITID {fitid}"
+                    )
                     skipped_count += 1
                     continue
 
@@ -732,7 +824,9 @@ class BankService:
                 imported.append(bank_tx)
 
             except Exception as exc:
-                errors.append(f"Error processing OFX transaction: {exc}")
+                _record_import_error(
+                    errors, f"Error processing OFX transaction: {exc}"
+                )
                 skipped_count += 1
                 continue
 

@@ -57,7 +57,10 @@ class Document(Base):
     content_type: Mapped[str] = mapped_column(
         String(127),
         nullable=False,
-        comment="MIME type (e.g., image/jpeg, application/pdf)",
+        comment=(
+            "MIME type after allowlist + magic-byte verification "
+            "(image/jpeg, image/png, application/pdf, application/xml)"
+        ),
     )
     file_size: Mapped[int] = mapped_column(
         Integer,

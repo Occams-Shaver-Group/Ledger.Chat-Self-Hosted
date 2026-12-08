@@ -28,6 +28,8 @@ from src.services.migration_batch_service import (
     MigrationBatchService,
 )
 from src.validators.migration import (
+    MigrationApprovalRequest,
+    MigrationApprovalResult,
     MigrationCommitRequest,
     MigrationCommitResult,
     MigrationRollbackRequest,
@@ -69,6 +71,38 @@ async def commit_batch(
     try:
         return await MigrationBatchService.commit_batch(
             db, batch_id, data, user_id=current_user.id, entity_id=scope
+        )
+    except MigrationBatchError as exc:
+        raise _http_error(exc)
+
+
+@router.post(
+    "/batches/{batch_id}/approve",
+    response_model=MigrationApprovalResult,
+    summary="Record a second user's approval of a staged cutover",
+    status_code=status.HTTP_200_OK,
+    responses={
+        200: {"description": "Approval recorded"},
+        403: {"description": "Approval is owner/admin only"},
+        404: {"description": "Unknown batch"},
+        409: {"description": "Batch not approvable, or already approved by another user"},
+    },
+)
+async def approve_batch(
+    batch_id: uuid.UUID,
+    data: MigrationApprovalRequest,
+    current_user: User = Depends(require_role("owner", "admin")),
+    scope: Optional[uuid.UUID] = Depends(entity_scope),
+    db: AsyncSession = Depends(get_db),
+) -> MigrationApprovalResult:
+    """Record a second authenticated user's four-eyes approval.
+
+    The committer cannot self-approve: commit verifies the recorded id is a
+    different active user, not a value copied into the commit body.
+    """
+    try:
+        return await MigrationBatchService.approve_batch(
+            db, batch_id, data, current_user.id, entity_id=scope
         )
     except MigrationBatchError as exc:
         raise _http_error(exc)

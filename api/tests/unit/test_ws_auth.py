@@ -3,8 +3,8 @@
 The socket used to read ``?token=`` before anything else, so the bearer token
 still travelled in URLs (proxy logs, browser history, Referer). The fix
 authenticates from the ``Authorization`` header or the HttpOnly session
-cookie chat-ui sets, and closes the query-string door unless
-``WS_ALLOW_QUERY_TOKEN=1`` is set explicitly.
+cookie chat-ui sets, and the query-string door is gone with no setting that
+reopens it (round-5 finding 254e4b1f).
 
 The second defect: ``_authenticate_websocket`` returned any user row, while
 the HTTP dependency rejects an inactive account. A deactivated user with an
@@ -101,20 +101,24 @@ def test_query_string_token_is_not_accepted(monkeypatch, jwt_keys) -> None:
     assert excinfo.value.code == 4401
 
 
-def test_query_string_token_can_be_enabled_for_development(monkeypatch, jwt_keys) -> None:
-    """The closed door has one explicit, documented exception."""
+def test_query_string_token_cannot_be_reopened_by_configuration(
+    monkeypatch, jwt_keys
+) -> None:
+    """Round-5 finding 254e4b1f: there is no switch that reopens the door.
+
+    The old ``WS_ALLOW_QUERY_TOKEN=1`` development exception is gone; a
+    deployment that still exports it must not turn a URL into a credential.
+    """
     monkeypatch.setenv("WS_ALLOW_QUERY_TOKEN", "1")
     user_id = uuid.uuid4()
     _patch_user(monkeypatch, SimpleNamespace(id=user_id, is_active=True))
-    # A real Redis can retain this fixed session id from an earlier run with
-    # a different random user; ownership is not what this test exercises.
-    monkeypatch.setattr(
-        chat_routes._chat_service, "claim_session", AsyncMock()
-    )
     token = _token(user_id)
 
-    with _connect(f"/api/v1/ws/chat/dev-only?token={token}"):
-        pass
+    with pytest.raises(WebSocketDisconnect) as excinfo:
+        with _connect(f"/api/v1/ws/chat/dev-only?token={token}"):
+            pass
+
+    assert excinfo.value.code == 4401
 
 
 def test_the_session_cookie_authenticates_the_socket(monkeypatch, jwt_keys) -> None:

@@ -39,6 +39,45 @@ def _safe_xml_parser() -> etree.XMLParser:
     )
 
 
+class UnsafeDocumentError(ValueError):
+    """The document declares a DTD or entities; it is refused before Saxon."""
+
+
+def _hardened_xml_text(payload: bytes) -> str:
+    """The document as text for Saxon, parsed and proved free of a DTD.
+
+    The XSD layer already parses untrusted bytes with :func:`_safe_xml_parser`,
+    but the Schematron layer used to hand the raw bytes to
+    ``processor.parse_xml(xml_text=...)``, i.e. to Saxon's own Xerces parser.
+    A DOCTYPE with an internal subset (billion laughs) or an external entity
+    (XXE/SSRF, local-file read) would then be processed by a parser this
+    module does not control.
+
+    So parse with the hardened parser first, REFUSE any DOCTYPE/entity
+    declaration explicitly, and serialise the parsed tree: Saxon only ever
+    sees the sanitiser's own output, never the caller's bytes.
+    """
+    try:
+        document = etree.fromstring(payload, parser=_safe_xml_parser())
+    except etree.XMLSyntaxError as exc:
+        raise UnsafeDocumentError(
+            f"the document is not well-formed XML: {exc}"
+        ) from exc
+    if document.getroottree().docinfo.doctype:
+        raise UnsafeDocumentError(
+            "an e-invoice never needs a DOCTYPE; the document was refused"
+        )
+    # With resolve_entities=False a declared entity survives as a reference
+    # node; there can be none without a DOCTYPE, but never hand one on.
+    if next(document.iter(etree.Entity), None) is not None:
+        raise UnsafeDocumentError(
+            "an e-invoice never declares XML entities; the document was refused"
+        )
+    return etree.tostring(
+        document, encoding="utf-8", xml_declaration=True
+    ).decode("utf-8")
+
+
 _SCHEMA_FILES = {
     "cii": ARTEFACTS
     / "cii/CII/uncefact/data/standard/CrossIndustryInvoice_100pD16B.xsd",
@@ -201,6 +240,7 @@ class EInvoiceValidationService:
         *,
         syntax: str = "cii",
         profile: str = "en16931",
+        entity_id: Optional[uuid.UUID] = None,
     ) -> OfficialValidation:
         from src.services.e_invoice import EInvoiceService
 
@@ -208,7 +248,21 @@ class EInvoiceValidationService:
         # document as generated, and the Python-rule gate is what the
         # dry-run already answers. Calling build here made dry_run a 422 on
         # exactly the invoices it exists to diagnose.
-        document = await EInvoiceService.assemble(db, invoice_id, profile=profile)
+        #
+        # ``entity_id`` is the caller's resolved book scope and is handed to
+        # the invoice read: a foreign invoice raises ``EInvoiceNotFoundError``
+        # exactly like a missing one, so the XSD/Schematron report never
+        # echoes another company's parties and totals. ``None`` keeps the
+        # historic unscoped read for the legacy single-company/direct caller;
+        # an HTTP route always passes its scope. The keyword is omitted (not
+        # passed as None) when unscoped, so that legacy call keeps exactly the
+        # shape it always had.
+        assemble_kwargs: dict[str, Any] = {"profile": profile}
+        if entity_id is not None:
+            assemble_kwargs["entity_id"] = entity_id
+        document = await EInvoiceService.assemble(
+            db, invoice_id, **assemble_kwargs
+        )
         payload = EInvoiceService.render(document, syntax)
 
         # XSD compilation/validation and the Saxon Schematron transform are
@@ -306,9 +360,13 @@ class EInvoiceValidationService:
                 "violations": [],
                 "reason": "saxonche is not installed",
             }
+        # Harden the bytes BEFORE Saxon: parse with the same no-DTD/no-entity
+        # parser the XSD layer uses and refuse any DOCTYPE/entity outright.
+        # The engine then receives the sanitiser's own serialisation, so the
+        # Xerces parser inside Saxon never owns an untrusted DTD.
         try:
-            text = payload.decode("utf-8")
-        except UnicodeDecodeError as exc:
+            xml_text = _hardened_xml_text(payload)
+        except UnsafeDocumentError as exc:
             return {
                 "status": "fail",
                 "violations": [
@@ -316,7 +374,7 @@ class EInvoiceValidationService:
                         "source": "schematron",
                         "rule": None,
                         "flag": "fatal",
-                        "message": f"the document is not UTF-8 XML: {exc}",
+                        "message": str(exc),
                         "location": None,
                     }
                 ],
@@ -328,7 +386,7 @@ class EInvoiceValidationService:
             }
         try:
             try:
-                node = processor.parse_xml(xml_text=text)
+                node = processor.parse_xml(xml_text=xml_text)
                 svrl = executable.transform_to_string(xdm_node=node)
             except Exception as exc:  # noqa: BLE001 - Saxon refusal
                 return {

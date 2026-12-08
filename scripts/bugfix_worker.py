@@ -15,6 +15,18 @@ suggestion and this process can push:
    issue says.
 3. **PR only, never merge.** There is no merge call in this file. The branch is
    pushed explicitly and a pull request opened; a human merges.
+4. **Git metadata is not the agent's to change.** A prompt-injected agent can
+   write hooks or ``core.hooksPath`` into the clone it edits; the worker would
+   then execute them with its own credentials on commit/push. The clone is
+   sanitised before the agent starts, security-relevant ``.git`` state is
+   fingerprinted before and after, and commit/push run with hooks disabled.
+5. **Sandboxing.** The agent gets a minimal environment and a HOME outside the
+   worker's home, and — when bubblewrap is available — ``~/.ssh``,
+   ``~/.katra``, ``~/.config/kolega`` and the clone's ``.git`` are hidden
+   behind tmpfs mounts. Pure Python cannot stop a same-uid process from
+   opening an absolute path: on a host without ``bwrap`` the residual is that
+   the agent shares the worker user's filesystem view. Set
+   ``BUGFIX_AGENT_SANDBOX=require`` to fail closed instead of accepting it.
 
 Attempts are capped by labels (``attempt-1``, ``attempt-2``); when the cap is
 reached the issue gets ``needs-human`` and is not selected again.
@@ -25,6 +37,7 @@ Run:  python3 scripts/bugfix_worker.py --once [--dry-run] [--issue N]
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -783,11 +796,69 @@ def git_env() -> dict[str, str]:
     return env
 
 
+#: Git config forced on EVERY git call (review finding 92d9534f). The agent
+#: can write ``.git/config``; without this, ``core.hooksPath`` or
+#: ``core.fsmonitor`` would make git execute the agent's program inside the
+#: worker's environment — with the deploy key — on the very next commit/push.
+_GIT_HARDENING = (
+    "-c", f"core.hooksPath={os.devnull}",
+    "-c", "core.fsmonitor=false",
+)
+
+
 def git(*args: str, cwd: Optional[Path] = None) -> str:
-    result = run(["git", *args], cwd=cwd, env=git_env())
+    result = run(["git", *_GIT_HARDENING, *args], cwd=cwd, env=git_env())
     if result.returncode != 0:
         raise RuntimeError(f"git {' '.join(args)} failed: {result.stderr.strip()[:300]}")
     return result.stdout.strip()
+
+
+def git_dir(root: Path) -> Path:
+    """The real git directory (``.git`` may be a file in a worktree)."""
+    if not root.exists():
+        return root / ".git"
+    try:
+        result = run(
+            ["git", *_GIT_HARDENING, "rev-parse", "--absolute-git-dir"],
+            cwd=root, env=git_env(),
+        )
+    except OSError:
+        return root / ".git"
+    if result.returncode == 0 and result.stdout.strip():
+        return Path(result.stdout.strip())
+    return root / ".git"
+
+
+def sanitize_clone(root: Path) -> None:
+    """Remove hooks and hook-executing config from the clone before the agent.
+
+    Runs before the first checkout: ``git checkout`` itself runs a
+    post-checkout hook, so a hook left by a previous attempt must be gone
+    before the clone is touched, not only checked afterwards.
+    """
+    hooks = git_dir(root) / "hooks"
+    if hooks.is_symlink() or (hooks.exists() and not hooks.is_dir()):
+        raise RuntimeError(f"{hooks} is not a plain directory")
+    if hooks.is_dir():
+        for entry in hooks.iterdir():
+            if entry.is_dir() and not entry.is_symlink():
+                shutil.rmtree(entry)
+            else:
+                entry.unlink()
+    for key in (
+        "core.hooksPath",
+        "core.fsmonitor",
+        "core.sshCommand",
+        "core.pager",
+        # Points git at a different working tree than the one the diff is
+        # reviewed from.
+        "core.worktree",
+    ):
+        # Exit code 5 means "not set": there is nothing to remove.
+        run(
+            ["git", *_GIT_HARDENING, "config", "--local", "--unset-all", key],
+            cwd=root, env=git_env(),
+        )
 
 
 def prepare_checkout(root: Path, branch: str) -> None:
@@ -799,6 +870,7 @@ def prepare_checkout(root: Path, branch: str) -> None:
     """
     if not (root / ".git").exists():
         raise RuntimeError(f"{root} is not a git clone")
+    sanitize_clone(root)
     git("fetch", "origin", "--prune", cwd=root)
     git("checkout", "-f", "origin/main", cwd=root)
     git("reset", "--hard", "origin/main", cwd=root)
@@ -829,9 +901,12 @@ _CONTROL_PATHS = frozenset(
         "docker-compose.yaml",
         ".env",
         ".env.example",
+        # Submodule definitions are code execution: a superproject configures
+        # where its content comes from and which commit is checked out.
+        ".gitmodules",
     }
 )
-_CONTROL_PREFIXES = (".github/", "alembic/versions/")
+_CONTROL_PREFIXES = (".github/", "alembic/versions/", ".git/")
 _PRIVATE_KEY_RE = re.compile(
     r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"
 )
@@ -843,11 +918,174 @@ def _is_control_path(path: str) -> bool:
     )
 
 
+# --------------------------------------------------------------------------
+# Git-metadata guard (review finding 92d9534f)
+# --------------------------------------------------------------------------
+#
+# ``git diff --cached`` only sees the staged tracked tree. It never sees
+# ``.git/hooks/pre-commit`` or a ``core.hooksPath`` the agent wrote, and the
+# worker's own ``git commit``/``git push`` would execute either one with
+# ``BUGFIX_PUSH_KEY`` in the environment. These paths are fingerprinted before
+# the agent starts and compared after it finishes; any difference fails the
+# run before a commit or branch exists.
+
+#: Everything under the git directory is compared EXCEPT normal agent work:
+#: objects, reflogs, the branch the goal tells the agent to commit on, the
+#: index and commit-message scratch files cannot execute code and would
+#: otherwise make every compliant attempt fail. Hooks, ``config``, ``info``,
+#: ``modules`` (submodules), ``refs/replace``, ``worktrees`` and any new
+#: ``.git`` path are all compared.
+_GIT_VOLATILE_PREFIXES = (
+    "objects/",
+    "logs/",
+    "refs/heads/",
+    "refs/remotes/",
+    "refs/bisect/",
+)
+_GIT_VOLATILE_FILES = frozenset(
+    {
+        "index",
+        "index.lock",
+        "COMMIT_EDITMSG",
+        "MERGE_MSG",
+        "SQUASH_MSG",
+        "TAG_EDITMSG",
+        "FETCH_HEAD",
+        "ORIG_HEAD",
+        "AUTO_MERGE",
+        "description",
+        "gc.log",
+    }
+)
+
+
+def _git_volatile(relative: str) -> bool:
+    return relative in _GIT_VOLATILE_FILES or relative.startswith(
+        _GIT_VOLATILE_PREFIXES
+    )
+
+
+def _file_digest(path: Path) -> str:
+    """Content + mode + symlink-target digest; ``absent`` when missing."""
+    try:
+        stat_result = path.lstat()
+    except (FileNotFoundError, NotADirectoryError, OSError):
+        return "absent"
+    digest = hashlib.sha256(f"{stat_result.st_mode & 0o7777:o}:".encode())
+    if path.is_symlink():
+        digest.update(b"link:" + os.readlink(path).encode())
+        return digest.hexdigest()
+    digest.update(b"file:")
+    try:
+        with path.open("rb") as handle:
+            for chunk in iter(lambda: handle.read(1 << 16), b""):
+                digest.update(chunk)
+    except OSError as exc:
+        digest.update(f"unreadable:{exc.errno}".encode())
+    return digest.hexdigest()
+
+
+def _git_config_listing(root: Path) -> str:
+    """Every local config value, includes expanded.
+
+    ``--includes`` matters: a ``[include] path`` pointing at a file the agent
+    can write would otherwise hide a ``core.hooksPath`` assignment.
+    """
+    result = run(
+        ["git", *_GIT_HARDENING, "config", "--local", "--includes", "--list"],
+        cwd=root, env=git_env(),
+    )
+    return result.stdout if result.returncode == 0 else ""
+
+
+def snapshot_git_state(root: Path) -> dict[str, str]:
+    """Fingerprint the git metadata that can execute code or hide it."""
+    directory = git_dir(root)
+    if not directory.exists():
+        return {}
+    state: dict[str, str] = {}
+    for dirpath, dirnames, filenames in os.walk(directory, followlinks=False):
+        for name in list(dirnames):
+            candidate = Path(dirpath) / name
+            relative = candidate.relative_to(directory).as_posix()
+            if candidate.is_symlink():
+                if not _git_volatile(relative):
+                    state[f"gitdir/{relative}"] = _file_digest(candidate)
+                dirnames.remove(name)  # never descend through a link
+            elif _git_volatile(relative):
+                dirnames.remove(name)
+        for name in filenames:
+            candidate = Path(dirpath) / name
+            relative = candidate.relative_to(directory).as_posix()
+            if not _git_volatile(relative):
+                state[f"gitdir/{relative}"] = _file_digest(candidate)
+    # ``objects/`` is volatile, but an alternate object store is not: it
+    # changes which objects this repository can resolve.
+    for relative in ("objects/info/alternates", "objects/info/http-alternates"):
+        state[f"gitdir/{relative}"] = _file_digest(directory / relative)
+    state["worktree/.gitmodules"] = _file_digest(root / ".gitmodules")
+    state["git:config-list"] = hashlib.sha256(
+        _git_config_listing(root).encode()
+    ).hexdigest()
+    return state
+
+
+def git_state_changes(root: Path, before: dict[str, str]) -> list[str]:
+    after = snapshot_git_state(root)
+    return [
+        key
+        for key in sorted(set(before) | set(after))
+        if before.get(key) != after.get(key)
+    ]
+
+
+def guard_git_state(root: Path, before: dict[str, str]) -> None:
+    """Refuse a run in which the agent changed any security-relevant git state."""
+    if not before:
+        return  # no clone to guard (dry-run/test doubles)
+    changes = git_state_changes(root, before)
+    if changes:
+        raise AgentDiffRefused(
+            "the agent changed git metadata (hooks/config/submodules): "
+            + ", ".join(changes[:12])
+        )
+    unsafe = [
+        line.split("=", 1)[0]
+        for line in _git_config_listing(root).splitlines()
+        if "=" in line
+        and line.split("=", 1)[0].lower()
+        in {
+            "core.hookspath",
+            "core.fsmonitor",
+            "core.sshcommand",
+            "core.pager",
+            "core.worktree",
+        }
+        and line.split("=", 1)[1].strip()
+    ]
+    if unsafe:
+        raise AgentDiffRefused(
+            "the clone's git config would execute an external program: "
+            + ", ".join(sorted(set(unsafe)))
+        )
+
+
+def _has_base(root: Path) -> bool:
+    result = run(
+        ["git", *_GIT_HARDENING, "rev-parse", "--verify", "--quiet", "origin/main"],
+        cwd=root, env=git_env(),
+    )
+    return result.returncode == 0
+
+
 def guard_agent_diff(root: Path) -> None:
     """Refuse a diff that touches a security control or carries a live key.
 
     Called after the agent has written its tree and before the commit is
-    created. The index is reset on refusal so the next attempt starts from
+    created. Both the index AND the commits the agent made itself are
+    inspected: the goal asks the agent to commit, and a committed branch
+    leaves ``git status`` clean, which previously skipped this guard
+    entirely. The index is reset on refusal so the next attempt starts from
     ``origin/main`` again.
     """
     paths = [
@@ -855,14 +1093,21 @@ def guard_agent_diff(root: Path) -> None:
         for line in git("diff", "--cached", "--name-only", cwd=root).splitlines()
         if line.strip()
     ]
-    blocked = sorted(path for path in paths if _is_control_path(path))
+    diff = git("diff", "--cached", cwd=root)
+    if _has_base(root):
+        paths += [
+            line.strip()
+            for line in git("diff", "origin/main..HEAD", "--name-only", cwd=root).splitlines()
+            if line.strip()
+        ]
+        diff += "\n" + git("diff", "origin/main..HEAD", cwd=root)
+
+    blocked = sorted(set(path for path in paths if _is_control_path(path)))
     if blocked:
         git("reset", cwd=root)
         raise AgentDiffRefused(
             "the agent changed security-control file(s): " + ", ".join(blocked)
         )
-
-    diff = git("diff", "--cached", cwd=root)
     if _PRIVATE_KEY_RE.search(diff):
         git("reset", cwd=root)
         raise AgentDiffRefused(
@@ -900,12 +1145,17 @@ def commit_work(root: Path, issue_number: int, attempt: int) -> int:
     dirty = git("status", "--porcelain", cwd=root)
     if dirty:
         git("add", "-A", cwd=root)
-        guard_agent_diff(root)
+    # Always guard, even with a clean status: an agent that committed its own
+    # work leaves nothing staged/unstaged, and that was a path around the
+    # control-path check.
+    guard_agent_diff(root)
+    if dirty:
         git(
             "commit", "-m",
             f"fix: address bug report #{issue_number} (attempt {attempt})\n\n"
             "Committed by the bug-fix worker from the agent's working tree. The\n"
             "reproduction and rationale are in the pull request.",
+            "--no-verify",
             cwd=root,
         )
     return commits_ahead(root)
@@ -920,7 +1170,7 @@ def push_branch(root: Path, branch: str) -> None:
     if branch in ("main", "master"):
         raise RuntimeError("refusing to push the default branch")
     result = subprocess.run(
-        ["git", "push", "-u", "origin", branch],
+        ["git", *_GIT_HARDENING, "push", "--no-verify", "-u", "origin", branch],
         cwd=str(root), capture_output=True, text=True, env=git_env(),
     )
     if result.returncode != 0:
@@ -973,8 +1223,117 @@ _AGENT_ENV_ALLOW = frozenset(
 )
 
 
+def _home() -> Path:
+    """The worker user's home; a function so tests can substitute one."""
+    return Path(os.path.expanduser("~"))
+
+
+def _state_root() -> Path:
+    """A temp root OUTSIDE the credential-bearing home."""
+    candidate = Path(tempfile.gettempdir())
+    try:
+        candidate.resolve().relative_to(_home().resolve())
+    except ValueError:
+        return candidate
+    return Path("/tmp")
+
+
+#: Credential-bearing paths the agent has no business reading (finding
+#: 97f73032): the deploy key, the Katra vault identity and the Kolega CLI's
+#: machine credential. ``git_dir`` (the clone's ``.git``) is added per run.
+_AGENT_PROTECTED = (".ssh", ".katra", ".config/kolega")
+
+
+def protected_paths(root: Path) -> list[Path]:
+    home = _home()
+    paths = [home / relative for relative in _AGENT_PROTECTED]
+    paths.append(git_dir(root))
+    return [path for path in paths if path.exists() or path.is_symlink()]
+
+
+def sandbox_mode() -> str:
+    return _env("BUGFIX_AGENT_SANDBOX", "auto").lower() or "auto"
+
+
+def bwrap_usable() -> bool:
+    """Whether bubblewrap exists AND can create a namespace on this host."""
+    if shutil.which("bwrap") is None:
+        return False
+    try:
+        probe = subprocess.run(
+            ["bwrap", "--dev-bind", "/", "/", "--", "true"],
+            capture_output=True, timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return probe.returncode == 0
+
+
+def _refuse_sensitive_workdir(root: Path) -> None:
+    """Refuse a worktree that lives inside a credential directory."""
+    for protected in protected_paths(root):
+        if protected == git_dir(root):
+            continue
+        try:
+            root.resolve().relative_to(protected.resolve())
+        except ValueError:
+            continue
+        raise WorkerError(f"refusing to run an agent on {root}: it is inside {protected}")
+
+
+def sandboxed_command(cmd: list[str], root: Path, state_dir: Path) -> list[str]:
+    """Hide credential paths from the agent with bubblewrap when possible.
+
+    ``auto`` uses bwrap if it works and otherwise warns; ``require`` fails
+    closed; ``off`` runs the agent bare. bwrap is the only mechanism available
+    to an unprivileged pure-Python worker that actually *prevents* a read:
+    environment scrubbing and a substituted HOME stop ``~`` and ``$VAR``
+    lookups, but not ``cat /home/<user>/.ssh/id_ed25519``.
+    """
+    mode = sandbox_mode()
+    if mode == "off":
+        return cmd
+    if not bwrap_usable():
+        if mode == "require":
+            raise WorkerError(
+                "BUGFIX_AGENT_SANDBOX=require but bubblewrap (bwrap) cannot "
+                "create a namespace here; refusing to run an agent that could "
+                "read ~/.ssh, ~/.katra, ~/.config/kolega or the clone's .git"
+            )
+        print(
+            "bugfix_worker: warning: bubblewrap unavailable — the agent shares "
+            "the worker user's filesystem view; ~/.ssh, ~/.katra, "
+            "~/.config/kolega and .git remain readable in principle. "
+            "Set BUGFIX_AGENT_SANDBOX=require to fail closed.",
+            file=sys.stderr,
+            flush=True,
+        )
+        return cmd
+    wrapper = [
+        "bwrap",
+        # Keep the normal filesystem (tests, interpreters) and the network
+        # (the model provider) but mount an empty tmpfs over each credential
+        # path: reads succeed against an empty directory instead of the key.
+        "--dev-bind", "/", "/",
+        "--chdir", str(state_dir),
+        "--die-with-parent",
+    ]
+    for path in protected_paths(root):
+        if path.is_dir() and not path.is_symlink():
+            wrapper += ["--tmpfs", str(path)]
+        else:
+            wrapper += ["--ro-bind", os.devnull, str(path)]
+    return wrapper + cmd
+
+
 def agent_env(state_dir: Path) -> dict[str, str]:
     """A least-privilege environment for the agent (M21).
+
+    Residual, documented rather than pretended away (finding 97f73032): this
+    is an environment allow-list, not a filesystem boundary. A same-uid
+    process can still open an absolute credential path unless the agent is
+    wrapped by :func:`sandboxed_command` (bubblewrap), which hides the known
+    credential directories and the clone's ``.git``.
 
     No ``BUGFIX_PUSH_KEY``, no ``BUGFIX_API_TOKEN``, no ``GITHUB_*``/``JEV_*``
     vault variables, no SSH agent socket, no ``GIT_SSH_COMMAND``.
@@ -999,10 +1358,15 @@ def agent_env(state_dir: Path) -> dict[str, str]:
 
 def run_agent(root: Path, goal: str) -> tuple[int, str]:
     binary = _env("BUGFIX_KOLEGA_BIN", "kolega-code")
+    # The agent's cwd is the state directory, so the project must be absolute.
+    root = root.resolve()
+    # 97f73032 — a clone inside ~/.ssh (or another credential directory) would
+    # put the agent's own cwd next to the keys, so refuse before spawning.
+    _refuse_sensitive_workdir(root)
     # A fresh state directory per attempt: sessions, memories and caches the
     # agent writes are discarded, so an injected instruction cannot persist
-    # into the next attempt (M21).
-    state_dir = Path(tempfile.mkdtemp(prefix="bugfix-agent-"))
+    # into the next attempt (M21). It lives outside the worker's home.
+    state_dir = Path(tempfile.mkdtemp(prefix="bugfix-agent-", dir=str(_state_root())))
     cmd = [
         binary, "ask",
         "--project", str(root),
@@ -1025,8 +1389,10 @@ def run_agent(root: Path, goal: str) -> tuple[int, str]:
     ]
     try:
         result = run(
-            cmd,
-            cwd=root,
+            sandboxed_command(cmd, root, state_dir),
+            # The agent's cwd is the disposable state directory, not the
+            # credential-bearing home; ``--project`` still names the clone.
+            cwd=state_dir,
             timeout=agent_timeout(),
             env=agent_env(state_dir),
         )
@@ -1099,16 +1465,22 @@ async def handle(issue: dict, *, dry_run: bool) -> None:
             prepare_checkout(workdir(), branch)
         except Exception as exc:  # noqa: BLE001 — the clone, not the issue, is broken
             raise WorkerError(str(exc)) from exc
+        # 92d9534f — fingerprint hooks/config/submodules before the agent and
+        # compare afterwards. The diff guard cannot see .git at all, so this
+        # is the control that catches a hook written instead of a source file.
+        git_state = snapshot_git_state(workdir())
         code, tail = run_agent(workdir(), build_goal(issue, brief, branch))
         try:
+            guard_git_state(workdir(), git_state)
             ahead = commit_work(workdir(), number, attempt)
         except AgentDiffRefused as exc:
-            # A reporter-influenced diff reached a security control or a
-            # live key. Nothing is committed or pushed; a human owns it now.
+            # A reporter-influenced change reached a security control, a
+            # live key or the clone's git metadata. Nothing is committed or
+            # pushed; a human owns it now.
             await broker.comment(
                 number,
-                "Bug-fix worker: refused the agent's diff and did not open a "
-                f"PR. {redact_public(str(exc))}",
+                "Bug-fix worker: refused the agent's changes and did not open "
+                f"a PR. {redact_public(str(exc))}",
             )
             await broker.add_label(number, NEEDS_HUMAN)
             return

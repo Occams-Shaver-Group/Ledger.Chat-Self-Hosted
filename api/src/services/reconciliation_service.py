@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import uuid
 from datetime import datetime, timezone
-from typing import Optional
+from typing import Any, Optional
 
 from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -112,6 +112,19 @@ class BankTransactionAlreadyMatchedError(ReconciliationServiceError):
 # ---------------------------------------------------------------------------
 
 
+class _Unset:
+    """Sentinel: the caller supplied no entity scope at all.
+
+    Distinct from an explicit ``None``, which means the legacy NULL-scoped
+    book and is enforced as such (never "any company"). Service callers that
+    predate scoping omit the argument; the routes and the chat tools always
+    pass the resolved scope, so the security path never falls back to it.
+    """
+
+
+_UNSET: Any = _Unset()
+
+
 class ReconciliationService:
     """Stateless service for reconciliation session and match operations."""
 
@@ -203,11 +216,21 @@ class ReconciliationService:
     # ------------------------------------------------------------------
 
     @staticmethod
-    async def _get_open_session(
+    async def _load_session(
         db: AsyncSession,
         session_id: uuid.UUID,
+        *,
+        entity_id: Optional[uuid.UUID] | _Unset = _UNSET,
     ) -> ReconciliationSession:
-        """Load a session, raising if not found or closed."""
+        """Load a session, enforcing the caller's book (Kolega c0132cc4).
+
+        A session's company is its bank account's company, exactly. When the
+        caller supplies a scope the owner must equal it — ``None`` is the
+        legacy NULL book, never "any company" — and a mismatch answers 404
+        like a missing id, so another tenant's session is not disclosed.
+        Callers that omit the argument keep the pre-scope behaviour; every
+        route and chat tool passes the resolved scope.
+        """
         stmt = select(ReconciliationSession).where(
             ReconciliationSession.id == session_id
         )
@@ -215,6 +238,25 @@ class ReconciliationService:
         session = result.scalar_one_or_none()
         if session is None:
             raise SessionNotFoundError(session_id)
+        if entity_id is not _UNSET:
+            session_entity = await ReconciliationService._session_entity_id(
+                db, session
+            )
+            if session_entity != entity_id:
+                raise SessionNotFoundError(session_id)
+        return session
+
+    @staticmethod
+    async def _get_open_session(
+        db: AsyncSession,
+        session_id: uuid.UUID,
+        *,
+        entity_id: Optional[uuid.UUID] | _Unset = _UNSET,
+    ) -> ReconciliationSession:
+        """Load a session in the caller's book, raising if not found or closed."""
+        session = await ReconciliationService._load_session(
+            db, session_id, entity_id=entity_id
+        )
         if session.status == "closed":
             raise SessionClosedError(session_id)
         return session
@@ -305,6 +347,14 @@ class ReconciliationService:
             )
 
     @staticmethod
+    async def _session_bank_account(
+        db: AsyncSession,
+        session: ReconciliationSession,
+    ) -> Any:
+        """The session's bank account row (currency + owning company)."""
+        return await db.get(BankAccount, session.bank_account_id)
+
+    @staticmethod
     async def _session_entity_id(
         db: AsyncSession,
         session: ReconciliationSession,
@@ -315,7 +365,7 @@ class ReconciliationService:
         double may not, and a non-UUID scope is the legacy (NULL) book, so
         both degrade to ``None`` exactly like ``create_and_match`` does.
         """
-        bank_account = await db.get(BankAccount, session.bank_account_id)
+        bank_account = await ReconciliationService._session_bank_account(db, session)
         raw = getattr(bank_account, "entity_id", None)
         return raw if isinstance(raw, uuid.UUID) else None
 
@@ -334,6 +384,98 @@ class ReconciliationService:
         transaction_entity = raw if isinstance(raw, uuid.UUID) else None
         if transaction_entity != entity_id:
             raise TransactionNotFoundError(transaction.id)
+
+    @staticmethod
+    def _normalise_currency(raw: Any) -> Optional[str]:
+        """An ISO code in comparable form, or None when the row cannot say."""
+        if isinstance(raw, str) and raw.strip():
+            return raw.strip().upper()
+        return None
+
+    @staticmethod
+    def _ledger_direction(transaction: Transaction) -> Optional[int]:
+        """The entry's money direction: ``1`` in, ``-1`` out, ``None`` unknown.
+
+        The entry's own postings decide it: a debit to an account of type
+        Bank is money in, a credit is money out. ``total_amount`` cannot: it
+        is the document total — a positive magnitude for a bill payment as
+        much as for a receipt — so using its sign would refuse every
+        legitimate money-out match. An entry that touches no bank account,
+        or whose postings are not loaded, has no provable direction; that is
+        unknown, not a disagreement.
+        """
+        debits = credits = 0
+        saw_bank = False
+        for posting in getattr(transaction, "postings", None) or []:
+            account = getattr(posting, "account", None)
+            account_type = getattr(account, "type", None)
+            if not isinstance(account_type, str) or account_type.lower() != "bank":
+                continue
+            saw_bank = True
+            debits += int(getattr(posting, "debit_amount", 0) or 0)
+            credits += int(getattr(posting, "credit_amount", 0) or 0)
+        if not saw_bank:
+            return None
+        # A transfer touches two bank accounts and has no net direction;
+        # that is unknown, not a disagreement.
+        if debits > credits:
+            return 1
+        if credits > debits:
+            return -1
+        return None
+
+    @staticmethod
+    def _assert_match_agrees(
+        bank_account: Any,
+        bt: BankTransaction,
+        transaction: Transaction,
+    ) -> None:
+        """Refuse a match the two records do not support (Kolega d7b47b51).
+
+        A bank line and the ledger entry beside it must agree on currency
+        and direction before the line may be claimed as reconciled. The
+        magnitude is the caller's exactness test, but a same-magnitude EUR
+        journal and GBP bank line, or a receipt and a payment, is not a
+        match at all: marking it reconciled hides a real difference.
+
+        The refusal is a 422 service error. An unknown currency or direction
+        (legacy row, mock) is not a disagreement and does not refuse.
+        """
+        bank_currency = ReconciliationService._normalise_currency(
+            getattr(bank_account, "currency", None)
+        )
+        ledger_currency = ReconciliationService._normalise_currency(
+            getattr(transaction, "currency", None)
+        ) or ReconciliationService._normalise_currency(
+            getattr(transaction, "base_currency", None)
+        )
+        if (
+            bank_currency is not None
+            and ledger_currency is not None
+            and bank_currency != ledger_currency
+        ):
+            raise ReconciliationServiceError(
+                f"Bank transaction '{bt.id}' is in {bank_currency} and "
+                f"transaction '{transaction.id}' is in {ledger_currency}; "
+                "a reconciliation match must compare the same currency.",
+                status_code=422,
+            )
+
+        bank_amount = int(getattr(bt, "amount", 0) or 0)
+        bank_direction = 1 if bank_amount > 0 else (-1 if bank_amount < 0 else 0)
+        ledger_direction = ReconciliationService._ledger_direction(transaction)
+        if (
+            bank_direction != 0
+            and ledger_direction is not None
+            and bank_direction != ledger_direction
+        ):
+            words = {1: "money in", -1: "money out"}
+            raise ReconciliationServiceError(
+                f"Bank transaction '{bt.id}' is {words[bank_direction]} but "
+                f"transaction '{transaction.id}' is {words[ledger_direction]}; "
+                "opposite-direction records cannot be reconciled.",
+                status_code=422,
+            )
 
     @staticmethod
     async def _update_session_counts(
@@ -368,18 +510,24 @@ class ReconciliationService:
         session_id: uuid.UUID,
         bank_transaction_id: uuid.UUID,
         transaction_id: uuid.UUID,
+        *,
+        entity_id: Optional[uuid.UUID] | _Unset = _UNSET,
     ) -> ReconciliationMatchResponse:
         """Match one bank transaction to exactly one ledger transaction.
 
-        Verifies both exist, creates the match record, and marks the
-        bank transaction as reconciled.
+        Verifies both exist and are in the caller's book, that they agree on
+        currency and direction, creates the match record, and marks the bank
+        transaction as reconciled.
         """
-        session = await ReconciliationService._get_open_session(db, session_id)
+        session = await ReconciliationService._get_open_session(
+            db, session_id, entity_id=entity_id
+        )
         bt = await ReconciliationService._get_bank_transaction(
             db, bank_transaction_id, for_update=True
         )
         ReconciliationService._assert_line_in_session(session, bt)
         session_entity = await ReconciliationService._session_entity_id(db, session)
+        bank_account = await ReconciliationService._session_bank_account(db, session)
 
         # Verify ledger transaction exists
         stmt = select(Transaction).where(Transaction.id == transaction_id)
@@ -388,6 +536,10 @@ class ReconciliationService:
         if tx is None:
             raise TransactionNotFoundError(transaction_id)
         ReconciliationService._assert_ledger_entity(session_entity, tx)
+
+        # Refuse a same-magnitude entry in another currency or the other
+        # direction: reconciling it would hide a real difference.
+        ReconciliationService._assert_match_agrees(bank_account, bt, tx)
 
         # Calculate amount difference
         # Bank amount: negative = debit/out, positive = credit/in
@@ -426,18 +578,24 @@ class ReconciliationService:
         session_id: uuid.UUID,
         bank_transaction_id: uuid.UUID,
         transaction_ids: list[uuid.UUID],
+        *,
+        entity_id: Optional[uuid.UUID] | _Unset = _UNSET,
     ) -> list[ReconciliationMatchResponse]:
         """Match one bank transaction to multiple ledger transactions.
 
         Creates a match record for each ledger transaction and tracks the
-        total amount difference.
+        total amount difference. Every entry must be in the session's book
+        and agree with the bank line on currency and direction.
         """
-        session = await ReconciliationService._get_open_session(db, session_id)
+        session = await ReconciliationService._get_open_session(
+            db, session_id, entity_id=entity_id
+        )
         bt = await ReconciliationService._get_bank_transaction(
             db, bank_transaction_id, for_update=True
         )
         ReconciliationService._assert_line_in_session(session, bt)
         session_entity = await ReconciliationService._session_entity_id(db, session)
+        bank_account = await ReconciliationService._session_bank_account(db, session)
 
         # Verify all ledger transactions exist
         stmt = select(Transaction).where(Transaction.id.in_(transaction_ids))
@@ -448,6 +606,9 @@ class ReconciliationService:
                 raise TransactionNotFoundError(tid)
             ReconciliationService._assert_ledger_entity(
                 session_entity, transactions[tid]
+            )
+            ReconciliationService._assert_match_agrees(
+                bank_account, bt, transactions[tid]
             )
 
         # Calculate total matched amount
@@ -496,7 +657,7 @@ class ReconciliationService:
         data: CreateAndMatchRequest,
         *,
         user_id: Optional[uuid.UUID] = None,
-        entity_id: Optional[uuid.UUID] = None,
+        entity_id: Optional[uuid.UUID] | _Unset = _UNSET,
     ) -> ReconciliationMatchResponse:
         """Create a new GL transaction via TransactionService and match it to a bank line.
 
@@ -511,15 +672,13 @@ class ReconciliationService:
         request's book scope; a session on another company's bank account is
         a 404, never a cross-book reconciliation.
         """
-        session = await ReconciliationService._get_open_session(db, session_id)
+        session = await ReconciliationService._get_open_session(
+            db, session_id, entity_id=entity_id
+        )
         bt = await ReconciliationService._get_bank_transaction(
             db, data.bank_transaction_id, for_update=True
         )
         ReconciliationService._assert_line_in_session(session, bt)
-
-        session_entity = await ReconciliationService._session_entity_id(db, session)
-        if entity_id is not None and session_entity != entity_id:
-            raise SessionNotFoundError(session_id)
 
         # Build TransactionCreate with debit/credit postings
         # The bank amount indicates direction: negative = money out (debit), positive = money in (credit)
@@ -687,18 +846,17 @@ class ReconciliationService:
     async def get_session_status(
         db: AsyncSession,
         session_id: uuid.UUID,
+        *,
+        entity_id: Optional[uuid.UUID] | _Unset = _UNSET,
     ) -> ReconciliationSessionResponse:
         """Return the current status of a reconciliation session.
 
-        Refreshes counts before returning.
+        Refreshes counts before returning. A session in another book answers
+        404 exactly like a missing id (Kolega c0132cc4).
         """
-        stmt = select(ReconciliationSession).where(
-            ReconciliationSession.id == session_id
+        session = await ReconciliationService._load_session(
+            db, session_id, entity_id=entity_id
         )
-        result = await db.execute(stmt)
-        session = result.scalar_one_or_none()
-        if session is None:
-            raise SessionNotFoundError(session_id)
 
         # Refresh counts
         await ReconciliationService._update_session_counts(db, session)
@@ -710,19 +868,17 @@ class ReconciliationService:
     async def generate_report(
         db: AsyncSession,
         session_id: uuid.UUID,
+        *,
+        entity_id: Optional[uuid.UUID] | _Unset = _UNSET,
     ) -> ReconciliationReport:
         """Generate a reconciliation report for the session.
 
         Includes opening/closing balances, matched net amount, difference,
-        and all match details.
+        and all match details. A session in another book answers 404.
         """
-        stmt = select(ReconciliationSession).where(
-            ReconciliationSession.id == session_id
+        session = await ReconciliationService._load_session(
+            db, session_id, entity_id=entity_id
         )
-        result = await db.execute(stmt)
-        session = result.scalar_one_or_none()
-        if session is None:
-            raise SessionNotFoundError(session_id)
 
         # Refresh counts
         await ReconciliationService._update_session_counts(db, session)
@@ -766,18 +922,17 @@ class ReconciliationService:
     async def close_session(
         db: AsyncSession,
         session_id: uuid.UUID,
+        *,
+        entity_id: Optional[uuid.UUID] | _Unset = _UNSET,
     ) -> ReconciliationSessionResponse:
         """Close a reconciliation session.
 
-        Sets status to 'closed' and records closed_at timestamp.
+        Sets status to 'closed' and records closed_at timestamp. A session in
+        another book answers 404.
         """
-        stmt = select(ReconciliationSession).where(
-            ReconciliationSession.id == session_id
+        session = await ReconciliationService._load_session(
+            db, session_id, entity_id=entity_id
         )
-        result = await db.execute(stmt)
-        session = result.scalar_one_or_none()
-        if session is None:
-            raise SessionNotFoundError(session_id)
 
         if session.status == "closed":
             raise SessionClosedError(session_id)

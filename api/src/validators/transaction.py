@@ -142,6 +142,36 @@ class TransactionCreate(BaseModel):
 
         return self
 
+    @model_validator(mode="after")
+    def exchange_rate_is_a_usable_decimal(self) -> "TransactionCreate":
+        """Refuse an unusable FX rate at the schema boundary (CWE-20).
+
+        ``exchange_rate`` is a decimal string, and the ledger translates money
+        with it. A negative, zero, NaN/Infinity, over-precise or plainly
+        non-numeric value must never enter the model: ``Decimal('NaN')`` and
+        ``Decimal('Infinity')`` are constructible, and a negative rate would
+        flip the sign of every translated leg.
+
+        This delegates to :func:`src.services.fx.parse_rate_e8` — the ONE
+        parser the posting path itself uses — so the schema and the ledger can
+        never disagree about what a valid rate is (a second, drifting regex
+        would be worse than none). ``None`` stays valid: it means the
+        document is in the entity's own currency.
+
+        Imported here, not at module level: ``src.services.__init__`` imports
+        the services, which import this module — a top-level import would be
+        circular.
+        """
+        if self.exchange_rate is None:
+            return self
+        from src.services.fx import FxRateError, parse_rate_e8
+
+        try:
+            parse_rate_e8(self.exchange_rate)
+        except FxRateError as exc:
+            raise ValueError(exc.message) from None
+        return self
+
 
 # ---------------------------------------------------------------------------
 # PostingResponse

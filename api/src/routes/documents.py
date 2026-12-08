@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
+import os
+import time
 import uuid
+from collections import OrderedDict, deque
 from typing import Optional
 
 from fastapi import (
@@ -19,6 +23,7 @@ from fastapi import (
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.config.database import get_db
+from src.services import login_throttle
 from src.services.entity_service import (
     AmbiguousEntityError,
     resolve_entity_scope,
@@ -55,6 +60,80 @@ MULTIPART_OVERHEAD_BYTES = 8 * 1024
 
 #: The entity context a proxying front end sets for the selected company.
 ENTITY_HEADER = "x-entity-id"
+
+#: OCR extract/confirm trigger an expensive extraction.  Both used to accept
+#: an unbounded stream of calls from one authenticated caller (round-5
+#: finding 50212717).  The limiter is process-local and bounded: a
+#: multi-worker deployment gets N windows, which still caps one worker's
+#: work; ``0`` disables the cap for an operator who really wants that.
+OCR_RATE_LIMIT_REQUESTS = 30
+OCR_RATE_LIMIT_WINDOW_SECONDS = 60.0
+#: Hard ceiling on the number of live caller buckets, so a flood of distinct
+#: tokens/addresses cannot grow the map without bound.
+OCR_RATE_LIMIT_MAX_BUCKETS = 4096
+_ocr_windows: "OrderedDict[str, deque[float]]" = OrderedDict()
+
+
+def _ocr_rate_settings() -> tuple[int, float]:
+    """Read the limit at call time so a deployment (or a test) can set it."""
+    try:
+        requests = int(
+            os.getenv("DOCUMENT_OCR_RATE_LIMIT", str(OCR_RATE_LIMIT_REQUESTS))
+        )
+    except ValueError:
+        requests = OCR_RATE_LIMIT_REQUESTS
+    try:
+        window = float(
+            os.getenv(
+                "DOCUMENT_OCR_RATE_LIMIT_WINDOW_SECONDS",
+                str(OCR_RATE_LIMIT_WINDOW_SECONDS),
+            )
+        )
+    except ValueError:
+        window = OCR_RATE_LIMIT_WINDOW_SECONDS
+    return max(requests, 0), max(window, 1.0)
+
+
+def _ocr_rate_key(request: Request) -> str:
+    """A per-caller key: the bearer token digest, else the trusted-proxy IP.
+
+    The token is only fingerprinted (sha256), never stored as presented.  The
+    IP fallback uses the same trusted-proxy rule as login throttling, so a
+    spoofed ``X-Forwarded-For`` from an untrusted peer cannot pick its bucket.
+    """
+    header = (request.headers.get("authorization") or "").strip()
+    if header.lower().startswith("bearer "):
+        token = header[7:].strip()
+        if token:
+            return "token:" + hashlib.sha256(token.encode("utf-8")).hexdigest()[:32]
+    return "ip:" + (login_throttle.client_bucket(request) or "unknown")
+
+
+def _enforce_ocr_rate_limit(request: Request) -> None:
+    """Refuse this caller with 429 when the OCR window is full."""
+    requests, window = _ocr_rate_settings()
+    if requests <= 0:
+        return
+    now = time.monotonic()
+    key = _ocr_rate_key(request)
+    recent = _ocr_windows.get(key)
+    if recent is None:
+        while len(_ocr_windows) >= OCR_RATE_LIMIT_MAX_BUCKETS:
+            _ocr_windows.popitem(last=False)
+        recent = deque()
+        _ocr_windows[key] = recent
+    else:
+        _ocr_windows.move_to_end(key)
+    while recent and now - recent[0] >= window:
+        recent.popleft()
+    if len(recent) >= requests:
+        retry_after = max(1, int(window - (now - recent[0])))
+        raise HTTPException(
+            status_code=429,
+            detail="Too many OCR requests; wait a moment and try again.",
+            headers={"Retry-After": str(retry_after)},
+        )
+    recent.append(now)
 
 
 def _header_entity_id(request: Request) -> Optional[uuid.UUID]:
@@ -320,6 +399,7 @@ async def download_document(
     },
 )
 async def extract_document(
+    request: Request,
     document_id: uuid.UUID,
     scope_id: Optional[uuid.UUID] = Depends(selected_entity_scope),
     db: AsyncSession = Depends(get_db),
@@ -329,8 +409,10 @@ async def extract_document(
     Re-runs extraction even if the document was already extracted,
     overwriting the previous extraction data.
     Useful for retrying a failed extraction or re-extracting with
-    an updated engine.  ``entity_id`` scopes the trigger (Kolega H8).
+    an updated engine.  ``entity_id`` scopes the trigger (Kolega H8) and
+    the caller is rate-limited because extraction is expensive.
     """
+    _enforce_ocr_rate_limit(request)
     try:
         return await DocumentService.extract_data(
             db, document_id, entity_id=scope_id
@@ -355,6 +437,7 @@ async def extract_document(
     },
 )
 async def confirm_extraction(
+    request: Request,
     document_id: uuid.UUID,
     data: ConfirmExtractionRequest,
     scope_id: Optional[uuid.UUID] = Depends(selected_entity_scope),
@@ -364,8 +447,10 @@ async def confirm_extraction(
 
     Optionally provide corrected data, which replaces the original
     extraction_data and sets confidence_score to 1.0 (human-verified).
-    ``entity_id`` scopes the review (Kolega H8).
+    ``entity_id`` scopes the review (Kolega H8); the same per-caller OCR
+    budget as extract applies.
     """
+    _enforce_ocr_rate_limit(request)
     try:
         return await DocumentService.confirm_extraction(
             db,

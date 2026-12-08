@@ -1179,9 +1179,11 @@ class ReportService:
 
         as_of_date = data.end_date
 
-        # Invoices carry no entity column yet, so a multi-entity deployment
-        # cannot scope this report. Refuse rather than silently aggregate
-        # several companies' debtors (review finding 6).
+        # Invoices carry an entity column (F57), so the report's resolved
+        # scope is the isolation mechanism (round-5 finding 1ab2ddb9). A
+        # multi-entity deployment is still refused as an extra guard: a
+        # single report over several active companies is ambiguous, and the
+        # Formance aged-receivables report is the multi-entity surface.
         active_entities = list(
             (
                 await db.execute(select(Entity.id).where(Entity.is_active.is_(True)))
@@ -1189,17 +1191,26 @@ class ReportService:
         )
         if len([e for e in active_entities if e is not None]) > 1:
             raise ReportServiceError(
-                "aged_ar cannot be entity-scoped: invoices have no entity; "
+                "aged_ar cannot run while several companies are active: "
                 "use the Formance aged-receivables report in multi-entity mode"
             )
 
-        # Stage 2: query unpaid invoices
+        # Stage 2: query unpaid invoices of THIS book. ``None`` is the legacy
+        # NULL book, never "every company": a scoped report must not age
+        # another company's debtors, and an unscoped one must not age a
+        # company's. The invoice's contact and credit notes are reached
+        # through the scoped rows, so they need no predicate of their own.
         stmt = (
             select(Invoice)
             .options(selectinload(Invoice.contact))
             .where(
                 Invoice.status.notin_(["paid", "cancelled", "draft"]),
                 Invoice.due_date <= as_of_date,
+                (
+                    Invoice.entity_id.is_(None)
+                    if entity_id is None
+                    else Invoice.entity_id == entity_id
+                ),
             )
             .order_by(Invoice.due_date)
         )

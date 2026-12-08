@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
+import time
 import uuid
 from pathlib import Path
 from typing import Any, Optional
@@ -17,6 +19,7 @@ from src.models.bank_rule import BankRule
 from src.models.bank_account import BankAccount, BankTransaction
 from src.validators.bank_rule import (
     MAX_REGEX_INPUT_LENGTH,
+    MAX_REGEX_LENGTH,
     BankRuleCreate,
     BankRuleUpdate,
     BankRuleResponse,
@@ -36,6 +39,68 @@ logger = logging.getLogger(__name__)
 #: must exist in every deployment, not only where someone installed it.
 REGEX_TIMEOUT_SECONDS = 0.05
 
+#: ``apply_all_pending`` evaluates rules × transactions inside ONE request.
+#: The per-match timeout bounds a single (rule, value) pair, so R×T pairs
+#: still add up (R×T×50ms of synchronous CPU).  These caps bound the total
+#: work: a bounded batch of rules and transactions, a total evaluation
+#: budget, a cap on patterns that keep failing (timeouts, invalid, unsafe)
+#: and a wall-clock deadline.  Reaching a cap stops the batch; the
+#: transactions not reached keep status 'imported' and the next call
+#: continues where this one stopped.
+MAX_RULES_PER_APPLY = 500
+MAX_TRANSACTIONS_PER_APPLY = 5_000
+#: Generous enough for a normal book (the default set is ~50 rules against a
+#: few thousand rows) while still a hard ceiling; the wall clock and the
+#: failure cap are the tighter bounds when patterns misbehave.
+MAX_RULE_EVALUATIONS = 1_000_000
+MAX_MATCH_FAILURES = 100
+MAX_APPLY_SECONDS = 10.0
+
+
+class _MatchBudget:
+    """The work budget for one ``apply_all_pending`` call (CWE-400, M22).
+
+    ``spend`` is called once per (rule, transaction) evaluation.  It returns
+    False when the evaluation budget, the failure cap or the wall-clock
+    deadline is exhausted; the caller then stops and leaves the rest of the
+    statement untouched.
+    """
+
+    __slots__ = (
+        "evaluations",
+        "failures",
+        "deadline",
+        "exhausted",
+        "max_evaluations",
+        "max_failures",
+    )
+
+    def __init__(self) -> None:
+        self.max_evaluations = MAX_RULE_EVALUATIONS
+        self.max_failures = MAX_MATCH_FAILURES
+        self.evaluations = MAX_RULE_EVALUATIONS
+        self.failures = 0
+        self.deadline = time.monotonic() + MAX_APPLY_SECONDS
+        self.exhausted = False
+
+    def spend(self) -> bool:
+        if self.exhausted:
+            return False
+        if (
+            self.evaluations <= 0
+            or self.failures >= self.max_failures
+            or time.monotonic() >= self.deadline
+        ):
+            self.exhausted = True
+            return False
+        self.evaluations -= 1
+        return True
+
+    def refuse(self) -> None:
+        """Record a pattern the matcher refused or that timed out."""
+        self.failures += 1
+
+
 #: Sentinel for "do not filter by company" on the write/list paths. NULL is a
 #: real scope (the legacy/unattributed rule), so ``None`` cannot double as
 #: "every company".
@@ -53,19 +118,39 @@ def _entity_filter(entity_id: Any):
     return BankRule.entity_id == entity_id
 
 
-def _regex_matches(pattern: str, text: Any) -> bool:
+def _regex_matches(
+    pattern: str,
+    text: Any,
+    *,
+    budget: Optional[_MatchBudget] = None,
+) -> bool:
     """Evaluate one user-supplied regex without letting it stall the loop.
 
-    M22 — the matcher runs synchronously inside ``apply_all_pending``'s nested
-    loop.  A pattern is allowed ``REGEX_TIMEOUT_SECONDS`` against one value;
-    a timeout is a NON-match, with a warning, never an exception that aborts
-    the import.  The timeout bounds MATCHING only: a counted repeat is
-    expanded while the pattern is COMPILED, inside the same call, so a
-    compile bomb is refused here before the engine sees it (the write-time
-    checks are the first line; this re-check covers rows written before
-    them).  The timeout remains the bound for patterns no shape check can
-    see, such as ``(a|aa)+$``.
+    M22 — the matcher runs inside ``apply_all_pending``'s nested loop.  A
+    pattern is allowed ``REGEX_TIMEOUT_SECONDS`` against one value; a timeout
+    is a NON-match, with a warning, never an exception that aborts the
+    import.  The timeout bounds MATCHING only: a counted repeat is expanded
+    while the pattern is COMPILED, inside the same call, so a compile bomb
+    is refused here before the engine sees it (the write-time checks are the
+    first line; this re-check covers rows written before them).  The timeout
+    remains the bound for patterns no shape check can see, such as
+    ``(a|aa)+$``.
+
+    The row may predate the write-time length cap, so it is enforced here
+    too: a pattern longer than :data:`MAX_REGEX_LENGTH` is refused before
+    the engine touches it.  Every refusal and timeout is counted in
+    ``budget`` (when supplied) so one apply call cannot pay the 50ms timeout
+    for an unbounded number of broken patterns.
     """
+    if len(pattern or "") > MAX_REGEX_LENGTH:
+        logger.warning(
+            "Bank rule regex refused at evaluation time (length %d > %d)",
+            len(pattern),
+            MAX_REGEX_LENGTH,
+        )
+        if budget is not None:
+            budget.refuse()
+        return False
     bomb_reason = regex_compile_bomb_reason(pattern)
     if bomb_reason is not None:
         logger.warning(
@@ -73,12 +158,16 @@ def _regex_matches(pattern: str, text: Any) -> bool:
             bomb_reason,
             pattern,
         )
+        if budget is not None:
+            budget.refuse()
         return False
     if is_unsafe_regex(pattern):
         logger.warning(
             "Bank rule regex refused at evaluation time (nested quantifier): %.80r",
             pattern,
         )
+        if budget is not None:
+            budget.refuse()
         return False
     haystack = str(text)[:MAX_REGEX_INPUT_LENGTH]
     try:
@@ -96,11 +185,15 @@ def _regex_matches(pattern: str, text: Any) -> bool:
             REGEX_TIMEOUT_SECONDS,
             pattern,
         )
+        if budget is not None:
+            budget.refuse()
         return False
     except (regex.error, ValueError) as exc:
         logger.warning(
             "Bank rule regex is unusable (%s); treated as a non-match", exc
         )
+        if budget is not None:
+            budget.refuse()
         return False
 
 
@@ -169,7 +262,12 @@ class BankRuleService:
     # ------------------------------------------------------------------
 
     @staticmethod
-    def _evaluate_condition(rule: BankRule, transaction: BankTransaction) -> bool:
+    def _evaluate_condition(
+        rule: BankRule,
+        transaction: BankTransaction,
+        *,
+        budget: Optional[_MatchBudget] = None,
+    ) -> bool:
         """Check whether a transaction matches the rule's condition."""
         # Get the field value from the transaction
         if rule.condition_field == "description":
@@ -196,7 +294,7 @@ class BankRuleService:
         elif operator == "starts_with":
             return str(field_value).lower().startswith(cond_value.lower())
         elif operator == "regex":
-            return _regex_matches(cond_value, field_value)
+            return _regex_matches(cond_value, field_value, budget=budget)
         elif operator == "greater_than":
             try:
                 if rule.condition_field == "amount":
@@ -265,20 +363,27 @@ class BankRuleService:
         # written for company A must never categorize company B's statement.
         account_entity = await BankRuleService._transaction_entity(db, tx)
 
-        # Load all active rules ordered by priority (lowest first = highest priority)
+        # Load active rules ordered by priority (lowest first = highest
+        # priority), bounded so a huge rule set cannot make one transaction
+        # unbounded work.
         rules_stmt = (
             select(BankRule)
             .where(BankRule.is_active == True)  # noqa: E712
             .where(_entity_filter(account_entity))
             .order_by(BankRule.priority.asc())
+            .limit(MAX_RULES_PER_APPLY)
         )
         rules_result = await db.execute(rules_stmt)
         rules = list(rules_result.scalars().all())
 
-        # Find first matching rule
+        # Find first matching rule, under the same work budget as a batch:
+        # a broken pattern is paid for at most MAX_MATCH_FAILURES times.
+        budget = _MatchBudget()
         matched = False
         for rule in rules:
-            if BankRuleService._evaluate_condition(rule, tx):
+            if not budget.spend():
+                break
+            if BankRuleService._evaluate_condition(rule, tx, budget=budget):
                 # Apply the action
                 if rule.action_type == "set_category":
                     tx.category = rule.action_value
@@ -324,20 +429,26 @@ class BankRuleService:
             else None
         )
 
-        # Load all active rules ordered by priority
+        # Load active rules ordered by priority.  The extra row is the
+        # truncation probe: more than the cap is processed as one bounded
+        # batch, never as the whole attacker-sized rule set.
         rules_stmt = (
             select(BankRule)
             .where(BankRule.is_active == True)  # noqa: E712
             .where(_entity_filter(account_entity))
             .order_by(BankRule.priority.asc())
+            .limit(MAX_RULES_PER_APPLY + 1)
         )
         rules_result = await db.execute(rules_stmt)
         rules = list(rules_result.scalars().all())
+        rules_truncated = len(rules) > MAX_RULES_PER_APPLY
+        if rules_truncated:
+            rules = rules[:MAX_RULES_PER_APPLY]
 
         if not rules:
             return BankRuleApplyResponse(categorized_count=0)
 
-        # Load all imported transactions for this account
+        # Load imported transactions for this account, bounded the same way.
         tx_stmt = (
             select(BankTransaction)
             .where(
@@ -347,30 +458,85 @@ class BankRuleService:
                 )
             )
             .order_by(BankTransaction.date.asc())
+            .limit(MAX_TRANSACTIONS_PER_APPLY + 1)
         )
         tx_result = await db.execute(tx_stmt)
         transactions = list(tx_result.scalars().all())
+        transactions_truncated = len(transactions) > MAX_TRANSACTIONS_PER_APPLY
+        if transactions_truncated:
+            transactions = transactions[:MAX_TRANSACTIONS_PER_APPLY]
 
-        categorized_count = 0
+        # The nested loop runs in a worker thread: even bounded, it must not
+        # block the event loop for up to MAX_APPLY_SECONDS.  The budget is
+        # the hard bound (evaluations, failed patterns, wall clock).
+        budget = _MatchBudget()
+        categorized_count = await asyncio.to_thread(
+            BankRuleService._apply_bounded,
+            rules,
+            transactions,
+            budget,
+        )
 
-        for tx in transactions:
-            for rule in rules:
-                if BankRuleService._evaluate_condition(rule, tx):
-                    if rule.action_type == "set_category":
-                        tx.category = rule.action_value
-                    elif rule.action_type == "set_contact":
-                        tx.category = rule.action_value
-                    elif rule.action_type == "set_account":
-                        tx.category = rule.action_value
-
-                    tx.status = "categorized"
-                    categorized_count += 1
-                    break  # First match wins
+        if (
+            rules_truncated
+            or transactions_truncated
+            or budget.exhausted
+            or budget.failures
+        ):
+            logger.warning(
+                "Bank rule apply bounded (bank_account=%s, rules=%d/%s, "
+                "transactions=%d/%s, evaluations_left=%d, failures=%d, "
+                "exhausted=%s); unprocessed transactions stay 'imported'",
+                bank_account_id,
+                len(rules),
+                "capped" if rules_truncated else "all",
+                len(transactions),
+                "capped" if transactions_truncated else "all",
+                budget.evaluations,
+                budget.failures,
+                budget.exhausted,
+            )
 
         if categorized_count > 0:
             await db.commit()
 
         return BankRuleApplyResponse(categorized_count=categorized_count)
+
+    @staticmethod
+    def _apply_bounded(
+        rules: list[BankRule],
+        transactions: list[BankTransaction],
+        budget: _MatchBudget,
+    ) -> int:
+        """Run the rule × transaction loop under ``budget`` (CWE-400).
+
+        Synchronous on purpose: called through ``asyncio.to_thread``.  It
+        mutates only the already-loaded ORM objects; the session's commit
+        happens back on the event loop after this returns.
+        """
+        categorized_count = 0
+        for tx in transactions:
+            if budget.exhausted:
+                break
+            for rule in rules:
+                if not budget.spend():
+                    break
+                if BankRuleService._evaluate_condition(
+                    rule, tx, budget=budget
+                ):
+                    if rule.action_type in (
+                        "set_category",
+                        "set_contact",
+                        "set_account",
+                    ):
+                        # set_contact stores the name in category until a
+                        # UUID lookup exists (the simple engine's contract).
+                        tx.category = rule.action_value
+
+                    tx.status = "categorized"
+                    categorized_count += 1
+                    break  # First match wins
+        return categorized_count
 
     # ------------------------------------------------------------------
     # Rule CRUD

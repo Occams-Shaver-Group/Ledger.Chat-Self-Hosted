@@ -1996,6 +1996,10 @@ async def test_verify_bs_retained_earnings_brought_forward_reconciliation(
                     effective_date=effective_dates[key],
                 )
             )
+        # The entity-scoped report reads the entity's own COA; stamp the
+        # fixture's accounts with it alongside the transactions.
+        for account in accounts.values():
+            account.entity_id = entity.id
         for key, _, _, postings, _ in entries:
             txid = world.ids[key]
             for posting in postings:
@@ -2018,6 +2022,7 @@ async def test_verify_bs_retained_earnings_brought_forward_reconciliation(
             world.db,
             "main",
             as_at=date(2026, 10, 11),
+            entity_id=entity.id,
             period_start=date(2026, 4, 6),
         )
         assert report["identity_ok"] is True

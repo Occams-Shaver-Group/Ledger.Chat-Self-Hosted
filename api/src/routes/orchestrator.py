@@ -53,6 +53,7 @@ from src.services.entity_service import (
 )
 from src.middleware.auth import get_current_user
 from src.models.user import User
+from src.routes._entity_scope import header_entity_id
 from src.services.orchestrator import (
     EntityScopeError,
     LLMError,
@@ -132,6 +133,35 @@ def _entity_not_found_response(exc: EntityNotFoundError) -> JSONResponse:
         content={
             "type": exc.error_type or "entity_not_found",
             "message": exc.message,
+        },
+    )
+
+
+def _entity_header_mismatch(
+    request: Optional[Request],
+    scope_id: Optional[uuid.UUID],
+) -> Optional[JSONResponse]:
+    """Refuse a request whose ``X-Entity-Id`` disagrees with its scope.
+
+    ``X-Entity-Id`` is the selected-company context a proxying front end
+    sets (the same header the contacts/documents modules honour).  When it
+    is present the book acted on must be the book it names: acting on a
+    different company would let a caller's context and its write diverge.
+    A missing header (and a direct handler call with no request) is a no-op.
+    """
+    if request is None:
+        return None
+    header_id = header_entity_id(request)
+    if header_id is None or header_id == scope_id:
+        return None
+    return JSONResponse(
+        status_code=409,
+        content={
+            "type": "entity_mismatch",
+            "message": (
+                f"entity_id {scope_id} does not match the X-Entity-Id "
+                f"header {header_id}"
+            ),
         },
     )
 
@@ -237,6 +267,8 @@ def _preview_content(result: OrchestrateResult) -> dict[str, Any]:
 async def message(
     data: MessageRequest,
     db: AsyncSession = Depends(get_db),
+    request: Request = None,  # type: ignore[assignment]
+    current_user: User = Depends(get_current_user),
 ) -> JSONResponse:
     """Run classify → construct → draft. Nothing is posted.
 
@@ -246,6 +278,14 @@ async def message(
     ambiguous entity scope maps to 409 {type: ambiguous_entity}; a bill
     whose supplier invoice number is already on a draft/posted entry maps
     to 409 {type: duplicate_document} and creates nothing (F48).
+
+    Authentication is declared here as well as on the router mount, so a
+    misplaced mount cannot expose the handler.  Entity scope is resolved
+    (explicit > single active > NULL legacy) and an explicit id must name
+    an ACTIVE company (404 otherwise); a conflicting ``X-Entity-Id``
+    context header is a 409.  Role gating stays with
+    ``ModulePermissionMiddleware`` (POST is a transactions write), which
+    keeps advice/tool use and viewer reads governed by one matrix.
     """
     try:
         scope_id = await _resolve_scope(db, data.entity_id)
@@ -253,6 +293,10 @@ async def message(
         return _ambiguous_response(exc)
     except EntityNotFoundError as exc:
         return _entity_not_found_response(exc)
+
+    mismatch = _entity_header_mismatch(request, scope_id)
+    if mismatch is not None:
+        return mismatch
 
     # F66 — screen the input before the LLM sees it, then route by type.
     # tx (including ledger/report lookups) keeps the existing pipeline;
@@ -448,6 +492,7 @@ async def document(
         None, description="Conversation history as a JSON string"
     ),
     db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ) -> JSONResponse:
     """Multipart upload → extract text → store the copy → preview.
 
@@ -514,6 +559,10 @@ async def document(
         return _ambiguous_response(exc)
     except EntityNotFoundError as exc:
         return _entity_not_found_response(exc)
+
+    mismatch = _entity_header_mismatch(request, scope_id)
+    if mismatch is not None:
+        return mismatch
 
     try:
         text = extract_document_text(filename, data)
@@ -784,6 +833,8 @@ async def pending(
         None, description="Entity scope (required when several are active)"
     ),
     db: AsyncSession = Depends(get_db),
+    request: Request = None,  # type: ignore[assignment]
+    current_user: User = Depends(get_current_user),
 ) -> dict[str, Any]:
     """Return drafts only (status='draft'), newest first, with legs —
     scoped to the resolved entity (stamped rows) in multi-entity mode.
@@ -791,6 +842,13 @@ async def pending(
     An invoice's own journal draft is excluded (F55 fix): it is managed by
     the invoice's approve/reject/cancel path, and offering it here is what
     let the chat's generic Reject target (and orphan) it.
+
+    The route has no entity body: it lists the same resolved scope the
+    other endpoints act on (explicit query id > single active > NULL
+    legacy), and an explicit id must name an ACTIVE company.  The
+    ``X-Entity-Id`` context header must agree with that scope.  Reads stay
+    viewer-readable; authentication is declared here as well as on the
+    router mount.
     """
     try:
         scope_id = await _resolve_scope(db, entity_id)
@@ -798,6 +856,10 @@ async def pending(
         return _ambiguous_response(exc)
     except EntityNotFoundError as exc:
         return _entity_not_found_response(exc)
+
+    mismatch = _entity_header_mismatch(request, scope_id)
+    if mismatch is not None:
+        return mismatch
     transactions, total = await TransactionService.list_transactions(
         db,
         status="draft",

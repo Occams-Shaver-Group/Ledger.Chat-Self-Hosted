@@ -10,7 +10,6 @@ company.
 
 from __future__ import annotations
 
-import logging
 import uuid
 from typing import Optional
 
@@ -22,12 +21,14 @@ from fastapi import (
     status,
 )
 from pydantic import BaseModel, Field
-from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.config.database import get_db
 from src.models.bank_account import BankAccount, BankTransaction
-from src.models.entity import Entity
+from src.routes._entity_scope import (
+    entity_scope,
+    resolve_scope as _resolve_shared_scope,
+)
 from src.services.bank_rule_service import (
     BankRuleNotFoundError,
     BankRuleService,
@@ -43,83 +44,23 @@ from src.validators.bank_rule import (
 
 router = APIRouter(prefix="/api/v1/bank/rules", tags=["Bank Rules Engine"])
 
-logger = logging.getLogger(__name__)
-
 
 async def _resolve_scope(
     db: AsyncSession,
     entity_id: Optional[uuid.UUID],
+    request=None,
 ) -> Optional[uuid.UUID]:
     """The company whose rules this request may touch (Kolega BR-1).
 
-    An explicit id must name an ACTIVE company (404). Omitted resolves the
-    single active company (409 when several are active). Companies that exist
-    but are all inactive is a 409 — an unattributed rule set is nobody's.
-    A store that cannot answer is a 503. ``None`` is the legacy deployment
-    with no company rows.
+    Thin compatibility wrapper over the SHARED resolver every other
+    entity-scoped router uses (``src.routes._entity_scope``): an explicit id
+    must name an ACTIVE company (404), an omitted one resolves the single
+    active company (409 when several are active or every company is
+    inactive), and ``X-Entity-Id`` is honoured when a request is supplied.
+    ``None`` is the legacy deployment with no company rows — never "every
+    company".
     """
-    from sqlalchemy.exc import OperationalError, ProgrammingError
-
-    from src.services.entity_service import (
-        AmbiguousEntityError,
-        EntityNotFoundError,
-        require_active_entity,
-        resolve_entity_scope,
-    )
-
-    if entity_id is not None:
-        try:
-            await require_active_entity(db, entity_id)
-        except EntityNotFoundError as exc:
-            raise HTTPException(status_code=exc.status_code, detail=exc.message)
-        except Exception as exc:  # noqa: BLE001 — fail closed
-            logger.exception("Bank rule entity lookup failed")
-            raise HTTPException(
-                status_code=503,
-                detail=(
-                    "Entity scope could not be resolved; refusing an "
-                    "unscoped bank-rule request"
-                ),
-            ) from exc
-        return entity_id
-
-    try:
-        scope = await resolve_entity_scope(db)
-    except AmbiguousEntityError as exc:
-        raise HTTPException(status_code=exc.status_code, detail=exc.message)
-    except Exception as exc:  # noqa: BLE001 — fail closed
-        logger.exception("Bank rule entity scope failed")
-        raise HTTPException(
-            status_code=503,
-            detail=(
-                "Entity scope could not be resolved; refusing an unscoped "
-                "bank-rule request"
-            ),
-        ) from exc
-
-    if scope is None:
-        try:
-            rows = (await db.execute(select(Entity.id).limit(1))).scalars().all()
-        except (ProgrammingError, OperationalError):
-            return None
-        except Exception as exc:  # noqa: BLE001 — fail closed
-            logger.exception("Bank rule entity probe failed")
-            raise HTTPException(
-                status_code=503,
-                detail=(
-                    "Entity scope could not be resolved; refusing an "
-                    "unscoped bank-rule request"
-                ),
-            ) from exc
-        if rows:
-            raise HTTPException(
-                status_code=409,
-                detail=(
-                    "No active entity — every company is inactive; an "
-                    "explicit active entity_id is required"
-                ),
-            )
-    return scope
+    return await _resolve_shared_scope(db, entity_id, request)
 
 
 async def _require_account_in_scope(
@@ -162,17 +103,16 @@ async def _require_account_in_scope(
 )
 async def create_rule(
     data: BankRuleCreate,
-    entity_id: Optional[uuid.UUID] = Query(
-        None,
-        description=(
-            "The company whose book the rule belongs to (Kolega BR-1); "
-            "omitted resolves the single active entity"
-        ),
-    ),
+    scope: Optional[uuid.UUID] = Depends(entity_scope),
     db: AsyncSession = Depends(get_db),
 ) -> BankRuleResponse:
-    """Create a new bank rule for auto-categorization, in the caller's book."""
-    scope = await _resolve_scope(db, entity_id)
+    """Create a new bank rule for auto-categorization, in the caller's book.
+
+    The book is the SHARED resolved scope (query id, ``X-Entity-Id`` or the
+    single active company) — never an arbitrary id passed straight to the
+    service.  A body cannot name a company (``BankRuleCreate`` has no such
+    field).
+    """
     return await BankRuleService.create_rule(db, data, entity_id=scope)
 
 
@@ -193,17 +133,15 @@ async def list_rules(
         False,
         description="Include inactive rules",
     ),
-    entity_id: Optional[uuid.UUID] = Query(
-        None,
-        description=(
-            "The company whose rules are listed (Kolega BR-1); omitted "
-            "resolves the single active entity"
-        ),
-    ),
+    scope: Optional[uuid.UUID] = Depends(entity_scope),
     db: AsyncSession = Depends(get_db),
 ) -> list[BankRuleResponse]:
-    """List the caller's company's bank rules ordered by priority."""
-    scope = await _resolve_scope(db, entity_id)
+    """List the caller's company's bank rules ordered by priority.
+
+    Listing is scoped by the shared resolved scope and nothing else: a raw
+    ``entity_id`` is not an authority of its own, and the legacy NULL book
+    lists only NULL-scoped rules (never every company's).
+    """
     return await BankRuleService.list_rules(
         db, include_inactive=include_inactive, entity_id=scope
     )
@@ -224,17 +162,14 @@ async def list_rules(
 async def update_rule(
     rule_id: uuid.UUID,
     data: BankRuleUpdate,
-    entity_id: Optional[uuid.UUID] = Query(
-        None,
-        description=(
-            "The company whose rule is updated (Kolega BR-1); another "
-            "company's rule answers 404"
-        ),
-    ),
+    scope: Optional[uuid.UUID] = Depends(entity_scope),
     db: AsyncSession = Depends(get_db),
 ) -> BankRuleResponse:
-    """Update an existing bank rule (partial update) in the caller's book."""
-    scope = await _resolve_scope(db, entity_id)
+    """Update an existing bank rule (partial update) in the caller's book.
+
+    The rule must belong to exactly the resolved scope; another company's
+    rule answers 404, exactly like a missing one.
+    """
     try:
         return await BankRuleService.update_rule(
             db, rule_id, data, entity_id=scope
@@ -256,17 +191,10 @@ async def update_rule(
 )
 async def delete_rule(
     rule_id: uuid.UUID,
-    entity_id: Optional[uuid.UUID] = Query(
-        None,
-        description=(
-            "The company whose rule is deleted (Kolega BR-1); another "
-            "company's rule answers 404"
-        ),
-    ),
+    scope: Optional[uuid.UUID] = Depends(entity_scope),
     db: AsyncSession = Depends(get_db),
 ) -> None:
-    """Delete a bank rule by ID, scoped to the caller's company."""
-    scope = await _resolve_scope(db, entity_id)
+    """Delete a bank rule by ID, scoped to exactly the caller's company."""
     try:
         await BankRuleService.delete_rule(db, rule_id, entity_id=scope)
     except BankRuleNotFoundError as exc:
@@ -295,14 +223,15 @@ class ApplyRulesRequest(BaseModel):
 )
 async def apply_rules_to_pending(
     data: ApplyRulesRequest,
+    scope: Optional[uuid.UUID] = Depends(entity_scope),
     db: AsyncSession = Depends(get_db),
 ) -> BankRuleApplyResponse:
     """Apply all active rules to uncategorized transactions for a bank account.
 
-    Kolega BR-1: the account must be in the caller's company, and only that
-    company's rules are applied.
+    Kolega BR-1: the account must belong to exactly the resolved company and
+    only that company's rules are applied.  The service bounds the batch
+    (rules × transactions, failed patterns and wall clock).
     """
-    scope = await _resolve_scope(db, None)
     await _require_account_in_scope(db, data.bank_account_id, scope)
     return await BankRuleService.apply_all_pending(db, data.bank_account_id)
 
@@ -321,14 +250,14 @@ async def apply_rules_to_pending(
 )
 async def apply_rules_to_transaction(
     transaction_id: uuid.UUID,
+    scope: Optional[uuid.UUID] = Depends(entity_scope),
     db: AsyncSession = Depends(get_db),
 ) -> dict:
     """Apply matching rules to a single bank transaction.
 
-    Kolega BR-1: the transaction's bank account must be in the caller's
-    company; only that company's rules are considered.
+    Kolega BR-1: the transaction's bank account must belong to exactly the
+    resolved company; only that company's rules are considered.
     """
-    scope = await _resolve_scope(db, None)
     tx = await db.get(BankTransaction, transaction_id)
     if tx is None:
         raise HTTPException(
@@ -360,17 +289,10 @@ async def apply_rules_to_transaction(
     status_code=status.HTTP_200_OK,
 )
 async def load_default_rules(
-    entity_id: Optional[uuid.UUID] = Query(
-        None,
-        description=(
-            "The company whose book the defaults are loaded into (BR-1); "
-            "omitted resolves the single active entity"
-        ),
-    ),
+    scope: Optional[uuid.UUID] = Depends(entity_scope),
     db: AsyncSession = Depends(get_db),
 ) -> BankRuleLoadDefaultsResponse:
     """Load 50+ pre-built categorization rules into the caller's book."""
-    scope = await _resolve_scope(db, entity_id)
     try:
         return await BankRuleService.load_default_rules(db, entity_id=scope)
     except BankRuleServiceError as exc:

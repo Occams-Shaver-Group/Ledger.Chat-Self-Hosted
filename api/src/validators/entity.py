@@ -7,7 +7,7 @@ import uuid
 from datetime import date, datetime
 from typing import Optional
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, EmailStr, Field, field_validator, model_validator
 
 from src.models.entity import (
     VALID_ACCOUNTING_BASES,
@@ -23,6 +23,7 @@ from src.services.jurisdiction_profiles import (
     validate_legal_type,
 )
 from src.validators.bank import BankAccountResponse
+from src.validators.contact import EMAIL_MAX, _check_email_text
 from src.validators.transaction import TransactionResponse
 
 #: The fields whose value is one of a fixed set (F63 adds the last two).
@@ -109,6 +110,21 @@ def _fiscal_year(value: Optional[str], profile: JurisdictionProfile) -> str:
     return _fiscal_year_format(value)
 
 
+def _entity_email(value: Optional[str]) -> Optional[str]:
+    """Normalise/refuse an entity email before :class:`EmailStr` parses it.
+
+    The entity email is the seller contact printed on invoices and used as
+    the sender/contact when an invoice is e-mailed, so it reaches mail
+    headers and documents. A CR/LF or any other control character is a
+    header-injection shape; the rule is the same one the contact email path
+    applies (``_check_email_text``), and a blank value means "no address"
+    (the column is nullable) rather than an invalid empty string.
+    """
+    if isinstance(value, str) and not value.strip():
+        return None
+    return _check_email_text(value)
+
+
 def _jurisdiction(value: str) -> str:
     """Normalise to upper case and require exactly two letters (ISO 3166-1)."""
     normalized = value.strip().upper()
@@ -149,13 +165,20 @@ class EntityCreate(BaseModel):
     # tab and on every invoice. An explicit value stays free text.
     country: Optional[str] = Field(default=None, max_length=100)
     company_number: Optional[str] = Field(default=None, max_length=20)
-    email: Optional[str] = Field(default=None, max_length=255)
+    # The seller contact on invoices and in outbound invoice mail headers:
+    # parsed and header-safe, never free text (CWE-113).
+    email: Optional[EmailStr] = Field(default=None, max_length=EMAIL_MAX)
     phone: Optional[str] = Field(default=None, max_length=50)
 
     @field_validator("framework", "tax_system", "accounting_basis", mode="after")
     @classmethod
     def _valid_choice(cls, v: str, info) -> str:
         return _choice(v, info.field_name)
+
+    @field_validator("email", mode="before")
+    @classmethod
+    def _valid_email(cls, v: Optional[str]) -> Optional[str]:
+        return _entity_email(v)
 
     @field_validator("jurisdiction", mode="after")
     @classmethod
@@ -247,7 +270,8 @@ class EntityUpdate(BaseModel):
     postcode: Optional[str] = Field(default=None, max_length=20)
     country: Optional[str] = Field(default=None, max_length=100)
     company_number: Optional[str] = Field(default=None, max_length=20)
-    email: Optional[str] = Field(default=None, max_length=255)
+    # Same header-safe address rule as CREATE (CWE-113).
+    email: Optional[EmailStr] = Field(default=None, max_length=EMAIL_MAX)
     phone: Optional[str] = Field(default=None, max_length=50)
 
     @field_validator("framework", "tax_system", "accounting_basis", mode="after")
@@ -267,6 +291,11 @@ class EntityUpdate(BaseModel):
         if v is None:
             raise ValueError("jurisdiction cannot be null")
         return _jurisdiction(v)
+
+    @field_validator("email", mode="before")
+    @classmethod
+    def _valid_email(cls, v: Optional[str]) -> Optional[str]:
+        return _entity_email(v)
 
     @field_validator("fiscal_year_start", mode="after")
     @classmethod

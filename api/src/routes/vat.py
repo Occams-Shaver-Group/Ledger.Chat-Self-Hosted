@@ -153,6 +153,13 @@ async def create_period(
     Supports standard, cash, and flat_rate schemes. The period belongs to
     the company that reports it; a repeat of the same company and date
     range is a 409.
+
+    An explicit ``entity_id`` is validated by the service through
+    ``resolve_vat_scope`` → ``require_active_entity``: an unknown or
+    inactive company is a 404, an ambiguous deployment a 409, and a
+    scope-probe failure a 503.  That is the same rule (and the same
+    helper) the other VAT endpoints resolve first; re-resolving it in the
+    route would repeat the lookup without adding a check.
     """
     try:
         return await VatService.create_period(db, data, entity_id=entity_id)

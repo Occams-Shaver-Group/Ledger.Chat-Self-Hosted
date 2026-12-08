@@ -50,6 +50,8 @@ from src.services.migration_verify_service import MigrationVerifyService
 from src.services.opening_item_service import OpeningItemError, OpeningItemService
 from src.services.transaction_service import TransactionService
 from src.validators.migration import (
+    MigrationApprovalRequest,
+    MigrationApprovalResult,
     ApprovalInput,
     CutoverPostingInput,
     MigrationCommitRequest,
@@ -205,11 +207,6 @@ def _approval_digest(
                 if approval is not None
                 else None
             ),
-            "approver_user_id": (
-                str(approval.approver_user_id)
-                if approval is not None and approval.approver_user_id
-                else None
-            ),
         },
     }
     canonical = json.dumps(
@@ -218,28 +215,28 @@ def _approval_digest(
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
-async def _require_independent_approver(
+async def _load_independent_approver(
     db: AsyncSession,
-    approval: ApprovalInput,
+    batch: MigrationBatch,
     user_id: Optional[uuid.UUID],
 ) -> Optional[uuid.UUID]:
-    """Return the authenticated approver, refusing self-approval.
+    """Return the approver recorded by the approval endpoint.
 
-    The approval's ``name`` is self-asserted text; it cannot prove that a
-    second person exists.  When the commit has an actor, the approval must
-    name an ``approver_user_id`` that exists, is active, and is NOT the
-    committer (Kolega MIG-2 four-eyes gate).  An actor-less internal call has
-    no second identity to compare, so it may omit one and keeps the legacy
-    path.
+    The approval is a row-level fact written by a *different* authenticated
+    request (``POST /batches/{id}/approve``).  It is not a name or id in the
+    commit body, so one operator can no longer approve their own cutover by
+    typing another user's id (Kolega MIG-2).
     """
-    approver_id = approval.approver_user_id
     if user_id is None:
-        return approver_id
-    if approver_id is None:
+        # Legacy internal callers predate the approval endpoint; they keep
+        # the old shape and are not the externally reachable commit path.
+        return None
+    approver_id = getattr(batch, "approval_approver_id", None)
+    if not isinstance(approver_id, uuid.UUID):
         raise MigrationBatchError(
             "approval_required",
-            "the cutover approval must name approver_user_id: a cutover is "
-            "approved by a second authenticated user, not by a string.",
+            "this cutover has no recorded approval: a second authenticated "
+            "user must approve the staged batch before it can be committed.",
         )
     if approver_id == user_id:
         raise MigrationBatchError(
@@ -253,7 +250,7 @@ async def _require_independent_approver(
     if approver is None or not getattr(approver, "is_active", False):
         raise MigrationBatchError(
             "approval_required",
-            "the named approver does not exist or is inactive",
+            "the recorded approver no longer exists or is inactive.",
         )
     return approver_id
 
@@ -492,6 +489,75 @@ class MigrationBatchService:
         }
 
     # ------------------------------------------------------------------
+    # Four-eyes approval
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    async def approve_batch(
+        db: AsyncSession,
+        batch_id: uuid.UUID,
+        data: MigrationApprovalRequest,
+        user_id: uuid.UUID,
+        *,
+        entity_id: Optional[uuid.UUID] = None,
+    ) -> MigrationApprovalResult:
+        """Record a second user's approval of a staged batch.
+
+        The row is written only by this authenticated call; commit then
+        verifies the recorded id, its active user and that it differs from
+        the committer. A second approval does not overwrite the first.
+        """
+        batch = await MigrationBatchService._load_for_update(
+            db, batch_id, entity_id=entity_id
+        )
+        if batch is None:
+            raise MigrationBatchError(
+                "not_found",
+                f"migration batch {batch_id} does not exist",
+                status_code=404,
+            )
+        if batch.status not in _COMMITTABLE_STATUSES:
+            raise MigrationBatchError(
+                "invalid_state",
+                f"migration batch {batch_id} has status {batch.status!r}; "
+                "only a staged or failed batch can be approved",
+                status_code=409,
+            )
+        from src.models.user import User
+
+        approver = await db.get(User, user_id)
+        if approver is None or not getattr(approver, "is_active", False):
+            raise MigrationBatchError(
+                "approval_required",
+                "the approving user does not exist or is inactive",
+            )
+        existing = getattr(batch, "approval_approver_id", None)
+        if isinstance(existing, uuid.UUID) and existing != user_id:
+            raise MigrationBatchError(
+                "already_approved",
+                f"migration batch {batch_id} was already approved by "
+                "another user; the recorded approval is not overwritten.",
+                status_code=409,
+            )
+        batch.approval_approver_id = user_id
+        batch.approval_at = datetime.now(timezone.utc)
+        batch.approval_scope = data.scope
+        batch.approval_name = (
+            getattr(approver, "display_name", None)
+            or getattr(approver, "email", None)
+            or str(user_id)
+        )
+        await db.commit()
+        await db.refresh(batch)
+        return MigrationApprovalResult(
+            batch_id=batch.id,
+            approver_user_id=user_id,
+            approver_name=batch.approval_name,
+            scope=batch.approval_scope,
+            approved_at=batch.approval_at,
+        )
+
+    # ------------------------------------------------------------------
     # Commit
     # ------------------------------------------------------------------
 
@@ -553,9 +619,7 @@ class MigrationBatchService:
             data.approval,
             expected_hash=_approval_digest(batch, data),
         )
-        approver_id = await _require_independent_approver(
-            db, approval, user_id
-        )
+        approver_id = await _load_independent_approver(db, batch, user_id)
         await MigrationBatchService._preflight(db, batch, data)
 
         try:
@@ -578,11 +642,17 @@ class MigrationBatchService:
 
             counts = MigrationBatchService._counts(data)
             batch.status = "posted"
-            batch.approval_name = approval.name
-            batch.approval_at = _approved_at(approval)
-            batch.approval_scope = approval.scope
+            # The approval endpoint's recorded identity/scope/time are the
+            # evidence; the commit body's approval is a payload checksum.
+            if not batch.approval_name:
+                batch.approval_name = approval.name
+            if batch.approval_at is None:
+                batch.approval_at = _approved_at(approval)
+            if not batch.approval_scope:
+                batch.approval_scope = approval.scope
             batch.approval_hash = approval.hash
-            batch.approval_approver_id = approver_id
+            if approver_id is not None:
+                batch.approval_approver_id = approver_id
             batch.freeze_proof_hash = (data.freeze_proof_hash or "").strip()
             batch.posted_at = datetime.now(timezone.utc)
             batch.counts = counts

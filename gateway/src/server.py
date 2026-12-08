@@ -175,27 +175,94 @@ MCP_WRITE_TOOLS = {
     for item in os.getenv("MCP_WRITE_TOOLS", "").split(",")
     if item.strip()
 }
-_READ_TOOL_SUFFIXES = (
-    ".list",
-    ".detail",
-    ".preview",
-    ".preview_return",
-    ".status",
-    ".accounts",
-    ".settings",
-    ".run",
-    ".get",
+#: The explicit read-only tool allow-list (review finding aed27f32).
+#:
+#: Authorisation must not be derived from a name suffix: ``.run`` and
+#: ``.preview`` are plausible names for mutating tools (``vat.preview_return``
+#: calculates AND STORES a return, and a future ``recon.run`` would post),
+#: while ``report.run`` is genuinely read-only. The set is the intersection of
+#: this gateway's registry with the API's authoritative ``_READ_ONLY_TOOLS``
+#: in ``api/src/services/tool_executor.py`` — the component that actually
+#: executes the tool. Every name outside it is a write, including a name the
+#: gateway has never seen, so a new registry entry is refused for a read-scope
+#: client rather than silently allowed.
+_READ_ONLY_TOOLS = frozenset(
+    {
+        "coa.list",
+        "coa.detail",
+        "gl.list_transactions",
+        "gl.transaction_detail",
+        "contact.list",
+        "contact.detail",
+        "bank.list_accounts",
+        "bank.transactions",
+        "recon.status",
+        "recon.report",
+        "invoice.list",
+        "invoice.overdue",
+        "vat.transaction_detail",
+        "vat.audit_trail",
+        "report.run",
+        "report.list",
+        "report.trial_balance",
+        "migration.capabilities",
+        "migration.validate",
+        "migration.verify",
+    }
+)
+
+#: Tools that mutate. Kept explicit for auditability and for the error message;
+#: unlisted names are writes too (fail closed).
+_WRITE_TOOLS = frozenset(
+    {
+        "business.set_profile",
+        "coa.add_account",
+        "coa.edit_account",
+        "coa.set_vat_rate",
+        "coa.load_template",
+        "gl.record_expense",
+        "gl.record_income",
+        "gl.record_transfer",
+        "gl.journal_entry",
+        "gl.undo_transaction",
+        "contact.create",
+        "contact.edit",
+        "contact.archive",
+        "bank.import_csv",
+        "bank.import_ofx",
+        "bank.add_account",
+        "bank.categorize",
+        "recon.start",
+        "recon.match",
+        "recon.create_and_match",
+        "invoice.create",
+        "invoice.send",
+        "invoice.mark_paid",
+        "invoice.credit_note",
+        # Calculating a return stores it, whatever the name suggests.
+        "vat.preview_return",
+        "vat.adjustment",
+        "report.schedule",
+        "migration.stage_bundle",
+        "migration.commit",
+        "migration.rollback",
+    }
 )
 
 
 def tool_requires_write(tool_name: str) -> bool:
     """Whether a tool can mutate the ledger or master data.
 
-    Read-shaped names are allow-listed; every other tool is treated as a
-    write. That direction fails closed: a new tool is not silently exposed
-    just because nobody classified it.
+    Only the explicit read-only allow-list is exempt. Anything else — an
+    explicitly mutating tool or a name nobody classified — is a write, so the
+    read-only posture fails closed. Never derive this from the tool's name.
     """
-    return not tool_name.endswith(_READ_TOOL_SUFFIXES)
+    if tool_name in _READ_ONLY_TOOLS:
+        return False
+    if tool_name in _WRITE_TOOLS:
+        return True
+    # Not classified anywhere: treat it as a write (fail closed).
+    return True
 
 
 def tool_is_enabled(tool_name: str, scope: str = "") -> bool:
@@ -328,6 +395,14 @@ async def handle_tools_call(
     if not tool_name:
         return jsonrpc_error(request_id, -32602, "Missing tool name")
 
+    registry = get_registry()
+    endpoint_info = registry.get_endpoint(tool_name)
+
+    if not endpoint_info:
+        # Unknown names are denied here, before the write/read gate: they are
+        # never forwarded to the API, whatever scope the caller holds.
+        return jsonrpc_error(request_id, -32601, f"Unknown tool: {tool_name}")
+
     if not tool_is_enabled(tool_name, _MCP_SCOPE.get()):
         return jsonrpc_error(
             request_id,
@@ -338,12 +413,6 @@ async def handle_tools_call(
                 "MCP_WRITE_TOOLS) to enable write tools."
             ),
         )
-
-    registry = get_registry()
-    endpoint_info = registry.get_endpoint(tool_name)
-
-    if not endpoint_info:
-        return jsonrpc_error(request_id, -32601, f"Unknown tool: {tool_name}")
 
     try:
         result = await proxy_to_api(tool_name, endpoint_info, arguments)

@@ -33,7 +33,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Optional
 
-from sqlalchemy import select, func
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -43,7 +43,10 @@ from src.models.approval import (
     ApprovalSettings,
     ApprovalStep,
 )
+from src.models.invoice import Invoice
+from src.models.transaction import Transaction
 from src.models.user import User
+from src.models.vat import VatReturn
 from src.validators.approval import (
     ApprovalCreate,
     ApprovalResponse,
@@ -399,6 +402,54 @@ class ApprovalService:
             raise LinkedEntityNotFoundError(kind, ident)
 
     @staticmethod
+    def _book_scope(entity_id: Optional[uuid.UUID]):
+        """SQL predicate: the approval requests that belong to one book.
+
+        ``ApprovalRequest`` has no company column of its own, so the book is
+        derived from the row the request approves: a transaction, invoice or
+        VAT return whose ``entity_id`` is the resolved scope. ``None`` is the
+        legacy NULL book (``entity_id IS NULL``), never "every company" — an
+        unreadable or omitted scope must never widen the queue to the whole
+        deployment. A request that names no linked row at all belongs to no
+        company, so it is part of the legacy book only.
+
+        The caller's listing must use this in SQL: a request from another
+        company is hidden, not refused, so the response never confirms that
+        an id exists elsewhere.
+        """
+        if entity_id is None:
+            tx_scope = Transaction.entity_id.is_(None)
+            invoice_scope = Invoice.entity_id.is_(None)
+            vat_scope = VatReturn.entity_id.is_(None)
+        else:
+            tx_scope = Transaction.entity_id == entity_id
+            invoice_scope = Invoice.entity_id == entity_id
+            vat_scope = VatReturn.entity_id == entity_id
+
+        conditions = [
+            ApprovalRequest.transaction_id.in_(
+                select(Transaction.id).where(tx_scope)
+            ),
+            ApprovalRequest.invoice_id.in_(
+                select(Invoice.id).where(invoice_scope)
+            ),
+            ApprovalRequest.vat_return_id.in_(
+                select(VatReturn.id).where(vat_scope)
+            ),
+        ]
+        if entity_id is None:
+            # An unlinked request (a caller-stated threshold) has no company:
+            # it is legacy-book data, never a scoped company's.
+            conditions.append(
+                and_(
+                    ApprovalRequest.transaction_id.is_(None),
+                    ApprovalRequest.invoice_id.is_(None),
+                    ApprovalRequest.vat_return_id.is_(None),
+                )
+            )
+        return or_(*conditions)
+
+    @staticmethod
     async def linked_amount(
         db: AsyncSession,
         data: ApprovalCreate,
@@ -674,11 +725,18 @@ class ApprovalService:
     async def get_pending_approvals(
         db: AsyncSession,
         user_id: uuid.UUID,
+        *,
+        entity_id: Optional[uuid.UUID] = None,
     ) -> list[ApprovalResponse]:
         """Get all pending approval requests awaiting this user's approval.
 
         Returns requests where the current_level step is pending and the
         user's role is allowed for that level.
+
+        ``entity_id`` is the caller's resolved company (round-5 finding
+        54544a8c): the queue is scoped to that book, so a bookkeeper in one
+        company is never shown the pending payments of another. ``None`` is
+        the legacy NULL book, never "every company".
         """
         # Get user role
         user_stmt = select(User).where(User.id == user_id)
@@ -689,10 +747,13 @@ class ApprovalService:
 
         user_role = user.role
 
-        # Load all pending requests with their steps
+        # Load all pending requests of this book with their steps
         stmt = (
             select(ApprovalRequest)
-            .where(ApprovalRequest.status == "pending")
+            .where(
+                ApprovalRequest.status == "pending",
+                ApprovalService._book_scope(entity_id),
+            )
             .options(selectinload(ApprovalRequest.steps))
             .order_by(ApprovalRequest.created_at.desc())
         )
@@ -1033,10 +1094,20 @@ class ApprovalService:
         status_filter: Optional[str] = None,
         limit: int = 50,
         offset: int = 0,
+        entity_id: Optional[uuid.UUID] = None,
     ) -> tuple[list[ApprovalResponse], int]:
-        """List all approval requests with optional status filter."""
+        """List the approval requests of one book, with an optional status filter.
+
+        ``entity_id`` is the caller's resolved company (round-5 finding
+        54544a8c). Requests are scoped by the row they approve — a
+        transaction, invoice or VAT return in that book — because the request
+        row itself carries no company column. ``None`` is the legacy NULL
+        book, never "every company"; another company's requests are hidden,
+        so the listing cannot be used to discover their ids.
+        """
         stmt = (
             select(ApprovalRequest)
+            .where(ApprovalService._book_scope(entity_id))
             .options(selectinload(ApprovalRequest.steps))
         )
 

@@ -613,6 +613,39 @@ class MigrationCommitRequest(BaseModel):
         return cleaned
 
 
+class MigrationApprovalRequest(BaseModel):
+    """A second user's authenticated approval of a staged batch.
+
+    The approval is recorded on the batch row by the service; the committer
+    then presents the batch id, not a self-asserted approver id.
+    """
+
+    scope: str = Field(
+        ...,
+        min_length=1,
+        max_length=2000,
+        description="What the approver reviewed (batch, cutover date, source)",
+    )
+
+    @field_validator("scope")
+    @classmethod
+    def _strip_scope(cls, value: str) -> str:
+        cleaned = (value or "").strip()
+        if not cleaned:
+            raise ValueError("scope must not be blank")
+        return cleaned
+
+
+class MigrationApprovalResult(BaseModel):
+    """The recorded four-eyes approval."""
+
+    batch_id: uuid.UUID
+    approver_user_id: uuid.UUID
+    approver_name: str
+    scope: str
+    approved_at: datetime
+
+
 class MigrationRollbackRequest(BaseModel):
     """Ask for a posted batch to be reversed and its items voided."""
 

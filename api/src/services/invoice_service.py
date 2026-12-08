@@ -9,7 +9,8 @@ from datetime import date, datetime, timezone, timedelta
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Optional
 
-from sqlalchemy import Integer, cast, func, inspect as sa_inspect, or_, select, update
+from sqlalchemy import Integer, cast, func, or_, select, text, update
+from sqlalchemy import inspect as sa_inspect
 from sqlalchemy.exc import OperationalError, ProgrammingError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -57,6 +58,16 @@ if TYPE_CHECKING:  # imported lazily at runtime to keep model loading light
     from src.validators.transaction import PostingCreate
 
 logger = logging.getLogger(__name__)
+
+#: Base key for the transaction-scoped advisory lock that serialises
+#: INV-/CN-YYYY-NNNN allocation. The year is added, so each calendar year has
+#: its own key (both sequences reset yearly). It sits well clear of
+#: ``TransactionService.JE_REFERENCE_LOCK_KEY``'s range: that base plus a year
+#: would otherwise equal this base plus the PREVIOUS year, so an invoice
+#: approval could queue behind an unrelated journal posting. Like the JE key
+#: it must never change, or deployments sharing one PostgreSQL cluster would
+#: stop excluding each other.
+INVOICE_REFERENCE_LOCK_KEY = 7_431_100_000
 
 
 # ---------------------------------------------------------------------------
@@ -413,6 +424,39 @@ class InvoiceService:
     # ------------------------------------------------------------------
 
     @staticmethod
+    async def _serialise_reference_allocation(
+        db: AsyncSession,
+        year: int,
+    ) -> None:
+        """Serialise MAX+1 invoice/credit-note allocation across callers.
+
+        The approval path locks only its own invoice row, so two approvals
+        (or an approval and a preview) both read the same highest reference
+        and both compute the same next number; the unique index then turns
+        the race into an IntegrityError 500 for the loser (or, without it,
+        into two documents sharing a statutory number).
+
+        A transaction-scoped advisory lock closes the window: every allocator
+        takes the same per-year key BEFORE reading MAX, and the read-then-
+        insert stays atomic until COMMIT/ROLLBACK — exactly the mechanism
+        :meth:`TransactionService._serialise_je_reference_allocation` uses for
+        JE references. The key is per year because the numbering sequence
+        resets each calendar year.
+
+        Only PostgreSQL needs (and supports) this: SQLite serialises writers
+        at the database level and is not a production backend, while every
+        other dialect keeps the unique index as its backstop.
+        """
+        bind = getattr(db, "bind", None)
+        dialect_name = getattr(getattr(bind, "dialect", None), "name", None)
+        if dialect_name != "postgresql":
+            return
+        await db.execute(
+            text("SELECT pg_advisory_xact_lock(:key)"),
+            {"key": INVOICE_REFERENCE_LOCK_KEY + year},
+        )
+
+    @staticmethod
     async def _generate_inv_reference(db: AsyncSession, issue_date: date) -> str:
         """Generate the next INV-YYYY-NNNN reference for the given year.
 
@@ -427,8 +471,12 @@ class InvoiceService:
         0002 is live, the next approval takes 0003), while rejecting the
         HIGHEST-numbered draft releases the top of the sequence and the next
         approval reuses that number. Both behaviours are pinned by test.
+
+        The MAX read is preceded by the per-year allocation lock, so two
+        concurrent approvals cannot allocate the same reference.
         """
         year = issue_date.year
+        await InvoiceService._serialise_reference_allocation(db, year)
         prefix = f"INV-{year}-"
 
         suffix = cast(func.substr(Invoice.reference, len(prefix) + 1), Integer)
@@ -448,23 +496,32 @@ class InvoiceService:
         proposal is the same MAX+1 the approval path will run, never a
         parallel rule that could drift from it. Nothing is written and no
         number is reserved, so two drafts can be shown the same one and the
-        first approved takes it.
+        first approved takes it. Delegating also takes the per-year
+        allocation lock for the rest of this transaction — a transaction-
+        scoped lock, not a reservation, released on commit/rollback.
         """
         return await InvoiceService._generate_inv_reference(db, issue_date)
 
     @staticmethod
     async def _generate_cn_reference(db: AsyncSession) -> str:
-        """Generate the next CN-YYYY-NNNN reference for the current year."""
+        """Generate the next CN-YYYY-NNNN reference for the current year.
+
+        Highest live reference + 1, like invoices: ``count + 1`` reused a live
+        number as soon as a row had been deleted or the year held a gap. The
+        MAX read is serialised by the same per-year allocation lock.
+        """
         year = datetime.now(timezone.utc).year
+        await InvoiceService._serialise_reference_allocation(db, year)
         prefix = f"CN-{year}-"
 
-        stmt = select(func.count()).where(
-            CreditNote.reference.like(f"CN-{year}-%")
+        suffix = cast(func.substr(CreditNote.reference, len(prefix) + 1), Integer)
+        stmt = select(func.coalesce(func.max(suffix), 0)).where(
+            CreditNote.reference.like(f"{prefix}%")
         )
         result = await db.execute(stmt)
-        count = result.scalar_one() + 1
+        highest = result.scalar_one()
 
-        return f"{prefix}{count:04d}"
+        return f"{prefix}{int(highest) + 1:04d}"
 
     # ------------------------------------------------------------------
     # Tax system: which rate a line carries (F63-4 C)
@@ -2273,15 +2330,27 @@ class InvoiceService:
     async def get_settlement(
         db: AsyncSession,
         invoice_id: uuid.UUID,
+        *,
+        entity_id: Optional[uuid.UUID] = None,
     ) -> Optional[InvoiceSettlementResponse]:
-        """The stored allocation for an invoice, or None (F64-3b)."""
-        settlement = (
-            await db.execute(
-                select(InvoiceSettlement).where(
-                    InvoiceSettlement.invoice_id == invoice_id
-                )
-            )
-        ).scalar_one_or_none()
+        """The stored allocation for an invoice, or None (F64-3b).
+
+        ``entity_id`` is the request's resolved book scope: the settlement is
+        read only through an invoice stamped with that company, so a foreign
+        allocation answers ``None`` — the route's 404, exactly like an
+        invoice with no settlement or a missing invoice. The invoice is the
+        owner; the row's own ``entity_id`` is nullable legacy data and never
+        proves ownership. ``None`` keeps the historic unscoped read for the
+        legacy/single-company caller.
+        """
+        stmt = select(InvoiceSettlement).where(
+            InvoiceSettlement.invoice_id == invoice_id
+        )
+        if entity_id is not None:
+            stmt = stmt.join(
+                Invoice, Invoice.id == InvoiceSettlement.invoice_id
+            ).where(Invoice.entity_id == entity_id)
+        settlement = (await db.execute(stmt)).scalar_one_or_none()
         if not isinstance(settlement, InvoiceSettlement):
             return None
         return _settlement_to_response(settlement)
@@ -2291,6 +2360,8 @@ class InvoiceService:
         db: AsyncSession,
         invoice_id: uuid.UUID,
         data: InvoiceSettle,
+        *,
+        entity_id: Optional[uuid.UUID] = None,
     ) -> InvoiceSettlementResponse:
         """Settle a foreign invoice in full and post the realised difference.
 
@@ -2304,6 +2375,12 @@ class InvoiceService:
         The receipt posts directly, like mark-as-paid: it records a base cash
         fact the bank already made. The DOCUMENT passed the approval gate when
         it was approved; this entry only clears the receivable it created.
+
+        ``entity_id`` is the request's resolved book scope. A row stamped with
+        another company raises the SAME :class:`InvoiceNotFoundError` a missing
+        id does — the caller learns nothing about a foreign invoice and cannot
+        post a receipt against it. ``None`` keeps the legacy unscoped call for
+        a deployment or direct caller with no company scope.
         """
         from src.models.entity import Entity
         from src.models.transaction import Transaction
@@ -2317,15 +2394,24 @@ class InvoiceService:
 
         from sqlalchemy.exc import IntegrityError
 
+        # The ownership predicate rides on the locking SELECT, so a foreign
+        # row is never locked; the compare below is the same invariant
+        # ``EInvoiceService.load`` keeps (a stubbed session cannot slip a
+        # foreign row through the predicate).
+        invoice_stmt = select(Invoice).where(Invoice.id == invoice_id)
+        if entity_id is not None:
+            invoice_stmt = invoice_stmt.where(Invoice.entity_id == entity_id)
         invoice = (
             await db.execute(
-                select(Invoice)
-                .where(Invoice.id == invoice_id)
-                .options(selectinload(Invoice.lines))
-                .with_for_update()
+                invoice_stmt.options(selectinload(Invoice.lines)).with_for_update()
             )
         ).scalar_one_or_none()
         if invoice is None:
+            raise InvoiceNotFoundError(str(invoice_id))
+        if entity_id is not None and invoice.entity_id != entity_id:
+            # Same typed not-found as a missing invoice: never a 403 that
+            # confirms the foreign row exists (and never a settlement journal
+            # against another company's receivable).
             raise InvoiceNotFoundError(str(invoice_id))
 
         if invoice.status == "cancelled":
@@ -2384,7 +2470,7 @@ class InvoiceService:
                 error_type="invoice_not_approved",
             )
 
-        entity_id = await InvoiceService._invoice_entity_scope(db, invoice)
+        owner_entity_id = await InvoiceService._invoice_entity_scope(db, invoice)
         journal = await db.get(
             Transaction,
             invoice.transaction_id,
@@ -2439,7 +2525,7 @@ class InvoiceService:
             )
 
         bank = await CoaService.get_account_by_code(
-            db, data.bank_account_code.strip(), entity_id=entity_id
+            db, data.bank_account_code.strip(), entity_id=owner_entity_id
         )
         if bank is None or bank.category != "Asset" or bank.type != "Bank":
             raise InvoiceServiceError(
@@ -2451,7 +2537,7 @@ class InvoiceService:
             )
 
         ar_account = await CoaService.get_account_by_code(
-            db, "1100", entity_id=entity_id
+            db, "1100", entity_id=owner_entity_id
         )
         ar_base = 0
         if ar_account is not None:
@@ -2473,7 +2559,7 @@ class InvoiceService:
         fx_account = None
         if difference > 0:
             fx_account = await CoaService.get_account_by_code(
-                db, "4900", entity_id=entity_id
+                db, "4900", entity_id=owner_entity_id
             )
             if fx_account is None:
                 raise InvoiceServiceError(
@@ -2493,7 +2579,7 @@ class InvoiceService:
                 )
         elif difference < 0:
             fx_account = await CoaService.get_account_by_code(
-                db, "5900", entity_id=entity_id
+                db, "5900", entity_id=owner_entity_id
             )
             if fx_account is None:
                 raise InvoiceServiceError(
@@ -2542,7 +2628,7 @@ class InvoiceService:
                 )
             )
 
-        entity = await db.get(Entity, entity_id) if entity_id is not None else None
+        entity = await db.get(Entity, owner_entity_id) if owner_entity_id is not None else None
         stored = getattr(entity, "currency", None) if entity is not None else None
         base_currency = (
             journal.base_currency
@@ -2562,7 +2648,7 @@ class InvoiceService:
                     postings=postings,
                     idempotency_key=idempotency_key,
                 ),
-                entity_id=entity_id,
+                entity_id=owner_entity_id,
                 document_total=amount_base,
             )
         except IdempotencyConflictError as exc:
@@ -2624,7 +2710,7 @@ class InvoiceService:
 
             try:
                 await TransactionService.post_transaction(
-                    db, receipt.id, entity_id=entity_id
+                    db, receipt.id, entity_id=owner_entity_id
                 )
             except TransactionNotDraftError:
                 # The concurrent caller posted it first; that is the state
@@ -2634,7 +2720,7 @@ class InvoiceService:
         settlement = InvoiceSettlement(
             invoice_id=invoice.id,
             transaction_id=receipt.id,
-            entity_id=entity_id,
+            entity_id=owner_entity_id,
             amount_base=amount_base,
             ar_base=ar_base,
             fx_difference=difference,

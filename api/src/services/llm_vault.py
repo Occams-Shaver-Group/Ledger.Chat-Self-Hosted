@@ -21,6 +21,8 @@ Limits inherited from Katra's capability core, not configurable here:
 * the upstream call is aborted by Katra after 30 s, so a slower generation
   surfaces as a blocked reason (``timeout``), not a successful response;
 * only port 443 over https, public hostnames only (SSRF guard);
+* a public provider URL must be https — plaintext http is allowed only for
+  loopback/private/local endpoints the operator configured explicitly;
 * the response body is capped at 5 MB.
 
 Because of the 30 s ceiling the client timeout here is widened to
@@ -273,6 +275,18 @@ def validate_public_destination(url: str) -> None:
     if is_local_host(candidate):
         return
 
+    # A public provider must be reached over TLS: the direct mode sends the
+    # provider key as ``Authorization: Bearer`` itself, so an ``http://``
+    # destination would put the key on the wire in cleartext (round-5
+    # finding 4e40e425).  Loopback/private/local endpoints above are the
+    # operator's explicit start-up configuration and keep http.
+    if parsed.scheme != "https":
+        raise LLMTransportError(
+            "LLM API URL must use https for a public host; plaintext http "
+            "would expose the provider key. Use https, or configure a "
+            "loopback/private host for an explicitly local provider."
+        )
+
     host = parsed.hostname.lower().rstrip(".")
     if not host.isascii():
         try:
@@ -326,7 +340,16 @@ class _PinnedAsyncTransport(httpx.AsyncBaseTransport):
             raise LLMTransportError(
                 f"LLM API URL must use http or https (got {url.scheme!r})"
             )
-        if is_local_host(str(url)):
+        local = is_local_host(str(url))
+        # The same TLS rule as ``validate_public_destination``: a request
+        # built by a caller that skipped the use-time guard must not carry
+        # the provider key to a public ``http://`` host in cleartext.
+        if url.scheme == "http" and not local:
+            raise LLMTransportError(
+                "LLM API URL must use https for a public host; plaintext "
+                "http would expose the provider key"
+            )
+        if local:
             return await self._inner.handle_async_request(request)
         host = (url.host or "").lower().rstrip(".")
         if not host:

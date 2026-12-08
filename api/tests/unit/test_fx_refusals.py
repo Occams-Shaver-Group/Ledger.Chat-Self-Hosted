@@ -96,12 +96,13 @@ async def test_a_bad_transaction_rate_is_refused_by_name(monkeypatch) -> None:
         TransactionService, "_validate_accounts", AsyncMock(return_value=None)
     )
 
+    # The schema is the first boundary: a rate that is not a positive,
+    # finite decimal is refused before the service sees it.
+    from pydantic import ValidationError
+
     for bad in ("0", "-1", "junk", "1.123456789"):
-        with pytest.raises(TransactionServiceError) as raised:
-            await TransactionService.create_transaction(
-                db, _transaction("EUR", bad), entity_id=entity.id
-            )
-        assert raised.value.error_type == "fx_rate_invalid"
+        with pytest.raises(ValidationError):
+            _transaction("EUR", bad)
     db.add.assert_not_called()
 
 
