@@ -32,7 +32,10 @@ COPY . .
 # database, not the filesystem.
 RUN chmod +x docker-entrypoint.sh \
     && adduser --disabled-password --gecos "" --uid 10001 app \
-    && chown -R app:app /app
+    && chown -R app:app /app \
+    # LLM_CONFIG_PATH (F33) keeps the Settings-saved provider and JEV keys
+    # across restarts; the named volume inherits this directory's ownership.
+    && mkdir -p /data && chown app:app /data
 
 EXPOSE 8000
 

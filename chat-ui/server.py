@@ -1027,6 +1027,184 @@ async def update_llm_config(data: dict):
     return {"status": "ok", "config": config}
 
 
+# ---------------------------------------------------------------------------
+# JEV (safety model) configuration — the same private file as the main LLM
+# ---------------------------------------------------------------------------
+
+#: The only fields this proxy forwards. Anything else in the browser's body
+#: is dropped so a typo cannot grow into an API surface.
+_JEV_CONFIG_FIELDS = (
+    "jev_api_url",
+    "jev_model",
+    "jev_api_key",
+    "clear_jev_api_key",
+)
+
+
+def _upstream_error_message(data, fallback: str) -> str:
+    """The human-readable reason in an upstream error body, or ``fallback``.
+
+    FastAPI answers validation errors as ``{"detail": "..."}`` (or a list of
+    field errors); chat-ui maps either to one line the Settings modal can
+    show.  The body never carries the key.
+    """
+    if isinstance(data, dict):
+        detail = data.get("detail")
+        if detail is None:
+            detail = data.get("message")
+        if isinstance(detail, str) and detail:
+            return detail
+        if isinstance(detail, dict):
+            message = detail.get("message") or detail.get("type")
+            if isinstance(message, str) and message:
+                return message
+        message = data.get("message")
+        if isinstance(message, str) and message:
+            return message
+    return fallback
+
+
+@app.get("/api/jev-config")
+async def get_jev_config():
+    """The accounting API's JEV view (key already masked upstream).
+
+    Owner/admin only, and never served in sandbox mode: the endpoint names
+    the safety provider and tells a visitor whether a key exists.  A failed
+    read is reported as one, not as an empty configuration.
+    """
+    if _sandbox_mode():
+        return _sandbox_read_only()
+    refusal = await _require_admin()
+    if refusal is not None:
+        return refusal
+    try:
+        client = _get_upstream_client()
+        resp = await client.get(
+            f"{API_BASE_URL}/api/v1/chat/llm-config",
+            headers=_session_auth_headers(),
+        )
+    except httpx.HTTPError:
+        return JSONResponse(
+            status_code=502,
+            content={
+                "status": "error",
+                "type": "upstream_unreachable",
+                "message": "The accounting API is unreachable.",
+            },
+        )
+    try:
+        data = resp.json()
+    except ValueError:
+        data = None
+    if resp.status_code != 200:
+        status = resp.status_code if 400 <= resp.status_code < 600 else 502
+        return JSONResponse(
+            status_code=status,
+            content={
+                "status": "error",
+                "type": "upstream_error",
+                "message": _upstream_error_message(
+                    data, "The accounting API refused the JEV configuration."
+                ),
+            },
+        )
+    jev = data.get("jev") if isinstance(data, dict) else None
+    if not isinstance(jev, dict):
+        return JSONResponse(
+            status_code=502,
+            content={
+                "status": "error",
+                "type": "invalid_upstream_response",
+                "message": "The accounting API did not return a JEV configuration.",
+            },
+        )
+    return jev
+
+
+@app.post("/api/jev-config")
+async def update_jev_config(data: dict):
+    """Forward the JEV fields to the API; surface its refusal.
+
+    Only the four JEV fields travel, with the signed-in administrator's
+    bearer token.  A validation failure (422) or transport failure (502) is
+    returned as an error body — the page must never report "Saved" for a push
+    the API rejected.
+    """
+    if _sandbox_mode():
+        return _sandbox_read_only()
+    refusal = await _require_admin()
+    if refusal is not None:
+        return refusal
+    push = {field: data[field] for field in _JEV_CONFIG_FIELDS if field in data}
+    if "clear_jev_api_key" in push:
+        push["clear_jev_api_key"] = bool(push["clear_jev_api_key"])
+    for field in ("jev_api_url", "jev_model", "jev_api_key"):
+        if field in push and not isinstance(push[field], str):
+            return JSONResponse(
+                status_code=422,
+                content={
+                    "status": "error",
+                    "type": "invalid_jev_config",
+                    "message": f"{field} must be a string",
+                },
+            )
+    try:
+        client = _get_upstream_client()
+        resp = await client.post(
+            f"{API_BASE_URL}/api/v1/chat/llm-config",
+            json=push,
+            headers=_session_auth_headers(),
+        )
+    except httpx.HTTPError:
+        return JSONResponse(
+            status_code=502,
+            content={
+                "status": "error",
+                "type": "upstream_unreachable",
+                "message": "The accounting API is unreachable; JEV settings were not saved.",
+            },
+        )
+    try:
+        payload = resp.json()
+    except ValueError:
+        payload = None
+    if resp.status_code == 422:
+        return JSONResponse(
+            status_code=422,
+            content={
+                "status": "error",
+                "type": "invalid_jev_config",
+                "message": _upstream_error_message(
+                    payload, "The accounting API refused the JEV configuration."
+                ),
+            },
+        )
+    if resp.status_code != 200:
+        status = resp.status_code if 400 <= resp.status_code < 600 else 502
+        return JSONResponse(
+            status_code=status,
+            content={
+                "status": "error",
+                "type": "upstream_error",
+                "message": _upstream_error_message(
+                    payload, "The accounting API could not save the JEV configuration."
+                ),
+            },
+        )
+    config = payload.get("config") if isinstance(payload, dict) else None
+    jev = config.get("jev") if isinstance(config, dict) else None
+    if not isinstance(jev, dict):
+        return JSONResponse(
+            status_code=502,
+            content={
+                "status": "error",
+                "type": "invalid_upstream_response",
+                "message": "The accounting API did not return a JEV configuration.",
+            },
+        )
+    return {"status": "ok", "jev": jev}
+
+
 #: Hosts refused even when an operator allow-lists them: cloud metadata
 #: services hand out credentials for the host itself, never an accounting API.
 _ALWAYS_BLOCKED_HOSTS = {"169.254.169.254", "metadata.google.internal"}

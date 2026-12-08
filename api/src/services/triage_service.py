@@ -31,13 +31,13 @@ broker, such as the public sandbox VM.
 from __future__ import annotations
 
 import json
-import os
 import re
 from dataclasses import dataclass
 from typing import Any, Optional
 
 import httpx
 
+from src.services import llm_config
 from src.services.egress_policy import external_egress_disabled
 from src.services.vault_capability import CapabilityError, capability_configured, post_json
 
@@ -46,12 +46,27 @@ PREFIX = "JEV"
 
 #: A direct provider key for deployments that cannot reach the capability
 #: broker (the public sandbox VM cannot reach thebrick's tailnet broker).
-#: When set it takes precedence; the key is read from the environment and is
-#: never logged.
+#: When set it takes precedence; the key can come from Settings (the same
+#: private file as the main LLM) or the environment and is never logged.
 DIRECT_KEY_ENV = "JEV_API_KEY"
 
-DECISIONS_URL = "https://openrouter.ai/api/alpha/decisions"
-MODEL = "~typesafe/jev-latest"
+#: The historical default.  The live values are read from ``llm_config`` so a
+#: Settings save (URL, model, key) takes effect without a restart.
+DECISIONS_URL = llm_config.DEFAULT_JEV_API_URL
+DEFAULT_MODEL = llm_config.DEFAULT_JEV_MODEL
+
+
+def __getattr__(name: str) -> str:
+    """Keep ``triage_service.MODEL`` live for the chat gate.
+
+    ``chat_gate_service`` builds its payloads with ``triage_service.MODEL``.
+    That module is outside this contract's scope, but a saved JEV model must
+    take effect there too, so the attribute resolves to the live config
+    rather than a copy captured at import time.
+    """
+    if name == "MODEL":
+        return llm_config.get_jev_model()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 #: Above this, the report is quarantined and nothing leaves the app.
 QUARANTINE_AT = 0.75
@@ -98,11 +113,18 @@ class JevUnavailable(RuntimeError):
 
 
 def _direct_key() -> str:
-    return (os.getenv(DIRECT_KEY_ENV) or "").strip()
+    """The direct JEV key: a saved one wins, then ``JEV_API_KEY``."""
+    return llm_config.get_jev_api_key()
 
 
 def configured() -> bool:
-    """True when JEV could actually be asked."""
+    """True when JEV could actually be asked.
+
+    A direct key (saved in Settings or supplied by the environment) or the
+    capability broker is enough, but external egress must be enabled: with
+    ``DISABLE_EXTERNAL_EGRESS=true`` the gate fails closed even when a key is
+    present.
+    """
     return not external_egress_disabled() and (
         bool(_direct_key()) or capability_configured(PREFIX)
     )
@@ -170,11 +192,14 @@ def _question() -> dict[str, Any]:
     }
 
 
-async def _post_direct(key: str, payload: dict[str, Any]) -> tuple[int, str]:
+async def _post_direct(
+    url: str, key: str, payload: dict[str, Any]
+) -> tuple[int, str]:
     """Call JEV directly with a provider key, bypassing the broker.
 
     Only deployments that cannot reach the capability broker use this path.
-    The key goes in the Authorization header and is never logged.
+    The URL and key are the live Settings values; the key goes in the
+    Authorization header and is never logged.
     """
     headers = {
         "Authorization": f"Bearer {key}",
@@ -184,7 +209,7 @@ async def _post_direct(key: str, payload: dict[str, Any]) -> tuple[int, str]:
     }
     try:
         async with httpx.AsyncClient(timeout=30.0) as client:
-            response = await client.post(DECISIONS_URL, json=payload, headers=headers)
+            response = await client.post(url, json=payload, headers=headers)
     except httpx.HTTPError as exc:
         raise JevUnavailable(
             f"JEV direct call failed ({exc.__class__.__name__})"
@@ -205,10 +230,11 @@ async def ask_jev(
         raise CapabilityError(
             "external egress disabled (DISABLE_EXTERNAL_EGRESS=true)"
         )
+    url = llm_config.get_jev_api_url()
     key = _direct_key()
     if key:
-        return await _post_direct(key, payload)
-    return await post_json(DECISIONS_URL, payload, prefix=PREFIX, timeout=timeout)
+        return await _post_direct(url, key, payload)
+    return await post_json(url, payload, prefix=PREFIX, timeout=timeout)
 
 
 async def triage(
@@ -247,7 +273,11 @@ async def triage(
             note="JEV is not configured; nothing is published untriaged",
         )
 
-    payload = {"model": MODEL, "state": _state(notes, context), "questions": _question()}
+    payload = {
+        "model": llm_config.get_jev_model(),
+        "state": _state(notes, context),
+        "questions": _question(),
+    }
     try:
         status, body = await ask_jev(payload)
     except (CapabilityError, JevUnavailable) as exc:

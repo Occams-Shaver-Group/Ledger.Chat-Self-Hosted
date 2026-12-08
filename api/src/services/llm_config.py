@@ -172,6 +172,31 @@ def validate_api_url(raw: str) -> str:
     return url
 
 
+def validate_jev_model(raw: str) -> str:
+    """Refuse a JEV model name that is not one bounded token.
+
+    The model name is sent verbatim to the provider, so it may not carry
+    whitespace or control characters (a newline would split a header or a
+    line-oriented protocol), and it is bounded so a save cannot fill the
+    config file with arbitrary text.
+
+    Raises:
+        InvalidLLMConfig: the model is not a bounded, single-token string.
+    """
+    if not isinstance(raw, str):
+        raise InvalidLLMConfig("jev_model must be a string")
+    model = raw.strip()
+    if not model:
+        raise InvalidLLMConfig("jev_model must not be empty")
+    if len(model) > JEV_MODEL_MAX:
+        raise InvalidLLMConfig("jev_model is too long")
+    if _CONTROL_OR_SPACE.search(model):
+        raise InvalidLLMConfig(
+            "jev_model must not contain whitespace or control characters"
+        )
+    return model
+
+
 _lock = threading.Lock()
 _config: dict[str, str] = {
     "api_url": os.getenv(
@@ -182,6 +207,29 @@ _config: dict[str, str] = {
 }
 
 _FIELDS = ("api_url", "model", "api_key")
+
+#: JEV (TypeSafe's safety model) is configured the same way as the main LLM:
+#: environment defaults, a saved value in the same private file, and a live
+#: getter so a Settings save takes effect without a restart.  The broker
+#: (``JEV_VAULT_URL`` + ``JEV_VAULT_SECRET_ID``) is only a fallback — a stored
+#: or environment key always wins over it.
+DEFAULT_JEV_API_URL = "https://openrouter.ai/api/alpha/decisions"
+DEFAULT_JEV_MODEL = "~typesafe/jev-latest"
+JEV_MODEL_MAX = 200
+
+_JEV_FIELDS = ("api_url", "model", "api_key")
+
+_jev_config: dict[str, str] = {
+    "api_url": os.getenv("JEV_API_URL", DEFAULT_JEV_API_URL),
+    "model": os.getenv("JEV_MODEL", DEFAULT_JEV_MODEL),
+    "api_key": (os.getenv("JEV_API_KEY") or "").strip(),
+}
+
+#: ``settings`` when the key came from the config file (or an explicit save),
+#: otherwise empty.  When no stored key exists the environment is consulted
+#: live, so clearing a saved key falls back to ``JEV_API_KEY`` if the
+#: deployment sets one, and to the broker (or none) if it does not.
+_jev_key_origin: str = "environment" if _jev_config["api_key"] else ""
 
 #: The file holds the provider key in direct mode; it must never be readable by
 #: another process merely because the deployment forgot to set a umask (M35).
@@ -216,7 +264,30 @@ def _write_private(path: Path, text: str) -> None:
             logger.warning("LLM config file mode not set (%s): %s", path, exc)
 
 
+def _persisted_config() -> dict[str, str]:
+    """The full flat map written to ``LLM_CONFIG_PATH`` (call under the lock).
+
+    Main-LLM and JEV values share one private file, so either save rewrites a
+    complete snapshot: a model-only save must not drop the saved JEV key.
+
+    The JEV key is persisted ONLY when it was saved here.  An environment key
+    is the deployment's, not this file's: copying it in would turn a live
+    ``JEV_API_KEY`` rotation into a stale stored credential that wins on the
+    next restart (and would misreport ``key_source`` as ``settings``).
+    """
+    data = dict(_config)
+    for field in _JEV_FIELDS:
+        if field == "api_key":
+            data["jev_api_key"] = (
+                _jev_config["api_key"] if _jev_key_origin == "settings" else ""
+            )
+        else:
+            data[f"jev_{field}"] = _jev_config[field]
+    return data
+
+
 def _load_from_disk() -> None:
+    global _jev_key_origin
     if not CONFIG_PATH:
         return
     path = Path(CONFIG_PATH)
@@ -227,6 +298,9 @@ def _load_from_disk() -> None:
     except (OSError, ValueError) as exc:
         logger.warning("LLM config file unreadable (%s): %s", CONFIG_PATH, exc)
         return
+    if not isinstance(data, dict):
+        logger.warning("LLM config file is not an object (%s)", CONFIG_PATH)
+        return
     for field in _FIELDS:
         if field == "api_key" and llm_vault.vault_enabled():
             # The vault owns the key; a stale file value must never win.
@@ -234,6 +308,13 @@ def _load_from_disk() -> None:
         value = data.get(field)
         if isinstance(value, str) and value:
             _config[field] = value
+    for field in _JEV_FIELDS:
+        value = data.get(f"jev_{field}")
+        if isinstance(value, str) and value:
+            _jev_config[field] = value
+            if field == "api_key":
+                # A saved key wins over JEV_API_KEY on every later read.
+                _jev_key_origin = "settings"
 
 
 def key_source() -> str:
@@ -259,6 +340,61 @@ def get_api_key() -> str:
     if llm_vault.vault_enabled():
         return ""
     return _config["api_key"]
+
+
+# ---------------------------------------------------------------------------
+# JEV (safety model) configuration
+# ---------------------------------------------------------------------------
+
+
+def _broker_configured() -> bool:
+    """Whether the Katra capability broker can supply the JEV key.
+
+    Imported lazily: ``llm_config`` otherwise depends only on ``llm_vault``,
+    and the broker module must not become an import cycle through
+    ``triage_service``.
+    """
+    from src.services.vault_capability import capability_configured
+
+    return capability_configured("JEV")
+
+
+def get_jev_config() -> dict[str, str]:
+    """Full JEV config — callers must mask the key before exposing it."""
+    with _lock:
+        return dict(_jev_config)
+
+
+def get_jev_api_url() -> str:
+    return _jev_config["api_url"]
+
+
+def get_jev_model() -> str:
+    return _jev_config["model"]
+
+
+def get_jev_api_key() -> str:
+    """The direct JEV key: a saved one, else the live environment value.
+
+    A stored key wins over ``JEV_API_KEY``.  When no key is stored the
+    environment is consulted live (the previous behaviour), so a clear
+    immediately falls back to a deployment-supplied key, then the broker.
+    """
+    with _lock:
+        if _jev_key_origin == "settings" and _jev_config["api_key"]:
+            return _jev_config["api_key"]
+    return (os.getenv("JEV_API_KEY") or "").strip()
+
+
+def jev_key_source() -> str:
+    """Where the JEV key comes from: settings|environment|katra-vault|none."""
+    if _jev_key_origin == "settings" and _jev_config["api_key"]:
+        return "settings"
+    if (os.getenv("JEV_API_KEY") or "").strip():
+        return "environment"
+    if _broker_configured():
+        return "katra-vault"
+    return "none"
 
 
 def update_config(fields: dict[str, str]) -> dict[str, str]:
@@ -294,10 +430,57 @@ def update_config(fields: dict[str, str]) -> dict[str, str]:
             _config["api_key"] = ""
         if CONFIG_PATH:
             try:
-                _write_private(Path(CONFIG_PATH), json.dumps(_config))
+                _write_private(Path(CONFIG_PATH), json.dumps(_persisted_config()))
             except OSError as exc:
                 logger.warning("LLM config file unwritable (%s): %s", CONFIG_PATH, exc)
     return dict(_config)
+
+
+def update_jev_config(
+    fields: dict[str, str], *, clear_key: bool = False
+) -> dict[str, str]:
+    """Apply non-empty JEV fields; persist when ``LLM_CONFIG_PATH`` is set.
+
+    ``jev_api_url`` and ``jev_model`` are validated BEFORE anything is
+    applied or written, so a refused value leaves the previous configuration
+    untouched.  Omitted or blank fields are left alone; ``clear_key`` removes
+    the stored key and its ``settings`` origin in the same save.  If both a new
+    key and ``clear_key`` arrive, the clear wins: removal is the explicit
+    destructive intent.
+
+    The key is never logged.
+    """
+    api_url = fields.get("jev_api_url")
+    if isinstance(api_url, str) and api_url.strip():
+        api_url = validate_api_url(api_url)
+    else:
+        api_url = None
+    model = fields.get("jev_model")
+    if isinstance(model, str) and model.strip():
+        model = validate_jev_model(model)
+    else:
+        model = None
+    key = fields.get("jev_api_key")
+    key = key.strip() if isinstance(key, str) and key.strip() else None
+
+    global _jev_key_origin
+    with _lock:
+        if api_url is not None:
+            _jev_config["api_url"] = api_url
+        if model is not None:
+            _jev_config["model"] = model
+        if key is not None:
+            _jev_config["api_key"] = key
+            _jev_key_origin = "settings"
+        if clear_key:
+            _jev_config["api_key"] = ""
+            _jev_key_origin = ""
+        if CONFIG_PATH:
+            try:
+                _write_private(Path(CONFIG_PATH), json.dumps(_persisted_config()))
+            except OSError as exc:
+                logger.warning("LLM config file unwritable (%s): %s", CONFIG_PATH, exc)
+        return dict(_jev_config)
 
 
 _load_from_disk()

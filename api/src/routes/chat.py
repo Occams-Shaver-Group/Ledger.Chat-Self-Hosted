@@ -552,6 +552,31 @@ class LLMConfigUpdate(BaseModel):
     api_url: Optional[str] = None
     model: Optional[str] = None
     api_key: Optional[str] = None
+    jev_api_url: Optional[str] = None
+    jev_model: Optional[str] = None
+    jev_api_key: Optional[str] = None
+    clear_jev_api_key: bool = False
+
+
+def _masked_jev_config() -> dict[str, Any]:
+    """The JEV view: the key is reduced to its first eight characters.
+
+    The full key is never returned — not even in broker mode, where the
+    process does not hold one.
+    """
+    cfg = llm_cfg.get_jev_config()
+    key = llm_cfg.get_jev_api_key()  # "" when only the broker can supply it
+    source = llm_cfg.jev_key_source()
+    # A key shorter than the visible prefix is masked entirely: "first eight
+    # characters" must never become the whole secret.
+    masked = (key[:8] + "***") if len(key) > 8 else ("***" if key else "")
+    return {
+        "api_url": cfg["api_url"],
+        "model": cfg["model"],
+        "has_key": bool(key) or source == "katra-vault",
+        "api_key": masked,
+        "key_source": source,
+    }
 
 
 def _masked_config() -> dict[str, Any]:
@@ -564,6 +589,7 @@ def _masked_config() -> dict[str, Any]:
         "has_key": bool(key) or source == "katra-vault",
         "api_key": (key[:8] + "***") if key else "",
         "key_source": source,
+        "jev": _masked_jev_config(),
     }
 
 
@@ -597,9 +623,12 @@ async def update_llm_config(
     The URL is validated BEFORE it is applied (SSRF): http/https only, no
     credentials in the authority, and no loopback/private/link-local/metadata
     target. ``llm_config.update_config`` enforces the same rule for callers
-    that do not come through this route.
+    that do not come through this route. The JEV (safety model) fields obey
+    the same rule and are applied to the live triage config immediately; only
+    a URL change is logged, with the actor, never the key.
     """
     previous_url = llm_cfg.get_api_url()
+    previous_jev_url = llm_cfg.get_jev_api_url()
     fields = {
         k: v
         for k, v in {
@@ -609,9 +638,32 @@ async def update_llm_config(
         }.items()
         if v
     }
+    jev_fields = {
+        k: v
+        for k, v in {
+            "jev_api_url": body.jev_api_url,
+            "jev_model": body.jev_model,
+            "jev_api_key": body.jev_api_key,
+        }.items()
+        if isinstance(v, str) and v.strip()
+    }
     if fields.get("api_url"):
         try:
             llm_cfg.validate_api_url(fields["api_url"])
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc))
+    if jev_fields.get("jev_api_url"):
+        try:
+            llm_cfg.validate_api_url(jev_fields["jev_api_url"])
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc))
+    # Apply JEV first: it validates the model before mutating, so a refused
+    # model cannot leave the main-LLM fields half-applied by this request.
+    if jev_fields or body.clear_jev_api_key:
+        try:
+            llm_cfg.update_jev_config(
+                jev_fields, clear_key=body.clear_jev_api_key
+            )
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc))
     try:
@@ -625,5 +677,13 @@ async def update_llm_config(
             getattr(current_user, "id", None),
             previous_url,
             new_url,
+        )
+    new_jev_url = llm_cfg.get_jev_api_url()
+    if new_jev_url != previous_jev_url:
+        logger.warning(
+            "JEV api_url changed by user %s: %s -> %s",
+            getattr(current_user, "id", None),
+            previous_jev_url,
+            new_jev_url,
         )
     return {"status": "ok", "config": _masked_config()}
