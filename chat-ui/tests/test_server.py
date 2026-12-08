@@ -2070,6 +2070,107 @@ def test_f57_invoice_create_proxy_forwards_the_switched_entity(
     assert sent["lines"] == INVOICE_CREATE_BODY["lines"]
 
 
+JOURNAL_CREATE_BODY = {
+    "description": "Owner's capital introduced",
+    "effective_date": "2026-02-01",
+    "postings": [
+        {"account_id": "acc-bank", "debit_amount": 250000, "credit_amount": 0},
+        {"account_id": "acc-capital", "debit_amount": 0, "credit_amount": 250000},
+    ],
+    "idempotency_key": "3f2a1c9e-0000-4b7d-8e11-000000000001",
+}
+
+
+def test_manual_journal_create_proxy_forwards_balanced_pence_postings(
+    client: TestClient, admin_upstream
+) -> None:
+    """POST /api/transactions → /api/v1/transactions/ body untouched.
+
+    The journal modal computes integer pence; the proxy must not rescale or
+    strip the legs, and the draft create is the only call it makes.
+    """
+    resp = client.post("/api/transactions", json=JOURNAL_CREATE_BODY)
+
+    assert resp.status_code == 200
+    reqs = [r for r in admin_upstream if r.url.path == "/api/v1/transactions/"]
+    assert len(reqs) == 1
+    assert reqs[0].method == "POST"
+    assert json.loads(reqs[0].content) == JOURNAL_CREATE_BODY
+    assert reqs[0].headers.get("authorization")
+
+
+def test_manual_journal_create_proxy_scopes_the_switched_entity(
+    client: TestClient, admin_upstream
+) -> None:
+    """The switched company rides as X-Entity-Id AND as the entity_id query.
+
+    ``TransactionCreate`` has no ``entity_id`` field, so a body field would
+    be ignored; the tenancy layer reads the header and the transaction
+    service takes the query explicitly. Header only created a draft the
+    scoped post could never find (404).
+    """
+    entity_id = "8c1a2b3d-0000-4a2b-9c3d-00000000000e"
+    resp = client.post(
+        "/api/transactions", json=JOURNAL_CREATE_BODY, params={"entity_id": entity_id}
+    )
+
+    assert resp.status_code == 200
+    req = [r for r in admin_upstream if r.url.path == "/api/v1/transactions/"][-1]
+    assert req.headers.get("x-entity-id") == entity_id
+    assert req.url.params.get("entity_id") == entity_id
+    sent = json.loads(req.content)
+    assert "entity_id" not in sent
+    assert sent == JOURNAL_CREATE_BODY
+
+
+def test_manual_journal_post_proxy_forwards_and_scopes(
+    client: TestClient, admin_upstream
+) -> None:
+    """POST /api/transactions/{id}/post reaches the upstream post route."""
+    tx_id = "9d8c7b6a-0000-4c5d-9e2f-000000000002"
+    entity_id = "8c1a2b3d-0000-4a2b-9c3d-00000000000e"
+    resp = client.post(
+        f"/api/transactions/{tx_id}/post", params={"entity_id": entity_id}
+    )
+
+    assert resp.status_code == 200
+    reqs = [
+        r for r in admin_upstream
+        if r.url.path == f"/api/v1/transactions/{tx_id}/post"
+    ]
+    assert len(reqs) == 1
+    assert reqs[0].method == "POST"
+    assert reqs[0].headers.get("authorization")
+    assert reqs[0].headers.get("x-entity-id") == entity_id
+    assert reqs[0].url.params.get("entity_id") == entity_id
+
+
+def test_manual_journal_post_proxy_passes_the_approval_gate_409(
+    client: TestClient, monkeypatch
+) -> None:
+    """Above the approval threshold the API's 409 must reach the modal.
+
+    The modal offers the approval path from this typed refusal, so a proxy
+    that turned it into a generic 502 would strand the entry.
+    """
+    _reset_admin_login(monkeypatch)
+    tx_id = "9d8c7b6a-0000-4c5d-9e2f-000000000003"
+    detail = {
+        "type": "approval_required",
+        "message": "This entry needs a second approval before it can post.",
+        "approval_id": "ap-1",
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(409, json={"detail": detail})
+
+    _set_transport(monkeypatch, handler)
+    resp = client.post(f"/api/transactions/{tx_id}/post")
+
+    assert resp.status_code == 409
+    assert resp.json() == {"detail": detail}
+
+
 def test_f54_invoice_create_proxy_passes_validation_422(
     client: TestClient, monkeypatch
 ) -> None:

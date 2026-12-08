@@ -2033,6 +2033,62 @@ async def create_invoice(data: dict, request: Request):
     return _admin_passthrough(resp)
 
 
+@app.post("/api/transactions")
+async def create_transaction(data: dict, request: Request):
+    """POST → /api/v1/transactions/ (manual journal draft).
+
+    The browser sends pence amounts and the entity it is switched to. The
+    entity must go BOTH ways: ``X-Entity-Id`` is the selected-company context
+    the API checks, and the ``entity_id`` QUERY is the scope argument the
+    transaction service takes explicitly. Header only created a draft the
+    scoped post could never find (404), so the query is forwarded too, never
+    folded into the header.
+    """
+    url = f"{API_BASE_URL}/api/v1/transactions/"
+    headers = await _admin_auth_headers()
+    entity_id = request.query_params.get("entity_id") or request.headers.get(
+        "x-entity-id"
+    )
+    if entity_id:
+        headers["X-Entity-Id"] = entity_id
+    try:
+        client = _get_upstream_client()
+        resp = await client.post(
+            url,
+            headers=headers,
+            params=dict(request.query_params),
+            json=dict(data or {}),
+        )
+    except httpx.HTTPError as exc:
+        return _admin_unreachable(exc)
+    return _admin_passthrough(resp)
+
+
+@app.post("/api/transactions/{transaction_id}/post")
+async def post_transaction(transaction_id: str, request: Request):
+    """POST → /api/v1/transactions/{id}/post (the approval gate may 409).
+
+    The status and the typed detail pass through untouched: the journal
+    modal needs the 409 ``approval_required`` to keep the saved draft and
+    offer a retry after approval, instead of hiding the entry behind a 502.
+    """
+    url = f"{API_BASE_URL}/api/v1/transactions/{transaction_id}/post"
+    headers = await _admin_auth_headers()
+    entity_id = request.query_params.get("entity_id") or request.headers.get(
+        "x-entity-id"
+    )
+    if entity_id:
+        headers["X-Entity-Id"] = entity_id
+    try:
+        client = _get_upstream_client()
+        resp = await client.post(
+            url, headers=headers, params=dict(request.query_params)
+        )
+    except httpx.HTTPError as exc:
+        return _admin_unreachable(exc)
+    return _admin_passthrough(resp)
+
+
 @app.patch("/api/invoices/{invoice_id}")
 async def update_invoice(invoice_id: str, data: dict):
     """PATCH → /api/v1/invoices/{id} (F58: correct a draft in place).

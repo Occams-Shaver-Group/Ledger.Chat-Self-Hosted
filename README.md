@@ -37,7 +37,7 @@ The short version:
 | Sales tax and VAT returns | `GET /api/v1/tax/sales-tax-return` (collected tax by jurisdiction from posted invoices, credit notes netted, zero rows for registered states with no sales, one "no jurisdiction" row for exempt sales), `POST …/remit` drafts DR 2200 / CR bank without posting, `GET /api/v1/tax/vat-summary` (output tax by rate, input VAT from 2220, net payable). Each refuses the wrong tax system with 409 |
 | Double-entry engine, COA, contacts, transactions, invoices, bank import, reconciliation, VAT records, UK MTD submission, reports, multi-entity scoping | Implemented; unit- and integration-tested. MTD is a real HMRC client (test API by default) with MVP limits: the period key is hardcoded `#001`, the UK gate checks the active entity, and the digital-link check is arithmetic |
 | Formance mirror + parity checker | Implemented; live suite passes against Formance v2.3.21 |
-| Chat UI (`chat-ui/`) | Implemented: entity switcher, COA/contacts/accounts admin, chat, plain-English books, invoices (draft → approve → PDF/send, correctable in place), Financial Reports, collapsible panes, and in-app bug reporting |
+| Chat UI (`chat-ui/`) | Implemented: entity switcher, COA/contacts/accounts admin, chat, plain-English books, invoices (draft → approve → PDF/send, correctable in place), a **manual general-journal form** (balanced legs typed in the entity's currency, saved as a draft or posted, with the approval gate's 409 surfaced in the modal), Financial Reports, collapsible panes, and in-app bug reporting |
 | MCP gateway (`gateway/`) | 44 tools over SSE, every one executed by the API's own `ToolExecutor` (`POST /api/v1/tools/execute`) — the chat's implementation, not a REST guess. Auth is fail-closed (`MCP_AUTH_TOKEN`); money tools run as the gateway's API user and pass the posting gate |
 | Authentication | **Enforced everywhere.** Every business router requires a JWT; the chat UI has a session login; the MCP gateway requires `MCP_AUTH_TOKEN` and refuses to start without it; the chat socket authenticates its handshake. The entities router has exactly **one** public route — `GET /api/v1/entities/setup-options`, which the Add Company form loads before any other entity call; `GET /api/v1/entities` and every other entity route still require a JWT |
 | Posting gate | **Enforced on four paths, not every one** — `POST /api/v1/transactions/{id}/post` (via `ensure_approved`), the orchestrator approve, the chat `gl.*` tools and `POST /invoices/{id}/approve`. At or above the 500 threshold (in the company's currency) a draft needs an approved request. Reconciliation `create_and_match`, invoice credit notes, the invoice cancel reversal and recurring processing post directly and are **not** gated (known gap, pre-existing) |
@@ -228,10 +228,11 @@ because a plain-HTTP page makes Chrome block the invoice PDF download.
   kept and a duplicate bill is refused with **409 `duplicate_document`**.
 - Approvals: threshold tiers and a multi-level service (see limits).
 - Recurring templates: CRUD, pause/resume, process.
-- Chat UI: 43 proxy routes — health, entity switcher, COA/contact/account CRUD,
+- Chat UI: 45 proxy routes — health, entity switcher, COA/contact/account CRUD,
   chat (11 constructor skills + 5 query types), plain-English books, reports,
-  bug reports. Every pane collapses to its header, and the invoice list is
-  filtered by issue date (this month / 30 / 90 days / year / all / custom)
+  manual journal drafts/posting, bug reports. Every pane collapses to its
+  header, and the invoice list is filtered by issue date (this month / 30 /
+  90 days / year / all / custom)
   **at the API**, so the count beside the title is the true count.
 - MCP gateway: 44 tool definitions over SSE.
 - Katra memory integration (optional) and vault-backed LLM calls

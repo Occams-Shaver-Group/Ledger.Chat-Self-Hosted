@@ -678,6 +678,16 @@
     display:flex; justify-content:space-between; gap:8px;
     font-size:10.5px; color:var(--text-dim3);
   }
+  /* The manual journal's legs: account, debit, credit, remove. */
+  .journal-line-grid { display:flex; gap:6px; align-items:center; }
+  .journal-line-grid .admin-input, .journal-line-grid .admin-select {
+    padding:6px 8px; font-size:12px;
+  }
+  .journal-line-grid .journal-account { flex:2; min-width:0; }
+  .journal-line-grid .journal-amount { width:96px; flex:none; }
+  .journal-line-remove { padding:6px 8px; font-size:11.5px; flex:none; }
+  .journal-balance { font-size:11.5px; color:var(--text-dim3); }
+  .journal-balance.ok { color:var(--accent); }
   .invoice-totals {
     display:flex; justify-content:space-between; gap:8px; font-size:12px;
     border-top:1px solid var(--border2); border-bottom:1px solid var(--border2);
@@ -899,6 +909,8 @@
             <div class="pane-header-sub">Draft → approve → download or send</div>
           </div>
           <button class="contact-edit-btn" id="invoice-new-btn" style="margin-left:auto" onclick="openInvoiceNew()">+ New</button>
+          <button class="contact-edit-btn" id="journal-new-btn" onclick="openJournalNew()"
+                  title="Post a manual double-entry journal">+ Journal</button>
           <button class="pane-toggle-btn" id="invoices-toggle" aria-expanded="true"
                   title="Hide the invoice list" data-pane-noun="the invoice list" onclick="togglePaneCollapse('invoices-panel')">▾</button>
         </div>
@@ -977,6 +989,51 @@
           <div class="invoice-card-actions" id="invoice-issued-actions" style="display:none">
             <button class="modal-btn-secondary" id="invoice-download" onclick="downloadInvoiceCardPdf()">Download PDF</button>
             <button class="modal-btn-primary" id="invoice-send" onclick="sendInvoiceCard()">Send</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- ═══════════ MANUAL GENERAL JOURNAL ═══════════
+           The invoice card is the model, with two differences: a journal has
+           no customer and no document, so it carries its own legs (account ·
+           debit · credit), and the owner chooses whether the balanced draft
+           posts at once. Amounts are typed in the entity's currency (major
+           units) and converted to integer minor units here. -->
+      <div class="modal-overlay" id="journal-overlay" onclick="closeJournalNew()">
+        <div class="modal-panel" style="width:94%;max-width:760px" onclick="event.stopPropagation()">
+          <div class="modal-header">
+            <h2 style="font-size:18px;color:var(--accent);margin:0">New journal</h2>
+            <button class="modal-close" onclick="closeJournalNew()">✕</button>
+          </div>
+          <div class="modal-body admin-form">
+            <div>
+              <label>Description</label>
+              <input class="admin-input" id="journal-description" type="text" maxlength="500"
+                     placeholder="e.g. Owner's capital introduced" />
+            </div>
+            <div class="admin-row">
+              <div>
+                <label>Date</label>
+                <input class="admin-input" id="journal-date" type="date" />
+              </div>
+              <div>
+                <label>Balance</label>
+                <div class="journal-balance" id="journal-balance">Add at least two legs.</div>
+              </div>
+            </div>
+            <div>
+              <label>Lines <span style="text-transform:none;letter-spacing:0;color:var(--text-dim4)">account · debit · credit</span></label>
+              <div class="invoice-lines" id="journal-lines"></div>
+              <button class="modal-btn-secondary" type="button" onclick="addJournalLine()"
+                      style="padding:6px 10px;font-size:11.5px;margin-top:6px">+ Add line</button>
+            </div>
+            <div class="admin-error" id="journal-error"></div>
+            <div class="invoice-edit-hint" id="journal-status" style="display:none"></div>
+          </div>
+          <div class="invoice-card-actions" style="padding:0 22px 20px">
+            <button class="modal-btn-secondary" id="journal-save" onclick="submitJournal(false)">Save draft</button>
+            <button class="modal-btn-primary" id="journal-post" onclick="submitJournal(true)">Post journal</button>
+            <button class="modal-btn-secondary" onclick="closeJournalNew()">Close</button>
           </div>
         </div>
       </div>
@@ -6255,6 +6312,299 @@ async function downloadInvoicePdf(invoiceId) {
   } catch (e) {
     var err3 = document.getElementById('invoices-error');
     if (err3) err3.textContent = 'Could not download: ' + e.message;
+  }
+}
+
+// ═══════════════════════════════════════════
+//  MANUAL GENERAL JOURNAL
+//
+//  A journal is a balanced set of legs the owner types by hand. Amounts are
+//  entered in the entity's currency (major units) and converted to integer
+//  minor units here; the API takes the draft (POST /api/v1/transactions/)
+//  and posts it separately, so a draft that needs a second approval can be
+//  saved and left alone.
+// ═══════════════════════════════════════════
+var JournalState = { lines: [], accounts: null, draftId: null };
+
+function journalPence(value) {
+  var n = Number(String(value == null ? '' : value).replace(/,/g, ''));
+  if (!isFinite(n) || n <= 0) return 0;
+  // A float multiply would turn 85.50 into 8549.999…; round to pence.
+  return Math.round(n * 100);
+}
+
+function journalTotals() {
+  var dr = 0, cr = 0;
+  JournalState.lines.forEach(function(l) {
+    dr += journalPence(l.debit);
+    cr += journalPence(l.credit);
+  });
+  return { debit: dr, credit: cr };
+}
+
+// The gate's typed refusal arrives as {detail: {type, message, …}}; show the
+// sentence, not the JSON envelope, so the modal can say what to do next.
+function journalErrorMessage(data, status) {
+  var d = data && (data.detail || data.message);
+  if (d && typeof d === 'object' && !Array.isArray(d)) {
+    return d.message || d.type || JSON.stringify(d);
+  }
+  return apiErrorMessage(data, status);
+}
+
+function journalAccounts() {
+  if (JournalState.accounts) return Promise.resolve(JournalState.accounts);
+  var qs = entityParam();
+  return fetch('/api/accounts' + (qs ? '?' + qs : ''))
+    .then(function(resp) { return resp.json().catch(function() { return null; }); })
+    .then(function(data) {
+      var list = Array.isArray(data) ? data : (data && data.accounts) || [];
+      JournalState.accounts = list.map(function(a) {
+        return {
+          id: a.id,
+          code: String(a.code || ''),
+          name: a.name || ''
+        };
+      }).filter(function(a) { return a.id; })
+        .sort(function(x, y) { return x.code < y.code ? -1 : x.code > y.code ? 1 : 0; });
+      return JournalState.accounts;
+    })
+    .catch(function() {
+      JournalState.accounts = [];
+      return JournalState.accounts;
+    });
+}
+
+function journalAccountOptions(selected) {
+  var out = '<option value="">Select account…</option>';
+  (JournalState.accounts || []).forEach(function(a) {
+    out += '<option value="' + esc(a.id) + '"' +
+      (String(selected || '') === a.id ? ' selected' : '') + '>' +
+      esc(a.code) + ' — ' + esc(a.name) + '</option>';
+  });
+  if (selected && !(JournalState.accounts || []).some(function(a) { return a.id === selected; })) {
+    out += '<option value="' + esc(selected) + '" selected>' + esc(selected) + '</option>';
+  }
+  return out;
+}
+
+function renderJournalLines() {
+  var host = document.getElementById('journal-lines');
+  if (!host) return;
+  host.innerHTML = JournalState.lines.map(function(l, i) {
+    return '<div class="invoice-line">' +
+      '<div class="journal-line-grid">' +
+        '<select class="admin-select journal-account" onchange="journalSetLine(' + i + ', \'account_id\', this.value)">' +
+          journalAccountOptions(l.account_id) +
+        '</select>' +
+        '<input class="admin-input journal-amount" type="number" min="0" step="0.01" placeholder="Debit ' + esc(CURRENCY.symbol) + '"' +
+          ' value="' + esc(l.debit) + '" oninput="journalSetLine(' + i + ', \'debit\', this.value)" />' +
+        '<input class="admin-input journal-amount" type="number" min="0" step="0.01" placeholder="Credit ' + esc(CURRENCY.symbol) + '"' +
+          ' value="' + esc(l.credit) + '" oninput="journalSetLine(' + i + ', \'credit\', this.value)" />' +
+        '<button class="modal-btn-secondary journal-line-remove" type="button" title="Remove this line"' +
+          (JournalState.lines.length <= 2 ? ' disabled' : '') +
+          ' onclick="removeJournalLine(' + i + ')">✕</button>' +
+      '</div>' +
+      '<input class="admin-input" type="text" maxlength="500" placeholder="Line narrative (optional)"' +
+        ' value="' + esc(l.description) + '" oninput="journalSetLine(' + i + ', \'description\', this.value)" />' +
+    '</div>';
+  }).join('');
+  journalUpdateBalance();
+}
+
+function journalUpdateBalance() {
+  var totals = journalTotals();
+  var el = document.getElementById('journal-balance');
+  if (!el) return;
+  var balanced = totals.debit > 0 && totals.debit === totals.credit;
+  el.className = 'journal-balance' + (balanced ? ' ok' : '');
+  el.textContent = 'Dr ' + fmtMoney(totals.debit) + ' · Cr ' + fmtMoney(totals.credit) +
+    (balanced ? ' · balanced' : (totals.debit || totals.credit ? ' · not balanced' : ' · add at least two legs'));
+}
+
+function journalSetLine(index, field, value) {
+  var line = JournalState.lines[index];
+  if (!line) return;
+  line[field] = value;
+  // One side per leg: typing a debit clears the credit (and vice versa).
+  if (field === 'debit' || field === 'credit') {
+    var other = field === 'debit' ? 'credit' : 'debit';
+    if (journalPence(value)) line[other] = '';
+    // Repaint the sibling input in place; re-rendering the list here would
+    // take focus away from the field the user is typing in.
+    var host = document.getElementById('journal-lines');
+    var row = host && host.children && host.children[index];
+    if (row && row.querySelectorAll) {
+      var amounts = row.querySelectorAll('input.journal-amount');
+      if (field === 'debit' && amounts[1]) amounts[1].value = line.credit;
+      if (field === 'credit' && amounts[0]) amounts[0].value = line.debit;
+    }
+  }
+  journalUpdateBalance();
+}
+
+function addJournalLine() {
+  JournalState.lines.push({ account_id: '', debit: '', credit: '', description: '' });
+  renderJournalLines();
+}
+
+function removeJournalLine(index) {
+  if (JournalState.lines.length <= 2) return;
+  JournalState.lines.splice(index, 1);
+  renderJournalLines();
+}
+
+async function openJournalNew() {
+  JournalState.lines = [
+    { account_id: '', debit: '', credit: '', description: '' },
+    { account_id: '', debit: '', credit: '', description: '' }
+  ];
+  JournalState.accounts = null;
+  JournalState.draftId = null;
+  document.getElementById('journal-description').value = '';
+  document.getElementById('journal-date').value = isoDateLocal(new Date());
+  document.getElementById('journal-error').textContent = '';
+  var statusEl = document.getElementById('journal-status');
+  statusEl.style.display = 'none';
+  statusEl.textContent = '';
+  document.getElementById('journal-overlay').classList.add('open');
+  renderJournalLines();
+  await journalAccounts();
+  renderJournalLines();
+}
+
+function closeJournalNew() {
+  document.getElementById('journal-overlay').classList.remove('open');
+}
+
+function journalIdempotencyKey() {
+  if (window.crypto && typeof crypto.randomUUID === 'function') return crypto.randomUUID();
+  var bytes = new Uint8Array(16);
+  if (window.crypto && crypto.getRandomValues) {
+    crypto.getRandomValues(bytes);
+  } else {
+    for (var i = 0; i < 16; i++) bytes[i] = Math.floor(Math.random() * 256);
+  }
+  bytes[6] = (bytes[6] & 0x0f) | 0x40;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  var hex = Array.prototype.map.call(bytes, function(b) {
+    return ('0' + b.toString(16)).slice(-2);
+  }).join('');
+  return hex.slice(0, 8) + '-' + hex.slice(8, 12) + '-' + hex.slice(12, 16) +
+    '-' + hex.slice(16, 20) + '-' + hex.slice(20);
+}
+
+async function submitJournal(post) {
+  var errEl = document.getElementById('journal-error');
+  var statusEl = document.getElementById('journal-status');
+  var saveBtn = document.getElementById('journal-save');
+  var postBtn = document.getElementById('journal-post');
+  var qs = entityParam();
+  errEl.textContent = '';
+  statusEl.style.display = 'none';
+  if (saveBtn.disabled) return;
+
+  // Posting an already-saved draft must not create a second draft.
+  if (!(post && JournalState.draftId)) {
+    var description = document.getElementById('journal-description').value.trim();
+    var effectiveDate = document.getElementById('journal-date').value;
+    if (!description) { errEl.textContent = 'Description is required.'; return; }
+    if (!effectiveDate) { errEl.textContent = 'Date is required.'; return; }
+
+    var postings = [];
+    var problem = null;
+    JournalState.lines.forEach(function(l, i) {
+      var dr = journalPence(l.debit);
+      var cr = journalPence(l.credit);
+      var narrative = (l.description || '').trim();
+      // A line the user never touched is not an error; it is simply absent.
+      if (!dr && !cr && !l.account_id && !narrative) return;
+      if (problem) return;
+      if (!l.account_id) { problem = 'Line ' + (i + 1) + ': choose an account.'; return; }
+      if (!dr && !cr) { problem = 'Line ' + (i + 1) + ': enter a debit or a credit.'; return; }
+      if (dr && cr) { problem = 'Line ' + (i + 1) + ': use one side only.'; return; }
+      postings.push({
+        account_id: l.account_id,
+        debit_amount: dr,
+        credit_amount: cr,
+        description: narrative || null
+      });
+    });
+    if (problem) { errEl.textContent = problem; return; }
+    if (postings.length < 2) {
+      errEl.textContent = 'A journal needs at least two legs.';
+      return;
+    }
+    var totals = journalTotals();
+    if (!totals.debit || totals.debit !== totals.credit) {
+      errEl.textContent = 'Debits and credits must be equal before the journal can be saved.';
+      return;
+    }
+
+    saveBtn.disabled = true;
+    postBtn.disabled = true;
+    try {
+      var resp = await fetch('/api/transactions' + (qs ? '?' + qs : ''), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          description: description,
+          effective_date: effectiveDate,
+          postings: postings,
+          idempotency_key: journalIdempotencyKey()
+        })
+      });
+      var data = await resp.json().catch(function() { return null; });
+      if (!resp.ok) {
+        errEl.textContent = journalErrorMessage(data, resp.status);
+        return;
+      }
+      var tx = data && (data.transaction || data);
+      JournalState.draftId = (tx && (tx.id || tx.transaction_id)) || null;
+      if (!JournalState.draftId) {
+        errEl.textContent = 'The draft was saved, but the API returned no id to post.';
+        return;
+      }
+    } catch (e) {
+      errEl.textContent = 'Journal unavailable: ' + e.message;
+      return;
+    } finally {
+      saveBtn.disabled = false;
+      postBtn.disabled = false;
+    }
+
+    if (!post) {
+      closeJournalNew();
+      if (typeof loadPendingDrafts === 'function') loadPendingDrafts();
+      if (typeof loadFormanceReport === 'function') loadFormanceReport();
+      return;
+    }
+  }
+
+  saveBtn.disabled = true;
+  postBtn.disabled = true;
+  try {
+    var postResp = await fetch(
+      '/api/transactions/' + encodeURIComponent(JournalState.draftId) + '/post' +
+        (qs ? '?' + qs : ''),
+      { method: 'POST' }
+    );
+    var postData = await postResp.json().catch(function() { return null; });
+    if (!postResp.ok) {
+      errEl.textContent = journalErrorMessage(postData, postResp.status);
+      statusEl.style.display = 'block';
+      statusEl.textContent = 'The draft was saved (id ' + JournalState.draftId +
+        ') but did not post. You can retry Post journal without creating another draft.';
+      return;
+    }
+    closeJournalNew();
+    if (typeof loadPendingDrafts === 'function') loadPendingDrafts();
+    if (typeof loadFormanceReport === 'function') loadFormanceReport();
+  } catch (e) {
+    errEl.textContent = 'Posting failed: ' + e.message;
+  } finally {
+    saveBtn.disabled = false;
+    postBtn.disabled = false;
   }
 }
 
