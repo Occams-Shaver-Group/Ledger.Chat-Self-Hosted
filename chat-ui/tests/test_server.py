@@ -1633,6 +1633,238 @@ def test_llm_config_vault_mode_hides_key_and_refuses_one(
 
 
 # ---------------------------------------------------------------------------
+# JEV config proxy — GET/POST /api/jev-config
+# ---------------------------------------------------------------------------
+
+JEV_VIEW = {
+    "api_url": "https://typesafe.example/decisions",
+    "model": "~typesafe/jev-alt",
+    "has_key": True,
+    "api_key": "jev-secr***",
+    "key_source": "settings",
+}
+
+
+def test_jev_config_get_forwards_the_session_bearer(
+    client: TestClient, monkeypatch, admin
+) -> None:
+    captured: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(request)
+        return httpx.Response(200, json={"api_url": "x", "jev": JEV_VIEW})
+
+    _set_transport(monkeypatch, handler)
+
+    resp = client.get("/api/jev-config")
+
+    assert resp.status_code == 200
+    assert resp.json() == JEV_VIEW
+    assert captured[0].method == "GET"
+    assert captured[0].url.path == "/api/v1/chat/llm-config"
+    token = client.cookies.get("aa_session")
+    assert captured[0].headers["authorization"] == f"Bearer {token}"
+
+
+def test_jev_config_get_passes_an_upstream_error_through(
+    client: TestClient, monkeypatch, admin
+) -> None:
+    _set_transport(
+        monkeypatch,
+        lambda request: httpx.Response(403, json={"detail": "not an admin"}),
+    )
+
+    resp = client.get("/api/jev-config")
+
+    assert resp.status_code == 403
+    body = resp.json()
+    assert body["status"] == "error"
+    assert body["message"] == "not an admin"
+    assert "jev" not in body
+
+
+def test_jev_config_get_rejects_a_non_admin(
+    client: TestClient, monkeypatch
+) -> None:
+    async def _viewer():
+        return "ok", {"role": "viewer"}
+
+    monkeypatch.setattr(server, "_session_identity", _viewer)
+
+    resp = client.get("/api/jev-config")
+
+    assert resp.status_code == 403
+    assert resp.json()["type"] == "forbidden"
+
+
+def test_jev_config_get_is_read_only_in_the_sandbox(
+    client: TestClient, monkeypatch, admin
+) -> None:
+    captured: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(request)
+        return httpx.Response(200, json={"jev": JEV_VIEW})
+
+    _set_transport(monkeypatch, handler)
+    monkeypatch.setattr(server, "_sandbox_mode", lambda: True)
+
+    resp = client.get("/api/jev-config")
+
+    assert resp.status_code == 403
+    assert resp.json()["type"] == "sandbox_read_only"
+    assert captured == []
+
+
+def test_jev_config_post_forwards_only_the_jev_fields_and_bearer(
+    client: TestClient, monkeypatch, admin
+) -> None:
+    captured: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(request)
+        return httpx.Response(
+            200, json={"status": "ok", "config": {"jev": JEV_VIEW}}
+        )
+
+    _set_transport(monkeypatch, handler)
+
+    resp = client.post(
+        "/api/jev-config",
+        json={
+            "jev_api_url": "https://typesafe.example/decisions",
+            "jev_model": "~typesafe/jev-alt",
+            "jev_api_key": "jev-new-key-123456",
+            "clear_jev_api_key": False,
+            "api_url": "https://attacker.example/steal",
+            "api_key": "sk-must-not-travel",
+        },
+    )
+
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["status"] == "ok"
+    assert body["jev"] == JEV_VIEW
+    sent = json.loads(captured[0].content)
+    assert sent == {
+        "jev_api_url": "https://typesafe.example/decisions",
+        "jev_model": "~typesafe/jev-alt",
+        "jev_api_key": "jev-new-key-123456",
+        "clear_jev_api_key": False,
+    }
+    token = client.cookies.get("aa_session")
+    assert captured[0].headers["authorization"] == f"Bearer {token}"
+    assert captured[0].url.path == "/api/v1/chat/llm-config"
+
+
+def test_jev_config_post_forwards_clear_only(client: TestClient, monkeypatch, admin) -> None:
+    captured: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(request)
+        return httpx.Response(
+            200, json={"status": "ok", "config": {"jev": {**JEV_VIEW, "has_key": False, "api_key": "", "key_source": "none"}}}
+        )
+
+    _set_transport(monkeypatch, handler)
+
+    resp = client.post("/api/jev-config", json={"clear_jev_api_key": True})
+
+    assert resp.status_code == 200
+    assert json.loads(captured[0].content) == {"clear_jev_api_key": True}
+
+
+def test_jev_config_post_surfaces_upstream_validation_422(
+    client: TestClient, monkeypatch, admin
+) -> None:
+    _set_transport(
+        monkeypatch,
+        lambda request: httpx.Response(
+            422,
+            json={
+                "detail": "api_url must not target a loopback, private or metadata host"
+            },
+        ),
+    )
+
+    resp = client.post(
+        "/api/jev-config", json={"jev_api_url": "http://127.0.0.1:9000/decisions"}
+    )
+
+    assert resp.status_code == 422
+    body = resp.json()
+    assert body["status"] == "error"
+    assert body["type"] == "invalid_jev_config"
+    assert "loopback" in body["message"]
+
+
+def test_jev_config_post_surfaces_transport_502(
+    client: TestClient, monkeypatch, admin
+) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("api down")
+
+    _set_transport(monkeypatch, handler)
+
+    resp = client.post("/api/jev-config", json={"jev_model": "~typesafe/jev-alt"})
+
+    assert resp.status_code == 502
+    body = resp.json()
+    assert body["status"] == "error"
+    assert body["type"] == "upstream_unreachable"
+    assert "not saved" in body["message"]
+
+
+def test_jev_config_post_passes_an_upstream_502_through(
+    client: TestClient, monkeypatch, admin
+) -> None:
+    _set_transport(
+        monkeypatch,
+        lambda request: httpx.Response(502, json={"detail": "upstream failed"}),
+    )
+
+    resp = client.post("/api/jev-config", json={"jev_model": "~typesafe/jev-alt"})
+
+    assert resp.status_code == 502
+    body = resp.json()
+    assert body["status"] == "error"
+    assert body["message"] == "upstream failed"
+
+
+def test_jev_config_post_rejects_a_non_admin(
+    client: TestClient, monkeypatch
+) -> None:
+    async def _viewer():
+        return "ok", {"role": "viewer"}
+
+    monkeypatch.setattr(server, "_session_identity", _viewer)
+
+    resp = client.post("/api/jev-config", json={"jev_model": "~typesafe/jev-alt"})
+
+    assert resp.status_code == 403
+    assert resp.json()["type"] == "forbidden"
+
+
+def test_jev_config_post_is_read_only_in_the_sandbox(
+    client: TestClient, monkeypatch, admin
+) -> None:
+    captured: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(request)
+        return httpx.Response(200, json={"status": "ok"})
+
+    _set_transport(monkeypatch, handler)
+    monkeypatch.setattr(server, "_sandbox_mode", lambda: True)
+
+    resp = client.post("/api/jev-config", json={"jev_model": "~typesafe/jev-alt"})
+
+    assert resp.status_code == 403
+    assert resp.json()["type"] == "sandbox_read_only"
+    assert captured == []
+
+
+# ---------------------------------------------------------------------------
 # Client selection (Contract F36) — message uses the long-read LLM client
 # ---------------------------------------------------------------------------
 

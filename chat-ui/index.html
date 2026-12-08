@@ -1214,6 +1214,20 @@
       <input type="password" id="settings-llm-key" placeholder="sk-..." />
 
       <div class="settings-divider"></div>
+      <label>Safety model (JEV)</label>
+      <input type="text" id="settings-jev-url" placeholder="https://openrouter.ai/api/alpha/decisions" />
+      <label>JEV Model</label>
+      <input type="text" id="settings-jev-model" placeholder="~typesafe/jev-latest" />
+      <label>JEV API Key</label>
+      <input type="password" id="settings-jev-key" placeholder="JEV API key" autocomplete="off" />
+      <label style="display:flex;align-items:center;gap:8px;cursor:pointer">
+        <input type="checkbox" id="settings-jev-clear" style="width:auto;margin:0" />
+        <span>Clear saved key</span>
+      </label>
+      <div class="settings-source" id="settings-jev-source">loading...</div>
+      <div class="settings-hint" id="settings-jev-hint"></div>
+
+      <div class="settings-divider"></div>
       <label style="display:flex;align-items:center;gap:8px;cursor:pointer">
         <input type="checkbox" id="settings-dual-approval" style="width:auto;margin:0" />
         <span>Require two people to approve large payments</span>
@@ -3659,6 +3673,15 @@ async function deleteCoaAccount(id) {
 // ═══════════════════════════════════════════
 //  SETTINGS MODAL (kept from v2 — backend URL + LLM config)
 // ═══════════════════════════════════════════
+
+// The server names the JEV key's source; the modal says it plainly.
+function jevSourceLabel(source) {
+  if (source === 'settings') return 'Saved in Settings';
+  if (source === 'environment') return 'From environment';
+  if (source === 'katra-vault') return 'Managed by Katra Vault';
+  return 'Not configured';
+}
+
 window.openSettings = async function() {
   document.getElementById('modal-overlay').classList.add('open');
   try {
@@ -3709,6 +3732,70 @@ window.openSettings = async function() {
         }
       }
     } catch(e) {}
+    try {
+      var jevResp = await fetch('/api/jev-config');
+      var jevData = {};
+      try { jevData = await jevResp.json(); } catch (e) {}
+      var jevUrlInput = document.getElementById('settings-jev-url');
+      var jevModelInput = document.getElementById('settings-jev-model');
+      var jevKeyInput = document.getElementById('settings-jev-key');
+      var jevClearInput = document.getElementById('settings-jev-clear');
+      var jevSourceEl = document.getElementById('settings-jev-source');
+      var jevHintEl = document.getElementById('settings-jev-hint');
+      if (!jevResp.ok) {
+        // Owner/admin view, and a failed read is not an empty configuration.
+        jevUrlInput.value = '';
+        jevUrlInput.disabled = true;
+        jevModelInput.value = '';
+        jevModelInput.disabled = true;
+        jevKeyInput.value = '';
+        jevKeyInput.disabled = true;
+        jevClearInput.checked = false;
+        jevClearInput.disabled = true;
+        window._jevConfigLoaded = null;
+        var why = jevData.message || ('HTTP ' + jevResp.status);
+        jevSourceEl.textContent = 'Unavailable: ' + why;
+        jevHintEl.textContent = 'JEV settings could not be loaded; the server keeps using its configured safety model.';
+      } else {
+        jevUrlInput.disabled = false;
+        jevModelInput.disabled = false;
+        jevKeyInput.disabled = false;
+        jevClearInput.disabled = false;
+        jevUrlInput.value = jevData.api_url || '';
+        jevModelInput.value = jevData.model || '';
+        // Never put a key in the DOM: a saved key is shown as a placeholder,
+        // and only a newly typed value is ever sent back.
+        jevKeyInput.value = '';
+        jevKeyInput.placeholder = jevData.has_key ? '••••••••' : 'JEV API key';
+        jevClearInput.checked = false;
+        // Save only what the owner actually edited: a start-up URL may be a
+        // private provider the runtime validator rightly refuses to re-apply.
+        window._jevConfigLoaded = {
+          url: jevData.api_url || '',
+          model: jevData.model || ''
+        };
+        jevSourceEl.textContent = jevSourceLabel(jevData.key_source);
+        jevHintEl.textContent = 'Chat and bug-report triage fail closed without JEV: messages are held rather than sent unchecked.';
+      }
+    } catch(e) {
+      var jevUrlFail = document.getElementById('settings-jev-url');
+      var jevModelFail = document.getElementById('settings-jev-model');
+      var jevKeyFail = document.getElementById('settings-jev-key');
+      var jevClearFail = document.getElementById('settings-jev-clear');
+      jevUrlFail.value = '';
+      jevUrlFail.disabled = true;
+      jevModelFail.value = '';
+      jevModelFail.disabled = true;
+      jevKeyFail.value = '';
+      jevKeyFail.disabled = true;
+      jevClearFail.checked = false;
+      jevClearFail.disabled = true;
+      window._jevConfigLoaded = null;
+      document.getElementById('settings-jev-source').textContent =
+        'Unavailable: ' + e.message;
+      document.getElementById('settings-jev-hint').textContent =
+        'JEV settings could not be loaded; the server keeps using its configured safety model.';
+    }
     try {
       var apResp = await fetch('/api/approval-settings');
       var apData = await apResp.json();
@@ -3812,6 +3899,34 @@ window.saveSettings = async function() {
       });
       var ldata = await lresp.json();
       if (ldata.status !== 'ok') throw new Error(ldata.message || 'LLM config save failed');
+    }
+    var jevUrlInput = document.getElementById('settings-jev-url');
+    if (jevUrlInput && !jevUrlInput.disabled) {
+      var jevModelInput = document.getElementById('settings-jev-model');
+      var jevKeyInput = document.getElementById('settings-jev-key');
+      var jevClearInput = document.getElementById('settings-jev-clear');
+      var jevBody = {};
+      var jevUrl = jevUrlInput.value.trim();
+      var jevModel = jevModelInput.value.trim();
+      var jevKey = jevKeyInput.value.trim();
+      var jevLoaded = window._jevConfigLoaded || {};
+      if (jevUrl && jevUrl !== jevLoaded.url) jevBody.jev_api_url = jevUrl;
+      if (jevModel && jevModel !== jevLoaded.model) jevBody.jev_model = jevModel;
+      // A masked placeholder is never a new key; empty means "keep stored".
+      if (jevKey && jevKey !== '••••••••') jevBody.jev_api_key = jevKey;
+      if (jevClearInput && jevClearInput.checked) jevBody.clear_jev_api_key = true;
+      if (Object.keys(jevBody).length) {
+        var jresp = await fetch('/api/jev-config', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(jevBody),
+        });
+        var jdata = {};
+        try { jdata = await jresp.json(); } catch (e) {}
+        if (!jresp.ok || jdata.status !== 'ok') {
+          throw new Error(jdata.message || 'JEV settings save failed');
+        }
+      }
     }
     var dual = document.getElementById('settings-dual-approval').checked;
     var thrEl = document.getElementById('settings-approval-threshold');

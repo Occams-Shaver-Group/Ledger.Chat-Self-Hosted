@@ -8,6 +8,7 @@ volumes:
   minio_data:
   formance_data:
   katra_data:
+  llm_config_data:
   katra_mongo_data:
   katra_redis_data:
   katra_minio_data:
@@ -137,6 +138,14 @@ services:
       LLM_API_URL: ${LLM_API_URL:-https://api.deepseek.com/v1/chat/completions}
       LLM_API_KEY: ${LLM_API_KEY:-}
       LLM_MODEL: ${LLM_MODEL:-deepseek-flash}
+      # F33: Settings-saved provider/JEV values persist in this private file
+      # (0600) on a named volume, so a restart does not lose them.
+      LLM_CONFIG_PATH: ${LLM_CONFIG_PATH:-/data/llm_config.json}
+      # JEV (TypeSafe) safety-model defaults; the Settings modal may override
+      # them at runtime, and a saved key wins over this environment value.
+      JEV_API_URL: ${JEV_API_URL:-https://openrouter.ai/api/alpha/decisions}
+      JEV_MODEL: ${JEV_MODEL:-~typesafe/jev-latest}
+      JEV_API_KEY: ${JEV_API_KEY:-}
       LLM_TEMPERATURE: ${LLM_TEMPERATURE:-0.1}
       # F68: true forbids JEV, GitHub/email publication and the LLM vault;
       # LLM_API_URL must then be loopback/private/.local.
@@ -186,6 +195,7 @@ services:
     volumes:
       - ./api:/app
       - ./api/src/coa_templates:/app/coa_templates:ro
+      - llm_config_data:/data
     depends_on:
       postgres:
         condition: service_healthy
