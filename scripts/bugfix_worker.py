@@ -24,9 +24,10 @@ suggestion and this process can push:
    worker's home, and — when bubblewrap is available — ``~/.ssh``,
    ``~/.katra``, ``~/.config/kolega`` and the clone's ``.git`` are hidden
    behind tmpfs mounts. Pure Python cannot stop a same-uid process from
-   opening an absolute path: on a host without ``bwrap`` the residual is that
-   the agent shares the worker user's filesystem view. Set
-   ``BUGFIX_AGENT_SANDBOX=require`` to fail closed instead of accepting it.
+   opening an absolute path. The default is ``BUGFIX_AGENT_SANDBOX=require``:
+   a host where bubblewrap cannot create a user namespace fails closed before
+   the agent runs. Hosts that deliberately accept the residual can set
+   ``auto`` (warn) or ``off`` (bare).
 
 Attempts are capped by labels (``attempt-1``, ``attempt-2``); when the cap is
 reached the issue gets ``needs-human`` and is not selected again.
@@ -1252,7 +1253,7 @@ def protected_paths(root: Path) -> list[Path]:
 
 
 def sandbox_mode() -> str:
-    return _env("BUGFIX_AGENT_SANDBOX", "auto").lower() or "auto"
+    return _env("BUGFIX_AGENT_SANDBOX", "require").lower() or "require"
 
 
 def bwrap_usable() -> bool:
@@ -1284,8 +1285,9 @@ def _refuse_sensitive_workdir(root: Path) -> None:
 def sandboxed_command(cmd: list[str], root: Path, state_dir: Path) -> list[str]:
     """Hide credential paths from the agent with bubblewrap when possible.
 
-    ``auto`` uses bwrap if it works and otherwise warns; ``require`` fails
-    closed; ``off`` runs the agent bare. bwrap is the only mechanism available
+    ``require`` (the default) fails closed when bwrap cannot create a user
+    namespace; ``auto`` uses bwrap if it works and otherwise warns; ``off``
+    runs the agent bare. bwrap is the only mechanism available
     to an unprivileged pure-Python worker that actually *prevents* a read:
     environment scrubbing and a substituted HOME stop ``~`` and ``$VAR``
     lookups, but not ``cat /home/<user>/.ssh/id_ed25519``.
@@ -1304,7 +1306,8 @@ def sandboxed_command(cmd: list[str], root: Path, state_dir: Path) -> list[str]:
             "bugfix_worker: warning: bubblewrap unavailable — the agent shares "
             "the worker user's filesystem view; ~/.ssh, ~/.katra, "
             "~/.config/kolega and .git remain readable in principle. "
-            "Set BUGFIX_AGENT_SANDBOX=require to fail closed.",
+            "Set BUGFIX_AGENT_SANDBOX=auto explicitly to accept this, or "
+            "off to silence the warning.",
             file=sys.stderr,
             flush=True,
         )

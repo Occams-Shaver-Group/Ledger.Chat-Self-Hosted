@@ -429,6 +429,13 @@ def test_agent_runs_outside_home_with_credential_paths_hidden(
     assert "BUGFIX_PUSH_KEY" not in captured["env"]
 
 
+def test_sandbox_defaults_to_require(monkeypatch) -> None:
+    """No env means fail closed, not the old bare-agent auto default."""
+    monkeypatch.delenv("BUGFIX_AGENT_SANDBOX", raising=False)
+
+    assert worker.sandbox_mode() == "require"
+
+
 @needs_git
 def test_sandbox_require_fails_closed_when_bwrap_is_unusable(
     monkeypatch, tmp_path: Path
