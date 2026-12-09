@@ -443,7 +443,8 @@ def test_counterparty_column_in_account_modal_and_aging(html: str) -> None:
     assert html.count("<th>Counterparty</th>") == 2
     assert "t.contact_name ? esc(t.contact_name)" in html
     assert "it.contact_name ? esc(it.contact_name)" in html
-    assert html.count('class="cp-missing">missing</span>') == 2
+    # The F65 bucket list is the third rendering of the same missing-gap mark.
+    assert html.count('class="cp-missing">missing</span>') == 3
     # Never interpolated raw.
     assert "esc(t.contact_name) : " not in html.replace("t.contact_name ? esc(t.contact_name)", "")
     assert ") + esc(t.contact_name" not in html

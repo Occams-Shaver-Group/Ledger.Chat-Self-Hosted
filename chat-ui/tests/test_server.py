@@ -2146,9 +2146,10 @@ def test_f42_counterparty_columns_and_contact_edit_modal() -> None:
 
     # Both F37 item tables (account drill-down + aging) name the counterparty,
     # and a missing one is marked as a gap rather than shown as a dash (F45).
+    # The F65 bucket list adds a third rendering of the same gap.
     assert html.count("<th>Counterparty</th>") == 2
     assert "t.contact_name ? esc(t.contact_name)" in html
-    assert html.count('class="cp-missing">missing</span>') == 2
+    assert html.count('class="cp-missing">missing</span>') == 3
     assert "it.contact_name ? esc(it.contact_name)" in html
     # The edit modal exists with its key fields and PATCHes the proxy path.
     assert 'id="contact-edit-overlay"' in html
@@ -2253,6 +2254,44 @@ def test_f54_invoice_list_proxy_forwards_query_and_caller_token(
     assert req.url.params.get("limit") == "10"
     assert req.url.params.get("entity_id") == entity_id
     assert req.headers.get("authorization") == "Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIwMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDEiLCJyb2xlIjoib3duZXIiLCJleHAiOjQxMDI0NDQ4MDB9.test-signature"
+
+
+def test_f65_aging_invoice_read_proxy_forwards_entity_and_token(
+    client: TestClient, admin_upstream
+) -> None:
+    """GET /api/invoices/{id} is how an aged row opens an out-of-cache invoice."""
+    entity_id = "0b7b5e22-6b1e-4a0e-9f4e-0f0a2b1c3d4e"
+    resp = client.get(
+        f"/api/invoices/{INVOICE_ID}", params={"entity_id": entity_id}
+    )
+
+    assert resp.status_code == 200
+    req = next(
+        r for r in admin_upstream
+        if r.url.path == f"/api/v1/invoices/{INVOICE_ID}"
+    )
+    assert req.method == "GET"
+    assert req.url.params.get("entity_id") == entity_id
+    assert req.headers.get("authorization", "").startswith("Bearer ")
+
+
+def test_f65_aging_transaction_read_proxy_forwards_entity_and_token(
+    client: TestClient, admin_upstream
+) -> None:
+    """GET /api/transactions/{id} powers the AP bill's read-only journal."""
+    entity_id = "0b7b5e22-6b1e-4a0e-9f4e-0f0a2b1c3d4e"
+    tx_id = "11111111-2222-4333-8444-555555555555"
+    resp = client.get(f"/api/transactions/{tx_id}", params={"entity_id": entity_id})
+
+    assert resp.status_code == 200
+    req = next(
+        r for r in admin_upstream
+        if r.url.path == f"/api/v1/transactions/{tx_id}"
+    )
+    assert req.method == "GET"
+    assert req.url.params.get("entity_id") == entity_id
+    assert req.headers.get("x-entity-id") == entity_id
+    assert req.headers.get("authorization", "").startswith("Bearer ")
 
 
 def test_f54_invoice_create_proxy_forwards_pence_body(

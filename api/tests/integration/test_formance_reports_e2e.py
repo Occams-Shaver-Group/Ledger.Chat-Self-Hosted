@@ -789,7 +789,7 @@ async def _seed_partial_receipt(ctx):
 
 
 async def test_aging_receivables_reconciles_to_tb_with_partial_receipt(ctx) -> None:
-    await _seed_scenario(ctx)
+    seeded = await _seed_scenario(ctx)
     receipt = await _seed_partial_receipt(ctx)
     db = ctx["db"]
 
@@ -827,6 +827,10 @@ async def test_aging_receivables_reconciles_to_tb_with_partial_receipt(ctx) -> N
     assert item["paid_pence"] == 60000
     assert item["outstanding_pence"] == 60000
     assert item["days_overdue"] == (END - date(2026, 10, 1)).days
+    # Drill-down: the item names its posted journal, and the AR mapping adds
+    # the Invoice row that carries the same transaction id.
+    assert item["transaction_id"]
+    assert item["invoice_id"] == str(seeded["sales"].invoice_id)
     # Contract F42: the route shape carries the counterparty per item.
     assert "contact_name" in item
     buckets = {b["bucket"]: b for b in report["buckets"]}
@@ -879,6 +883,8 @@ async def test_aging_payables_reconciles_to_tb(ctx) -> None:
     assert report["items"][0]["original_pence"] == 108000
     assert report["items"][0]["outstanding_pence"] == 108000
     assert report["items"][0]["paid_pence"] == 0
+    assert report["items"][0]["transaction_id"]
+    assert report["items"][0]["invoice_id"] is None
     buckets = {b["bucket"]: b for b in report["buckets"]}
     assert buckets["61-90"] == {"bucket": "61-90", "count": 1, "total_pence": 108000}
     assert body["cross_check"] == {
