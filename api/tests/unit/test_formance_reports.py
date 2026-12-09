@@ -1365,6 +1365,45 @@ async def test_funds_working_capital_decrease_presented_as_source(monkeypatch) -
         await world.close()
 
 
+async def test_funds_counts_capital_repaid_as_an_application(monkeypatch) -> None:
+    """A contribution and repayment must not inflate the WC balancing figure.
+
+    This is the live failure: capital had 250.00 in and 250.00 out. Counting
+    only the credit made long-term sources 350.00 while the balance-sheet
+    movement was 100.00, so the identity guard refused the report.
+    """
+    entries = [
+        ("capital_in", "posted", "2026-01-02T00:00:00+00:00", [
+            {"source": "3000", "destination": "1000", "amount": "250.00", "asset": GBP},
+        ], {}),
+        ("capital_out", "posted", "2026-01-03T00:00:00+00:00", [
+            {"source": "1000", "destination": "3000", "amount": "250.00", "asset": GBP},
+        ], {}),
+        ("sale", "posted", "2026-01-04T00:00:00+00:00", [
+            {"source": "4000", "destination": "1100", "amount": "100.00", "asset": GBP},
+        ], {}),
+    ]
+    world = await make_world(monkeypatch, entries=entries)
+    try:
+        report = await generate_funds(
+            world.db, "main", world.period_start, world.period_end
+        )
+        sources = {line["code"]: line["amount"] for line in report["sources"]}
+        applications = {
+            line["code"]: line["amount"] for line in report["applications"]
+        }
+
+        assert sources["PROFIT"] == 10000
+        assert sources["3000"] == 25000
+        assert applications["3000"] == 25000
+        assert applications["WC"] == 10000
+        assert report["working_capital_split"]["net"] == 10000
+        assert report["totals"] == {"sources": 35000, "applications": 35000}
+        assert report["identity_ok"] is True
+    finally:
+        await world.close()
+
+
 async def test_funds_identity_violation_raises(monkeypatch) -> None:
     entries = [
         ("equity_direct", "posted", "2026-01-02T00:00:00+00:00", [
