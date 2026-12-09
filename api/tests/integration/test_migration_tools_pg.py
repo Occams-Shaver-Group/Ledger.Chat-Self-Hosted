@@ -44,7 +44,12 @@ from src.models.entity import Entity
 from src.models.migration import MigrationBatch, OpeningItem
 from src.models.transaction import Transaction
 from src.models.user import User
+from src.services.migration_batch_service import MigrationBatchService
 from src.services.tool_executor import ToolExecutor
+from src.validators.migration import (
+    MigrationApprovalRequest,
+    MigrationCommitRequest,
+)
 
 URL = os.environ.get("MODE_A_TEST_DATABASE_URL")
 
@@ -180,6 +185,18 @@ async def _seed(db) -> SimpleNamespace:
     db.info["mode_a_users"].append(user.id)
     await db.flush()
 
+    approver = User(
+        id=uuid.uuid4(),
+        email=f"mode-a-tools-approver-{suffix}@example.com",
+        hashed_password="x",
+        display_name="Mode A Approver",
+        role="owner",
+        is_active=True,
+    )
+    db.add(approver)
+    db.info["mode_a_users"].append(approver.id)
+    await db.flush()
+
     entity = Entity(
         id=uuid.uuid4(),
         name=f"Mode A Tools {suffix} Ltd",
@@ -244,6 +261,7 @@ async def _seed(db) -> SimpleNamespace:
 
     return SimpleNamespace(
         user=user,
+        approver=approver,
         entity=entity,
         accounts=accounts,
         contact=contact,
@@ -332,6 +350,7 @@ def _commit_params(
     seed: SimpleNamespace,
     *,
     approval: bool = True,
+    batch: MigrationBatch | None = None,
 ) -> dict:
     params = _validate_params(job_id, seed)
     params["freeze_proof_hash"] = FREEZE_HASH
@@ -343,6 +362,15 @@ def _commit_params(
             "scope": "entity + batch hash",
             "hash": APPROVAL_HASH,
         }
+        if batch is not None:
+            # The service checks the hash against the canonical payload; a
+            # fixed 64-hex string is not an approval of these numbers.
+            request = MigrationCommitRequest(
+                **{key: value for key, value in params.items() if key != "job_id"}
+            )
+            params["approval"]["hash"] = (
+                MigrationBatchService.approval_digest(batch, request)
+            )
     return params
 
 
@@ -360,6 +388,7 @@ async def _stage(
         "clearing_account_code": "3200",
         "tax_basis": "accrual",
         "manifest_hash": "c" * 64,
+        "freeze_proof_hash": FREEZE_HASH,
         "idempotency_key": str(key or uuid.uuid4()),
     }
     if include_entity:
@@ -369,6 +398,17 @@ async def _stage(
     )
     assert envelope["success"] is True, envelope
     return uuid.UUID(envelope["result"]["job_id"]), params
+
+
+async def _record_approval(db, seed: SimpleNamespace, job_id: uuid.UUID) -> None:
+    """Record the second active user's approval via the same service."""
+    await MigrationBatchService.approve_batch(
+        db,
+        job_id,
+        MigrationApprovalRequest(scope="staged batch + cutover date"),
+        seed.approver.id,
+        entity_id=seed.entity.id,
+    )
 
 
 def _other_session(db):
@@ -531,9 +571,16 @@ async def test_validate_accepts_the_worked_example_and_refuses_a_bad_tb(
 async def test_commit_tool_posts_the_worked_example_and_locks_clearing(db) -> None:
     seed = await _seed(db)
     job_id, _ = await _stage(db, seed)
+    await _record_approval(db, seed, job_id)
+    staged = await _fresh_batch(db, job_id)
+    assert staged is not None
+    params = _commit_params(job_id, seed, batch=staged)
 
     envelope = await ToolExecutor.execute(
-        db, "migration.commit", _commit_params(job_id, seed), user_id=seed.user.id
+        db,
+        "migration.commit",
+        params,
+        user_id=seed.user.id,
     )
     assert envelope["success"] is True, envelope
 
@@ -552,9 +599,9 @@ async def test_commit_tool_posts_the_worked_example_and_locks_clearing(db) -> No
     assert batch is not None
     assert batch.status == "posted"
     assert batch.posted_at is not None
-    assert batch.approval_name == "A. Accountant"
-    assert batch.approval_scope == "entity + batch hash"
-    assert batch.approval_hash == APPROVAL_HASH
+    assert batch.approval_name == "Mode A Approver"
+    assert batch.approval_scope == "staged batch + cutover date"
+    assert batch.approval_hash == params["approval"]["hash"]
     assert batch.freeze_proof_hash == FREEZE_HASH
     assert batch.counts == WORKED_COUNTS
 
@@ -573,8 +620,14 @@ async def test_commit_tool_posts_the_worked_example_and_locks_clearing(db) -> No
 async def test_verify_and_rollback_tools_net_the_cutover_to_zero(db) -> None:
     seed = await _seed(db)
     job_id, _ = await _stage(db, seed)
+    await _record_approval(db, seed, job_id)
+    staged = await _fresh_batch(db, job_id)
+    assert staged is not None
     committed = await ToolExecutor.execute(
-        db, "migration.commit", _commit_params(job_id, seed), user_id=seed.user.id
+        db,
+        "migration.commit",
+        _commit_params(job_id, seed, batch=staged),
+        user_id=seed.user.id,
     )
     assert committed["success"] is True, committed
 
@@ -657,12 +710,222 @@ async def test_anonymous_or_unapproved_commit_is_refused_before_any_post(
 
 
 # ---------------------------------------------------------------------------
-# 7. The gateway registry carries the six definitions
+# 6b. migration.approve — the MCP path records a second active user
 # ---------------------------------------------------------------------------
 
 
-def test_the_gateway_registry_exposes_the_six_migration_tools() -> None:
+async def _add_user(db, *, active: bool = True) -> User:
+    suffix = uuid.uuid4().hex[:10]
+    user = User(
+        id=uuid.uuid4(),
+        email=f"mode-a-approver-{suffix}@example.com",
+        hashed_password="x",
+        display_name="Second Approver",
+        role="owner",
+        is_active=active,
+    )
+    db.add(user)
+    db.info["mode_a_users"].append(user.id)
+    await db.commit()
+    return user
+
+
+async def _approve(db, job_id, user, seed, *, scope="reviewed the opening TB"):
+    return await ToolExecutor.execute(
+        db,
+        "migration.approve",
+        {
+            "job_id": str(job_id),
+            "scope": scope,
+            "entity_id": str(seed.entity.id),
+        },
+        user_id=user.id,
+    )
+
+
+@pytest.mark.asyncio
+async def test_another_active_user_can_approve_through_the_tool(db) -> None:
+    seed = await _seed(db)
+    job_id, _ = await _stage(db, seed)
+    approver = await _add_user(db)
+
+    envelope = await _approve(db, job_id, approver, seed)
+    assert envelope["success"] is True, envelope
+    assert envelope["result"]["batch_id"] == str(job_id)
+    assert envelope["result"]["approver_user_id"] == str(approver.id)
+
+    batch = await _fresh_batch(db, job_id)
+    assert batch is not None
+    assert batch.approval_approver_id == approver.id
+    assert batch.approval_name == "Second Approver"
+    assert batch.approval_scope == "reviewed the opening TB"
+
+    # The approval is what lets the different user commit.
+    committed = await ToolExecutor.execute(
+        db,
+        "migration.commit",
+        _commit_params(job_id, seed, batch=batch),
+        user_id=seed.user.id,
+    )
+    assert committed["success"] is True, committed
+    assert committed["result"]["status"] == "posted"
+
+
+@pytest.mark.asyncio
+async def test_the_committer_cannot_self_approve_through_the_tools(db) -> None:
+    seed = await _seed(db)
+    job_id, _ = await _stage(db, seed)
+
+    # The approval tool records the caller honestly; commit then refuses it
+    # because the approver and the committer are the same person.
+    approved = await _approve(db, job_id, seed.user, seed)
+    assert approved["success"] is True, approved
+    batch = await _fresh_batch(db, job_id)
+    assert batch is not None
+    assert batch.approval_approver_id == seed.user.id
+
+    committed = await ToolExecutor.execute(
+        db,
+        "migration.commit",
+        _commit_params(job_id, seed, batch=batch),
+        user_id=seed.user.id,
+    )
+    assert committed["success"] is False
+    assert committed["error_type"] == "approval_separation_required"
+    assert await _transaction_count(db, job_id) == 0
+    assert await _item_count(db, job_id) == 0
+    batch = await _fresh_batch(db, job_id)
+    assert batch is not None
+    assert batch.status == "staged"
+    assert await _clearing_is_active(db, seed.accounts["3200"].id) is True
+
+
+@pytest.mark.asyncio
+async def test_an_unknown_or_inactive_user_cannot_approve(db) -> None:
+    seed = await _seed(db)
+    job_id, _ = await _stage(db, seed)
+
+    unknown = await ToolExecutor.execute(
+        db,
+        "migration.approve",
+        {
+            "job_id": str(job_id),
+            "scope": "unknown caller",
+            "entity_id": str(seed.entity.id),
+        },
+        user_id=uuid.uuid4(),
+        user_role="owner",
+    )
+    assert unknown["success"] is False
+    assert unknown["error_type"] == "approval_required"
+
+    inactive = await _add_user(db, active=False)
+    refused = await _approve(db, job_id, inactive, seed)
+    assert refused["success"] is False
+    assert refused["error_type"] == "approval_required"
+
+    batch = await _fresh_batch(db, job_id)
+    assert batch is not None
+    assert batch.approval_approver_id is None
+
+
+# ---------------------------------------------------------------------------
+# 7. COA tools write to the resolved company, never to entity_id=NULL
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_coa_tools_write_to_the_resolved_entity_not_null(db) -> None:
+    seed = await _seed(db)
+    entity_id = seed.entity.id
+
+    added = await ToolExecutor.execute(
+        db,
+        "coa.add_account",
+        {
+            "code": "5210",
+            "name": "Marketing",
+            "category": "Expense",
+            "type": "Expense",
+            "entity_id": str(entity_id),
+        },
+        user_id=seed.user.id,
+    )
+    assert added["success"] is True, added
+    assert added["result"]["code"] == "5210"
+
+    account = (
+        await db.execute(
+            select(Account).where(
+                Account.code == "5210", Account.entity_id == entity_id
+            )
+        )
+    ).scalar_one_or_none()
+    assert account is not None
+    assert account.entity_id == entity_id
+    unscoped = (
+        await db.execute(
+            select(Account).where(
+                Account.code == "5210", Account.entity_id.is_(None)
+            )
+        )
+    ).scalar_one_or_none()
+    assert unscoped is None
+
+    loaded = await ToolExecutor.execute(
+        db,
+        "coa.load_template",
+        {
+            "template_name": "uk_limited_company_vat",
+            "entity_id": str(entity_id),
+        },
+        user_id=seed.user.id,
+    )
+    assert loaded["success"] is True, loaded
+
+    clearing = (
+        await db.execute(
+            select(Account).where(
+                Account.code == "1150", Account.entity_id == entity_id
+            )
+        )
+    ).scalar_one_or_none()
+    assert clearing is not None
+    assert clearing.name == "Clearing Account"
+    conversion = (
+        await db.execute(
+            select(Account).where(
+                Account.code == "3200", Account.entity_id == entity_id
+            )
+        )
+    ).scalar_one_or_none()
+    assert conversion is not None
+    # The seed already owns 3200 (the batch's clearing account), so the
+    # template's dedup keeps it; what matters is that it is scoped to the
+    # company and no NULL-scoped copy was created.
+    assert conversion.entity_id == entity_id
+
+    # Neither template code exists in the legacy NULL book.
+    null_coded = (
+        await db.execute(
+            select(Account).where(
+                Account.code.in_(("1150", "3200")),
+                Account.entity_id.is_(None),
+            )
+        )
+    ).scalars().all()
+    assert [row.code for row in null_coded] == []
+
+
+# ---------------------------------------------------------------------------
+# 8. The gateway registry carries the seven definitions
+# ---------------------------------------------------------------------------
+
+
+def test_the_gateway_registry_exposes_the_seven_migration_tools() -> None:
     registry_path = os.path.join(REPO_ROOT, "skills", "registry.yaml")
+    if not os.path.exists(registry_path):
+        pytest.skip("skills/registry.yaml is not mounted in this test container")
     with open(registry_path) as handle:
         tools = {tool["id"]: tool for tool in (yaml.safe_load(handle) or [])}
 
@@ -670,6 +933,7 @@ def test_the_gateway_registry_exposes_the_six_migration_tools() -> None:
         "migration.capabilities",
         "migration.stage_bundle",
         "migration.validate",
+        "migration.approve",
         "migration.commit",
         "migration.verify",
         "migration.rollback",

@@ -158,3 +158,43 @@ async def test_a_different_active_approver_releases_the_commit() -> None:
     assert (
         await _load_independent_approver(db, batch, COMMITTER) == APPROVER
     )
+
+
+@pytest.mark.asyncio
+async def test_an_unknown_user_cannot_record_an_approval() -> None:
+    batch = _batch()
+    db = _Session(batch)
+    db.user = None
+
+    with pytest.raises(MigrationBatchError) as raised:
+        await MigrationBatchService.approve_batch(
+            db,
+            batch.id,
+            MigrationApprovalRequest(scope="unknown caller"),
+            uuid.uuid4(),
+            entity_id=ENTITY_A,
+        )
+
+    assert raised.value.error_type == "approval_required"
+    assert batch.approval_approver_id is None
+    assert db.commits == 0
+
+
+@pytest.mark.asyncio
+async def test_an_inactive_user_cannot_record_an_approval() -> None:
+    batch = _batch()
+    db = _Session(batch)
+    db.user = SimpleNamespace(id=APPROVER, is_active=False)
+
+    with pytest.raises(MigrationBatchError) as raised:
+        await MigrationBatchService.approve_batch(
+            db,
+            batch.id,
+            MigrationApprovalRequest(scope="inactive caller"),
+            APPROVER,
+            entity_id=ENTITY_A,
+        )
+
+    assert raised.value.error_type == "approval_required"
+    assert batch.approval_approver_id is None
+    assert db.commits == 0

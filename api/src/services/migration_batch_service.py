@@ -78,7 +78,10 @@ class MigrationBatchError(Exception):
 
     ``error_type`` is the stable name the API and chat can act on
     (``approval_required``, ``tb_control_account_forbidden``,
-    ``invalid_state``, ``commit_failed``, ...).
+    ``invalid_state``, ``commit_failed``, ``migration_verify_failed``, ...).
+    ``details`` carries a machine-readable payload when the refusal has one
+    — the verify report on ``migration_verify_failed`` — so a chat/MCP
+    caller can show the residuals instead of only the sentence.
     """
 
     status_code: int = 422
@@ -90,9 +93,11 @@ class MigrationBatchError(Exception):
         message: Optional[str] = None,
         *,
         status_code: Optional[int] = None,
+        details: Optional[dict[str, Any]] = None,
     ) -> None:
         self.error_type = error_type
         self.message = message or error_type
+        self.details = details
         if status_code is not None:
             self.status_code = status_code
         super().__init__(self.message)
@@ -640,6 +645,28 @@ class MigrationBatchService:
                     db, batch, schedule, index
                 )
 
+            # ---- Prove the cutover before committing it ----
+            # The verify report reads the rows this transaction just
+            # flushed, so a deliberate mismatch — an unbalanced probe, or a
+            # caller-supplied bank statement the book disagrees with — is
+            # caught while the rollback can still take the whole batch with
+            # it. Committing first and reporting ``verify.ok: false``
+            # afterwards left a posted cutover nobody had proved.
+            verify = await MigrationVerifyService.verify(
+                db, batch, statement_balances=data.statement_balances
+            )
+            if not verify.ok:
+                raise MigrationBatchError(
+                    "migration_verify_failed",
+                    f"migration batch {batch_id} was rolled back; nothing "
+                    "posted: verification failed with variance "
+                    f"{verify.variance} (ar_parity {verify.ar_parity}, "
+                    f"ap_parity {verify.ap_parity}, clearing_balance "
+                    f"{verify.clearing_balance}, bank_identity "
+                    f"{verify.bank_identity})",
+                    details={"verify": verify.model_dump(mode="json")},
+                )
+
             counts = MigrationBatchService._counts(data)
             batch.status = "posted"
             # The approval endpoint's recorded identity/scope/time are the
@@ -889,6 +916,13 @@ class MigrationBatchService:
         ``entity_id`` scopes the operation to the caller's company: another
         company's batch answers the same typed 404 as a missing one, so a
         leaked batch id cannot reverse it.
+
+        ``user_id`` is the authenticated caller. A reversal is an
+        administrative act on a company's opening ledger, so it is refused
+        without an identity and the id is recorded in ``reversed_by``; an
+        unknown or inactive user is refused too. A second approver for the
+        rollback is deliberately NOT required in this slice (the commit's
+        four-eyes gate covers posting, not unwinding).
         """
         if data.approval is not None:
             _validate_approval(data.approval)
@@ -902,15 +936,33 @@ class MigrationBatchService:
                 f"migration batch {batch_id} does not exist",
                 status_code=404,
             )
-        if batch.status == "reversed":
-            return await MigrationBatchService._result(db, batch, None)
-        if batch.status != "posted":
+        if batch.status not in ("posted", "reversed"):
             raise MigrationBatchError(
                 "invalid_state",
                 f"migration batch {batch_id} has status {batch.status!r}; "
                 "only a posted batch can be rolled back",
                 status_code=409,
             )
+        if user_id is None:
+            raise MigrationBatchError(
+                "authentication_required",
+                "rolling back a migration batch reverses a company's "
+                "opening ledger; an authenticated user is required and the "
+                "caller's id is recorded in reversed_by",
+                status_code=401,
+            )
+        from src.models.user import User
+
+        reverser = await db.get(User, user_id)
+        if reverser is None or not getattr(reverser, "is_active", False):
+            raise MigrationBatchError(
+                "authentication_required",
+                "the user rolling back this migration batch does not exist "
+                "or is inactive; the reversal is not recorded anonymously",
+                status_code=401,
+            )
+        if batch.status == "reversed":
+            return await MigrationBatchService._result(db, batch, None)
 
         reversing: list[Transaction] = []
         try:
@@ -937,6 +989,10 @@ class MigrationBatchService:
                         # the rows the batch itself posted, not a generic
                         # draft action; it owns those journals by batch id.
                         allow_invoice_owned=True,
+                        # The inverse belongs to the cutover's period, not to
+                        # the day the operator pressed rollback: a reversal
+                        # dated today would restate a later period.
+                        effective_date=batch.cutover_date,
                     )
                 )
 
@@ -954,6 +1010,7 @@ class MigrationBatchService:
 
             batch.status = "reversed"
             batch.reversed_at = datetime.now(timezone.utc)
+            batch.reversed_by = user_id
             batch.rollback_reason = data.reason
 
             clearing = await db.get(Account, batch.clearing_account_id)

@@ -47,6 +47,11 @@
       parent_id:
         type: string
         format: uuid
+      entity_id:
+        type: string
+        format: uuid
+        description: Company to create the account in; omitted uses the single active entity (409 when
+          several are active)
     required:
     - code
     - name
@@ -108,14 +113,21 @@
   category: COA
   name: Load COA Template
   description: 'Load a pre-built chart of accounts template. Use when setting up a new company — DO NOT
-    create accounts individually. Templates available: uk_sole_trader, uk_limited_company, uk_partnership,
-    uk_micro_entity, uk_property_landlord.'
+    create accounts individually. The 11 shipped templates are: eu_generic_ifrs, micro_entity_simplified,
+    property_landlord_vat, uk_limited_company_no_vat, uk_limited_company_vat, uk_partnership_no_vat, uk_partnership_vat,
+    uk_sole_trader_no_vat, uk_sole_trader_vat, us_c_corp_accrual, us_llc_accrual. Each includes 1150 Clearing
+    Account and 3200 Conversion Clearing for a Mode A cutover.'
   inputSchema:
     type: object
     properties:
       template_name:
         type: string
         description: Template name e.g. uk_limited_company
+      entity_id:
+        type: string
+        format: uuid
+        description: Company to load the chart into; omitted uses the single active entity (409 when several
+          are active)
     required:
     - template_name
   example: Load the UK limited company chart of accounts template
@@ -1129,6 +1141,34 @@
     - job_id
     - opening_tb
   example: Validate the opening TB and open items for the staged cutover job
+- id: migration.approve
+  category: GL
+  name: Approve Migration Batch
+  description: Record an authenticated second user's approval of a staged Mode A cutover so migration.commit
+    can pass its four-eyes gate. The caller's own identity is the approver — a name typed into the commit
+    payload is not an approval. Commit refuses an approver who is also the committer, and a second approval
+    does not overwrite the first.
+  inputSchema:
+    type: object
+    properties:
+      job_id:
+        type: string
+        format: uuid
+        description: The staged batch id returned by migration.stage_bundle
+      scope:
+        type: string
+        description: What the approver reviewed, e.g. the batch id, cutover date and source platform
+      reason:
+        type: string
+        description: Alias for scope; accepted when the caller says 'reason' instead
+      entity_id:
+        type: string
+        format: uuid
+        description: Optional company scope; omit when the deployment has a single active entity
+    required:
+    - job_id
+    - scope
+  example: Approve the staged Sage cutover job after reviewing the opening TB
 - id: migration.commit
   category: GL
   name: Commit Migration Batch
@@ -1354,3 +1394,49 @@
     - job_id
     - reason
   example: Roll back the cutover — the read-back did not match the source
+- id: migration.settle_opening_item
+  category: GL
+  name: Settle Opening Item
+  description: Post a receipt or payment clearing part or all of a migrated opening AR/AP item. The amount
+    is base-currency pence (the item's outstanding balance is base — no FX rate is accepted). A receipt
+    is AR invoice (Dr bank / Cr AR) or AP credit refund (Dr bank / Cr AP); a payment is AP bill (Dr AP
+    / Cr bank) or AR credit refund (Dr AR / Cr bank). The item settles at zero and leaves the ageing report;
+    a partial leaves it open at the reduced balance. Bank opening items are refused — reconciliation clears
+    those. Replaying the same idempotency_key returns the existing settlement and never posts twice.
+  inputSchema:
+    type: object
+    properties:
+      item_id:
+        type: string
+        format: uuid
+        description: The opening item to settle
+      bank_account_id:
+        type: string
+        format: uuid
+        description: COA account id of the active bank account the cash moved through
+      amount_minor:
+        type: integer
+        description: Base-currency cash settled (integer pence); must not exceed the item's outstanding
+          balance
+      settled_on:
+        type: string
+        format: date
+        description: Date the cash moved (YYYY-MM-DD)
+      idempotency_key:
+        type: string
+        format: uuid
+        description: Client-generated UUID making the settlement safe to retry
+      reference:
+        type: string
+        description: Optional payment/receipt reference; defaults to the item's document reference
+      entity_id:
+        type: string
+        format: uuid
+        description: Optional company scope; omit when the deployment has a single active entity
+    required:
+    - item_id
+    - bank_account_id
+    - amount_minor
+    - settled_on
+    - idempotency_key
+  example: Settle the migrated AR invoice INV-MIG-0001 in full from bank account 1200

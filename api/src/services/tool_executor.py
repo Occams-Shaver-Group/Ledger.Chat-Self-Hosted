@@ -297,8 +297,13 @@ _ADMIN_ONLY_TOOLS: frozenset[str] = frozenset(
         # a company's opening balances. ``tools:write`` is held by
         # accountants, so without this the chat path let an accountant do it.
         "migration.stage_bundle",
+        "migration.approve",
         "migration.commit",
         "migration.rollback",
+        # Settling a migrated opening item posts a receipt/payment against
+        # opening balances; the REST route already requires owner/admin, so
+        # the chat/MCP door must hold the same lock.
+        "migration.settle_opening_item",
     }
 )
 _ADMIN_ROLES: frozenset[str] = frozenset({"owner", "admin"})
@@ -319,7 +324,11 @@ _USER_AWARE: set[str] = {
     "gl.undo_transaction",
     "recon.create_and_match",
     "migration.commit",
+    "migration.approve",
     "migration.rollback",
+    # Settling an opening item posts a receipt/payment and records the
+    # authenticated caller on the settlement.
+    "migration.settle_opening_item",
     "memory.search",
 }
 
@@ -422,8 +431,9 @@ class ToolExecutor:
         "report.run", "report.list", "report.schedule",
         "report.trial_balance",
         "migration.capabilities", "migration.stage_bundle",
-        "migration.validate", "migration.commit", "migration.verify",
-        "migration.rollback",
+        "migration.validate", "migration.approve", "migration.commit",
+        "migration.verify", "migration.rollback",
+        "migration.settle_opening_item",
     }
 
     # ------------------------------------------------------------------
@@ -652,6 +662,12 @@ class ToolExecutor:
             error_type = getattr(exc, "error_type", None)
             if isinstance(error_type, str) and error_type:
                 failure["error_type"] = error_type
+            # A typed refusal may carry the evidence behind it — the verify
+            # report on ``migration_verify_failed`` — so the chat/MCP caller
+            # can show the residuals, not only the refusal sentence.
+            details = getattr(exc, "details", None)
+            if isinstance(details, dict) and details:
+                failure["details"] = details
             return failure
         finally:
             if token is not None:
@@ -692,6 +708,19 @@ async def _coa_list(db: AsyncSession, params: dict) -> Any:
 async def _coa_add_account(db: AsyncSession, params: dict) -> Any:
     from src.services.coa_service import CoaService
     from src.validators.account import AccountCreate
+
+    # An account belongs to a book. The same resolver the other money tools
+    # use: an explicit entity_id wins (and must name an active company),
+    # exactly one active company resolves, and several active companies
+    # refuse instead of writing an account nobody can attribute. Zero active
+    # companies also refuses: a NULL-scoped account is exactly the migration
+    # defect this resolver was added to close.
+    scope = await _scoped_entity(db, params)
+    if scope is None:
+        raise ToolExecutorError(
+            "An active company is required to add an account; "
+            "activate or select one first"
+        )
     data = AccountCreate(
         code=str(params["code"]),
         name=str(params["name"]),
@@ -700,7 +729,7 @@ async def _coa_add_account(db: AsyncSession, params: dict) -> Any:
         vat_rate=params.get("vat_rate"),
         parent_id=uuid.UUID(params["parent_id"]) if params.get("parent_id") else None,
     )
-    account = await CoaService.create_account(db, data)
+    account = await CoaService.create_account(db, data, entity_id=scope)
     return account.model_dump()
 
 
@@ -831,7 +860,21 @@ async def _coa_delete_account(db: AsyncSession, params: dict) -> Any:
 
 async def _coa_load_template(db: AsyncSession, params: dict) -> Any:
     from src.services.coa_service import CoaService
-    accounts = await CoaService.load_template(db, str(params["template_name"]))
+
+    # A template load creates a chart of accounts, so it lands in the same
+    # resolved book as every other scoped write — never in entity_id=NULL
+    # while the deployment has an active company. With no active company
+    # there is no book to own the rows, so refuse rather than repeat the
+    # unscoped-write bug.
+    scope = await _scoped_entity(db, params)
+    if scope is None:
+        raise ToolExecutorError(
+            "An active company is required to load a chart of accounts; "
+            "activate or select one first"
+        )
+    accounts = await CoaService.load_template(
+        db, str(params["template_name"]), entity_id=scope
+    )
     return {
         "loaded": len(accounts),
         "template": params["template_name"],
@@ -2526,6 +2569,39 @@ async def _migration_stage_bundle(db: AsyncSession, params: dict) -> Any:
     }
 
 
+async def _migration_approve(
+    db: AsyncSession, params: dict, user_id: uuid.UUID | None = None,
+) -> Any:
+    """Record a second authenticated user's approval of a staged cutover.
+
+    This is the MCP/chat door onto the same service the REST approve route
+    calls: the caller's authenticated id is the approver written to the
+    batch row. Commit then requires that id to name a *different* active
+    user, so the same person cannot approve the cutover they post.
+    """
+    from src.services.migration_batch_service import MigrationBatchService
+    from src.validators.migration import MigrationApprovalRequest
+
+    if user_id is None:
+        raise ToolExecutorError(
+            "migration.approve records who approved a cutover and needs an "
+            "authenticated user; an anonymous approval proves nothing"
+        )
+    raw_scope = params.get("scope") or params.get("reason")
+    if raw_scope is None or not str(raw_scope).strip():
+        raise ToolExecutorError(
+            "migration.approve needs scope (or reason): what the approver "
+            "reviewed, e.g. 'batch <job_id>, cutover 2026-06-30, source sage'"
+        )
+    batch_id = uuid.UUID(str(params["job_id"]))
+    scope = await _scoped_entity(db, params)
+    data = MigrationApprovalRequest(scope=str(raw_scope))
+    result = await MigrationBatchService.approve_batch(
+        db, batch_id, data, user_id, entity_id=scope
+    )
+    return result.model_dump(mode="json")
+
+
 async def _migration_validate(db: AsyncSession, params: dict) -> Any:
     """Dry-run the financial checks on a staged batch, posting nothing."""
     from pydantic import ValidationError
@@ -2612,6 +2688,67 @@ async def _migration_rollback(
     return result.model_dump(mode="json")
 
 
+async def _migration_settle_opening_item(
+    db: AsyncSession, params: dict, user_id: uuid.UUID | None = None,
+) -> Any:
+    """Post a receipt/payment clearing part or all of an opening item.
+
+    The caller's authenticated id is passed to the service: a settlement
+    posts a real journal and records who did it. ``entity_id`` is optional;
+    when supplied it must name an active company and the item must be in
+    that book.
+    """
+    from pydantic import ValidationError
+
+    from src.services.opening_item_service import OpeningItemService
+    from src.validators.migration import OpeningItemSettleRequest
+
+    if user_id is None:
+        raise ToolExecutorError(
+            "migration.settle_opening_item posts a receipt or payment and "
+            "needs an authenticated user; an anonymous settlement cannot be "
+            "attributed"
+        )
+    try:
+        item_id = uuid.UUID(str(params["item_id"]))
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ToolExecutorError(
+            "migration.settle_opening_item needs item_id (a UUID)"
+        ) from exc
+
+    scope = await _scoped_entity(db, params)
+    payload = {
+        key: params.get(key)
+        for key in (
+            "bank_account_id",
+            "amount_minor",
+            "settled_on",
+            "idempotency_key",
+            "reference",
+        )
+    }
+    try:
+        data = OpeningItemSettleRequest(**payload)
+    except ValidationError as exc:
+        errors = "; ".join(
+            (
+                f"{'.'.join(str(part) for part in error['loc'])}: "
+                f"{error['msg']}"
+                if error.get("loc")
+                else str(error["msg"])
+            )
+            for error in exc.errors()
+        )
+        raise ToolExecutorError(
+            f"migration.settle_opening_item: {errors}"
+        ) from exc
+
+    result = await OpeningItemService.settle_item(
+        db, item_id, data, user_id, entity_id=scope
+    )
+    return result.model_dump(mode="json")
+
+
 # ---------------------------------------------------------------------------
 # Handler lookup table
 # ---------------------------------------------------------------------------
@@ -2665,7 +2802,9 @@ _HANDLERS: dict[str, Any] = {
     "migration.capabilities": _migration_capabilities,
     "migration.stage_bundle": _migration_stage_bundle,
     "migration.validate": _migration_validate,
+    "migration.approve": _migration_approve,
     "migration.commit": _migration_commit,
     "migration.verify": _migration_verify,
     "migration.rollback": _migration_rollback,
+    "migration.settle_opening_item": _migration_settle_opening_item,
 }

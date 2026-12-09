@@ -27,20 +27,48 @@ from src.services.migration_batch_service import (
     MigrationBatchError,
     MigrationBatchService,
 )
+from src.services.opening_item_service import (
+    OpeningItemError,
+    OpeningItemService,
+)
 from src.validators.migration import (
     MigrationApprovalRequest,
     MigrationApprovalResult,
     MigrationCommitRequest,
     MigrationCommitResult,
     MigrationRollbackRequest,
+    OpeningItemSettleRequest,
+    OpeningItemSettlementResult,
 )
 
 router = APIRouter(prefix="/api/v1/migration", tags=["Migration"])
 
 
-def _http_error(exc: MigrationBatchError) -> HTTPException:
-    """Map the service's typed refusal to the HTTP contract."""
-    return HTTPException(status_code=exc.status_code, detail=exc.message)
+def _http_error(exc: Exception) -> HTTPException:
+    """Map a typed service refusal to the HTTP contract.
+
+    A refusal that carries details — the verify report behind
+    ``migration_verify_failed`` — returns them in the body so the caller can
+    read every residual, not only the sentence. Refusals without details
+    keep the historic string ``detail``. Both the batch service's
+    ``MigrationBatchError`` and the opening-item service's
+    ``OpeningItemError`` carry the same ``status_code`` / ``error_type`` /
+    ``message`` shape, so one mapping serves both.
+    """
+    details = getattr(exc, "details", None)
+    message = getattr(exc, "message", str(exc))
+    error_type = getattr(exc, "error_type", None)
+    status_code = getattr(exc, "status_code", 422)
+    if details is not None:
+        return HTTPException(
+            status_code=status_code,
+            detail={
+                "error": message,
+                "error_type": error_type,
+                "details": details,
+            },
+        )
+    return HTTPException(status_code=status_code, detail=message)
 
 
 @router.post(
@@ -139,6 +167,47 @@ async def rollback_batch(
             db, batch_id, data, user_id=current_user.id, entity_id=scope
         )
     except MigrationBatchError as exc:
+        raise _http_error(exc)
+
+
+@router.post(
+    "/opening-items/{item_id}/settle",
+    response_model=OpeningItemSettlementResult,
+    summary="Settle an opening AR/AP item with a receipt or payment",
+    status_code=status.HTTP_200_OK,
+    responses={
+        200: {"description": "Settlement posted (or the existing one returned)"},
+        401: {"description": "Unauthenticated"},
+        403: {"description": "Settlement is owner/admin only"},
+        404: {"description": "Unknown or out-of-scope opening item"},
+        409: {"description": "Batch not posted, item not open, or key conflict"},
+        422: {"description": "Validation or settlement refusal"},
+    },
+)
+async def settle_opening_item(
+    item_id: uuid.UUID,
+    data: OpeningItemSettleRequest,
+    current_user: User = Depends(require_role("owner", "admin")),
+    scope: Optional[uuid.UUID] = Depends(entity_scope),
+    db: AsyncSession = Depends(get_db),
+) -> OpeningItemSettlementResult:
+    """Post a balanced receipt/payment against one opening AR/AP item.
+
+    Same authentication and book scope as commit/rollback: settling changes
+    an opening balance's sub-ledger and the AR/AP control, so it is an
+    owner/admin operation. The service refuses bank items (reconciliation
+    owns those), overpayments, a non-posted batch, and any retry whose
+    idempotency key does not encode the same settlement.
+    """
+    try:
+        return await OpeningItemService.settle_item(
+            db,
+            item_id,
+            data,
+            current_user.id,
+            entity_id=scope,
+        )
+    except (OpeningItemError, MigrationBatchError) as exc:
         raise _http_error(exc)
 
 

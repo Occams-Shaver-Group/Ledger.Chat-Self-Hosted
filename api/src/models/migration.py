@@ -30,6 +30,7 @@ from sqlalchemy import (
     Integer,
     String,
     Text,
+    UniqueConstraint,
     text,
 )
 from sqlalchemy.dialects.postgresql import UUID
@@ -177,6 +178,15 @@ class MigrationBatch(Base):
         Text,
         nullable=True,
         comment="Why the batch was rolled back (F-MA-03)",
+    )
+    reversed_by: Mapped[Optional[uuid.UUID]] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("users.id", ondelete="SET NULL"),
+        nullable=True,
+        comment=(
+            "Authenticated user who reversed the batch; NULL only for rows "
+            "reversed before the audit column existed"
+        ),
     )
     idempotency_key: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True),
@@ -428,4 +438,97 @@ class OpeningItem(Base):
             f"<OpeningItem(id={self.id}, kind={self.kind!r}, "
             f"external_id={self.external_id!r}, "
             f"outstanding={self.outstanding_minor})>"
+        )
+
+
+class OpeningItemSettlement(Base):
+    """One receipt/payment that clears part or all of an opening item.
+
+    An opening item's ``outstanding_minor`` is a base-currency fact.  A
+    settlement is the cash movement against it: a balanced journal posted
+    through ``TransactionService`` — bank against the item's own control
+    account — plus this row recording how much of the item it cleared.
+
+    ``transaction_id`` is unique: one journal settles one item exactly once,
+    so a retried request can find and return the settlement it already
+    posted instead of posting and decrementing a second time.  The
+    ``(opening_item_id, settled_on)`` index supports the item's settlement
+    history without scanning the table.
+
+    There is no FX here: the request's amount is already base pence because
+    ``outstanding_minor`` is base.  A foreign-currency cash movement is the
+    ordinary FX posting path's problem, not a translation invented here.
+    """
+
+    __tablename__ = "opening_item_settlements"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        primary_key=True,
+        server_default=text("gen_random_uuid()"),
+    )
+    entity_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("entities.id", ondelete="RESTRICT"),
+        nullable=False,
+        comment="Owning accounting entity (the opening item's entity)",
+    )
+    opening_item_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("opening_items.id", ondelete="CASCADE"),
+        nullable=False,
+        comment="The opening item this cash movement clears",
+    )
+    transaction_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("transactions.id", ondelete="RESTRICT"),
+        nullable=False,
+        comment="The balanced journal that moved the cash",
+    )
+    amount_minor: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        comment="Base-currency cash settled by this journal (pence)",
+    )
+    settled_on: Mapped[date] = mapped_column(
+        Date,
+        nullable=False,
+        comment="Date the cash moved (the settlement date)",
+    )
+    created_by: Mapped[Optional[uuid.UUID]] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("users.id", ondelete="SET NULL"),
+        nullable=True,
+        comment=(
+            "Authenticated user who recorded the settlement; NULL only if "
+            "the user row is later deleted"
+        ),
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=text("now()"),
+    )
+
+    __table_args__ = (
+        UniqueConstraint(
+            "transaction_id",
+            name="uq_opening_item_settlements_transaction_id",
+        ),
+        CheckConstraint(
+            "amount_minor > 0",
+            name="ck_opening_item_settlements_amount_positive",
+        ),
+        Index(
+            "ix_opening_item_settlements_item_settled_on",
+            "opening_item_id",
+            "settled_on",
+        ),
+    )
+
+    def __repr__(self) -> str:
+        return (
+            f"<OpeningItemSettlement(id={self.id}, "
+            f"opening_item_id={self.opening_item_id}, "
+            f"amount={self.amount_minor})>"
         )
