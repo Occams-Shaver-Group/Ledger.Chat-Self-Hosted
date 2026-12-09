@@ -937,6 +937,35 @@ LLM_CONFIG = {
     "api_key": os.getenv("LLM_API_KEY", ""),
 }
 
+#: The API persists Settings-saved provider values here.  chat-ui reads the
+#: same private file (mounted read-only) so a container restart cannot leave
+#: the books pane with no key while chat still works from the API's copy.
+LLM_CONFIG_PATH = os.getenv("LLM_CONFIG_PATH", "/data/llm_config.json")
+
+
+def _saved_llm_config() -> dict:
+    """The persisted provider config, or an empty dict when unreadable."""
+    try:
+        data = json.loads(Path(LLM_CONFIG_PATH).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _effective_llm_config() -> dict:
+    """In-memory runtime config with the persisted saved values winning.
+
+    F33: a value saved in Settings must survive a restart.  The API owns the
+    write; chat-ui only reads the same file.
+    """
+    config = dict(LLM_CONFIG)
+    saved = _saved_llm_config()
+    for field in ("api_url", "model", "api_key"):
+        value = saved.get(field)
+        if isinstance(value, str) and value.strip():
+            config[field] = value.strip()
+    return config
+
 
 @app.get("/api/llm-config")
 async def get_llm_config():
@@ -953,10 +982,11 @@ async def get_llm_config():
     if refusal is not None:
         return refusal
     source = llm_vault.key_source()
-    key = LLM_CONFIG["api_key"] if source != "katra-vault" else ""
+    effective = _effective_llm_config()
+    key = effective["api_key"] if source != "katra-vault" else ""
     return {
-        "api_url": LLM_CONFIG["api_url"],
-        "model": LLM_CONFIG["model"],
+        "api_url": effective["api_url"],
+        "model": effective["model"],
         "api_key": key[:8] + "***" if key else "",
         "has_key": bool(key) or source == "katra-vault",
         "key_source": source,
@@ -2724,9 +2754,10 @@ async def _llm_explain_books(pl: dict, bs: dict, currency: str) -> str:
     ``os.getenv(...) or LLM_CONFIG[...]`` precedence made saves ineffective
     whenever env vars were set, which is always, on deploy).
     """
-    llm_url = LLM_CONFIG["api_url"]
-    llm_key = LLM_CONFIG["api_key"] if llm_vault.key_source() != "katra-vault" else ""
-    llm_model = LLM_CONFIG["model"]
+    effective = _effective_llm_config()
+    llm_url = effective["api_url"]
+    llm_key = effective["api_key"] if llm_vault.key_source() != "katra-vault" else ""
+    llm_model = effective["model"]
 
     resolved = currency_for(currency)
     # An unknown code's "symbol" IS the code plus a space (currency.py), so
