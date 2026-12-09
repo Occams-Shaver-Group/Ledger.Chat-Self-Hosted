@@ -370,6 +370,18 @@
   .report-error { color:var(--red); font-size:12px; line-height:1.5; }
   .report-empty { font-size:11.5px; color:var(--text-dim4); padding:6px 0; }
   .report-note { font-size:11px; color:var(--text-dim3); padding:4px 0; line-height:1.4; }
+  .aged-row, .report-bucket-row { cursor:pointer; }
+  .aged-row:hover td, .report-bucket-row:hover td { background:var(--surface3); }
+  .aged-row td:first-child, .report-bucket-row td:first-child { color:var(--accent); }
+  .aging-summary {
+    display:grid; grid-template-columns:repeat(2, minmax(0, 1fr));
+    gap:8px 16px; margin:0 0 14px; font-size:12px;
+  }
+  .aging-summary span { color:var(--text-dim3); display:block; font-size:10px; text-transform:uppercase; letter-spacing:.05em; }
+  .aging-summary strong { color:var(--text); font-weight:600; }
+  .aging-journal { margin-top:14px; }
+  .aging-journal h3 { margin:0 0 6px; font-size:12px; color:var(--text2); }
+  .aging-action { margin-top:14px; display:flex; gap:8px; }
   .report-crosscheck {
     flex:none; padding:10px 16px 14px; border-top:1px solid var(--border2);
     font-size:11.5px; line-height:1.5;
@@ -1258,6 +1270,17 @@
   </div>
 </div>
 
+<!-- Aging drill-down: bucket list or one invoice/bill, without leaving the report. -->
+<div class="modal-overlay" id="aging-overlay" onclick="closeAgingDrilldown()">
+  <div class="modal-panel" style="width:92%;max-width:760px" onclick="event.stopPropagation()">
+    <div class="modal-header">
+      <span id="aging-title">Aged report</span>
+      <button class="modal-close" onclick="closeAgingDrilldown()" title="Close">✕</button>
+    </div>
+    <div class="modal-body" id="aging-body"></div>
+  </div>
+</div>
+
 <div class="modal-overlay" id="modal-overlay" onclick="closeSettings()">
   <div class="modal-panel" style="width:90%;max-width:440px" onclick="event.stopPropagation()">
     <div class="modal-header" style="border-bottom:none;padding-bottom:0">
@@ -1756,6 +1779,7 @@ var AppState = {
 // loadBooks() synchronously, so the books call's increment makes the
 // formance response look stale forever (reports pane stuck on 'Loading…').
 var formanceGen = 0;
+var currentFormanceReport = null;
 var booksGen = 0;
 
 // ═══════════════════════════════════════════
@@ -3413,6 +3437,7 @@ function reportSectionBlock(label, lines) {
 
 function renderFormanceReport(data) {
   var out = document.getElementById('report-output');
+  currentFormanceReport = data;
   var type = data.report_type;
   var r = data.report || {};
   var html = '';
@@ -3466,9 +3491,15 @@ function renderFormanceReport(data) {
     if (!(r.accounts || []).length) html += '<div class="report-empty">No accounts in the Chart of Accounts.</div>';
   } else if (type === 'aged-receivables' || type === 'aged-payables') {
     // F37: ledger-derived aging — items, buckets, total, and the
-    // reconciliation badge against the Balance Sheet.
-    var itemRows = (r.items || []).map(function(it) {
-      return '<tr><td>' + esc(it.date || '') + '</td>' +
+    // reconciliation badge against the Balance Sheet. Every row opens the
+    // invoice card (AR) or the bill's journal (AP); every bucket opens the
+    // filtered list before the user picks a document.
+    var agingItems = r.items || [];
+    var itemRows = agingItems.map(function(it, index) {
+      return '<tr class="aged-row" data-aged-index="' + index + '"' +
+        ' onclick="openAgedItem(' + index + ')"' +
+        ' title="Open this item">' +
+        '<td>' + esc(it.date || '') + '</td>' +
         '<td>' + esc(it.ref || '') + '</td>' +
         '<td>' + (it.contact_name ? esc(it.contact_name) : '<span class="cp-missing">missing</span>') + '</td>' +
         '<td class="num">' + fmtMoney(it.original_pence) + '</td>' +
@@ -3481,11 +3512,20 @@ function renderFormanceReport(data) {
       '<th class="num">Paid</th><th class="num">Outstanding</th>' +
       '<th class="num">Days overdue</th></tr></thead><tbody>' + itemRows + '</tbody></table>';
     if (!itemRows) html += '<div class="report-empty">No open items.</div>';
-    var bucketRows = ['| Bucket | Count | Total |', '| --- | --- | --- |'];
-    (r.buckets || []).forEach(function(b) {
-      bucketRows.push('| ' + b.bucket + ' | ' + b.count + ' | ' + fmtMoney(b.total_pence) + ' |');
+    var bucketRows = r.buckets || [];
+    html += '<table class="report-table aged-buckets"><thead><tr>' +
+      '<th>Bucket</th><th class="num">' +
+      (type === 'aged-receivables' ? 'Invoices' : 'Bills') +
+      '</th><th class="num">Total</th></tr></thead><tbody>';
+    bucketRows.forEach(function(b) {
+      html += '<tr class="report-bucket-row" data-bucket="' + esc(b.bucket) + '"' +
+        ' onclick="openAgedBucket(\'' + esc(b.bucket) + '\')"' +
+        ' title="Show the items in this bucket">' +
+        '<td>' + esc(b.bucket) + '</td>' +
+        '<td class="num">' + esc(String(b.count || 0)) + '</td>' +
+        '<td class="num">' + fmtMoney(b.total_pence) + '</td></tr>';
     });
-    html += renderTable(bucketRows.join('\n'));
+    html += '</tbody></table>';
     html += '<table class="report-table"><tbody>' +
       '<tr class="report-total-row"><td colspan="2">Total outstanding</td>' +
       '<td class="num">' + fmtMoney(r.total_outstanding_pence) + '</td></tr>' +
@@ -3520,6 +3560,161 @@ function renderFormanceReport(data) {
       '</tbody></table>';
   }
   out.innerHTML = html || '<div class="report-empty">No lines to show.</div>';
+}
+
+// ── Aged AR/AP drill-down: bucket -> item -> invoice/bill journal ──
+function agingItems() {
+  var report = currentFormanceReport && currentFormanceReport.report;
+  return (report && report.items) || [];
+}
+
+function agingReportType() {
+  return (currentFormanceReport && currentFormanceReport.report_type) || '';
+}
+
+function agingBucketFor(days) {
+  var n = Math.max(Number(days) || 0, 0);
+  if (n <= 30) return '0-30';
+  if (n <= 60) return '31-60';
+  if (n <= 90) return '61-90';
+  return '90+';
+}
+
+function agingReportTitle() {
+  return agingReportType() === 'aged-payables' ? 'Aged Payables' : 'Aged Receivables';
+}
+
+function openAgingDrilldown(title, bodyHtml) {
+  var overlay = document.getElementById('aging-overlay');
+  var titleEl = document.getElementById('aging-title');
+  var body = document.getElementById('aging-body');
+  if (!overlay || !titleEl || !body) return;
+  titleEl.textContent = title;
+  body.innerHTML = bodyHtml;
+  overlay.classList.add('open');
+}
+
+function closeAgingDrilldown() {
+  var overlay = document.getElementById('aging-overlay');
+  var body = document.getElementById('aging-body');
+  if (overlay) overlay.classList.remove('open');
+  if (body) body.innerHTML = '';
+}
+
+function agingItemRow(item, index, withContact) {
+  return '<tr class="aged-row" onclick="openAgedItem(' + index + ')" title="Open this item">' +
+    '<td>' + esc(item.date || '') + '</td>' +
+    '<td>' + esc(item.ref || '') + '</td>' +
+    (withContact ? '<td>' + (item.contact_name ? esc(item.contact_name) : '<span class="cp-missing">missing</span>') + '</td>' : '') +
+    '<td class="num">' + fmtMoney(item.outstanding_pence) + '</td>' +
+    '<td class="num">' + esc(String(item.days_overdue == null ? '' : item.days_overdue)) + '</td></tr>';
+}
+
+function openAgedBucket(bucket) {
+  var items = agingItems();
+  var filtered = items.filter(function(item) {
+    return String(agingBucketFor(item.days_overdue)) === String(bucket) &&
+      Number(item.outstanding_pence) > 0;
+  });
+  var contactHead = agingReportType() === 'aged-payables' ? 'Supplier' : 'Customer';
+  var rows = filtered.map(function(item) {
+    return agingItemRow(item, items.indexOf(item), true);
+  }).join('');
+  var body = '<div class="report-note">' +
+    esc(agingReportTitle()) + ' · ' + esc(bucket) + ' days · ' +
+    filtered.length + ' item' + (filtered.length === 1 ? '' : 's') +
+    ' · ' + fmtMoney(filtered.reduce(function(sum, item) {
+      return sum + Number(item.outstanding_pence || 0);
+    }, 0)) + '</div>' +
+    '<table class="report-table"><thead><tr>' +
+    '<th>Date</th><th>Reference</th><th>' + contactHead + '</th>' +
+    '<th class="num">Outstanding</th><th class="num">Days</th>' +
+    '</tr></thead><tbody>' + (rows || '<tr><td colspan="5">No items in this bucket.</td></tr>') +
+    '</tbody></table>';
+  openAgingDrilldown(agingReportTitle() + ' · ' + bucket, body);
+}
+
+function agingSummaryHtml(item) {
+  var bucket = agingBucketFor(item.days_overdue);
+  var type = agingReportType();
+  return '<div class="aging-summary">' +
+    '<div><span>Reference</span><strong>' + esc(item.ref || '—') + '</strong></div>' +
+    '<div><span>Counterparty</span><strong>' +
+      (item.contact_name ? esc(item.contact_name) : 'Missing') + '</strong></div>' +
+    '<div><span>Document date</span><strong>' + esc(item.date || '—') + '</strong></div>' +
+    '<div><span>Days overdue</span><strong>' + esc(String(item.days_overdue == null ? '—' : item.days_overdue)) +
+      ' (' + esc(bucket) + ')</strong></div>' +
+    '<div><span>Original</span><strong>' + fmtMoney(item.original_pence) + '</strong></div>' +
+    '<div><span>Paid</span><strong>' + fmtMoney(item.paid_pence) + '</strong></div>' +
+    '<div><span>Outstanding</span><strong>' + fmtMoney(item.outstanding_pence) + '</strong></div>' +
+    '<div><span>Type</span><strong>' +
+      (type === 'aged-payables' ? 'Supplier bill' : 'Customer invoice / journal') +
+    '</strong></div>' +
+    '</div>';
+}
+
+async function openAgedItemDetail(item) {
+  var isPayable = agingReportType() === 'aged-payables';
+  var body = agingSummaryHtml(item) +
+    '<div class="aging-journal" id="aging-journal">' +
+    '<h3>Journal</h3><div class="report-empty">Loading journal…</div></div>';
+  openAgingDrilldown((isPayable ? 'Bill ' : 'Item ') + (item.ref || ''), body);
+  if (!item.transaction_id) return;
+  try {
+    var q = AppState.entityId ? '?entity_id=' + encodeURIComponent(AppState.entityId) : '';
+    var resp = await fetch('/api/transactions/' + encodeURIComponent(item.transaction_id) + q);
+    var tx = await resp.json().catch(function() { return null; });
+    if (!resp.ok) throw new Error((tx && (tx.detail || tx.message)) || ('HTTP ' + resp.status));
+    var postings = (tx && tx.postings) || [];
+    var rows = postings.map(function(p) {
+      return '<tr><td>' + esc(p.account_code || '') + '</td>' +
+        '<td>' + esc(p.account_name || '') + '</td>' +
+        '<td class="num">' + (p.debit_amount ? fmtMoney(p.debit_amount) : '') + '</td>' +
+        '<td class="num">' + (p.credit_amount ? fmtMoney(p.credit_amount) : '') + '</td></tr>';
+    }).join('');
+    var journal = document.getElementById('aging-journal');
+    if (journal) {
+      journal.innerHTML = '<h3>Journal' + (tx && tx.reference ? ' · ' + esc(tx.reference) : '') +
+        '</h3><table class="report-table"><thead><tr><th>Code</th><th>Account</th>' +
+        '<th class="num">Debit</th><th class="num">Credit</th></tr></thead><tbody>' +
+        (rows || '<tr><td colspan="4">No postings.</td></tr>') + '</tbody></table>';
+    }
+  } catch (e) {
+    var journalEl = document.getElementById('aging-journal');
+    if (journalEl) {
+      journalEl.innerHTML = '<h3>Journal</h3><div class="report-error">' +
+        esc(e.message) + '</div>';
+    }
+  }
+}
+
+async function openInvoiceFromAging(invoiceId) {
+  var inv = invoiceCache.find(function(x) { return String(x.id) === String(invoiceId); });
+  if (!inv) {
+    var q = AppState.entityId ? '?entity_id=' + encodeURIComponent(AppState.entityId) : '';
+    var resp = await fetch('/api/invoices/' + encodeURIComponent(invoiceId) + q);
+    var data = await resp.json().catch(function() { return null; });
+    if (!resp.ok) throw new Error((data && (data.detail || data.message)) || ('HTTP ' + resp.status));
+    inv = data;
+    invoiceCache.push(inv);
+  }
+  closeAgingDrilldown();
+  await openInvoiceCard(inv.id);
+}
+
+async function openAgedItem(index) {
+  var item = agingItems()[index];
+  if (!item) return;
+  if (agingReportType() === 'aged-receivables' && item.invoice_id) {
+    try {
+      await openInvoiceFromAging(item.invoice_id);
+    } catch (e) {
+      openAgingDrilldown('Invoice unavailable',
+        '<div class="report-error">' + esc(e.message) + '</div>');
+    }
+    return;
+  }
+  await openAgedItemDetail(item);
 }
 
 function renderCrossCheck(cc) {
@@ -3606,6 +3801,8 @@ async function loadFormanceReport() {
   var ccEl = document.getElementById('report-crosscheck');
   var printBtn = document.getElementById('report-print');
   if (printBtn) printBtn.disabled = true;
+  currentFormanceReport = null;
+  closeAgingDrilldown();
   updateReportPrintHeader();
   out.innerHTML = '<div class="report-empty">Loading…</div>';
   ccEl.innerHTML = '';

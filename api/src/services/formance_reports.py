@@ -1180,6 +1180,8 @@ def _fifo_age_legs(
             amount = abs(net)
             items.append(
                 {
+                    "transaction_id": leg["transaction_id"],
+                    "invoice_id": None,
                     "ref": leg["reference"] or str(leg["transaction_id"])[:8],
                     "date": leg["date"],
                     "contact_name": leg.get("contact_name"),
@@ -1233,6 +1235,27 @@ async def _generate_aging(
     items, total = _fifo_age_legs(
         legs, as_at, items_on_debit=report_name == "aged_receivables"
     )
+    # AR drill-down: an aged item is a posted journal, but the user thinks in
+    # invoices. Attach the Invoice row that carries the same transaction id
+    # so the report can open the invoice card directly. AP has no invoice
+    # record; its item opens the journal instead.
+    if report_name == "aged_receivables" and items:
+        from src.models.invoice import Invoice
+
+        tx_ids = [item["transaction_id"] for item in items]
+        invoice_stmt = select(Invoice.transaction_id, Invoice.id).where(
+            Invoice.transaction_id.in_(tx_ids)
+        )
+        if entity_id is not None:
+            invoice_stmt = invoice_stmt.where(Invoice.entity_id == entity_id)
+        invoice_by_transaction = {
+            row.transaction_id: row.id
+            for row in (await db.execute(invoice_stmt)).all()
+        }
+        for item in items:
+            item["invoice_id"] = invoice_by_transaction.get(
+                item["transaction_id"]
+            )
 
     # Sign-aware reconciliation (verifier fix-list): AR must sit debit,
     # AP must sit credit, unless the account is flat.

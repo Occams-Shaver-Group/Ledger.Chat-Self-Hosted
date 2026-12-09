@@ -2187,6 +2187,26 @@ async def list_invoices(request: Request):
     return _admin_passthrough(resp)
 
 
+@app.get("/api/invoices/{invoice_id}")
+async def get_invoice(invoice_id: str, request: Request):
+    """GET → /api/v1/invoices/{id} (the aging drill-down's invoice read).
+
+    The report pane may hold an invoice id outside the 50-row list cache;
+    this read opens the selected company's invoice without widening every
+    list query.
+    """
+    url = f"{API_BASE_URL}/api/v1/invoices/{invoice_id}"
+    headers = await _admin_auth_headers()
+    try:
+        client = _get_upstream_client()
+        resp = await client.get(
+            url, headers=headers, params=dict(request.query_params)
+        )
+    except httpx.HTTPError as exc:
+        return _admin_unreachable(exc)
+    return _admin_passthrough(resp)
+
+
 @app.post("/api/invoices")
 async def create_invoice(data: dict, request: Request):
     """POST → /api/v1/invoices/ (draft; line unit_price is INTEGER PENCE).
@@ -2236,6 +2256,26 @@ async def create_transaction(data: dict, request: Request):
             headers=headers,
             params=dict(request.query_params),
             json=dict(data or {}),
+        )
+    except httpx.HTTPError as exc:
+        return _admin_unreachable(exc)
+    return _admin_passthrough(resp)
+
+
+@app.get("/api/transactions/{transaction_id}")
+async def get_transaction(transaction_id: str, request: Request):
+    """GET → /api/v1/transactions/{id} (read-only journal for AP drill-down)."""
+    url = f"{API_BASE_URL}/api/v1/transactions/{transaction_id}"
+    headers = await _admin_auth_headers()
+    entity_id = request.query_params.get("entity_id") or request.headers.get(
+        "x-entity-id"
+    )
+    if entity_id:
+        headers["X-Entity-Id"] = entity_id
+    try:
+        client = _get_upstream_client()
+        resp = await client.get(
+            url, headers=headers, params=dict(request.query_params)
         )
     except httpx.HTTPError as exc:
         return _admin_unreachable(exc)

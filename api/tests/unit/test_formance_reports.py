@@ -147,6 +147,14 @@ _SQLITE_SCHEMA = [
         updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
     )
     """,
+    # F65 — the AR aging drill-down maps a posted journal to its Invoice row.
+    """
+    CREATE TABLE IF NOT EXISTS invoices (
+        id CHAR(36) PRIMARY KEY NOT NULL DEFAULT (gen_random_uuid()),
+        entity_id CHAR(36),
+        transaction_id CHAR(36)
+    )
+    """,
     # Contract F42 — the counterparty join reads this table.
     """
     CREATE TABLE IF NOT EXISTS contacts (
