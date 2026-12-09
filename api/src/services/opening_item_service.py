@@ -16,6 +16,7 @@ never journal legs.  Batch atomicity and rollback are F-MA-03.
 
 from __future__ import annotations
 
+import logging
 import uuid
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from typing import Optional
@@ -34,21 +35,29 @@ from src.models.migration import (
     VALID_OPENING_ITEM_KINDS,
     MigrationBatch,
     OpeningItem,
+    OpeningItemSettlement,
 )
+from src.models.transaction import Posting, Transaction
+from src.models.user import User
 from src.services.coa_service import CoaService
 from src.services.transaction_service import (
     IdempotencyConflictError,
     TransactionService,
+    TransactionServiceError,
 )
 from src.validators.migration import (
     MigrationBatchCreate,
     OpeningItemCreate,
+    OpeningItemSettleRequest,
+    OpeningItemSettlementResult,
 )
 from src.validators.transaction import PostingCreate, TransactionCreate
 
 #: Longest description we hand to TransactionService; the full external id
 #: stays on the opening item.
 _DESCRIPTION_MAX = 160
+
+logger = logging.getLogger(__name__)
 
 _RATE_SCALE_E8 = Decimal(100_000_000)
 
@@ -310,6 +319,123 @@ class OpeningItemService:
         return int(base_amount), rate_e8
 
     # ------------------------------------------------------------------
+    # Settlement rules (pure)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def settlement_postings(
+        kind: str,
+        amount_minor: int,
+        *,
+        bank_account_id: Optional[uuid.UUID] = None,
+        control_account_id: Optional[uuid.UUID] = None,
+    ) -> list[PostingCreate]:
+        """Return the two balanced cash legs for settling an opening item.
+
+        The directions are the mirror of the item's opening journal:
+
+            ar_invoice  (receipt)         Dr bank / Cr AR
+            ar_credit   (refund paid)     Dr AR   / Cr bank
+            ap_bill     (payment)         Dr AP   / Cr bank
+            ap_credit   (refund received) Dr bank / Cr AP
+
+        Bank opening items are deliberately refused: they are cleared by
+        reconciliation against a statement, not by a settlement journal.
+        The caller resolves the account ids; this method is pure side
+        selection and arithmetic.
+        """
+        kind_value = str(kind)
+        if kind_value in BANK_KINDS:
+            raise OpeningItemError(
+                "bank_item_not_settleable",
+                "a bank opening item is cleared by reconciliation against "
+                "the statement; it cannot be settled by a receipt or payment",
+            )
+        if kind_value not in AR_AP_KINDS:
+            raise OpeningItemError(
+                "invalid_kind",
+                f"unknown opening-item kind {kind_value!r}",
+            )
+        if amount_minor is None or amount_minor <= 0:
+            raise OpeningItemError(
+                "invalid_amount",
+                "settlement amount must be greater than zero",
+            )
+        if bank_account_id is None:
+            raise OpeningItemError(
+                "account_missing", "a settlement needs a bank account"
+            )
+        if control_account_id is None:
+            raise OpeningItemError(
+                "account_missing",
+                f"opening item {kind_value!r} needs its control account",
+            )
+
+        amount = int(amount_minor)
+
+        def bank_leg(*, debit: int = 0, credit: int = 0) -> PostingCreate:
+            return PostingCreate(
+                account_id=bank_account_id,
+                debit_amount=debit,
+                credit_amount=credit,
+            )
+
+        def control_leg(*, debit: int = 0, credit: int = 0) -> PostingCreate:
+            return PostingCreate(
+                account_id=control_account_id,
+                debit_amount=debit,
+                credit_amount=credit,
+            )
+
+        if kind_value == "ar_invoice":
+            return [bank_leg(debit=amount), control_leg(credit=amount)]
+        if kind_value == "ar_credit":
+            return [control_leg(debit=amount), bank_leg(credit=amount)]
+        if kind_value == "ap_bill":
+            return [control_leg(debit=amount), bank_leg(credit=amount)]
+        # ap_credit — a supplier refund received
+        return [bank_leg(debit=amount), control_leg(credit=amount)]
+
+    @staticmethod
+    def validate_settlement_target(
+        kind: str,
+        item_status: str,
+        batch_status: str,
+    ) -> None:
+        """Refuse an item that cannot be settled, before touching a journal.
+
+        Pure string checks so the guard is testable without a database.
+        The order is deliberate: a cutover that never committed has no
+        settleable sub-ledger at all, then a bank item names the flow that
+        owns it, and only then does the item's own lifecycle decide.
+        """
+        if batch_status != "posted":
+            raise OpeningItemError(
+                "batch_not_posted",
+                f"the item's migration batch is {batch_status!r}; only a "
+                "posted cutover has an open sub-ledger to settle",
+                status_code=409,
+            )
+        if kind in BANK_KINDS:
+            raise OpeningItemError(
+                "bank_item_not_settleable",
+                "a bank opening item is cleared by reconciliation against "
+                "the statement; it cannot be settled by a receipt or payment",
+            )
+        if kind not in AR_AP_KINDS:
+            raise OpeningItemError(
+                "invalid_kind",
+                f"unknown opening-item kind {kind!r}",
+            )
+        if item_status != "open":
+            raise OpeningItemError(
+                "item_not_open",
+                f"the opening item is {item_status!r}; only an open item can "
+                "be settled",
+                status_code=409,
+            )
+
+    # ------------------------------------------------------------------
     # Item posting
     # ------------------------------------------------------------------
 
@@ -519,6 +645,310 @@ class OpeningItemService:
 
         await db.refresh(item)
         return item
+
+    # ------------------------------------------------------------------
+    # Item settlement
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    async def settle_item(
+        db: AsyncSession,
+        item_id: uuid.UUID,
+        data: OpeningItemSettleRequest,
+        user_id: Optional[uuid.UUID],
+        *,
+        entity_id: Optional[uuid.UUID] = None,
+    ) -> OpeningItemSettlementResult:
+        """Clear part or all of an opening AR/AP item with a real journal.
+
+        The item row is locked for the whole operation.  The amount is base
+        pence (``outstanding_minor`` is base), the control account comes from
+        the item's own opening journal, and the cash leg is the requested
+        active bank account in the same entity.  One commit writes the
+        posted journal, the settlement row and the reduced outstanding
+        balance; a retry with the same idempotency key returns the recorded
+        settlement instead of posting or decrementing twice.
+
+        ``entity_id`` is the request's book scope: another company's item
+        answers the same typed 404 as a missing one, so a leaked id cannot
+        settle it.
+        """
+        # ---- The actor is part of the control, not an optional label ----
+        if user_id is None:
+            raise OpeningItemError(
+                "authentication_required",
+                "settling an opening item posts a receipt or payment; an "
+                "authenticated user is required and recorded on the "
+                "settlement",
+                status_code=401,
+            )
+        user = await db.get(User, user_id)
+        if user is None or not getattr(user, "is_active", False):
+            raise OpeningItemError(
+                "authentication_required",
+                "the user settling this opening item does not exist or is "
+                "inactive; the settlement is not recorded anonymously",
+                status_code=401,
+            )
+
+        # ---- Lock in the rollback path's order: batch, then item ----
+        # A rollback locks the batch and then its items; taking the item
+        # first here would let the two operations hold each other's next
+        # lock. The plain read is only to learn the batch id, so the batch
+        # can be locked before the item.
+        row = (
+            await db.execute(
+                select(
+                    OpeningItem.batch_id,
+                    OpeningItem.entity_id,
+                ).where(OpeningItem.id == item_id)
+            )
+        ).first()
+        if row is None or (
+            entity_id is not None and row.entity_id != entity_id
+        ):
+            # A foreign item is indistinguishable from a missing one: the
+            # other company's book is not disclosed by a 403.
+            raise OpeningItemError(
+                "not_found",
+                f"opening item {item_id} does not exist",
+                status_code=404,
+            )
+
+        batch = (
+            await db.execute(
+                select(MigrationBatch)
+                .where(MigrationBatch.id == row.batch_id)
+                .with_for_update()
+            )
+        ).scalar_one_or_none()
+        if batch is None:
+            raise OpeningItemError(
+                "not_found",
+                f"opening item {item_id} has no migration batch",
+                status_code=404,
+            )
+
+        # ---- Lock the item for the whole settlement ----
+        item = (
+            await db.execute(
+                select(OpeningItem)
+                .where(OpeningItem.id == item_id)
+                .with_for_update()
+            )
+        ).scalar_one_or_none()
+        if item is None or (
+            entity_id is not None and item.entity_id != entity_id
+        ):
+            raise OpeningItemError(
+                "not_found",
+                f"opening item {item_id} does not exist",
+                status_code=404,
+            )
+
+        # ---- Idempotent replay comes BEFORE the state guards ----
+        # A replay arrives after the item is settled (or partially settled),
+        # so it must return the recorded settlement rather than be refused
+        # for no longer being open.
+        replay = await OpeningItemService._replay_settlement(
+            db, item.id, data
+        )
+        if replay is not None:
+            return replay
+
+        # ---- The batch must be a committed cutover ----
+        OpeningItemService.validate_settlement_target(
+            item.kind, item.status, batch.status
+        )
+
+        # ---- The cash leg must be a real bank account in this entity ----
+        bank = await db.get(Account, data.bank_account_id)
+        if (
+            bank is None
+            or not bank.is_active
+            or bank.entity_id != item.entity_id
+        ):
+            raise OpeningItemError(
+                "bank_account_missing",
+                f"bank account {data.bank_account_id} is missing, inactive, "
+                "or belongs to another entity",
+            )
+        if (bank.category, bank.type) != ("Asset", "Bank"):
+            raise OpeningItemError(
+                "bank_account_invalid",
+                f"account {bank.code!r} is {bank.category}/{bank.type}, not "
+                "a Bank account; the cash leg must post to a bank account",
+            )
+
+        # ---- Never clear more than the item owes ----
+        if data.amount_minor > item.outstanding_minor:
+            raise OpeningItemError(
+                "amount_exceeds_outstanding",
+                f"settlement of {data.amount_minor} exceeds the item's "
+                f"outstanding {item.outstanding_minor} base pence",
+            )
+
+        # ---- The control account is the item's own, not a guess ----
+        control = await OpeningItemService._settlement_control_account(
+            db, item, batch
+        )
+        postings = OpeningItemService.settlement_postings(
+            item.kind,
+            data.amount_minor,
+            bank_account_id=bank.id,
+            control_account_id=control.id,
+        )
+
+        reference = (
+            data.reference
+            if data.reference is not None
+            else item.document_reference
+        )
+        description = f"SETTLE-{item.kind.upper()}-{item.external_id}"
+        tx_data = TransactionCreate(
+            description=description[:_DESCRIPTION_MAX],
+            contact_id=item.contact_id,
+            document_reference=reference,
+            effective_date=data.settled_on,
+            currency=batch.currency,
+            postings=postings,
+            idempotency_key=data.idempotency_key,
+        )
+
+        try:
+            transaction = await TransactionService.create_transaction(
+                db,
+                tx_data,
+                entity_id=item.entity_id,
+                # The amount is already base pence: no translation applies.
+                commit=False,
+                document_total=data.amount_minor,
+            )
+        except IdempotencyConflictError as exc:
+            # Another request with this key won the race (or a previous
+            # attempt committed). Return its settlement only if it encodes
+            # this exact request; anything else is a conflict. If the
+            # winner's transaction is not visible yet, refuse with a retry
+            # rather than returning None from a non-optional result.
+            replay = await OpeningItemService._replay_settlement(
+                db,
+                item.id,
+                data,
+                transaction_id=exc.existing_transaction_id,
+            )
+            if replay is not None:
+                return replay
+            raise OpeningItemError(
+                "idempotency_conflict",
+                "another settlement using this idempotency key is still "
+                "committing; retry with the same key",
+                status_code=409,
+            )
+        except IntegrityError:
+            # The unique idempotency index fired between the pre-check and
+            # the insert: the session is unusable until rolled back, then the
+            # winner's settlement answers this request if it is the same one.
+            await db.rollback()
+            replay = await OpeningItemService._replay_settlement(
+                db, item_id, data
+            )
+            if replay is not None:
+                return replay
+            raise OpeningItemError(
+                "idempotency_conflict",
+                "another settlement using this idempotency key was recorded "
+                "concurrently; retry with a fresh key",
+                status_code=409,
+            ) from None
+        except TransactionServiceError as exc:
+            # Nothing this attempt wrote may survive a refused journal.
+            await db.rollback()
+            raise OpeningItemError(
+                exc.error_type or "settlement_refused",
+                f"the settlement journal was refused: {exc.message}",
+                status_code=exc.status_code,
+            ) from exc
+
+        # Stamp the settlement's journal with the cutover batch. The verify
+        # service proves AR/AP parity from the batch's own posted journals;
+        # without the stamp a settlement would reduce the open items while
+        # leaving the batch control balance untouched, and the cutover would
+        # stop proving itself after the first receipt.
+        transaction.migration_batch_id = item.batch_id
+
+        try:
+            transaction = await TransactionService.post_transaction(
+                db,
+                transaction.id,
+                entity_id=item.entity_id,
+                commit=False,
+                mirror=False,
+            )
+        except TransactionServiceError as exc:
+            await db.rollback()
+            raise OpeningItemError(
+                exc.error_type or "settlement_refused",
+                f"the settlement journal was refused: {exc.message}",
+                status_code=exc.status_code,
+            ) from exc
+
+        settlement = OpeningItemSettlement(
+            entity_id=item.entity_id,
+            opening_item_id=item.id,
+            transaction_id=transaction.id,
+            amount_minor=data.amount_minor,
+            settled_on=data.settled_on,
+            created_by=user_id,
+        )
+        db.add(settlement)
+
+        remaining = item.outstanding_minor - data.amount_minor
+        item.outstanding_minor = remaining
+        if remaining == 0:
+            item.status = "settled"
+        # A partial settlement leaves the item open with the reduced balance;
+        # the ageing report is the same open item, smaller.
+
+        try:
+            await db.commit()
+        except IntegrityError:
+            # Two callers raced one idempotency key. The loser owns no
+            # journal: roll its attempt back and return the winner's
+            # settlement if it is this request.
+            await db.rollback()
+            replay = await OpeningItemService._replay_settlement(
+                db, item_id, data
+            )
+            if replay is not None:
+                return replay
+            raise OpeningItemError(
+                "idempotency_conflict",
+                "another settlement using this idempotency key was recorded "
+                "concurrently; retry with a fresh key",
+                status_code=409,
+            ) from None
+
+        # The journal is committed, so a mirror outage must never fail the
+        # settlement: the ledger is the book and the mirror outbox records
+        # what could not be delivered. Mirror in the same style the batch
+        # commit uses, after the atomic DB unit rather than inside it.
+        try:
+            from src.services.migration_batch_service import (
+                MigrationBatchService,
+            )
+
+            await MigrationBatchService._mirror_transactions(
+                db, [transaction.id], item.entity_id
+            )
+        except Exception:  # noqa: BLE001 — mirroring is best effort
+            logger.exception(
+                "Could not mirror opening-item settlement transaction %s",
+                transaction.id,
+            )
+
+        await db.refresh(settlement)
+        await db.refresh(item)
+        return OpeningItemService._settlement_result(settlement, item)
 
     # ------------------------------------------------------------------
     # Internal helpers
@@ -736,6 +1166,191 @@ class OpeningItemService:
             "does not belong to this opening item",
             status_code=409,
             transaction_id=existing_transaction_id,
+        )
+
+    # ------------------------------------------------------------------
+    # Settlement helpers
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    async def _settlement_control_account(
+        db: AsyncSession,
+        item: OpeningItem,
+        batch: MigrationBatch,
+    ) -> Account:
+        """The control account named by the item's own opening journal.
+
+        The opening journal has exactly two legs: the batch's clearing
+        account and the item's AR/AP control. Reading the non-clearing leg
+        means a non-standard control account (a tenant's own 1100) settles
+        correctly instead of being forced onto the default code.
+
+        Only a *missing* journal (``transaction_id IS NULL``) falls back to
+        1100/2000. A journal that exists but carries no unique non-clearing
+        leg is malformed; guessing a control there would post a journal that
+        does not pair with the item's history.
+        """
+        if item.transaction_id is None:
+            code = (
+                AR_CONTROL_CODE
+                if item.kind in ("ar_invoice", "ar_credit")
+                else AP_CONTROL_CODE
+            )
+            return await OpeningItemService._require_account(
+                db, code, item.entity_id
+            )
+
+        postings = list(
+            (
+                await db.execute(
+                    select(Posting).where(
+                        Posting.transaction_id == item.transaction_id
+                    )
+                )
+            ).scalars().all()
+        )
+        control_ids = {
+            posting.account_id
+            for posting in postings
+            if posting.account_id != batch.clearing_account_id
+        }
+        if len(control_ids) != 1:
+            raise OpeningItemError(
+                "opening_item_malformed",
+                f"opening item {item.id} has {len(control_ids)} non-clearing "
+                "accounts in its opening journal; exactly one control "
+                "account is required to settle it",
+            )
+        control = await db.get(Account, next(iter(control_ids)))
+        if (
+            control is None
+            or not control.is_active
+            or control.entity_id != item.entity_id
+        ):
+            raise OpeningItemError(
+                "account_missing",
+                f"the control account behind opening item {item.id} is "
+                "missing, inactive, or belongs to another entity",
+            )
+        return control
+
+    @staticmethod
+    async def _replay_settlement(
+        db: AsyncSession,
+        item_id: uuid.UUID,
+        data: OpeningItemSettleRequest,
+        *,
+        transaction_id: Optional[uuid.UUID] = None,
+    ) -> Optional[OpeningItemSettlementResult]:
+        """Return the settlement this key already recorded, or ``None``.
+
+        A key that is already used by a journal which is not this settlement
+        — or by a settlement whose item, amount, date, reference or bank leg
+        differs from the request — is a typed conflict. A replay must never
+        post or decrement a second time.
+        """
+        if transaction_id is not None:
+            transaction = await db.get(Transaction, transaction_id)
+        else:
+            transaction = (
+                await db.execute(
+                    select(Transaction).where(
+                        Transaction.idempotency_key == data.idempotency_key
+                    )
+                )
+            ).scalar_one_or_none()
+        if transaction is None:
+            return None
+
+        settlement = (
+            await db.execute(
+                select(OpeningItemSettlement).where(
+                    OpeningItemSettlement.transaction_id == transaction.id
+                )
+            )
+        ).scalar_one_or_none()
+        if settlement is None:
+            raise OpeningItemError(
+                "idempotency_conflict",
+                f"idempotency key {data.idempotency_key} is already used by "
+                f"transaction {transaction.id}, which is not an opening-item "
+                "settlement; supply a fresh key",
+                status_code=409,
+            )
+
+        item = await db.get(OpeningItem, item_id)
+        expected_reference = (
+            data.reference
+            if data.reference is not None
+            else (item.document_reference if item is not None else None)
+        )
+        matches = bool(
+            item is not None
+            and settlement.opening_item_id == item_id
+            and settlement.entity_id == item.entity_id
+            and settlement.amount_minor == data.amount_minor
+            and settlement.settled_on == data.settled_on
+            and transaction.status == "posted"
+            and transaction.document_reference == expected_reference
+        )
+
+        if matches and item is not None:
+            postings = list(
+                (
+                    await db.execute(
+                        select(Posting).where(
+                            Posting.transaction_id == transaction.id
+                        )
+                    )
+                ).scalars().all()
+            )
+            amount = data.amount_minor
+            if item.kind in ("ar_invoice", "ap_credit"):
+                # Money in: the bank is debited.
+                bank_leg = any(
+                    posting.account_id == data.bank_account_id
+                    and posting.debit_amount == amount
+                    and posting.credit_amount == 0
+                    for posting in postings
+                )
+            else:
+                # Money out: the bank is credited.
+                bank_leg = any(
+                    posting.account_id == data.bank_account_id
+                    and posting.credit_amount == amount
+                    and posting.debit_amount == 0
+                    for posting in postings
+                )
+            matches = bank_leg
+
+        if not matches or item is None:
+            raise OpeningItemError(
+                "idempotency_conflict",
+                f"idempotency key {data.idempotency_key} already settled "
+                "this opening item with a different payload (item, amount, "
+                "date, reference or bank account); supply a fresh key for a "
+                "different settlement",
+                status_code=409,
+            )
+        return OpeningItemService._settlement_result(settlement, item)
+
+    @staticmethod
+    def _settlement_result(
+        settlement: OpeningItemSettlement,
+        item: OpeningItem,
+    ) -> OpeningItemSettlementResult:
+        """Map the stored settlement and the item's current position."""
+        return OpeningItemSettlementResult(
+            id=settlement.id,
+            entity_id=settlement.entity_id,
+            opening_item_id=settlement.opening_item_id,
+            transaction_id=settlement.transaction_id,
+            amount_minor=settlement.amount_minor,
+            settled_on=settlement.settled_on,
+            outstanding_minor=item.outstanding_minor,
+            status=item.status,
+            created_by=settlement.created_by,
+            created_at=settlement.created_at,
         )
 
 

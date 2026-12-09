@@ -300,6 +300,10 @@ _ADMIN_ONLY_TOOLS: frozenset[str] = frozenset(
         "migration.approve",
         "migration.commit",
         "migration.rollback",
+        # Settling a migrated opening item posts a receipt/payment against
+        # opening balances; the REST route already requires owner/admin, so
+        # the chat/MCP door must hold the same lock.
+        "migration.settle_opening_item",
     }
 )
 _ADMIN_ROLES: frozenset[str] = frozenset({"owner", "admin"})
@@ -322,6 +326,9 @@ _USER_AWARE: set[str] = {
     "migration.commit",
     "migration.approve",
     "migration.rollback",
+    # Settling an opening item posts a receipt/payment and records the
+    # authenticated caller on the settlement.
+    "migration.settle_opening_item",
     "memory.search",
 }
 
@@ -426,6 +433,7 @@ class ToolExecutor:
         "migration.capabilities", "migration.stage_bundle",
         "migration.validate", "migration.approve", "migration.commit",
         "migration.verify", "migration.rollback",
+        "migration.settle_opening_item",
     }
 
     # ------------------------------------------------------------------
@@ -2680,6 +2688,67 @@ async def _migration_rollback(
     return result.model_dump(mode="json")
 
 
+async def _migration_settle_opening_item(
+    db: AsyncSession, params: dict, user_id: uuid.UUID | None = None,
+) -> Any:
+    """Post a receipt/payment clearing part or all of an opening item.
+
+    The caller's authenticated id is passed to the service: a settlement
+    posts a real journal and records who did it. ``entity_id`` is optional;
+    when supplied it must name an active company and the item must be in
+    that book.
+    """
+    from pydantic import ValidationError
+
+    from src.services.opening_item_service import OpeningItemService
+    from src.validators.migration import OpeningItemSettleRequest
+
+    if user_id is None:
+        raise ToolExecutorError(
+            "migration.settle_opening_item posts a receipt or payment and "
+            "needs an authenticated user; an anonymous settlement cannot be "
+            "attributed"
+        )
+    try:
+        item_id = uuid.UUID(str(params["item_id"]))
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ToolExecutorError(
+            "migration.settle_opening_item needs item_id (a UUID)"
+        ) from exc
+
+    scope = await _scoped_entity(db, params)
+    payload = {
+        key: params.get(key)
+        for key in (
+            "bank_account_id",
+            "amount_minor",
+            "settled_on",
+            "idempotency_key",
+            "reference",
+        )
+    }
+    try:
+        data = OpeningItemSettleRequest(**payload)
+    except ValidationError as exc:
+        errors = "; ".join(
+            (
+                f"{'.'.join(str(part) for part in error['loc'])}: "
+                f"{error['msg']}"
+                if error.get("loc")
+                else str(error["msg"])
+            )
+            for error in exc.errors()
+        )
+        raise ToolExecutorError(
+            f"migration.settle_opening_item: {errors}"
+        ) from exc
+
+    result = await OpeningItemService.settle_item(
+        db, item_id, data, user_id, entity_id=scope
+    )
+    return result.model_dump(mode="json")
+
+
 # ---------------------------------------------------------------------------
 # Handler lookup table
 # ---------------------------------------------------------------------------
@@ -2737,4 +2806,5 @@ _HANDLERS: dict[str, Any] = {
     "migration.commit": _migration_commit,
     "migration.verify": _migration_verify,
     "migration.rollback": _migration_rollback,
+    "migration.settle_opening_item": _migration_settle_opening_item,
 }

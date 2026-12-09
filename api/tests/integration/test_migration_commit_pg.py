@@ -1171,7 +1171,7 @@ async def test_anonymous_rollback_is_refused_and_leaves_the_batch_posted(
 @pytest.mark.asyncio
 async def test_the_deployed_schema_has_the_reversed_by_head(db) -> None:
     version = await db.scalar(text("select version_num from alembic_version"))
-    assert version == "059"
+    assert version == "060"
 
     column = await db.scalar(
         text(

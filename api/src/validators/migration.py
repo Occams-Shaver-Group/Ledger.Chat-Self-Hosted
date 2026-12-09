@@ -272,6 +272,69 @@ class OpeningItemCreate(BaseModel):
         return self
 
 
+class OpeningItemSettleRequest(BaseModel):
+    """A receipt or payment clearing an opening AR/AP item.
+
+    ``amount_minor`` is in the entity's BASE currency (pence) because the
+    item's ``outstanding_minor`` is base: there is no document currency to
+    translate here and no FX rate is accepted or invented.  A foreign cash
+    movement is the ordinary FX posting path's concern; this request settles
+    the base balance the cutover posted.
+
+    ``idempotency_key`` is the client's UUID for this settlement.  Replaying
+    it returns the settlement already recorded and never posts or decrements
+    a second time; reusing it with a different payload is refused.
+    """
+
+    bank_account_id: uuid.UUID = Field(
+        ...,
+        description="COA account id of the active bank account the cash moved through",
+    )
+    amount_minor: int = Field(
+        ...,
+        gt=0,
+        description="Base-currency cash settled by this journal (pence)",
+    )
+    settled_on: date = Field(
+        ...,
+        description="Date the cash moved (the settlement date)",
+    )
+    idempotency_key: uuid.UUID = Field(
+        ...,
+        description="Client-generated UUID making the settlement safe to retry",
+    )
+    reference: Optional[str] = Field(
+        default=None,
+        max_length=64,
+        description=(
+            "Optional payment/receipt reference; defaults to the item's "
+            "document reference on the journal"
+        ),
+    )
+
+    @field_validator("reference")
+    @classmethod
+    def _strip_optional_reference(cls, value: Optional[str]) -> Optional[str]:
+        return _clean_text(value)
+
+
+class OpeningItemSettlementResult(BaseModel):
+    """The recorded settlement and the item's position after it."""
+
+    id: uuid.UUID
+    entity_id: uuid.UUID
+    opening_item_id: uuid.UUID
+    transaction_id: uuid.UUID
+    amount_minor: int
+    settled_on: date
+    outstanding_minor: int = Field(
+        description="The opening item's remaining base balance (pence)"
+    )
+    status: str = Field(description="The opening item's status after settlement")
+    created_by: Optional[uuid.UUID] = None
+    created_at: datetime
+
+
 class MigrationVerifyReport(BaseModel):
     """Proof that a cutover's own postings reproduce its opening position.
 

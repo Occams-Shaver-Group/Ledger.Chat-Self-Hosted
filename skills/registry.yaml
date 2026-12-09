@@ -1394,3 +1394,49 @@
     - job_id
     - reason
   example: Roll back the cutover — the read-back did not match the source
+- id: migration.settle_opening_item
+  category: GL
+  name: Settle Opening Item
+  description: Post a receipt or payment clearing part or all of a migrated opening AR/AP item. The amount
+    is base-currency pence (the item's outstanding balance is base — no FX rate is accepted). A receipt
+    is AR invoice (Dr bank / Cr AR) or AP credit refund (Dr bank / Cr AP); a payment is AP bill (Dr AP
+    / Cr bank) or AR credit refund (Dr AR / Cr bank). The item settles at zero and leaves the ageing report;
+    a partial leaves it open at the reduced balance. Bank opening items are refused — reconciliation clears
+    those. Replaying the same idempotency_key returns the existing settlement and never posts twice.
+  inputSchema:
+    type: object
+    properties:
+      item_id:
+        type: string
+        format: uuid
+        description: The opening item to settle
+      bank_account_id:
+        type: string
+        format: uuid
+        description: COA account id of the active bank account the cash moved through
+      amount_minor:
+        type: integer
+        description: Base-currency cash settled (integer pence); must not exceed the item's outstanding
+          balance
+      settled_on:
+        type: string
+        format: date
+        description: Date the cash moved (YYYY-MM-DD)
+      idempotency_key:
+        type: string
+        format: uuid
+        description: Client-generated UUID making the settlement safe to retry
+      reference:
+        type: string
+        description: Optional payment/receipt reference; defaults to the item's document reference
+      entity_id:
+        type: string
+        format: uuid
+        description: Optional company scope; omit when the deployment has a single active entity
+    required:
+    - item_id
+    - bank_account_id
+    - amount_minor
+    - settled_on
+    - idempotency_key
+  example: Settle the migrated AR invoice INV-MIG-0001 in full from bank account 1200

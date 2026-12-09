@@ -247,6 +247,8 @@ _WRITE_TOOLS = frozenset(
         "migration.approve",
         "migration.commit",
         "migration.rollback",
+        # Settling an opening item posts a receipt/payment journal.
+        "migration.settle_opening_item",
     }
 )
 

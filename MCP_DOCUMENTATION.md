@@ -6,7 +6,7 @@
 
 ## At a glance
 
-- **51 tools in 9 categories.** The API exposes
+- **52 tools in 9 categories.** The API exposes
   154 operations over 127 paths, so the gateway is a
   curated subset — not a wrapper around the whole API. The gaps are listed
   below, deliberately.
@@ -128,6 +128,7 @@ or upstream outage is `-32000`.
 | `migration.commit` | Commit a staged Mode A cutover in one atomic transaction: the opening TB, every open AR/AP/bank item's clearing journal and every future-dated schedule are posted together, the clearing account is locked inactive, and the batch is verified. The payload's named approval and freeze proof are required; an authenticated user is required to call it. This posts to the ledger. | `job_id`, `opening_tb`, `approval`, `freeze_proof_hash` |
 | `migration.verify` | Prove a cutover from the journals it posted: AR and AP control balances against the open items, a zero clearing balance, and — when statement_balances is supplied — the bank identity. Returns the variance and ok; a non-zero residual is reported, never rounded away. | `job_id` |
 | `migration.rollback` | Reverse a posted Mode A cutover in one atomic transaction: every batch-stamped journal is reversed, the opening items are voided and the clearing account is reactivated. Requires an authenticated user and a reason; an approval of the rollback is optional. Repeating it on a reversed batch is safe. | `job_id`, `reason` |
+| `migration.settle_opening_item` | Post a receipt or payment clearing part or all of a migrated opening AR/AP item. The amount is base-currency pence (the item's outstanding balance is base — no FX rate is accepted). A receipt is AR invoice (Dr bank / Cr AR) or AP credit refund (Dr bank / Cr AP); a payment is AP bill (Dr AP / Cr bank) or AR credit refund (Dr AR / Cr bank). The item settles at zero and leaves the ageing report; a partial leaves it open at the reduced balance. Bank opening items are refused — reconciliation clears those. Replaying the same idempotency_key returns the existing settlement and never posts twice. | `item_id`, `bank_account_id`, `amount_minor`, `settled_on`, `idempotency_key` |
 
 ### Bank
 

@@ -1,4 +1,4 @@
-"""Contract F-MA-04 — the seven migration tools on the MCP surface.
+"""Contract F-MA-04 — the migration tools on the MCP surface.
 
 The registry is the schema source, the gateway copy is its filtered
 rendering, and ``ToolExecutor`` is the one implementation both the chat and
@@ -46,12 +46,14 @@ MIGRATION_TOOL_IDS = {
     "migration.commit",
     "migration.verify",
     "migration.rollback",
+    "migration.settle_opening_item",
 }
 
 MIGRATION_USER_AWARE = {
     "migration.approve",
     "migration.commit",
     "migration.rollback",
+    "migration.settle_opening_item",
 }
 
 REQUIRED_ARGUMENTS = {
@@ -72,6 +74,13 @@ REQUIRED_ARGUMENTS = {
     ],
     "migration.verify": ["job_id"],
     "migration.rollback": ["job_id", "reason"],
+    "migration.settle_opening_item": [
+        "item_id",
+        "bank_account_id",
+        "amount_minor",
+        "settled_on",
+        "idempotency_key",
+    ],
 }
 
 CAPABILITIES = {
@@ -91,7 +100,7 @@ def _registry(path: Path) -> dict[str, dict]:
         return {tool["id"]: tool for tool in (yaml.safe_load(handle) or [])}
 
 
-def test_the_api_registry_contains_the_seven_migration_tools() -> None:
+def test_the_api_registry_contains_the_migration_tools() -> None:
     tools = _registry(API_REGISTRY)
 
     assert MIGRATION_TOOL_IDS <= set(tools)
@@ -110,7 +119,7 @@ def test_the_api_registry_contains_the_seven_migration_tools() -> None:
         )
 
 
-def test_the_gateway_registry_copies_the_seven_definitions() -> None:
+def test_the_gateway_registry_copies_the_migration_definitions() -> None:
     if not GATEWAY_REGISTRY.exists():
         pytest.skip("skills/registry.yaml is not mounted in this test container")
     api_tools = _registry(API_REGISTRY)
@@ -121,7 +130,7 @@ def test_the_gateway_registry_copies_the_seven_definitions() -> None:
         assert gateway_tools[tool_id] == api_tools[tool_id]
 
 
-def test_the_executor_registers_and_dispatches_the_seven_tools() -> None:
+def test_the_executor_registers_and_dispatches_the_migration_tools() -> None:
     assert MIGRATION_TOOL_IDS <= ToolExecutor.SUPPORTED_TOOLS
     for tool_id in MIGRATION_TOOL_IDS:
         assert callable(_HANDLERS[tool_id])
@@ -130,7 +139,24 @@ def test_the_executor_registers_and_dispatches_the_seven_tools() -> None:
     assert not (MIGRATION_TOOL_IDS - MIGRATION_USER_AWARE) & _USER_AWARE
     # Approving a cutover is an administrative act, not bookkeeping.
     assert "migration.approve" in tools._ADMIN_ONLY_TOOLS
+    # Settling an opening item posts against opening balances and the REST
+    # route is owner/admin; the MCP/chat door must match it.
+    assert "migration.settle_opening_item" in tools._ADMIN_ONLY_TOOLS
     assert tools.tool_access("migration.approve") == "write"
+
+
+@pytest.mark.asyncio
+async def test_an_accountant_cannot_settle_through_the_mcp_door() -> None:
+    """REST is owner/admin; MCP/chat must refuse the same role."""
+    response = await ToolExecutor.execute(
+        None,
+        "migration.settle_opening_item",
+        {},
+        user_id=uuid.uuid4(),
+        user_role="accountant",
+    )
+
+    assert response["type"] == "permission_denied"
 
 
 @pytest.mark.asyncio

@@ -16,7 +16,11 @@ from src.models.invoice import (
 )
 from src.models.fx_revaluation import FxRevaluation
 from src.models.login_attempt import LoginAttempt
-from src.models.migration import MigrationBatch, OpeningItem
+from src.models.migration import (
+    MigrationBatch,
+    OpeningItem,
+    OpeningItemSettlement,
+)
 from src.models.reconciliation import ReconciliationMatch, ReconciliationSession
 from src.models.report import ReportTemplate, ScheduledReport
 from src.models.sandbox_redemption import SandboxRedemption
@@ -47,6 +51,7 @@ __all__ = [
     "LoginAttempt",
     "MigrationBatch",
     "OpeningItem",
+    "OpeningItemSettlement",
     "Posting",
     "ReconciliationMatch",
     "ReconciliationSession",
