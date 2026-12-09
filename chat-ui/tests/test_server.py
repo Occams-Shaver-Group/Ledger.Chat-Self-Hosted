@@ -4327,3 +4327,47 @@ def test_a_chunked_bug_report_is_capped_before_json_parsing(
     assert resp.status_code == 413
     assert resp.json()["type"] == "request_too_large"
     assert not [r for r in admin_upstream if r.url.path == "/api/v1/bug-reports"]
+
+
+def test_saved_llm_config_wins_over_stale_runtime(
+    tmp_path, monkeypatch
+) -> None:
+    """A restart must not lose the key the API saved in /data/llm_config.json."""
+    import json
+
+    saved = tmp_path / "llm_config.json"
+    saved.write_text(
+        json.dumps(
+            {
+                "api_url": "https://api.deepseek.com/v1/chat/completions",
+                "model": "deepseek-flash",
+                "api_key": "sk-saved-key-1234567890",
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(server, "LLM_CONFIG_PATH", str(saved))
+    before = dict(server.LLM_CONFIG)
+    try:
+        server.LLM_CONFIG["api_key"] = ""
+        effective = server._effective_llm_config()
+        assert effective["api_key"] == "sk-saved-key-1234567890"
+        assert effective["model"] == "deepseek-flash"
+    finally:
+        server.LLM_CONFIG.clear()
+        server.LLM_CONFIG.update(before)
+
+
+def test_unreadable_saved_llm_config_falls_back_to_runtime(
+    tmp_path, monkeypatch
+) -> None:
+    monkeypatch.setattr(
+        server, "LLM_CONFIG_PATH", str(tmp_path / "missing.json")
+    )
+    before = dict(server.LLM_CONFIG)
+    try:
+        server.LLM_CONFIG["api_key"] = "sk-runtime"
+        assert server._effective_llm_config()["api_key"] == "sk-runtime"
+    finally:
+        server.LLM_CONFIG.clear()
+        server.LLM_CONFIG.update(before)

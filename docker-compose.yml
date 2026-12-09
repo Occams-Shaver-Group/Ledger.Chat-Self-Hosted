@@ -374,9 +374,13 @@ services:
       # endpoint as the API so the air-gapped guard applies here too.
       LLM_API_URL: ${LLM_API_URL:-https://api.deepseek.com/v1/chat/completions}
       LLM_MODEL: ${LLM_MODEL:-deepseek-flash}
+      # Share the API's persisted Settings file so a restart cannot leave the
+      # books pane without the key chat already uses.
+      LLM_CONFIG_PATH: ${LLM_CONFIG_PATH:-/data/llm_config.json}
       DISABLE_EXTERNAL_EGRESS: ${DISABLE_EXTERNAL_EGRESS:-false}
     volumes:
       - chat_ui_data:/app/data
+      - llm_config_data:/data:ro
     depends_on:
       accounting-api:
         condition: service_started
