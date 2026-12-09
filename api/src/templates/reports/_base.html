@@ -1,0 +1,52 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>{{ title }} — {{ entity_name }}</title>
+<style>
+    @page { size: A4; margin: 18mm 16mm; }
+    body {
+        font-family: -apple-system, "Segoe UI", Helvetica, Arial, sans-serif;
+        color: #1f2328;
+        font-size: 11pt;
+        line-height: 1.4;
+    }
+    .report-header { border-bottom: 2px solid #1f2328; padding-bottom: 10px; margin-bottom: 18px; }
+    .report-header .entity { font-size: 14pt; font-weight: 700; }
+    .report-header h1 { font-size: 20pt; margin: 4px 0 10px; }
+    .report-header dl { display: flex; flex-wrap: wrap; gap: 6px 28px; margin: 0; }
+    .report-header dl div { display: flex; gap: 6px; }
+    .report-header dt { color: #57606a; font-weight: 600; margin: 0; }
+    .report-header dd { margin: 0; }
+    h2.asset { font-size: 15pt; margin: 22px 0 8px; padding-top: 10px; border-top: 1px solid #8c959f; }
+    h3 { font-size: 12pt; margin: 18px 0 6px; }
+    table { border-collapse: collapse; width: 100%; max-width: 720px; margin: 0 0 16px; }
+    th, td { padding: 4px 10px; border-bottom: 1px solid #eaeef2; vertical-align: top; }
+    thead th { background: #f6f8fa; text-align: left; font-weight: 600; }
+    td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+    tr.section th { padding-top: 16px; border-bottom: none; text-align: left; font-size: 11pt; }
+    tr.total td { font-weight: 600; border-top: 1px solid #1f2328; border-bottom: none; }
+    tr.grand td { font-weight: 700; border-top: 2px solid #1f2328; border-bottom: none; }
+    .muted { color: #57606a; }
+    .check { color: #1a7f37; font-weight: 600; }
+    .bad { color: #cf222e; font-weight: 700; }
+    footer { margin-top: 26px; padding-top: 10px; border-top: 1px solid #d0d7de; color: #57606a; font-size: 9pt; }
+</style>
+</head>
+<body>
+<header class="report-header">
+    <div class="entity">{{ entity_name }}</div>
+    <h1>{{ title }}</h1>
+    <dl>
+        <div><dt>Period</dt><dd>{{ period }}</dd></div>
+        {% if basis %}<div><dt>Basis</dt><dd>{{ basis }}</dd></div>{% endif %}
+        <div><dt>Currency</dt><dd>{{ currency }}</dd></div>
+        <div><dt>Generated at</dt><dd>{{ generated_at }}</dd></div>
+    </dl>
+</header>
+<main>
+{% block report %}{% endblock %}
+</main>
+<footer>Produced from the posted ledger at the end of the period; nothing has been edited.</footer>
+</body>
+</html>

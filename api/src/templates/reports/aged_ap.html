@@ -1,0 +1,48 @@
+{% extends "reports/_base.html" %}
+{% block report %}
+{% for section in sections %}
+    {% set r = section.report %}
+    {% if section.label %}<h2 class="asset">Asset: {{ section.label }}</h2>{% endif %}
+    <h3>Aging buckets</h3>
+    <table class="statement" data-shape="aged_ap">
+        <thead>
+            <tr><th>Bucket</th><th class="num">Bills</th><th class="num">{{ section.currency }}</th></tr>
+        </thead>
+        <tbody>
+        {% for bucket in r.get('buckets') or [] %}
+            <tr class="bucket" data-bucket="{{ bucket.get('bucket') or '' }}"
+                data-count="{{ bucket.get('count') or 0 }}"
+                data-amount="{{ bucket.get('total') if bucket.get('total') is not none else '' }}">
+                <td>{{ bucket.get('bucket') or '' }}</td>
+                <td class="num">{{ bucket.get('count') or 0 }}</td>
+                <td class="num">{{ bucket.get('total')|money(section.currency) }}</td>
+            </tr>
+        {% endfor %}
+            <tr class="grand" data-total="total_outstanding"
+                data-amount="{{ r.get('total_outstanding') if r.get('total_outstanding') is not none else '' }}">
+                <td>Total</td><td></td>
+                <td class="num">{{ r.get('total_outstanding')|money(section.currency) }}</td>
+            </tr>
+        </tbody>
+    </table>
+
+    <h3>Outstanding bills</h3>
+    <table class="statement" data-shape="aged_ap_lines">
+        <thead>
+            <tr><th>Bill</th><th>Supplier</th><th>Bill date</th><th class="num">Days</th><th class="num">Outstanding {{ section.currency }}</th></tr>
+        </thead>
+        <tbody>
+        {% for line in r.get('lines') or [] %}
+            <tr class="account" data-reference="{{ line.get('transaction_reference') or line.get('transaction_id') or '' }}"
+                data-amount="{{ line.get('outstanding') if line.get('outstanding') is not none else '' }}">
+                <td>{{ line.get('transaction_reference') or line.get('transaction_id') or '' }}</td>
+                <td>{{ line.get('account_name') or line.get('contact_name') or '' }}</td>
+                <td>{{ (line.get('effective_date') or line.get('due_date'))|long_date }}</td>
+                <td class="num">{{ line.get('days_overdue') if line.get('days_overdue') is not none else 0 }}</td>
+                <td class="num">{{ line.get('outstanding')|money(section.currency) }}</td>
+            </tr>
+        {% endfor %}
+        </tbody>
+    </table>
+{% endfor %}
+{% endblock %}

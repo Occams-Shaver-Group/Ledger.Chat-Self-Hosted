@@ -5,13 +5,20 @@ from __future__ import annotations
 import uuid
 from typing import Any, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.config.database import get_db
 from src.middleware.auth import require_role
+from src.models.entity import Entity
 from src.models.report import ScheduledReport
 from src.models.user import User
+from src.services.report_render import (
+    render_report_csv,
+    render_report_html,
+    render_report_pdf,
+    report_filename,
+)
 from src.services.report_service import (
     InvalidReportParameterError,
     ReportService,
@@ -105,6 +112,26 @@ async def get_template(
     return tmpl
 
 
+async def _rendered_report_entity(
+    db: AsyncSession, entity_id: Optional[uuid.UUID]
+):
+    """Best-effort company header for a rendered document.
+
+    The figures have already been scoped by ``ReportService.run``. This only
+    supplies the name and currency the printable header shows; a lookup
+    failure or a legacy no-entity book must not turn a valid report into an
+    error, so the caller falls back to the renderer's neutral header.
+    """
+    try:
+        if entity_id is not None:
+            return await db.get(Entity, entity_id)
+        from src.services.entity_service import get_active_entity
+
+        return await get_active_entity(db)
+    except Exception:  # noqa: BLE001 — a header name is best-effort
+        return None
+
+
 # ---------------------------------------------------------------------------
 # POST /run — Run a report
 # ---------------------------------------------------------------------------
@@ -125,7 +152,7 @@ async def get_template(
 async def run_report(
     data: ReportRunRequest,
     db: AsyncSession = Depends(get_db),
-) -> ReportRunResponse:
+) -> Any:
     """Run any supported financial report by template_name.
 
     Supported templates:
@@ -141,13 +168,17 @@ async def run_report(
     - comparison: include prior period comparison (P&L only)
     - parameters: additional report-specific parameters
 
+    ``json`` returns the existing ``ReportRunResponse`` untouched. ``csv``,
+    ``html`` and ``pdf`` render that same payload — the figures are never
+    re-derived here; the PDF goes through the invoice renderer's SEC-F4 seam.
+
     Kolega RPT-1: ``entity_id`` is validated and resolved by the service
     before any query runs — an explicit id must name an active company, and
     an omitted id resolves the single active entity instead of pooling every
     company's transactions into one report.
     """
     try:
-        return await ReportService.run(
+        result = await ReportService.run(
             db, data, require_entity_scope=True
         )
     except ReportTemplateNotFoundError as exc:
@@ -166,6 +197,53 @@ async def run_report(
                 "message": exc.message,
             },
         )
+
+    output_format = str(data.format or "json").strip().lower()
+    if output_format not in {"csv", "html", "pdf"}:
+        # The JSON path is byte-for-byte what it always was.
+        return result
+
+    entity = await _rendered_report_entity(db, data.entity_id)
+    payload = result.model_dump()
+    report = payload.get("report")
+    if not isinstance(report, dict):
+        report = {}
+    if not payload.get("entity_name") and not report.get("entity_name"):
+        name = getattr(entity, "name", None)
+        if isinstance(name, str) and name.strip():
+            payload["entity_name"] = name.strip()
+    if not payload.get("currency"):
+        currency = getattr(entity, "currency", None)
+        if isinstance(currency, str) and currency.strip():
+            payload["currency"] = currency.strip().upper()
+
+    if output_format == "csv":
+        filename = report_filename(payload, "csv")
+        return Response(
+            content=render_report_csv(payload),
+            media_type="text/csv",
+            headers={
+                "Content-Disposition": f'attachment; filename="{filename}"'
+            },
+        )
+    if output_format == "html":
+        filename = report_filename(payload, "html")
+        return Response(
+            content=render_report_html(payload),
+            media_type="text/html",
+            headers={
+                "Content-Disposition": f'inline; filename="{filename}"'
+            },
+        )
+
+    filename = report_filename(payload, "pdf")
+    return Response(
+        content=render_report_pdf(payload),
+        media_type="application/pdf",
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"'
+        },
+    )
 
 
 # ---------------------------------------------------------------------------
