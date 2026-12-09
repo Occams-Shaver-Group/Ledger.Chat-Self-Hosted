@@ -1531,7 +1531,12 @@ async def generate_funds(
     # APPLICATIONS (debit flow) — gross flows, not netted.
     borrowings = sum(credit.get(c, 0) for c in lt_codes)
     repayments = sum(debit.get(c, 0) for c in lt_codes)
+    # Capital is a GROSS movement like borrowings: a credit is a source and
+    # a debit is an application (capital repaid). Counting only the credit
+    # made a contribution followed by a repayment look like a 2x source and
+    # inflated the working-capital balancing figure.
     capital = credit.get("3000", 0)
+    capital_repaid = debit.get("3000", 0)
 
     fixed_codes = sorted(
         c
@@ -1543,7 +1548,9 @@ async def generate_funds(
     dividends = sum(debit.get(c, 0) for c in _DIVIDEND_CODES)
 
     long_sources = profit + dep + borrowings + capital
-    long_applications = fixed_purchases + repayments + dividends
+    long_applications = (
+        fixed_purchases + repayments + dividends + capital_repaid
+    )
     wc_movement = long_sources - long_applications
 
     ca_codes = sorted(
@@ -1587,6 +1594,14 @@ async def generate_funds(
             "amount": dividends,
         },
     ]
+    if capital_repaid:
+        applications.append(
+            {
+                "code": "3000",
+                "name": "Capital repaid",
+                "amount": capital_repaid,
+            }
+        )
     if wc_movement >= 0:
         applications.append(
             {
