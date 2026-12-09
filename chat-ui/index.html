@@ -2340,7 +2340,14 @@ function showLogin(expired) {
   // F2 — the sandbox has no password door. Whatever path asks for a login,
   // the answer there is the expired panel, never the email/password overlay.
   if (window.__AA_SANDBOX__) { showSandboxExpired(); return; }
-  document.getElementById('login-overlay').classList.add('open');
+  var overlay = document.getElementById('login-overlay');
+  if (!overlay) return;
+  // The session poll re-enters this on every 401. Only the closed -> open
+  // transition owns the side effects (error state, dead-token logout, focus);
+  // re-running them would steal the caret from the password field every 15s
+  // and hide a failed sign-in message the person is reading.
+  if (overlay.classList.contains('open')) return;
+  overlay.classList.add('open');
   var err = document.getElementById('login-error');
   if (err) {
     if (expired) {
@@ -2354,7 +2361,13 @@ function showLogin(expired) {
   // cookie the API will reject.
   fetch('/api/logout', { method: 'POST' }).catch(function () {});
   var el = document.getElementById('login-email');
-  if (el) setTimeout(function(){ el.focus(); }, 50);
+  if (el) setTimeout(function(){
+    // If the person already focused something in the form during the 50ms
+    // timer, leave it alone: opening the door is not a reason to move again.
+    var active = document.activeElement;
+    if (active && overlay.contains(active)) return;
+    el.focus();
+  }, 50);
 }
 
 window.doLogin = async function() {

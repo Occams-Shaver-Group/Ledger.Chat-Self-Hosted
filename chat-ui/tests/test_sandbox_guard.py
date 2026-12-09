@@ -455,7 +455,11 @@ def test_normal_mode_keeps_the_working_login_overlay() -> None:
     assert 'id="login-btn" onclick="doLogin()"' in body
     html = CHATUI_INDEX.read_text(encoding="utf-8")
     show = html.split("function showLogin(expired) {", 1)[1].split("\n}", 1)[0]
-    assert "document.getElementById('login-overlay').classList.add('open');" in show
+    # The overlay lookup is guarded, and only the closed -> open transition
+    # opens it; a repeat call from the session poll returns before this line.
+    assert "var overlay = document.getElementById('login-overlay');" in show
+    assert "if (overlay.classList.contains('open')) return;" in show
+    assert "overlay.classList.add('open');" in show
     assert "err.textContent = 'Your session expired — sign in again.';" in show
 
 
