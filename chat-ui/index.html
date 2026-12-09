@@ -336,6 +336,17 @@
     transition:filter .15s;
   }
   .report-fetch-btn:hover { filter:brightness(1.1); }
+  .report-actions { display:flex; gap:8px; }
+  .report-actions .report-fetch-btn { flex:1; }
+  .report-print-btn {
+    flex:none; width:82px; border-radius:8px; padding:9px 0; font-size:12.5px;
+    font-weight:600; cursor:pointer; font-family:inherit;
+    background:var(--surface3); color:var(--text2); border:1px solid var(--border4);
+    transition:all .15s;
+  }
+  .report-print-btn:hover:not(:disabled) { color:var(--text); border-color:var(--text-dim3); }
+  .report-print-btn:disabled { opacity:.4; cursor:not-allowed; }
+  .report-print-head { display:none; }
   .report-output {
     flex:1; overflow-y:auto; padding:12px 16px;
     display:flex; flex-direction:column; gap:10px;
@@ -765,6 +776,57 @@
   .bug-receipt.ok { border-color:#34a795; }
   .bug-receipt.warn { border-color:var(--amber); }
 
+  /* ── Print a report (F65): the browser's Save as PDF is the PDF path ── */
+  @media print {
+    @page { size:A4 portrait; margin:14mm; }
+    html, body { height:auto !important; overflow:visible !important; background:#fff !important; }
+    body { color:#111 !important; }
+    .app-shell {
+      display:block !important; height:auto !important; overflow:visible !important;
+      background:#fff !important;
+    }
+    .topbar, .sandbox-banner, .modal-overlay,
+    .books-pane, .chat-panel, .orch-pane { display:none !important; }
+    .body-columns { display:block !important; min-height:0 !important; }
+    .reports-pane {
+      display:block !important; width:100% !important; max-height:none !important;
+      overflow:visible !important; border:0 !important; background:#fff !important;
+    }
+    .reports-pane > .pane-header, .report-controls, .report-actions,
+    .report-print-btn, .pane-toggle-btn { display:none !important; }
+    .reports-pane.pane-collapsed > .collapse-target { display:block !important; }
+    .report-output {
+      display:block !important; overflow:visible !important; padding:0 !important;
+      gap:10px !important;
+    }
+    .report-print-head {
+      display:block !important; margin:0 0 14px; padding-bottom:8px;
+      border-bottom:2px solid #111;
+    }
+    .report-print-title { font-size:19pt; font-weight:700; color:#111; }
+    .report-print-meta { font-size:9.5pt; color:#444; margin-top:3px; }
+    .report-table { width:100%; border-collapse:collapse; font-size:9.5pt; }
+    .report-table th, .report-table td {
+      color:#111 !important; border-bottom:1px solid #ccc !important;
+      padding:4px 6px; vertical-align:top;
+    }
+    .report-table thead { display:table-header-group; }
+    .report-table tr { break-inside:avoid; }
+    .report-section-head {
+      color:#111 !important; border-bottom:1px solid #999; margin-top:12px;
+    }
+    .report-total-row td { border-top:2px solid #111 !important; }
+    .clickable-cell { color:#111 !important; cursor:default !important; }
+    .report-note, .report-crosscheck, .cc-ok, .cc-note, .cc-bad, .cc-diff {
+      color:#333 !important;
+    }
+    .report-crosscheck {
+      border-top:1px solid #bbb !important; padding:10px 0 0 !important;
+    }
+    .report-error { color:#900 !important; }
+    a { color:#111 !important; text-decoration:none; }
+  }
+
   /* ── Responsive ── */
   @media (max-width:900px) {
     .body-columns { flex-direction:column; }
@@ -1118,7 +1180,16 @@
         <div class="report-dates" id="report-as-at-wrap" style="display:none">
           <input type="date" id="report-as-at" class="report-date" />
         </div>
-        <button class="report-fetch-btn" id="report-fetch">Fetch report</button>
+        <div class="report-actions">
+          <button class="report-fetch-btn" id="report-fetch">Fetch report</button>
+          <button class="report-print-btn" id="report-print" onclick="printReport()"
+                  disabled title="Print the report, or save it as a PDF">Print</button>
+        </div>
+      </div>
+
+      <div class="report-print-head" id="report-print-head" aria-hidden="true">
+        <div class="report-print-title" id="report-print-title"></div>
+        <div class="report-print-meta" id="report-print-meta"></div>
       </div>
 
       <div class="report-output collapse-target" id="report-output">
@@ -3470,6 +3541,51 @@ function renderCrossCheck(cc) {
     }).join('');
 }
 
+function reportDateLabel(value) {
+  if (!value) return '';
+  var parts = String(value).split('-');
+  if (parts.length !== 3) return String(value);
+  var d = new Date(Number(parts[0]), Number(parts[1]) - 1, Number(parts[2]));
+  if (isNaN(d.getTime())) return String(value);
+  return d.toLocaleDateString('en-GB', { day: 'numeric', month: 'long', year: 'numeric' });
+}
+
+function updateReportPrintHeader() {
+  var sel = document.getElementById('report-type-select');
+  if (!sel) return;
+  var type = sel.value;
+  var title = sel.options[sel.selectedIndex] ? sel.options[sel.selectedIndex].textContent : type;
+  var bits = [];
+  var entitySel = document.getElementById('entity-select');
+  if (entitySel && entitySel.selectedIndex >= 0) {
+    bits.push('Entity: ' + entitySel.options[entitySel.selectedIndex].textContent);
+  }
+  if (REPORT_FLOW_TYPES[type]) {
+    var ps = document.getElementById('report-period-start').value;
+    var pe = document.getElementById('report-period-end').value;
+    if (ps || pe) {
+      bits.push('Period: ' + (ps ? reportDateLabel(ps) : 'start') +
+        ' to ' + (pe ? reportDateLabel(pe) : 'today'));
+    }
+  } else {
+    var aa = document.getElementById('report-as-at').value;
+    if (aa) bits.push('As at: ' + reportDateLabel(aa));
+  }
+  bits.push('Generated: ' + new Date().toLocaleString('en-GB', {
+    day: 'numeric', month: 'long', year: 'numeric', hour: '2-digit', minute: '2-digit'
+  }));
+  document.getElementById('report-print-title').textContent = title;
+  document.getElementById('report-print-meta').textContent = bits.join('  ·  ');
+}
+
+function printReport() {
+  var out = document.getElementById('report-output');
+  var btn = document.getElementById('report-print');
+  if (!out || !btn || btn.disabled || !out.querySelector('table')) return;
+  updateReportPrintHeader();
+  window.print();
+}
+
 async function loadFormanceReport() {
   var myGen = ++formanceGen;
   var type = document.getElementById('report-type-select').value;
@@ -3488,6 +3604,9 @@ async function loadFormanceReport() {
   var url = '/api/reports/formance/' + encodeURIComponent(type) + (qs.length ? '?' + qs.join('&') : '');
   var out = document.getElementById('report-output');
   var ccEl = document.getElementById('report-crosscheck');
+  var printBtn = document.getElementById('report-print');
+  if (printBtn) printBtn.disabled = true;
+  updateReportPrintHeader();
   out.innerHTML = '<div class="report-empty">Loading…</div>';
   ccEl.innerHTML = '';
   try {
@@ -3502,8 +3621,10 @@ async function loadFormanceReport() {
     if (!resp.ok) throw new Error('HTTP ' + resp.status);
     renderFormanceReport(data);
     renderCrossCheck(data.cross_check);
+    if (printBtn) printBtn.disabled = !out.querySelector('table');
   } catch (e) {
     if (myGen !== formanceGen) return;
+    if (printBtn) printBtn.disabled = true;
     out.innerHTML = '<div class="report-error">Reports unavailable: ' + esc(e.message) + '</div>';
   }
 }
