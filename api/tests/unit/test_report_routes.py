@@ -571,3 +571,164 @@ async def test_a_non_admin_cannot_read_one_schedules_recipient(role: str):
 
     assert response.status_code == 403, response.text
     fetched.assert_not_awaited()
+# D5 — the run route returns the document its format promises
+# ---------------------------------------------------------------------------
+
+
+def _pl_run_response(output_format: str) -> ReportRunResponse:
+    return ReportRunResponse(
+        report_type="profit_and_loss",
+        report=_sample_pl_report().model_dump(),
+        format=output_format,
+    )
+
+
+_PL_RUN_REQUEST = {
+    "template_name": "profit_and_loss",
+    "start_date": "2026-01-01",
+    "end_date": "2026-06-30",
+    "comparison": False,
+}
+
+
+class TestReportRunFormats:
+    """POST /reports/run: json unchanged, csv/html/pdf rendered."""
+
+    @pytest.mark.asyncio
+    async def test_csv_is_a_text_csv_attachment(self):
+        with patch(
+            "src.routes.reports.ReportService.run",
+            new_callable=AsyncMock,
+            return_value=_pl_run_response("csv"),
+        ):
+            async with await _client() as client:
+                response = await client.post(
+                    "/api/v1/reports/run",
+                    json={**_PL_RUN_REQUEST, "format": "csv"},
+                )
+
+        assert response.status_code == 200
+        assert response.headers["content-type"].split(";")[0] == "text/csv"
+        disposition = response.headers["content-disposition"]
+        assert disposition.startswith("attachment;")
+        assert (
+            "profit_and_loss-2026-01-01-to-2026-06-30.csv" in disposition
+        )
+        body = response.text
+        assert "Revenue" in body
+        assert "Sales" in body
+        assert "Net Profit" in body
+        assert "80000.00" in body
+
+    @pytest.mark.asyncio
+    async def test_html_is_a_text_html_page(self):
+        with patch(
+            "src.routes.reports.ReportService.run",
+            new_callable=AsyncMock,
+            return_value=_pl_run_response("html"),
+        ):
+            async with await _client() as client:
+                response = await client.post(
+                    "/api/v1/reports/run",
+                    json={**_PL_RUN_REQUEST, "format": "html"},
+                )
+
+        assert response.status_code == 200
+        assert response.headers["content-type"].split(";")[0] == "text/html"
+        body = response.text
+        assert "Profit &amp; Loss" in body
+        assert 'data-total="net_profit" data-amount="8000000"' in body
+        assert "Marketing" in body
+
+    @pytest.mark.asyncio
+    async def test_pdf_uses_the_invoice_renderer_stub(self, monkeypatch):
+        calls: list[str] = []
+
+        def _stub(html: str) -> bytes:
+            calls.append(html)
+            return b"%PDF-fake"
+
+        monkeypatch.setattr(
+            "src.services.invoice_service.render_pdf_bytes",
+            _stub,
+        )
+
+        with patch(
+            "src.routes.reports.ReportService.run",
+            new_callable=AsyncMock,
+            return_value=_pl_run_response("pdf"),
+        ):
+            async with await _client() as client:
+                response = await client.post(
+                    "/api/v1/reports/run",
+                    json={**_PL_RUN_REQUEST, "format": "pdf"},
+                )
+
+        assert response.status_code == 200
+        assert (
+            response.headers["content-type"].split(";")[0]
+            == "application/pdf"
+        )
+        assert response.content == b"%PDF-fake"
+        assert len(calls) == 1
+        assert "Profit &amp; Loss" in calls[0]
+        assert (
+            "profit_and_loss-2026-01-01-to-2026-06-30.pdf"
+            in response.headers["content-disposition"]
+        )
+
+    @pytest.mark.asyncio
+    async def test_json_is_the_existing_response_byte_for_byte(self):
+        from fastapi.encoders import jsonable_encoder
+
+        mock_response = _pl_run_response("json")
+        expected = jsonable_encoder(mock_response)
+
+        with patch(
+            "src.routes.reports.ReportService.run",
+            new_callable=AsyncMock,
+            return_value=mock_response,
+        ):
+            async with await _client() as client:
+                response = await client.post(
+                    "/api/v1/reports/run",
+                    json={**_PL_RUN_REQUEST, "format": "json"},
+                )
+
+        assert response.status_code == 200
+        assert response.headers["content-type"].split(";")[0] == "application/json"
+        assert "content-disposition" not in {
+            key.lower() for key in response.headers
+        }
+        assert response.json() == expected
+
+    @pytest.mark.asyncio
+    async def test_html_enriches_the_header_from_the_active_entity(self, monkeypatch):
+        from types import SimpleNamespace
+
+        monkeypatch.setattr(
+            "src.services.entity_service.get_active_entity",
+            AsyncMock(
+                return_value=SimpleNamespace(
+                    name="Acme <img src=file:///etc/passwd> & Co",
+                    currency="USD",
+                )
+            ),
+        )
+
+        with patch(
+            "src.routes.reports.ReportService.run",
+            new_callable=AsyncMock,
+            return_value=_pl_run_response("html"),
+        ):
+            async with await _client() as client:
+                response = await client.post(
+                    "/api/v1/reports/run",
+                    json={**_PL_RUN_REQUEST, "format": "html"},
+                )
+
+        assert response.status_code == 200
+        body = response.text
+        assert "Acme &lt;img src=file:///etc/passwd&gt; &amp; Co" in body
+        assert "<img" not in body
+        assert "USD" in body

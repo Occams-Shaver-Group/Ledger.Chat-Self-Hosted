@@ -1,0 +1,76 @@
+{% extends "reports/_base.html" %}
+{% block report %}
+{% for section in sections %}
+    {% set r = section.report %}
+    {% if section.label %}<h2 class="asset">Asset: {{ section.label }}</h2>{% endif %}
+    <table class="statement" data-shape="profit_and_loss">
+        <thead>
+            <tr><th>Code</th><th>Account</th><th class="num">{{ section.currency }}</th></tr>
+        </thead>
+        <tbody>
+        {% for key, fallback in [('revenue', 'Revenue'), ('direct_costs', 'Direct Costs'), ('expenses', 'Expenses')] %}
+            {% set part = r.get(key) %}
+            {% if part %}
+                {% set heading = part.get('section_name') or fallback %}
+                <tr class="section"><th colspan="3">{{ heading }}</th></tr>
+                {% for account in part.get('accounts') or [] %}
+                <tr class="account"
+                    data-account-code="{{ account.get('account_code') or '' }}"
+                    data-amount="{{ account.get('amount') if account.get('amount') is not none else '' }}">
+                    <td>{{ account.get('account_code') or '' }}</td>
+                    <td>{{ account.get('account_name') or account.get('name') or '' }}</td>
+                    <td class="num">{{ account.get('amount')|money(section.currency) }}</td>
+                </tr>
+                {% endfor %}
+                {% set subtotal = part.get('subtotal') if part.get('subtotal') is not none else part.get('total') %}
+                <tr class="total" data-total="{{ key }}_subtotal"
+                    data-amount="{{ subtotal if subtotal is not none else '' }}">
+                    <td></td>
+                    <td>Total {{ heading|lower }}</td>
+                    <td class="num">{{ subtotal|money(section.currency) }}</td>
+                </tr>
+            {% endif %}
+        {% endfor %}
+        {% if r.get('gross_profit') is not none %}
+            <tr class="grand" data-total="gross_profit" data-amount="{{ r.get('gross_profit') }}">
+                <td></td>
+                <td>{{ r.get('gross_profit_label') or 'Gross profit' }}</td>
+                <td class="num">{{ r.get('gross_profit')|money(section.currency) }}</td>
+            </tr>
+        {% endif %}
+        {% if r.get('net_profit') is not none %}
+            <tr class="grand" data-total="net_profit" data-amount="{{ r.get('net_profit') }}">
+                <td></td>
+                <td>{{ r.get('net_profit_label') or 'Net profit' }}</td>
+                <td class="num">{{ r.get('net_profit')|money(section.currency) }}</td>
+            </tr>
+        {% endif %}
+        </tbody>
+    </table>
+
+    {% if r.get('basis') == 'cash' and r.get('cash_basis') %}
+        {% set bridge = r.get('cash_basis') %}
+        <h3>{{ bridge.get('label') or 'Cash basis — settlement view' }}</h3>
+        <table class="cash-bridge">
+            <thead><tr><th>Cash basis</th><th class="num">{{ section.currency }}</th></tr></thead>
+            <tbody>
+                <tr data-total="accrual_net_profit" data-amount="{{ (bridge.get('accrual') or {}).get('net_profit') if (bridge.get('accrual') or {}).get('net_profit') is not none else '' }}">
+                    <td>Accrual net profit</td>
+                    <td class="num">{{ (bridge.get('accrual') or {}).get('net_profit')|money(section.currency) }}</td>
+                </tr>
+                <tr data-total="cash_adjustment" data-amount="{{ (bridge.get('adjustment') or {}).get('net_profit') if (bridge.get('adjustment') or {}).get('net_profit') is not none else '' }}">
+                    <td>Cash adjustment</td>
+                    <td class="num">{{ (bridge.get('adjustment') or {}).get('net_profit')|money(section.currency) }}</td>
+                </tr>
+                <tr class="grand" data-total="cash_net_profit" data-amount="{{ (bridge.get('cash') or {}).get('net_profit') if (bridge.get('cash') or {}).get('net_profit') is not none else '' }}">
+                    <td>Cash net profit</td>
+                    <td class="num">{{ (bridge.get('cash') or {}).get('net_profit')|money(section.currency) }}</td>
+                </tr>
+            </tbody>
+        </table>
+        {% if bridge.get('complete') is false %}
+            <p class="bad">INCOMPLETE: some rows could not be classified — see the report payload.</p>
+        {% endif %}
+    {% endif %}
+{% endfor %}
+{% endblock %}

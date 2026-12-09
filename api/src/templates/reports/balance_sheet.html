@@ -1,0 +1,113 @@
+{% extends "reports/_base.html" %}
+{% block report %}
+{% for section in sections %}
+    {% set r = section.report %}
+    {% if section.label %}<h2 class="asset">Asset: {{ section.label }}</h2>{% endif %}
+    <table class="statement" data-shape="balance_sheet">
+        <thead>
+            <tr><th>Code</th><th>Account</th><th class="num">{{ section.currency }}</th></tr>
+        </thead>
+        <tbody>
+        {% for key, fallback in [('current_assets', 'Current Assets'), ('fixed_assets', 'Fixed Assets')] %}
+            {% set part = r.get(key) %}
+            {% if part %}
+                {% set heading = part.get('section_name') or fallback %}
+                <tr class="section"><th colspan="3">{{ heading }}</th></tr>
+                {% for account in part.get('accounts') or [] %}
+                {% set amount = account.get('balance') if account.get('balance') is not none else account.get('amount') %}
+                <tr class="account"
+                    data-account-code="{{ account.get('account_code') or '' }}"
+                    data-amount="{{ amount if amount is not none else '' }}">
+                    <td>{{ account.get('account_code') or '' }}</td>
+                    <td>{{ account.get('account_name') or account.get('name') or '' }}</td>
+                    <td class="num">{{ amount|money(section.currency) }}</td>
+                </tr>
+                {% endfor %}
+                {% set subtotal = part.get('subtotal') if part.get('subtotal') is not none else part.get('total') %}
+                <tr class="total" data-total="{{ key }}_subtotal"
+                    data-amount="{{ subtotal if subtotal is not none else '' }}">
+                    <td></td>
+                    <td>Total {{ heading|lower }}</td>
+                    <td class="num">{{ subtotal|money(section.currency) }}</td>
+                </tr>
+            {% endif %}
+        {% endfor %}
+        {% if r.get('total_assets') is not none %}
+            <tr class="grand" data-total="total_assets" data-amount="{{ r.get('total_assets') }}">
+                <td></td><td>Total assets</td>
+                <td class="num">{{ r.get('total_assets')|money(section.currency) }}</td>
+            </tr>
+        {% endif %}
+
+        {% for key, fallback in [('current_liabilities', 'Current Liabilities'), ('long_term_liabilities', 'Long-term Liabilities')] %}
+            {% set part = r.get(key) %}
+            {% if part %}
+                {% set heading = part.get('section_name') or fallback %}
+                <tr class="section"><th colspan="3">{{ heading }}</th></tr>
+                {% for account in part.get('accounts') or [] %}
+                {% set amount = account.get('balance') if account.get('balance') is not none else account.get('amount') %}
+                <tr class="account"
+                    data-account-code="{{ account.get('account_code') or '' }}"
+                    data-amount="{{ amount if amount is not none else '' }}">
+                    <td>{{ account.get('account_code') or '' }}</td>
+                    <td>{{ account.get('account_name') or account.get('name') or '' }}</td>
+                    <td class="num">{{ amount|money(section.currency) }}</td>
+                </tr>
+                {% endfor %}
+                {% set subtotal = part.get('subtotal') if part.get('subtotal') is not none else part.get('total') %}
+                <tr class="total" data-total="{{ key }}_subtotal"
+                    data-amount="{{ subtotal if subtotal is not none else '' }}">
+                    <td></td>
+                    <td>Total {{ heading|lower }}</td>
+                    <td class="num">{{ subtotal|money(section.currency) }}</td>
+                </tr>
+            {% endif %}
+        {% endfor %}
+        {% if r.get('total_liabilities') is not none %}
+            <tr class="total" data-total="total_liabilities" data-amount="{{ r.get('total_liabilities') }}">
+                <td></td><td>Total liabilities</td>
+                <td class="num">{{ r.get('total_liabilities')|money(section.currency) }}</td>
+            </tr>
+        {% endif %}
+
+        {% set equity = r.get('equity') %}
+        {% if equity %}
+            {% set heading = equity.get('section_name') or 'Equity' %}
+            <tr class="section"><th colspan="3">{{ heading }}</th></tr>
+            {% for account in equity.get('accounts') or [] %}
+            {% set amount = account.get('balance') if account.get('balance') is not none else account.get('amount') %}
+            <tr class="account"
+                data-account-code="{{ account.get('account_code') or '' }}"
+                data-amount="{{ amount if amount is not none else '' }}">
+                <td>{{ account.get('account_code') or '' }}</td>
+                <td>{{ account.get('account_name') or account.get('name') or '' }}</td>
+                <td class="num">{{ amount|money(section.currency) }}</td>
+            </tr>
+            {% endfor %}
+            {% set subtotal = equity.get('subtotal') if equity.get('subtotal') is not none else equity.get('total') %}
+            <tr class="total" data-total="equity_subtotal"
+                data-amount="{{ subtotal if subtotal is not none else '' }}">
+                <td></td>
+                <td>Total {{ heading|lower }}</td>
+                <td class="num">{{ subtotal|money(section.currency) }}</td>
+            </tr>
+        {% endif %}
+        {% if r.get('total_liabilities_and_equity') is not none %}
+            <tr class="grand" data-total="total_liabilities_and_equity"
+                data-amount="{{ r.get('total_liabilities_and_equity') }}">
+                <td></td><td>Total liabilities and equity</td>
+                <td class="num">{{ r.get('total_liabilities_and_equity')|money(section.currency) }}</td>
+            </tr>
+        {% endif %}
+        </tbody>
+    </table>
+    {% if r.get('balanced') is not none %}
+        {% if r.get('balanced') %}
+            <p class="check">Balanced: yes</p>
+        {% else %}
+            {% set difference = (r.get('total_assets') or 0) - (r.get('total_liabilities_and_equity') or 0) %}
+            <p class="bad" data-difference="{{ difference }}">OUT OF BALANCE by {{ difference|money(section.currency) }}</p>
+        {% endif %}
+    {% endif %}
+{% endfor %}
+{% endblock %}

@@ -1,0 +1,42 @@
+{% extends "reports/_base.html" %}
+{% block report %}
+{% for section in sections %}
+    {% set r = section.report %}
+    {% if section.label %}<h2 class="asset">Asset: {{ section.label }}</h2>{% endif %}
+    <table class="statement" data-shape="trial_balance">
+        <thead>
+            <tr>
+                <th>Code</th>
+                <th>Account</th>
+                <th class="num">Debit {{ section.currency }}</th>
+                <th class="num">Credit {{ section.currency }}</th>
+            </tr>
+        </thead>
+        <tbody>
+        {% for account in r.get('accounts') or [] %}
+            <tr class="account"
+                data-account-code="{{ account.get('account_code') or '' }}"
+                data-debit="{{ account.get('debit_amount') if account.get('debit_amount') is not none else '' }}"
+                data-credit="{{ account.get('credit_amount') if account.get('credit_amount') is not none else '' }}">
+                <td>{{ account.get('account_code') or '' }}</td>
+                <td>{{ account.get('account_name') or '' }}</td>
+                <td class="num">{{ account.get('debit_amount')|money(section.currency) if account.get('debit_amount') else '' }}</td>
+                <td class="num">{{ account.get('credit_amount')|money(section.currency) if account.get('credit_amount') else '' }}</td>
+            </tr>
+        {% endfor %}
+            <tr class="total" data-total="total_debits" data-amount="{{ r.get('total_debits') if r.get('total_debits') is not none else '' }}">
+                <td></td><td>Totals</td>
+                <td class="num">{{ r.get('total_debits')|money(section.currency) }}</td>
+                <td class="num">{{ r.get('total_credits')|money(section.currency) }}</td>
+            </tr>
+        </tbody>
+    </table>
+    {% if r.get('balanced') is not none %}
+        {% if r.get('balanced') %}
+            <p class="check">Balanced: yes</p>
+        {% else %}
+            <p class="bad">OUT OF BALANCE by {{ r.get('difference')|money(section.currency) }}</p>
+        {% endif %}
+    {% endif %}
+{% endfor %}
+{% endblock %}
