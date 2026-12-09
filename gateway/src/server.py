@@ -244,6 +244,7 @@ _WRITE_TOOLS = frozenset(
         "vat.adjustment",
         "report.schedule",
         "migration.stage_bundle",
+        "migration.approve",
         "migration.commit",
         "migration.rollback",
     }

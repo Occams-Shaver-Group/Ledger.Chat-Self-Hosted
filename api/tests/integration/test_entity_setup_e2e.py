@@ -340,7 +340,7 @@ async def test_entity_setup_e2e(monkeypatch) -> None:
                     ],
                 ),
             )
-            assert result.coa_count == 69
+            assert result.coa_count == 71
             assert result.ledger_name == entity.ledger_name
             assert len(result.bank_account_ids) == 1
             assert len(result.opening_transaction_ids) == 1
@@ -390,7 +390,7 @@ async def test_entity_setup_e2e(monkeypatch) -> None:
             status = await get_entity_status(db, entity.id)
             assert status.entity.id == entity.id
             assert status.has_coa is True
-            assert status.account_count == 69
+            assert status.account_count == 71
             assert len(status.bank_accounts) == 1
             assert status.pending_opening_transactions == []
             assert status.ledger_name == entity.ledger_name
@@ -506,7 +506,7 @@ async def test_entity_setup_resumes_after_partial_failure(monkeypatch) -> None:
             account_count = (
                 await db.execute(select(func.count()).select_from(Account))
             ).scalar_one()
-            assert account_count == 69
+            assert account_count == 71
 
             # ---- re-run RESUMES: no duplicate COA / banks / drafts
             result = await setup_entity(

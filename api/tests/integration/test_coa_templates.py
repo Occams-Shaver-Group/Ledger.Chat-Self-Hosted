@@ -1,4 +1,4 @@
-"""Integration tests that verify all 8 COA templates can be loaded and contain expected account counts."""
+"""Integration tests that verify all 11 COA templates load with expected counts."""
 
 from __future__ import annotations
 
@@ -10,16 +10,20 @@ import pytest
 COA_TEMPLATES_DIR = Path(__file__).resolve().parent.parent.parent / "src" / "coa_templates"
 
 # Expected account counts per template (from the CONTRACT; F64-3b added
-# the realised-FX pair 4900/5900 to every chart, +2)
+# the realised-FX pair 4900/5900 to every chart, +2, and the Mode A cutover
+# added 1150 Clearing Account and 3200 Conversion Clearing, +2 more).
 EXPECTED_COUNTS: dict[str, int] = {
-    "uk_sole_trader_no_vat": 44,
-    "uk_sole_trader_vat": 59,
-    "uk_limited_company_no_vat": 54,
-    "uk_limited_company_vat": 69,
-    "uk_partnership_no_vat": 49,
-    "uk_partnership_vat": 64,
-    "micro_entity_simplified": 34,
-    "property_landlord_vat": 49,
+    "uk_sole_trader_no_vat": 46,
+    "uk_sole_trader_vat": 61,
+    "uk_limited_company_no_vat": 56,
+    "uk_limited_company_vat": 71,
+    "uk_partnership_no_vat": 51,
+    "uk_partnership_vat": 66,
+    "micro_entity_simplified": 36,
+    "property_landlord_vat": 51,
+    "eu_generic_ifrs": 56,
+    "us_c_corp_accrual": 61,
+    "us_llc_accrual": 61,
 }
 
 VALID_CATEGORIES = {"Asset", "Liability", "Equity", "Revenue", "Expense"}
@@ -46,7 +50,7 @@ def _load_template(name: str) -> list[dict]:
 
 
 def _all_templates_exist() -> bool:
-    """All 8 template files must be present."""
+    """All 11 template files must be present."""
     for name in EXPECTED_COUNTS:
         path = COA_TEMPLATES_DIR / f"{name}.json"
         assert path.exists(), f"Missing template: {name}.json"
@@ -58,7 +62,7 @@ def _all_templates_exist() -> bool:
 # ---------------------------------------------------------------------------
 
 def test_all_templates_exist() -> None:
-    """Verify all 8 COA template files are present."""
+    """Verify all 11 COA template files are present."""
     assert _all_templates_exist()
 
 

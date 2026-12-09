@@ -6,7 +6,7 @@
 
 ## At a glance
 
-- **50 tools in 9 categories.** The API exposes
+- **51 tools in 9 categories.** The API exposes
   154 operations over 127 paths, so the gateway is a
   curated subset — not a wrapper around the whole API. The gaps are listed
   below, deliberately.
@@ -97,7 +97,7 @@ or upstream outage is `-32000`.
 | `coa.add_account` | Use when the user wants to create a new account in the chart of accounts. | `code`, `name`, `category`, `type` |
 | `coa.edit_account` | Use when the user wants to rename an account, change its type or category, or update any field. Provide the account code and the new values. This preserves immutable transaction provenance. | `code` |
 | `coa.set_vat_rate` | Use when the user wants to change the default VAT rate on an account. | `account_id`, `vat_rate` |
-| `coa.load_template` | Load a pre-built chart of accounts template. Use when setting up a new company — DO NOT create accounts individually. Templates available: uk_sole_trader, uk_limited_company, uk_partnership, uk_micro_entity, uk_property_landlord. | `template_name` |
+| `coa.load_template` | Load a pre-built chart of accounts template. Use when setting up a new company — DO NOT create accounts individually. The 11 shipped templates are: eu_generic_ifrs, micro_entity_simplified, property_landlord_vat, uk_limited_company_no_vat, uk_limited_company_vat, uk_partnership_no_vat, uk_partnership_vat, uk_sole_trader_no_vat, uk_sole_trader_vat, us_c_corp_accrual, us_llc_accrual. Each includes 1150 Clearing Account and 3200 Conversion Clearing for a Mode A cutover. | `template_name` |
 | `coa.detail` | Show details and transactions for a specific account by its code. Use when the user asks about a specific account or its transactions. | `code` |
 
 ### Contact
@@ -124,6 +124,7 @@ or upstream outage is `-32000`.
 | `migration.capabilities` | Report what this build's Mode A cutover supports — the tool/CMIF versions, atomic commit, schedules and opening items — and, just as importantly, that dimensions and inventory are not supported. Use before planning a migration so the skill does not promise a capability the product lacks. | — |
 | `migration.stage_bundle` | Open a staged Mode A cutover batch for one entity and return its job id, which migration.validate, migration.commit, migration.verify and migration.rollback take. entity_id may be omitted only when exactly one active entity exists. Always supply a fresh idempotency_key: retrying the same key is refused, never a second batch. | `source_platform`, `cutover_date`, `currency`, `idempotency_key` |
 | `migration.validate` | Dry-run the financial checks on a staged cutover: the opening TB must balance and must not post to 1100/2000, the TB date must equal the cutover, schedules must be dated after it, every account must resolve, and opening items must satisfy their kind's rules. Nothing posts and no approval is required; the answer is {valid, errors, counts}. | `job_id`, `opening_tb` |
+| `migration.approve` | Record an authenticated second user's approval of a staged Mode A cutover so migration.commit can pass its four-eyes gate. The caller's own identity is the approver — a name typed into the commit payload is not an approval. Commit refuses an approver who is also the committer, and a second approval does not overwrite the first. | `job_id`, `scope` |
 | `migration.commit` | Commit a staged Mode A cutover in one atomic transaction: the opening TB, every open AR/AP/bank item's clearing journal and every future-dated schedule are posted together, the clearing account is locked inactive, and the batch is verified. The payload's named approval and freeze proof are required; an authenticated user is required to call it. This posts to the ledger. | `job_id`, `opening_tb`, `approval`, `freeze_proof_hash` |
 | `migration.verify` | Prove a cutover from the journals it posted: AR and AP control balances against the open items, a zero clearing balance, and — when statement_balances is supplied — the bank identity. Returns the variance and ok; a non-zero residual is reported, never rounded away. | `job_id` |
 | `migration.rollback` | Reverse a posted Mode A cutover in one atomic transaction: every batch-stamped journal is reversed, the opening items are voided and the clearing account is reactivated. Requires an authenticated user and a reason; an approval of the rollback is optional. Repeating it on a reversed batch is safe. | `job_id`, `reason` |

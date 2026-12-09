@@ -1120,6 +1120,7 @@ class TransactionService:
         mirror: bool = True,
         migration_batch_id: Optional[uuid.UUID] = None,
         allow_invoice_owned: bool = False,
+        effective_date: Optional[date] = None,
     ) -> Transaction:
         """Create a reversing (compensating) entry for a Posted transaction.
 
@@ -1135,6 +1136,11 @@ class TransactionService:
         ``migration_batch_id`` stamps the reversing row so a batch-scoped
         verify can net the original and its reversal; the batch rollback
         passes its own id here.
+
+        ``effective_date`` dates the compensating entry. It defaults to
+        ``date.today()`` for an ordinary reversal; a cutover rollback passes
+        the batch's cutover date so the reversal belongs to the period the
+        batch posted in, not to the day the operator happened to click.
         """
         # ---- Load original ----
         stmt = (
@@ -1196,7 +1202,7 @@ class TransactionService:
             exchange_rate_e8=getattr(original, "exchange_rate_e8", None),
             base_currency=getattr(original, "base_currency", None),
             status="posted",
-            effective_date=date.today(),
+            effective_date=effective_date or date.today(),
             total_amount=(
                 original.total_amount
                 if getattr(original, "exchange_rate_e8", None)

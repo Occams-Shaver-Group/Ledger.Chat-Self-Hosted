@@ -24,6 +24,7 @@
       type: {type: string, description: "Account type (e.g. Bank, Expense, CurrentAsset)"}
       vat_rate: {type: string, enum: ["20%","5%","0%","exempt"]}
       parent_id: {type: string, format: uuid}
+      entity_id: {type: string, format: uuid, description: "Company to create the account in; omitted uses the single active entity (409 when several are active)"}
     required: [code, name, category, type]
   example: "Add a new expense account 5210 for Marketing"
 
@@ -68,11 +69,12 @@
 - id: "coa.load_template"
   category: "COA"
   name: "Load COA Template"
-  description: "Load a pre-built chart of accounts template. Use when setting up a new company — DO NOT create accounts individually. Templates available: uk_sole_trader, uk_limited_company, uk_partnership, uk_micro_entity, uk_property_landlord."
+  description: "Load a pre-built chart of accounts template. Use when setting up a new company — DO NOT create accounts individually. The 11 shipped templates are: eu_generic_ifrs, micro_entity_simplified, property_landlord_vat, uk_limited_company_no_vat, uk_limited_company_vat, uk_partnership_no_vat, uk_partnership_vat, uk_sole_trader_no_vat, uk_sole_trader_vat, us_c_corp_accrual, us_llc_accrual. Each includes 1150 Clearing Account and 3200 Conversion Clearing for a Mode A cutover."
   inputSchema:
     type: object
     properties:
       template_name: {type: string, description: "Template name e.g. uk_limited_company"}
+      entity_id: {type: string, format: uuid, description: "Company to load the chart into; omitted uses the single active entity (409 when several are active)"}
     required: [template_name]
   example: "Load the UK limited company chart of accounts template"
 
@@ -712,6 +714,20 @@
           required: [description, effective_date, postings]
     required: [job_id, opening_tb]
   example: "Validate the opening TB and open items for the staged cutover job"
+
+- id: "migration.approve"
+  category: "GL"
+  name: "Approve Migration Batch"
+  description: "Record an authenticated second user's approval of a staged Mode A cutover so migration.commit can pass its four-eyes gate. The caller's own identity is the approver — a name typed into the commit payload is not an approval. Commit refuses an approver who is also the committer, and a second approval does not overwrite the first."
+  inputSchema:
+    type: object
+    properties:
+      job_id: {type: string, format: uuid, description: "The staged batch id returned by migration.stage_bundle"}
+      scope: {type: string, description: "What the approver reviewed, e.g. the batch id, cutover date and source platform"}
+      reason: {type: string, description: "Alias for scope; accepted when the caller says 'reason' instead"}
+      entity_id: {type: string, format: uuid, description: "Optional company scope; omit when the deployment has a single active entity"}
+    required: [job_id, scope]
+  example: "Approve the staged Sage cutover job after reviewing the opening TB"
 
 - id: "migration.commit"
   category: "GL"

@@ -482,7 +482,7 @@ async def test_multi_entity_e2e(monkeypatch) -> None:
                 ],
                 opening_balances=_opening(1000000),
             )
-            assert res_a.coa_count == 69
+            assert res_a.coa_count == 71
             assert len(res_a.bank_account_ids) == 1
             assert len(res_a.opening_transaction_ids) == 1
 
@@ -522,7 +522,7 @@ async def test_multi_entity_e2e(monkeypatch) -> None:
                 ],
                 opening_balances=_opening(500000, day=7),
             )
-            assert res_b.coa_count == 59
+            assert res_b.coa_count == 61
             assert len(res_b.bank_account_ids) == 1
             assert len(res_b.opening_transaction_ids) == 1
 
@@ -530,15 +530,15 @@ async def test_multi_entity_e2e(monkeypatch) -> None:
             global_count = (
                 await db.execute(select(func.count()).select_from(Account))
             ).scalar_one()
-            assert global_count == 69 + 59
+            assert global_count == 71 + 61
 
             accounts_a = await CoaService.list_accounts(db, entity_id=entity_a.id)
             accounts_b = await CoaService.list_accounts(db, entity_id=entity_b.id)
-            assert len(accounts_a) == 69
-            assert len(accounts_b) == 59
+            assert len(accounts_a) == 71
+            assert len(accounts_b) == 61
             # legacy listing (no entity_id) still returns EVERY row — no filter
             legacy_accounts = await CoaService.list_accounts(db)
-            assert len(legacy_accounts) == 128
+            assert len(legacy_accounts) == 132
 
             # the same code exists in BOTH entities but resolves per entity
             acc_a = await CoaService.get_account_by_code(
@@ -711,7 +711,7 @@ async def test_entity_b_per_row_ledger_parity(monkeypatch) -> None:
                 ],
                 opening_balances=_opening(500000, day=7),
             )
-            assert res_b.coa_count == 59
+            assert res_b.coa_count == 61
 
             draft_b = await TransactionService.get_transaction(
                 db, res_b.opening_transaction_ids[0]
@@ -793,11 +793,11 @@ async def test_null_scope_backward_compat_probe(monkeypatch) -> None:
 
             # ---- NULL-scope COA load: global, all rows unstamped ----
             created = await CoaService.load_template(db, "uk_limited_company_vat")
-            assert len(created) == 69
+            assert len(created) == 71
             all_accounts = (
                 await db.execute(select(Account))
             ).scalars().all()
-            assert len(all_accounts) == 69
+            assert len(all_accounts) == 71
             assert all(a.entity_id is None for a in all_accounts)
 
             # ---- NULL-scope bank account ----

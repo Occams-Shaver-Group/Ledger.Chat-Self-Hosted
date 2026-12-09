@@ -178,6 +178,15 @@ class MigrationBatch(Base):
         nullable=True,
         comment="Why the batch was rolled back (F-MA-03)",
     )
+    reversed_by: Mapped[Optional[uuid.UUID]] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("users.id", ondelete="SET NULL"),
+        nullable=True,
+        comment=(
+            "Authenticated user who reversed the batch; NULL only for rows "
+            "reversed before the audit column existed"
+        ),
+    )
     idempotency_key: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True),
         nullable=False,

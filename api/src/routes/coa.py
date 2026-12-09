@@ -217,7 +217,8 @@ async def load_template(
     Template names correspond to files in api/src/coa_templates/.
     Available: uk_sole_trader_no_vat, uk_sole_trader_vat, uk_limited_company_no_vat,
     uk_limited_company_vat, uk_partnership_no_vat, uk_partnership_vat,
-    micro_entity_simplified, property_landlord_vat
+    micro_entity_simplified, property_landlord_vat, eu_generic_ifrs,
+    us_c_corp_accrual, us_llc_accrual
 
     With ``entity_id`` the rows are stamped with that company (Kolega H9);
     a malformed or path-like template name is refused (Kolega M6).

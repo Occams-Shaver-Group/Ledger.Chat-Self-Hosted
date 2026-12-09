@@ -39,7 +39,22 @@ router = APIRouter(prefix="/api/v1/migration", tags=["Migration"])
 
 
 def _http_error(exc: MigrationBatchError) -> HTTPException:
-    """Map the service's typed refusal to the HTTP contract."""
+    """Map the service's typed refusal to the HTTP contract.
+
+    A refusal that carries details — the verify report behind
+    ``migration_verify_failed`` — returns them in the body so the caller can
+    read every residual, not only the sentence. Refusals without details
+    keep the historic string ``detail``.
+    """
+    if exc.details is not None:
+        return HTTPException(
+            status_code=exc.status_code,
+            detail={
+                "error": exc.message,
+                "error_type": exc.error_type,
+                "details": exc.details,
+            },
+        )
     return HTTPException(status_code=exc.status_code, detail=exc.message)
 
 

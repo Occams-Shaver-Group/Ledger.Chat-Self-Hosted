@@ -53,8 +53,13 @@ from src.models.entity import Entity
 from src.models.migration import MigrationBatch, OpeningItem
 from src.models.transaction import Transaction
 from src.models.user import User
+from src.services.migration_batch_service import MigrationBatchService
 from src.services.report_service import ReportService
 from src.services.tool_executor import ToolExecutor
+from src.validators.migration import (
+    MigrationApprovalRequest,
+    MigrationCommitRequest,
+)
 from src.validators.report import ReportRunRequest
 
 URL = os.environ.get("MODE_A_TEST_DATABASE_URL")
@@ -186,6 +191,18 @@ async def _seed(db) -> SimpleNamespace:
     db.info["mode_a_users"].append(user.id)
     await db.flush()
 
+    approver = User(
+        id=uuid.uuid4(),
+        email=f"mode-a-e2e-approver-{suffix}@example.com",
+        hashed_password="x",
+        display_name="Mode A Approver",
+        role="owner",
+        is_active=True,
+    )
+    db.add(approver)
+    db.info["mode_a_users"].append(approver.id)
+    await db.flush()
+
     entity = Entity(
         id=uuid.uuid4(),
         name=f"Mode A E2E {suffix} Ltd",
@@ -250,6 +267,7 @@ async def _seed(db) -> SimpleNamespace:
 
     return SimpleNamespace(
         user=user,
+        approver=approver,
         entity=entity,
         accounts=accounts,
         contact=contact,
@@ -367,17 +385,38 @@ async def _stage(db, seed: SimpleNamespace) -> uuid.UUID:
             "clearing_account_code": "3200",
             "idempotency_key": str(uuid.uuid4()),
             "tax_basis": "accrual",
+            "freeze_proof_hash": FREEZE_HASH,
         },
         user_id=seed.user.id,
     )
     assert envelope["success"] is True, envelope
     assert envelope["result"]["status"] == "staged"
-    return uuid.UUID(envelope["result"]["job_id"])
+    batch_id = uuid.UUID(envelope["result"]["job_id"])
+    # A cutover is committed by a user other than the one who approved it:
+    # record the second active user's approval before returning.
+    await MigrationBatchService.approve_batch(
+        db,
+        batch_id,
+        MigrationApprovalRequest(scope="staged batch + cutover date"),
+        seed.approver.id,
+        entity_id=seed.entity.id,
+    )
+    return batch_id
 
 
 async def _commit(
     db, seed: SimpleNamespace, batch_id: uuid.UUID, payload: dict
 ) -> dict:
+    batch = await db.get(MigrationBatch, batch_id)
+    assert batch is not None
+    # The service binds the approval hash to the canonical payload, so the
+    # caller computes it for THIS batch rather than pasting a fixed string.
+    # The payload is updated in place so the evidence pack records the
+    # approval that was actually used.
+    request = MigrationCommitRequest(**payload)
+    payload["approval"]["hash"] = MigrationBatchService.approval_digest(
+        batch, request
+    )
     envelope = await ToolExecutor.execute(
         db,
         "migration.commit",
