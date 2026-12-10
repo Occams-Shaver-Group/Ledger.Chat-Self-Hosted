@@ -80,6 +80,21 @@ class InvalidCodeRangeError(CoaServiceError):
         )
 
 
+class ClearingAccountLockedError(CoaServiceError):
+    """A posted migration batch owns this clearing account.
+
+    Commit sets the account inactive; a generic COA edit must not reactivate
+    it while the batch is posted. Rollback reactivates it.
+    """
+
+    def __init__(self, code: str) -> None:
+        super().__init__(
+            f"Account '{code}' is the locked clearing account of a posted "
+            "migration batch; roll the batch back before reactivating it",
+            status_code=409,
+        )
+
+
 class AccountInUseError(CoaServiceError):
     """Account has transactions and cannot be deleted (Contract F39)."""
 
@@ -287,6 +302,18 @@ class CoaService:
         account = await _load_scoped_account(db, account_id, entity_id)
 
         update_data = data.model_dump(exclude_unset=True)
+
+        if update_data.get("is_active") is True:
+            from src.models.migration import MigrationBatch
+
+            locked = await db.execute(
+                select(MigrationBatch.id).where(
+                    MigrationBatch.clearing_account_id == account.id,
+                    MigrationBatch.status == "posted",
+                )
+            )
+            if locked.scalars().first() is not None:
+                raise ClearingAccountLockedError(account.code)
 
         # If category changes, validate code range
         if "category" in update_data:

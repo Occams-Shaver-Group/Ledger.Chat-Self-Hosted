@@ -286,7 +286,7 @@ async def _batch(db, seed: SimpleNamespace) -> MigrationBatch:
     await MigrationBatchService.approve_batch(
         db,
         batch.id,
-        MigrationApprovalRequest(scope="staged batch + cutover date"),
+        MigrationApprovalRequest(scope="staged batch + cutover date", payload_hash="a" * 64),
         seed.approver.id,
         entity_id=seed.entity.id,
     )
@@ -395,8 +395,8 @@ def _payload(
     )
 
 
-def _sign(
-    batch: MigrationBatch, payload: MigrationCommitRequest
+async def _sign(
+    db, batch: MigrationBatch, payload: MigrationCommitRequest
 ) -> MigrationCommitRequest:
     """Bind the payload's approval hash to this batch and these numbers.
 
@@ -408,6 +408,10 @@ def _sign(
         payload.approval.hash = MigrationBatchService.approval_digest(
             batch, payload
         )
+        batch.approval_payload_hash = (
+            MigrationBatchService.payload_digest(batch, payload)
+        )
+        await db.commit()
     return payload
 
 
@@ -474,7 +478,7 @@ async def test_worked_example_commits_atomically_with_one_commit(db) -> None:
     seed = await _seed(db)
     clearing_id = seed.accounts["3200"].id
     batch = await _batch(db, seed)
-    payload = _sign(batch, _payload(seed))
+    payload = await _sign(db, batch, _payload(seed))
 
     restores: list = []
     calls = await _count_commits(db, restores)
@@ -597,16 +601,16 @@ async def test_a_verify_mismatch_rolls_the_whole_commit_back(db) -> None:
 
     # The bank statement is one penny below the book: every internal parity
     # still nets, but the bank identity the caller supplied does not.
-    payload = _sign(
-        batch,
+    payload = await _sign(
+        db, batch,
         _payload(seed).model_copy(
             update={"statement_balances": {"1200": TB_BANK - 1}}
         ),
     )
     # Built before the refusal: the rollback expires the seeded ORM objects,
     # so a payload built afterwards cannot read seed.contact.id synchronously.
-    corrected = _sign(
-        batch,
+    corrected = await _sign(
+        db, batch,
         _payload(seed).model_copy(
             update={"statement_balances": {"1200": TB_BANK}}
         ),
@@ -671,7 +675,7 @@ async def test_recommit_returns_the_existing_result_without_posting_again(
     seed = await _seed(db)
     clearing_id = seed.accounts["3200"].id
     batch = await _batch(db, seed)
-    payload = _sign(batch, _payload(seed))
+    payload = await _sign(db, batch, _payload(seed))
 
     first = await MigrationBatchService.commit_batch(
         db, batch.id, payload, user_id=seed.user.id
@@ -728,8 +732,8 @@ async def test_missing_approval_or_freeze_proof_refuses_before_any_post(
 
     # Uppercase is refused by the schema too; a service caller can still
     # hand it through model_copy, so the service re-checks.
-    uppercase = _sign(
-        batch,
+    uppercase = await _sign(
+        db, batch,
         _payload(seed).model_copy(
             update={"freeze_proof_hash": "C" * 64}
         ),
@@ -741,7 +745,7 @@ async def test_missing_approval_or_freeze_proof_refuses_before_any_post(
             "approval_required",
         ),
         (
-            _sign(batch, _payload(seed, freeze_proof_hash=None)),
+            await _sign(db, batch, _payload(seed, freeze_proof_hash=None)),
             "invalid_hash",
         ),
         (
@@ -800,7 +804,7 @@ async def test_opening_tb_control_account_lines_are_refused(db) -> None:
     ]
 
     for postings in (ar_postings, ap_postings):
-        payload = _sign(batch, _payload(seed, tb_postings=postings))
+        payload = await _sign(db, batch, _payload(seed, tb_postings=postings))
         with pytest.raises(MigrationBatchError) as raised:
             await MigrationBatchService.commit_batch(
                 db, batch.id, payload, user_id=seed.user.id
@@ -836,7 +840,7 @@ async def test_cutover_date_rules_refuse_before_any_post(db) -> None:
     item_after_cutover.opening_items[0].issue_date = date(2026, 7, 1)
 
     for payload in (wrong_tb_date, wrong_schedule_date, item_after_cutover):
-        _sign(batch, payload)
+        await _sign(db, batch, payload)
 
     cases = [
         (wrong_tb_date, "cutover_date_mismatch"),
@@ -873,11 +877,11 @@ async def test_a_late_schedule_failure_rolls_everything_back(db) -> None:
     user_id = seed.user.id
     # The TB and all four items post before the schedule's account is
     # resolved, so the missing code proves the rollback, not a preflight.
-    payload = _sign(
-        batch, _payload(seed, schedule_account_code="9999")
+    payload = await _sign(
+        db, batch, _payload(seed, schedule_account_code="9999")
     )
     # Built before the failure: the rollback expires the seeded ORM objects.
-    retry_payload = _sign(batch, _payload(seed))
+    retry_payload = _payload(seed)
 
     with pytest.raises(MigrationBatchError) as raised:
         await MigrationBatchService.commit_batch(
@@ -909,6 +913,7 @@ async def test_a_late_schedule_failure_rolls_everything_back(db) -> None:
 
     # A failed batch may be retried with a corrected payload: the rolled-back
     # attempt left no journal for the deterministic keys to collide with.
+    retry_payload = await _sign(db, batch, retry_payload)
     result = await MigrationBatchService.commit_batch(
         db, batch_id, retry_payload, user_id=user_id
     )
@@ -934,7 +939,7 @@ async def test_rollback_reverses_the_batch_and_releases_the_clearing_lock(
     user_id = seed.user.id
     batch = await _batch(db, seed)
     batch_id = batch.id
-    payload = _sign(batch, _payload(seed))
+    payload = await _sign(db, batch, _payload(seed))
     await MigrationBatchService.commit_batch(
         db, batch_id, payload, user_id=user_id
     )
@@ -1073,7 +1078,7 @@ async def test_commit_route_requires_auth_and_returns_the_typed_result(
 
     seed = await _seed(db)
     batch = await _batch(db, seed)
-    payload = _sign(batch, _payload(seed))
+    payload = await _sign(db, batch, _payload(seed))
 
     url = f"/api/v1/migration/batches/{batch.id}/commit"
     previous_auth = app.dependency_overrides.get(get_current_user)
@@ -1144,7 +1149,7 @@ async def test_anonymous_rollback_is_refused_and_leaves_the_batch_posted(
     batch = await _batch(db, seed)
     batch_id = batch.id
     await MigrationBatchService.commit_batch(
-        db, batch_id, _sign(batch, _payload(seed)), user_id=seed.user.id
+        db, batch_id, await _sign(db, batch, _payload(seed)), user_id=seed.user.id
     )
 
     with pytest.raises(MigrationBatchError) as raised:
@@ -1171,7 +1176,7 @@ async def test_anonymous_rollback_is_refused_and_leaves_the_batch_posted(
 @pytest.mark.asyncio
 async def test_the_deployed_schema_has_the_reversed_by_head(db) -> None:
     version = await db.scalar(text("select version_num from alembic_version"))
-    assert version == "060"
+    assert version == "061"
 
     column = await db.scalar(
         text(

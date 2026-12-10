@@ -29,7 +29,7 @@ from collections.abc import Sequence
 from datetime import datetime, timezone
 from typing import Any, Optional
 
-from sqlalchemy import select
+from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -220,6 +220,39 @@ def _approval_digest(
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
+def _payload_digest(
+    batch: MigrationBatch, data: MigrationCommitRequest
+) -> str:
+    """SHA-256 of the numbers the approver must sign.
+
+    Unlike ``_approval_digest`` this excludes the approval metadata, so an
+    approver can compute it before the commit body (and its approval name,
+    scope and timestamp) exists. It covers the batch identity, cutover,
+    currency, tax basis, manifest, opening TB, items, schedules and freeze
+    proof — every number that changes what posts.
+    """
+    payload = {
+        "batch_id": str(batch.id),
+        "entity_id": str(batch.entity_id),
+        "cutover_date": batch.cutover_date.isoformat(),
+        "currency": getattr(batch, "currency", None),
+        "tax_basis": getattr(batch, "tax_basis", None),
+        "manifest_hash": getattr(batch, "manifest_hash", None),
+        "opening_tb": data.opening_tb.model_dump(mode="json"),
+        "opening_items": [
+            item.model_dump(mode="json") for item in data.opening_items
+        ],
+        "schedules": [
+            schedule.model_dump(mode="json") for schedule in data.schedules
+        ],
+        "freeze_proof_hash": (data.freeze_proof_hash or "").strip(),
+    }
+    canonical = json.dumps(
+        payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
 async def _load_independent_approver(
     db: AsyncSession,
     batch: MigrationBatch,
@@ -306,6 +339,13 @@ class MigrationBatchService:
         proof and approval metadata, in canonical JSON.
         """
         return _approval_digest(batch, data)
+
+    @staticmethod
+    def payload_digest(
+        batch: MigrationBatch, data: MigrationCommitRequest
+    ) -> str:
+        """The digest an approver signs; commit rechecks it."""
+        return _payload_digest(batch, data)
 
     @staticmethod
     async def validate_payload(
@@ -451,14 +491,18 @@ class MigrationBatchService:
                 )
                 continue
 
-            if (
-                item.contact_id is not None
-                and await db.get(Contact, item.contact_id) is None
-            ):
-                errors.append(
-                    f"opening item {item.external_id!r}: contact "
-                    f"{item.contact_id} does not exist"
-                )
+            if item.contact_id is not None:
+                contact = await db.get(Contact, item.contact_id)
+                if contact is None:
+                    errors.append(
+                        f"opening item {item.external_id!r}: contact "
+                        f"{item.contact_id} does not exist"
+                    )
+                elif contact.entity_id != batch.entity_id:
+                    errors.append(
+                        f"opening item {item.external_id!r}: contact "
+                        f"{item.contact_id} belongs to another entity"
+                    )
 
             if kind in AR_AP_KINDS:
                 code = (
@@ -536,6 +580,12 @@ class MigrationBatchService:
                 "approval_required",
                 "the approving user does not exist or is inactive",
             )
+        if not data.payload_hash:
+            raise MigrationBatchError(
+                "approval_payload_required",
+                "the approval must name the exact payload digest the approver "
+                "signed; a batch cannot be approved against unspecified numbers.",
+            )
         existing = getattr(batch, "approval_approver_id", None)
         if isinstance(existing, uuid.UUID) and existing != user_id:
             raise MigrationBatchError(
@@ -547,6 +597,7 @@ class MigrationBatchService:
         batch.approval_approver_id = user_id
         batch.approval_at = datetime.now(timezone.utc)
         batch.approval_scope = data.scope
+        batch.approval_payload_hash = data.payload_hash
         batch.approval_name = (
             getattr(approver, "display_name", None)
             or getattr(approver, "email", None)
@@ -560,6 +611,7 @@ class MigrationBatchService:
             approver_name=batch.approval_name,
             scope=batch.approval_scope,
             approved_at=batch.approval_at,
+            payload_hash=batch.approval_payload_hash,
         )
 
     # ------------------------------------------------------------------
@@ -626,6 +678,25 @@ class MigrationBatchService:
         )
         approver_id = await _load_independent_approver(db, batch, user_id)
         await MigrationBatchService._preflight(db, batch, data)
+        recorded_payload_hash = getattr(
+            batch, "approval_payload_hash", None
+        )
+        if not recorded_payload_hash:
+            raise MigrationBatchError(
+                "approval_payload_required",
+                "the recorded approval does not name the payload it signed; "
+                "a second user must approve the exact opening TB, items and "
+                "schedules (migration.approve payload_hash).",
+            )
+        expected_payload_hash = _payload_digest(batch, data)
+        if not hmac.compare_digest(
+            str(recorded_payload_hash).strip(), expected_payload_hash
+        ):
+            raise MigrationBatchError(
+                "approval_payload_mismatch",
+                "the approved payload differs from this commit's numbers; "
+                "the approval signs the exact cutover, not merely the batch.",
+            )
 
         try:
             await MigrationBatchService._post_opening_tb(
@@ -742,6 +813,62 @@ class MigrationBatchService:
                     f"proof recorded when batch {batch.id} was staged; the "
                     "cutover is committed against the freeze it was "
                     "extracted from, never a replacement.",
+                )
+
+        # A cutover posts an opening position, not an adjustment to a live
+        # book. Refuse a target that already has ordinary postings so a second
+        # cutover cannot layer a second set of opening balances on the first.
+        existing = await db.scalar(
+            select(func.count())
+            .select_from(Transaction)
+            .outerjoin(
+                MigrationBatch,
+                MigrationBatch.id == Transaction.migration_batch_id,
+            )
+            .where(
+                Transaction.entity_id == batch.entity_id,
+                Transaction.status.in_(("draft", "posted")),
+                or_(
+                    Transaction.migration_batch_id.is_(None),
+                    MigrationBatch.status == "posted",
+                ),
+            )
+        )
+        if existing:
+            raise MigrationBatchError(
+                "target_not_empty",
+                f"entity {batch.entity_id} already has {int(existing)} "
+                "ordinary transaction(s); a Mode A cutover needs an empty "
+                "book. Create a fresh entity for this migration.",
+                status_code=409,
+            )
+
+        seen_items: set[tuple[str, str]] = set()
+        for item in data.opening_items:
+            key = (item.source_system, item.external_id)
+            if key in seen_items:
+                raise MigrationBatchError(
+                    "duplicate_opening_item",
+                    f"opening item {item.external_id!r} from "
+                    f"{item.source_system!r} appears more than once in the "
+                    "commit payload",
+                )
+            seen_items.add(key)
+
+        bank_codes = {
+            item.bank_account_code
+            for item in data.opening_items
+            if item.kind in BANK_KINDS
+        }
+        if bank_codes:
+            supplied = set(data.statement_balances or {})
+            missing_banks = sorted(bank_codes - supplied)
+            if missing_banks:
+                raise MigrationBatchError(
+                    "bank_proof_required",
+                    "bank opening items need statement balances for "
+                    f"{', '.join(missing_banks)}; the bank identity cannot be "
+                    "proved without them",
                 )
 
         opening_tb = data.opening_tb
@@ -989,6 +1116,7 @@ class MigrationBatchService:
                         # the rows the batch itself posted, not a generic
                         # draft action; it owns those journals by batch id.
                         allow_invoice_owned=True,
+                        allow_batch_owned=True,
                         # The inverse belongs to the cutover's period, not to
                         # the day the operator pressed rollback: a reversal
                         # dated today would restate a later period.
@@ -1061,6 +1189,10 @@ class MigrationBatchService:
         is the boundary, and the comparison is the cheap assertion that a
         driver or a stubbed session did not hand back a foreign row.
         """
+        # Flush pending changes first: a caller that has just recorded the
+        # approver's payload digest must not have the locking SELECT refresh
+        # it away. The session is autoflush=False by design.
+        await db.flush()
         stmt = select(MigrationBatch).where(
             MigrationBatch.id == batch_id
         )

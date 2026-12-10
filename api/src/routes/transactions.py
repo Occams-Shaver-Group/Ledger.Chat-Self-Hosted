@@ -33,6 +33,7 @@ from src.services.transaction_service import (
     TransactionNotFoundError,
     TransactionNotDraftError,
     TransactionOwnedByInvoiceError,
+    TransactionOwnedByMigrationError,
     TransactionService,
     TransactionServiceError,
     UnbalancedTransactionError,
@@ -216,6 +217,16 @@ async def post_transaction(
             detail={
                 "type": "transaction_owned_by_invoice",
                 "invoice_id": str(exc.invoice_id),
+                "message": exc.message,
+            },
+        )
+    except TransactionOwnedByMigrationError as exc:
+        # A cutover batch owns its journals; only rollback may reverse them.
+        raise HTTPException(
+            status_code=exc.status_code,
+            detail={
+                "type": "transaction_owned_by_migration",
+                "migration_batch_id": str(exc.migration_batch_id),
                 "message": exc.message,
             },
         )

@@ -1261,6 +1261,7 @@ async def _gl_undo_transaction(
     from src.services.transaction_service import (
         TransactionNotFoundError,
         TransactionOwnedByInvoiceError,
+        TransactionOwnedByMigrationError,
         TransactionService,
     )
 
@@ -1282,6 +1283,10 @@ async def _gl_undo_transaction(
     invoice_id = await TransactionService._invoice_owner_id(db, tx_id)
     if invoice_id is not None:
         raise TransactionOwnedByInvoiceError(tx_id, invoice_id)
+
+    batch_id = getattr(original, "migration_batch_id", None)
+    if isinstance(batch_id, uuid.UUID):
+        raise TransactionOwnedByMigrationError(tx_id, batch_id)
 
     if user_id is None:
         raise ToolExecutorError(
@@ -2593,9 +2598,17 @@ async def _migration_approve(
             "migration.approve needs scope (or reason): what the approver "
             "reviewed, e.g. 'batch <job_id>, cutover 2026-06-30, source sage'"
         )
+    payload_hash = str(params.get("payload_hash") or "").strip()
+    if not payload_hash:
+        raise ToolExecutorError(
+            "migration.approve needs payload_hash: the SHA-256 of the exact "
+            "opening TB, items, schedules and freeze proof the approver saw"
+        )
     batch_id = uuid.UUID(str(params["job_id"]))
     scope = await _scoped_entity(db, params)
-    data = MigrationApprovalRequest(scope=str(raw_scope))
+    data = MigrationApprovalRequest(
+        scope=str(raw_scope), payload_hash=payload_hash
+    )
     result = await MigrationBatchService.approve_batch(
         db, batch_id, data, user_id, entity_id=scope
     )

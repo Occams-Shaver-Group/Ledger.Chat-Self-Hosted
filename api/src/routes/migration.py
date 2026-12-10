@@ -36,6 +36,7 @@ from src.validators.migration import (
     MigrationApprovalResult,
     MigrationCommitRequest,
     MigrationCommitResult,
+    MigrationPayloadDigest,
     MigrationRollbackRequest,
     OpeningItemSettleRequest,
     OpeningItemSettlementResult,
@@ -99,6 +100,37 @@ async def commit_batch(
     try:
         return await MigrationBatchService.commit_batch(
             db, batch_id, data, user_id=current_user.id, entity_id=scope
+        )
+    except MigrationBatchError as exc:
+        raise _http_error(exc)
+
+
+@router.post(
+    "/batches/{batch_id}/payload-digest",
+    response_model=MigrationPayloadDigest,
+    summary="Return the digest an approver signs for this payload",
+    status_code=status.HTTP_200_OK,
+    responses={
+        200: {"description": "Digest computed"},
+        403: {"description": "Owner/admin only"},
+        404: {"description": "Unknown batch"},
+    },
+)
+async def payload_digest(
+    batch_id: uuid.UUID,
+    data: MigrationCommitRequest,
+    _current_user: User = Depends(require_role("owner", "admin")),
+    scope: Optional[uuid.UUID] = Depends(entity_scope),
+    db: AsyncSession = Depends(get_db),
+) -> MigrationPayloadDigest:
+    """Compute the exact digest for a payload without posting or approving."""
+    try:
+        batch = await MigrationBatchService.get_batch(
+            db, batch_id, entity_id=scope
+        )
+        return MigrationPayloadDigest(
+            batch_id=batch.id,
+            payload_hash=MigrationBatchService.payload_digest(batch, data),
         )
     except MigrationBatchError as exc:
         raise _http_error(exc)

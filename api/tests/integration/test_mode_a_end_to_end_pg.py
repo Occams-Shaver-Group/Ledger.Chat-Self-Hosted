@@ -397,7 +397,7 @@ async def _stage(db, seed: SimpleNamespace) -> uuid.UUID:
     await MigrationBatchService.approve_batch(
         db,
         batch_id,
-        MigrationApprovalRequest(scope="staged batch + cutover date"),
+        MigrationApprovalRequest(scope="staged batch + cutover date", payload_hash="a" * 64),
         seed.approver.id,
         entity_id=seed.entity.id,
     )
@@ -415,6 +415,9 @@ async def _commit(
     # approval that was actually used.
     request = MigrationCommitRequest(**payload)
     payload["approval"]["hash"] = MigrationBatchService.approval_digest(
+        batch, request
+    )
+    batch.approval_payload_hash = MigrationBatchService.payload_digest(
         batch, request
     )
     envelope = await ToolExecutor.execute(
