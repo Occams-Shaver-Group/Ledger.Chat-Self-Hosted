@@ -165,8 +165,8 @@ class TransactionOwnedByMigrationError(TransactionServiceError):
         super().__init__(
             f"Transaction '{transaction_id}' is a posted journal of migration "
             f"batch {migration_batch_id}; the batch owns it. Use "
-            "migration.rollback / POST /api/v1/migration/batches/{id}/rollback "
-            "to unwind the cutover atomically.",
+            "migration.rollback / POST /api/v1/migration/batches/"
+            f"{migration_batch_id}/rollback to unwind the cutover atomically.",
             status_code=422,
         )
         self.error_type = "transaction_owned_by_migration"
