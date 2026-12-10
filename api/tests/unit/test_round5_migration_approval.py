@@ -83,7 +83,7 @@ async def test_an_authenticated_approval_is_recorded_on_the_batch() -> None:
     result = await MigrationBatchService.approve_batch(
         db,
         batch.id,
-        MigrationApprovalRequest(scope="staged batch + cutover date"),
+        MigrationApprovalRequest(scope="staged batch + cutover date", payload_hash="a" * 64),
         APPROVER,
         entity_id=ENTITY_A,
     )
@@ -110,7 +110,7 @@ async def test_a_second_user_cannot_overwrite_the_recording() -> None:
         await MigrationBatchService.approve_batch(
             db,
             batch.id,
-            MigrationApprovalRequest(scope="replacement"),
+            MigrationApprovalRequest(scope="replacement", payload_hash="a" * 64),
             COMMITTER,
             entity_id=ENTITY_A,
         )
@@ -173,7 +173,7 @@ async def test_an_unknown_user_cannot_record_an_approval() -> None:
         await MigrationBatchService.approve_batch(
             db,
             batch.id,
-            MigrationApprovalRequest(scope="unknown caller"),
+            MigrationApprovalRequest(scope="unknown caller", payload_hash="a" * 64),
             uuid.uuid4(),
             entity_id=ENTITY_A,
         )
@@ -193,7 +193,7 @@ async def test_an_inactive_user_cannot_record_an_approval() -> None:
         await MigrationBatchService.approve_batch(
             db,
             batch.id,
-            MigrationApprovalRequest(scope="inactive caller"),
+            MigrationApprovalRequest(scope="inactive caller", payload_hash="a" * 64),
             APPROVER,
             entity_id=ENTITY_A,
         )

@@ -580,6 +580,12 @@ class MigrationBatchService:
                 "approval_required",
                 "the approving user does not exist or is inactive",
             )
+        if not data.payload_hash:
+            raise MigrationBatchError(
+                "approval_payload_required",
+                "the approval must name the exact payload digest the approver "
+                "signed; a batch cannot be approved against unspecified numbers.",
+            )
         existing = getattr(batch, "approval_approver_id", None)
         if isinstance(existing, uuid.UUID) and existing != user_id:
             raise MigrationBatchError(

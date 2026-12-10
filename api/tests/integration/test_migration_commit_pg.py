@@ -286,7 +286,7 @@ async def _batch(db, seed: SimpleNamespace) -> MigrationBatch:
     await MigrationBatchService.approve_batch(
         db,
         batch.id,
-        MigrationApprovalRequest(scope="staged batch + cutover date"),
+        MigrationApprovalRequest(scope="staged batch + cutover date", payload_hash="a" * 64),
         seed.approver.id,
         entity_id=seed.entity.id,
     )
