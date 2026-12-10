@@ -723,6 +723,13 @@ class MigrationApprovalRequest(BaseModel):
         return cleaned
 
 
+class MigrationPayloadDigest(BaseModel):
+    """The digest an approver signs for one exact commit payload."""
+
+    batch_id: uuid.UUID
+    payload_hash: str
+
+
 class MigrationApprovalResult(BaseModel):
     """The recorded four-eyes approval."""
 
