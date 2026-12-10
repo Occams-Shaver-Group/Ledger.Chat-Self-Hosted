@@ -149,6 +149,29 @@ class TransactionOwnedByInvoiceError(TransactionServiceError):
         self.error_type = "transaction_owned_by_invoice"
 
 
+class TransactionOwnedByMigrationError(TransactionServiceError):
+    """The journal belongs to a Mode A cutover batch.
+
+    A batch's atomic rollback reverses every row stamped with its id and
+    voids the opening items. A generic reversal would leave the batch proof
+    and the rollback describing different books, so the only allowed caller
+    is ``MigrationBatchService.rollback_batch``.
+    """
+
+    def __init__(
+        self, transaction_id: uuid.UUID, migration_batch_id: uuid.UUID
+    ) -> None:
+        self.migration_batch_id = migration_batch_id
+        super().__init__(
+            f"Transaction '{transaction_id}' is a posted journal of migration "
+            f"batch {migration_batch_id}; the batch owns it. Use "
+            "migration.rollback / POST /api/v1/migration/batches/{id}/rollback "
+            "to unwind the cutover atomically.",
+            status_code=422,
+        )
+        self.error_type = "transaction_owned_by_migration"
+
+
 class IdempotencyConflictError(TransactionServiceError):
     """Duplicate idempotency key detected."""
 
@@ -1120,6 +1143,7 @@ class TransactionService:
         mirror: bool = True,
         migration_batch_id: Optional[uuid.UUID] = None,
         allow_invoice_owned: bool = False,
+        allow_batch_owned: bool = False,
         effective_date: Optional[date] = None,
     ) -> Transaction:
         """Create a reversing (compensating) entry for a Posted transaction.
@@ -1174,6 +1198,10 @@ class TransactionService:
             )
             if owner_id is not None:
                 raise TransactionOwnedByInvoiceError(transaction_id, owner_id)
+
+        batch_id = getattr(original, "migration_batch_id", None)
+        if not allow_batch_owned and isinstance(batch_id, uuid.UUID):
+            raise TransactionOwnedByMigrationError(transaction_id, batch_id)
 
         # ---- Build compensating postings ----
         reversed_postings: list[PostingCreate] = []

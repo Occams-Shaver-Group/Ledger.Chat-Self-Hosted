@@ -371,7 +371,27 @@ def _commit_params(
             params["approval"]["hash"] = (
                 MigrationBatchService.approval_digest(batch, request)
             )
+            batch.approval_payload_hash = (
+                MigrationBatchService.payload_digest(batch, request)
+            )
     return params
+
+
+async def _bind_payload(db, job_id: uuid.UUID, params: dict) -> None:
+    """Record the approver's payload digest for this commit payload.
+
+    The real flow gets it from ``migration.approve``; these tests approve
+    before the payload is built, so persist the digest on the batch row.
+    """
+    batch = await db.get(MigrationBatch, job_id)
+    assert batch is not None
+    request = MigrationCommitRequest(
+        **{key: value for key, value in params.items() if key != "job_id"}
+    )
+    batch.approval_payload_hash = MigrationBatchService.payload_digest(
+        batch, request
+    )
+    await db.commit()
 
 
 async def _stage(
@@ -575,6 +595,7 @@ async def test_commit_tool_posts_the_worked_example_and_locks_clearing(db) -> No
     staged = await _fresh_batch(db, job_id)
     assert staged is not None
     params = _commit_params(job_id, seed, batch=staged)
+    await _bind_payload(db, job_id, params)
 
     envelope = await ToolExecutor.execute(
         db,
@@ -623,10 +644,12 @@ async def test_verify_and_rollback_tools_net_the_cutover_to_zero(db) -> None:
     await _record_approval(db, seed, job_id)
     staged = await _fresh_batch(db, job_id)
     assert staged is not None
+    params = _commit_params(job_id, seed, batch=staged)
+    await _bind_payload(db, job_id, params)
     committed = await ToolExecutor.execute(
         db,
         "migration.commit",
-        _commit_params(job_id, seed, batch=staged),
+        params,
         user_id=seed.user.id,
     )
     assert committed["success"] is True, committed
@@ -737,6 +760,7 @@ async def _approve(db, job_id, user, seed, *, scope="reviewed the opening TB"):
         {
             "job_id": str(job_id),
             "scope": scope,
+            "payload_hash": "a" * 64,
             "entity_id": str(seed.entity.id),
         },
         user_id=user.id,
@@ -761,10 +785,12 @@ async def test_another_active_user_can_approve_through_the_tool(db) -> None:
     assert batch.approval_scope == "reviewed the opening TB"
 
     # The approval is what lets the different user commit.
+    params = _commit_params(job_id, seed, batch=batch)
+    await _bind_payload(db, job_id, params)
     committed = await ToolExecutor.execute(
         db,
         "migration.commit",
-        _commit_params(job_id, seed, batch=batch),
+        params,
         user_id=seed.user.id,
     )
     assert committed["success"] is True, committed
@@ -784,10 +810,12 @@ async def test_the_committer_cannot_self_approve_through_the_tools(db) -> None:
     assert batch is not None
     assert batch.approval_approver_id == seed.user.id
 
+    params = _commit_params(job_id, seed, batch=batch)
+    await _bind_payload(db, job_id, params)
     committed = await ToolExecutor.execute(
         db,
         "migration.commit",
-        _commit_params(job_id, seed, batch=batch),
+        params,
         user_id=seed.user.id,
     )
     assert committed["success"] is False
@@ -811,6 +839,7 @@ async def test_an_unknown_or_inactive_user_cannot_approve(db) -> None:
         {
             "job_id": str(job_id),
             "scope": "unknown caller",
+            "payload_hash": "a" * 64,
             "entity_id": str(seed.entity.id),
         },
         user_id=uuid.uuid4(),

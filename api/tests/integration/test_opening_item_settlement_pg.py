@@ -1394,7 +1394,7 @@ async def test_the_rest_route_settles_and_refuses_a_non_admin(db) -> None:
 
 
 # ---------------------------------------------------------------------------
-# 9. Migration head — 060 and a clean downgrade/upgrade round-trip
+# 9. Migration head — 061 and a clean downgrade/upgrade round-trip
 # ---------------------------------------------------------------------------
 
 
@@ -1411,11 +1411,11 @@ def _run_alembic(*args: str) -> None:
 
 
 @pytest.mark.asyncio
-async def test_migration_head_is_060_and_downgrade_upgrade_round_trips(db) -> None:
+async def test_migration_head_is_061_and_downgrade_upgrade_round_trips(db) -> None:
     version = (
         await db.execute(text("select version_num from alembic_version"))
     ).scalar_one()
-    assert version == "060"
+    assert version == "061"
 
     # Release the session's snapshot so the DDL can take its lock.
     await db.rollback()
@@ -1437,7 +1437,7 @@ async def test_migration_head_is_060_and_downgrade_upgrade_round_trips(db) -> No
     version = (
         await db.execute(text("select version_num from alembic_version"))
     ).scalar_one()
-    assert version == "060"
+    assert version == "061"
     back = (
         await db.execute(
             text(

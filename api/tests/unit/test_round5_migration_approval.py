@@ -53,6 +53,9 @@ class _Session:
             return self.user if pk == getattr(self.user, "id", None) else None
         return None
 
+    async def flush(self) -> None:
+        return None
+
     async def commit(self) -> None:
         self.commits += 1
 

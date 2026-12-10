@@ -680,7 +680,9 @@ class MigrationApprovalRequest(BaseModel):
     """A second user's authenticated approval of a staged batch.
 
     The approval is recorded on the batch row by the service; the committer
-    then presents the batch id, not a self-asserted approver id.
+    then presents the batch id, not a self-asserted approver id. The
+    ``payload_hash`` is the digest of the exact numbers the approver saw; it
+    is stored and compared again at commit.
     """
 
     scope: str = Field(
@@ -689,6 +691,14 @@ class MigrationApprovalRequest(BaseModel):
         max_length=2000,
         description="What the approver reviewed (batch, cutover date, source)",
     )
+    payload_hash: Optional[str] = Field(
+        default=None,
+        max_length=64,
+        description=(
+            "SHA-256 of the exact cutover payload the approver signed "
+            "(64 lowercase hex). A batch approved without it cannot commit."
+        ),
+    )
 
     @field_validator("scope")
     @classmethod
@@ -696,6 +706,20 @@ class MigrationApprovalRequest(BaseModel):
         cleaned = (value or "").strip()
         if not cleaned:
             raise ValueError("scope must not be blank")
+        return cleaned
+
+    @field_validator("payload_hash")
+    @classmethod
+    def _payload_hash_is_hex64(
+        cls, value: Optional[str]
+    ) -> Optional[str]:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not re.fullmatch(r"[0-9a-f]{64}", cleaned):
+            raise ValueError(
+                "payload_hash must be 64 lowercase hexadecimal characters"
+            )
         return cleaned
 
 
@@ -707,6 +731,7 @@ class MigrationApprovalResult(BaseModel):
     approver_name: str
     scope: str
     approved_at: datetime
+    payload_hash: Optional[str] = None
 
 
 class MigrationRollbackRequest(BaseModel):

@@ -657,6 +657,7 @@
     type: object
     properties:
       job_id: {type: string, format: uuid, description: "The staged batch id returned by migration.stage_bundle"}
+      entity_id: {type: string, format: uuid, description: "Optional company scope; omit when the deployment has a single active entity"}
       opening_tb:
         type: object
         properties:
@@ -725,8 +726,9 @@
       job_id: {type: string, format: uuid, description: "The staged batch id returned by migration.stage_bundle"}
       scope: {type: string, description: "What the approver reviewed, e.g. the batch id, cutover date and source platform"}
       reason: {type: string, description: "Alias for scope; accepted when the caller says 'reason' instead"}
+      payload_hash: {type: string, description: "SHA-256 of the exact opening TB, items, schedules and freeze proof the approver signed (64 lowercase hex)"}
       entity_id: {type: string, format: uuid, description: "Optional company scope; omit when the deployment has a single active entity"}
-    required: [job_id, scope]
+    required: [job_id, scope, payload_hash]
   example: "Approve the staged Sage cutover job after reviewing the opening TB"
 
 - id: "migration.commit"
@@ -737,6 +739,7 @@
     type: object
     properties:
       job_id: {type: string, format: uuid, description: "The staged batch id returned by migration.stage_bundle"}
+      entity_id: {type: string, format: uuid, description: "Optional company scope; omit when the deployment has a single active entity"}
       opening_tb:
         type: object
         properties:
@@ -817,6 +820,7 @@
     type: object
     properties:
       job_id: {type: string, format: uuid, description: "The cutover batch id"}
+      entity_id: {type: string, format: uuid, description: "Optional company scope; omit when the deployment has a single active entity"}
       statement_balances:
         type: object
         description: "Optional bank statement balances keyed by COA code"
@@ -832,6 +836,7 @@
     type: object
     properties:
       job_id: {type: string, format: uuid, description: "The posted cutover batch id"}
+      entity_id: {type: string, format: uuid, description: "Optional company scope; omit when the deployment has a single active entity"}
       reason: {type: string, description: "Why the cutover is being reversed"}
       approval:
         type: object

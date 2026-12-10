@@ -482,7 +482,9 @@ class OpeningItemService:
         clearing = await OpeningItemService._load_clearing(db, batch)
         ar_account = ap_account = bank_account = None
         if data.contact_id is not None:
-            await OpeningItemService._require_contact(db, data.contact_id)
+            await OpeningItemService._require_contact(
+                db, data.contact_id, batch.entity_id
+            )
         if kind in ("ar_invoice", "ar_credit"):
             ar_account = await OpeningItemService._require_account(
                 db, AR_CONTROL_CODE, batch.entity_id
@@ -760,6 +762,13 @@ class OpeningItemService:
         OpeningItemService.validate_settlement_target(
             item.kind, item.status, batch.status
         )
+        if data.settled_on < batch.cutover_date:
+            raise OpeningItemError(
+                "settlement_before_cutover",
+                f"settlement date {data.settled_on} is before the cutover "
+                f"date {batch.cutover_date}; an opening item cannot be "
+                "settled before the position it belongs to",
+            )
 
         # ---- The cash leg must be a real bank account in this entity ----
         bank = await db.get(Account, data.bank_account_id)
@@ -1058,8 +1067,9 @@ class OpeningItemService:
     async def _require_contact(
         db: AsyncSession,
         contact_id: Optional[uuid.UUID],
+        entity_id: uuid.UUID,
     ) -> None:
-        """Refuse a contact id that does not exist before posting anything."""
+        """Refuse a contact that is missing or belongs to another book."""
         if contact_id is None:
             return
         contact = await db.get(Contact, contact_id)
@@ -1067,6 +1077,12 @@ class OpeningItemService:
             raise OpeningItemError(
                 "contact_missing",
                 f"contact {contact_id} does not exist",
+            )
+        if contact.entity_id != entity_id:
+            raise OpeningItemError(
+                "contact_entity_mismatch",
+                f"contact {contact_id} belongs to another entity; the "
+                "opening item must use a contact in the batch's book",
             )
 
     @staticmethod

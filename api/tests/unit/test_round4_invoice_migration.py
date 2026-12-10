@@ -514,6 +514,9 @@ def _with_approval_hash(
     batch: MigrationBatch, data: MigrationCommitRequest
 ) -> MigrationCommitRequest:
     digest = MigrationBatchService.approval_digest(batch, data)
+    batch.approval_payload_hash = MigrationBatchService.payload_digest(
+        batch, data
+    )
     return data.model_copy(
         update={
             "approval": data.approval.model_copy(update={"hash": digest})
@@ -542,6 +545,13 @@ class _BatchSession:
     async def execute(self, statement):
         self.statements.append(statement)
         return _BatchResult(self.batch)
+
+    async def scalar(self, statement):
+        # The target-empty precondition: unit fixtures model an empty book.
+        return 0
+
+    async def flush(self) -> None:
+        return None
 
     async def get(self, model, pk, **kwargs):
         self.gets.append((model, pk))
@@ -714,6 +724,29 @@ def test_the_approval_digest_binds_the_freeze_proof_and_the_numbers() -> None:
     )
 
 
+def test_payload_digest_binds_numbers_and_ignores_approval_metadata() -> None:
+    batch = _batch()
+    data = _commit_request(batch)
+    digest = MigrationBatchService.payload_digest(batch, data)
+
+    assert digest != MigrationBatchService.payload_digest(
+        batch, _commit_request(batch, debit_amount=999_999)
+    )
+    assert digest != MigrationBatchService.payload_digest(
+        batch, data.model_copy(update={"freeze_proof_hash": "c" * 64})
+    )
+    assert digest == MigrationBatchService.payload_digest(
+        batch,
+        data.model_copy(
+            update={
+                "approval": data.approval.model_copy(
+                    update={"scope": "different approval wording"}
+                )
+            }
+        ),
+    )
+
+
 def test_validate_approval_requires_an_approval_and_a_matching_hash() -> None:
     with pytest.raises(MigrationBatchError) as exc_info:
         _validate_approval(None)
@@ -728,6 +761,20 @@ def test_validate_approval_requires_an_approval_and_a_matching_hash() -> None:
     with pytest.raises(MigrationBatchError) as exc_info:
         _validate_approval(approval, expected_hash="a" * 64)
     assert exc_info.value.error_type == "approval_hash_mismatch"
+
+
+@pytest.mark.asyncio
+async def test_commit_refuses_a_target_book_that_already_has_postings() -> None:
+    batch = _batch()
+    db = _BatchSession(batch)
+    db.scalar = AsyncMock(return_value=1)
+    data = _with_approval_hash(batch, _commit_request(batch))
+
+    with pytest.raises(MigrationBatchError) as exc_info:
+        await MigrationBatchService.commit_batch(db, batch.id, data)
+
+    assert exc_info.value.error_type == "target_not_empty"
+    assert db.commits == 0
 
 
 @pytest.mark.asyncio

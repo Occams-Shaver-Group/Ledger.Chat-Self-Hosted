@@ -65,7 +65,7 @@ REQUIRED_ARGUMENTS = {
         "idempotency_key",
     ],
     "migration.validate": ["job_id", "opening_tb"],
-    "migration.approve": ["job_id", "scope"],
+    "migration.approve": ["job_id", "scope", "payload_hash"],
     "migration.commit": [
         "job_id",
         "opening_tb",
@@ -194,6 +194,7 @@ def test_validate_schema_accepts_an_unbalanced_tb_to_answer_false() -> None:
 BATCH_ID = uuid.uuid4()
 APPROVER_ID = uuid.uuid4()
 ENTITY_ID = uuid.uuid4()
+PAYLOAD_HASH = "a" * 64
 
 
 def _approval_result() -> MigrationApprovalResult:
@@ -222,6 +223,7 @@ async def test_approve_handler_records_the_callers_identity_and_scope() -> None:
                 "job_id": str(BATCH_ID),
                 "scope": "reviewed the opening TB",
                 "reason": "ignored when scope is present",
+                "payload_hash": PAYLOAD_HASH,
             },
             APPROVER_ID,
         )
@@ -234,6 +236,7 @@ async def test_approve_handler_records_the_callers_identity_and_scope() -> None:
     assert approve.await_args.kwargs["entity_id"] == ENTITY_ID
     data = approve.await_args.args[2]
     assert data.scope == "reviewed the opening TB"
+    assert data.payload_hash == PAYLOAD_HASH
 
 
 @pytest.mark.asyncio
@@ -248,7 +251,11 @@ async def test_approve_handler_accepts_reason_as_the_scope_alias() -> None:
     ) as approve:
         await tools._migration_approve(
             db,
-            {"job_id": str(BATCH_ID), "reason": "reviewed the manifest"},
+            {
+                "job_id": str(BATCH_ID),
+                "reason": "reviewed the manifest",
+                "payload_hash": PAYLOAD_HASH,
+            },
             APPROVER_ID,
         )
 
@@ -284,6 +291,22 @@ async def test_approve_handler_requires_a_scope_or_reason() -> None:
 
 
 @pytest.mark.asyncio
+async def test_approve_handler_requires_the_signed_payload_hash() -> None:
+    db = AsyncMock()
+    with patch.object(
+        MigrationBatchService, "approve_batch", AsyncMock()
+    ) as approve, pytest.raises(ToolExecutorError) as raised:
+        await tools._migration_approve(
+            db,
+            {"job_id": str(BATCH_ID), "scope": "reviewed"},
+            APPROVER_ID,
+        )
+
+    assert "payload_hash" in str(raised.value)
+    approve.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_approve_tool_is_dispatchable_through_the_executor() -> None:
     db = AsyncMock()
     with patch.object(
@@ -298,7 +321,11 @@ async def test_approve_tool_is_dispatchable_through_the_executor() -> None:
         envelope = await ToolExecutor.execute(
             db,
             "migration.approve",
-            {"job_id": str(BATCH_ID), "scope": "reviewed the opening TB"},
+            {
+                "job_id": str(BATCH_ID),
+                "scope": "reviewed the opening TB",
+                "payload_hash": PAYLOAD_HASH,
+            },
             user_id=APPROVER_ID,
             user_role="owner",
         )

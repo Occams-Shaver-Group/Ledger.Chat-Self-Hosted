@@ -13,6 +13,7 @@ from src.routes._entity_scope import entity_scope
 from src.services.coa_service import (
     AccountInUseError,
     AccountNotFoundError,
+    ClearingAccountLockedError,
     CoaService,
     DuplicateCodeError,
     InvalidCodeRangeError,
@@ -133,6 +134,8 @@ async def update_account(
     except AccountNotFoundError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message)
     except InvalidCodeRangeError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message)
+    except ClearingAccountLockedError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message)
 
 

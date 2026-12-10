@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import uuid
 from decimal import Decimal
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -197,3 +199,19 @@ def test_a_rate_that_rounds_the_whole_item_to_zero_is_refused() -> None:
     with pytest.raises(OpeningItemError) as raised:
         OpeningItemService.base_amount(1, "EUR", "GBP", "0.1")
     assert raised.value.error_type == "exchange_rate_invalid"
+
+
+@pytest.mark.asyncio
+async def test_a_contact_from_another_entity_is_refused() -> None:
+    contact_id = uuid.uuid4()
+    db = AsyncMock()
+    db.get.return_value = SimpleNamespace(
+        id=contact_id, entity_id=uuid.uuid4()
+    )
+
+    with pytest.raises(OpeningItemError) as raised:
+        await OpeningItemService._require_contact(
+            db, contact_id, uuid.uuid4()
+        )
+
+    assert raised.value.error_type == "contact_entity_mismatch"

@@ -417,6 +417,9 @@ async def _commit(
     payload["approval"]["hash"] = MigrationBatchService.approval_digest(
         batch, request
     )
+    batch.approval_payload_hash = MigrationBatchService.payload_digest(
+        batch, request
+    )
     envelope = await ToolExecutor.execute(
         db,
         "migration.commit",

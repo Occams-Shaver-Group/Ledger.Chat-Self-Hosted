@@ -577,6 +577,7 @@ async def test_voided_item_allows_the_same_source_keys_but_an_open_duplicate_doe
         first.transaction_id,
         entity_id=seed.entity.id,
         mirror=False,
+        allow_batch_owned=True,
     )
     first.status = "void"
     await db.commit()

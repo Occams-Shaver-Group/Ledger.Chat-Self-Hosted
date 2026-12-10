@@ -145,6 +145,14 @@ class MigrationBatch(Base):
         nullable=True,
         comment="SHA-256 of the approval evidence (F-MA-03)",
     )
+    approval_payload_hash: Mapped[Optional[str]] = mapped_column(
+        String(64),
+        nullable=True,
+        comment=(
+            "SHA-256 of the exact cutover payload the approver signed; "
+            "commit must present the same numbers"
+        ),
+    )
     approval_approver_id: Mapped[Optional[uuid.UUID]] = mapped_column(
         UUID(as_uuid=True),
         nullable=True,

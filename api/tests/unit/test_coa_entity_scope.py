@@ -21,6 +21,7 @@ from src.models.account import Account
 from src.routes._entity_scope import entity_scope
 from src.services.coa_service import (
     AccountNotFoundError,
+    ClearingAccountLockedError,
     CoaService,
     CoaServiceError,
 )
@@ -98,6 +99,33 @@ async def test_update_account_without_scope_only_reaches_legacy_rows() -> None:
         )
 
     assert account.name == "Bank Current Account"
+
+
+@pytest.mark.asyncio
+async def test_reactivating_a_posted_migrations_clearing_account_is_refused() -> None:
+    """The commit's clearing lock cannot be undone through a COA edit."""
+    account = _account(ENTITY_B)
+    account.code = "3200"
+    account.category = "Equity"
+    account.type = "Equity"
+    account.is_active = False
+    db = _mock_db(account)
+    locked = MagicMock()
+    locked.scalars.return_value.first.return_value = uuid.uuid4()
+    db.execute.side_effect = [
+        MagicMock(scalar_one_or_none=MagicMock(return_value=account)),
+        locked,
+    ]
+
+    with pytest.raises(ClearingAccountLockedError):
+        await CoaService.update_account(
+            db,
+            account.id,
+            AccountUpdate(is_active=True),
+            entity_id=ENTITY_B,
+        )
+
+    assert account.is_active is False
 
 
 @pytest.mark.asyncio
