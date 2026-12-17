@@ -1,21 +1,24 @@
 # Year-end close and accountant handoff — build plan
 
-**Status:** proposed; no implementation started.
-**Base:** self-hosted Ledger.Chat `main` `ee5a27a`, alembic `061`.
-**Date:** 2026-12-10.
+**Status:** proposed; amended 2026-12-17; no implementation started; XPM push paused.
+**Base:** self-hosted Ledger.Chat `main` `ee5a27a`, alembic `061`; amended on `9e6b8ea`.
+**Date:** 2026-12-10 (amended 2026-12-17).
 **Owner:** John Pellew.
 
 ## 1. Recommendation
 
-Build this in two independently shippable halves.
+Build the **year-end close + accounts pack** now as the sole active scope. This is
+entirely inside Ledger.Chat: close the fiscal year, lock it, and produce an
+immutable accountant pack (PDF, CSV, ZIP and manifest). It has no external approval
+dependency.
 
-1. **Year-end close + accounts pack.** This is entirely inside Ledger.Chat: close the
-   fiscal year, lock it, and produce an immutable accountant pack (PDF, CSV, ZIP and
-   manifest). It has no external approval dependency.
-2. **Xero Practice Manager (XPM) push.** Connect the practice's XPM account, map the
-   client, create a year-end job, and upload the pack as job/client documents. XPM
-   scopes require Xero app-partner registration and a security self-assessment, so
-   start that application now and build this half behind a feature flag.
+The **Xero Practice Manager (XPM) push** is **PAUSED / deferred**: do not build it
+while approval is pending. Xero app-partner approval is uncertain because
+Ledger.Chat is a potential Xero competitor. The accounts pack download (ZIP plus
+individual files, plus optional email via the existing scheduler mailer) is a
+complete accountant handoff without XPM. Registering as an app partner may be
+pursued as an optional background step, but it is not a build dependency or a
+commitment.
 
 The pack is an **accountant handoff pack**, not statutory accounts. It gives the
 accountant the ledger, the statements, the evidence and the closing entry needed to
@@ -35,7 +38,7 @@ claim Companies House filing.
 | Period concept | VAT periods only (`open`/`closed`); no accounting period lock | `api/src/models/vat.py:30-128` |
 | Scheduled reports | Daily/weekly/monthly/quarterly, email + attachment | `api/src/models/report.py:105-207`, `api/src/scheduler/mailer.py` |
 | Document storage | Content-addressed bytes in Postgres; OCR-oriented | `api/src/services/document_service.py:255-330` |
-| Xero / XPM outbound | **None.** No Xero client, OAuth connection, XPM client or document upload | `rg` over `api/src`, `chat-ui`, `gateway` found no outbound Xero/XPM code |
+| Xero / XPM outbound | **None.** No Xero client, OAuth connection, XPM client or document upload. XPM push is paused/deferred (§4.6) | `rg` over `api/src`, `chat-ui`, `gateway` found no outbound Xero/XPM code |
 | Migration engine | Xero as a **source** only; not relevant to this outbound feature | `api/src/services/migration_batch_service.py` |
 
 ## 3. The gaps this feature must close
@@ -45,13 +48,17 @@ claim Companies House filing.
 3. No retained-earnings account setting; the balance sheet line is synthetic.
 4. No general-ledger or journal CSV export for an accountant.
 5. No immutable "accounts pack" with a manifest and hashes.
-6. No Xero OAuth connection, no token storage/refresh, no XPM client mapping.
-7. No XPM job or document upload, no retry-safe external side effects.
-8. No UI for year end, pack download or handoff status.
+6. No UI for year end and pack download.
+7. Deferred with the paused XPM push (§4.6): no Xero OAuth connection, token
+   storage/refresh or XPM client mapping.
+8. Deferred with the paused XPM push (§4.6): no XPM job or document upload or
+   retry-safe external side effects.
 
 ## 4. Design
 
 ### 4.1 Data model (new alembic revision `062`)
+
+Active tables for the accounts pack:
 
 **`fiscal_year_closes`**
 
@@ -59,18 +66,24 @@ claim Companies House filing.
 |---|---|
 | `id` | UUID |
 | `entity_id` | FK to `entities`, required |
-| `fiscal_year_start` / `fiscal_year_end` | Derived from `entities.fiscal_year_start`; inclusive dates |
+| `fiscal_year_start` / `fiscal_year_end` | Derived from `entities.fiscal_year_start`; inclusive dates, named "year ending YYYY-MM-DD" |
 | `status` | `open` → `review` → `closing` → `closed` → `reopened` |
 | `retained_earnings_account_id` | Resolved Equity account, never guessed at close time |
 | `net_profit_minor` | Signed P&L result closed to retained earnings |
-| `closing_journal_id` | FK to `transactions`, nullable until posted |
+| `closing_journal_id` | FK to `transactions`, nullable until posted; that close attempt's closing journal |
+| `reversal_journal_id` | FK to `transactions`, nullable; the reversal posted on reopen, linking both journals |
+| `pack_version` | Integer, starts at 1; next version on each re-close for the same entity/year |
+| `pack_superseded_at` | Nullable timestamp; set on reopen when that pack is superseded (never rewritten) |
 | `closed_at`, `closed_by` | Audit |
 | `reopened_at`, `reopened_by`, `reopen_reason` | Audit |
-| `pack_manifest` | JSONB: file names, sizes, SHA-256, generator version |
-| `xpm_job_id`, `xpm_status` | Remote handoff state |
+| `pack_manifest` | JSONB: pack version, file names, sizes, SHA-256, generator version |
 | `created_at`, `updated_at` | Audit |
 
-Unique `(entity_id, fiscal_year_end)`; a second close for the same year is refused.
+A partial unique index on `(entity_id, fiscal_year_end)` where `status <> 'reopened'`
+replaces the original unconditional unique constraint: a second active close for the
+same year is refused, while a reopened row is kept as history so a re-close can
+insert a new close row with the next `pack_version` (and a fresh idempotency key,
+§4.3).
 
 **`period_locks`**
 
@@ -83,27 +96,6 @@ Unique `(entity_id, fiscal_year_end)`; a second close for the same year is refus
 
 The lock is a row read at posting time, not a cached Python global.
 
-**`integration_connections`**
-
-| Column | Purpose |
-|---|---|
-| `provider` | `xpm` |
-| `tenant_id` | XPM practice/tenant identifier from the OAuth connection |
-| `access_token_encrypted`, `refresh_token_encrypted` | Fernet-encrypted at rest |
-| `expires_at`, `scopes`, `connected_by` | Audit and refresh |
-| `status` | `connected`, `expired`, `revoked` |
-
-Add `INTEGRATION_ENCRYPTION_KEY` as a deployment secret. Do not reuse the JWT key.
-
-**`entity_xpm_links`**
-
-| Column | Purpose |
-|---|---|
-| `entity_id` | Ledger.Chat company |
-| `xpm_client_uuid`, `xpm_client_name` | Mapped XPM client |
-| `linked_by`, `linked_at` | Audit |
-| `auto_create_allowed` | False by default; creating a client in the practice is a deliberate action |
-
 **`year_end_pack_files`** (or a JSONB file list plus object storage)
 
 | Column | Purpose |
@@ -112,15 +104,30 @@ Add `INTEGRATION_ENCRYPTION_KEY` as a deployment secret. Do not reuse the JWT ke
 | `filename`, `content_type`, `bytes`, `sha256` | Identity and integrity |
 | `content` or `object_key` | Bytes; keep the current Postgres pattern for small packs and move to MinIO when the pack grows |
 
+**Deferred (not built while XPM is paused):** `integration_connections`,
+`entity_xpm_links` and the `xpm_job_id` / `xpm_status` columns on
+`fiscal_year_closes` are not part of revision `062`. Their retained design is in the
+deferred XPM section (§4.6).
+
 ### 4.2 Fiscal-year derivation
 
-Given `fiscal_year_start = "MM-DD"` and a year-end date:
+Given `fiscal_year_start = "MM-DD"` and a year-end date, name each period by its
+year ending throughout the product, API, UI and packs:
 
-- For UK `04-06`, FY 2026 is **2026-04-06 to 2027-04-05**.
-- For a calendar year `01-01`, FY 2026 is **2026-01-01 to 2026-12-31**.
+- For UK `04-06`, **year ending 2027-04-05** is **2026-04-06 to 2027-04-05**, and
+  **year ending 2026-04-05** is **2025-04-06 to 2026-04-05**.
+- For a calendar year `01-01`, **year ending 2026-12-31** is **2026-01-01 to
+  2026-12-31**.
 - A 29 February start is handled by using the last valid day in non-leap years.
-- The UI lets the owner choose the year end; the API refuses a year not aligned to
+- The UI lets the owner choose the year ending; the API refuses a year not aligned to
   the entity's configured start.
+- Do not use ambiguous "FY YYYY" labelling; use "year ending YYYY-MM-DD".
+
+**Fiscal-year start immutability:** refuse changing `entities.fiscal_year_start`
+while any `fiscal_year_closes` row exists for the entity. Reports derive their
+windows from the current entity field, so a change would reclassify existing history
+and invalidate closed packs. (The alternative — deriving report windows from stored
+closes — is not chosen.)
 
 ### 4.3 Close flow
 
@@ -128,7 +135,8 @@ Given `fiscal_year_start = "MM-DD"` and a year-end date:
 open → review → closing → closed
                     │
                     └── failure: back to review, no lock, no partial close
-closed → reopened (owner/admin + reason) → review → closing → closed
+closed → reopened (owner/admin + reason)   [terminal row; pack superseded, journal reversed]
+re-close → new close row for the same year (next pack_version) → review → closing → closed
 ```
 
 **Review checks (warnings unless marked blocking):**
@@ -146,10 +154,25 @@ closed → reopened (owner/admin + reason) → review → closing → closed
 **Closing journal:**
 
 - Date: `fiscal_year_end`.
-- Debit each Revenue account with a credit balance, credit each Expense account with
-  a debit balance, and post the net to the retained earnings Equity account.
+- Scope: every account with `category in ("Revenue", "Expense")`, including
+  `type="DirectCost"`. For each, compute the signed net balance (debit minus credit)
+  of posted postings up to `fiscal_year_end`, and post the exact opposite of that
+  signed balance to the same account: credit a debit balance, debit a credit
+  balance, regardless of the account's normal side. This zeroes contra balances too
+  (e.g. a revenue account with a debit balance or an expense account with a credit
+  balance).
+- Post the balancing net to the retained earnings Equity account. The retained
+  earnings posting equals `net_profit_minor` (credit for a profit, debit for a loss),
+  and the journal must balance.
 - One balanced journal; description `Year-end close <start> to <end>`.
-- Idempotency key derived from `entity_id + fiscal_year_end`.
+- Idempotency key: **not** derived from `entity_id + fiscal_year_end` —
+  `transactions.idempotency_key` has a table-wide unique index
+  (`ix_transactions_idempotency_key`, `api/src/models/transaction.py:183`), so a
+  re-close after reopen would collide with the reversed original. Derive it with
+  uuid5 from a fixed namespace and the close row id:
+  `uuid5(CLOSE_NAMESPACE, str(close.id))`. A reopened close row is terminal and a
+  re-close inserts a new close row (§4.1), so the key is fresh per close attempt
+  while a retry of the same close is idempotent.
 - The journal is posted through `TransactionService.post_transaction` with a
   privileged `close_id` argument that permits exactly that one journal through the
   period lock. It is not a general "bypass" flag.
@@ -161,7 +184,7 @@ closed → reopened (owner/admin + reason) → review → closing → closed
 2. Assert the balance sheet still balances and retained earnings moved by
    `net_profit_minor`.
 3. Write `period_locks.locked_through = fiscal_year_end`.
-4. Build the pack and store its manifest.
+4. Build the pack and store its manifest (including `pack_version`).
 5. Set status `closed`.
 
 The balance sheet already adds synthetic "retained earnings brought forward" and
@@ -174,17 +197,36 @@ hide zero synthetic rows rather than changing the arithmetic.
 **Reopen:**
 
 - Owner/admin only, with a reason.
-- Reverse the closing journal at `fiscal_year_end` (not today) so the prior year
-  reopens; keep both journals and a link between them.
-- Restore the previous lock (`locked_through` becomes the prior closed year, or NULL).
-- Status `reopened`; a later close creates a new closing journal and supersedes the
-  old one. Do not delete or edit the old journal.
+- Only the latest closed fiscal year may be reopened: refuse if any later fiscal
+  year is closed for the entity. Otherwise restoring the lock would silently unlock
+  later closed years.
+- Reverse the closing journal at `fiscal_year_end` (not today) through an explicit
+  privileged path authorised by the close row: exactly `closing_journal_id` of a
+  close transitioning `closed` → `reopened`, in the same transaction. This is not a
+  boolean flag and not merely an unlocked date. Note the original closing journal
+  becomes status `reversed`; both journals are retained and linked (store the
+  reversal in `reversal_journal_id`; the reversal references the original, and the
+  close row holds both ids).
+- Restore the previous lock (`locked_through` becomes the prior closed year's end,
+  or NULL; the owning `close_id` follows that close or is cleared), set status
+  `reopened`, and mark the existing pack superseded (`pack_superseded_at`, never
+  rewritten), all in one transaction under the advisory lock.
+- A re-close creates a new close row/version, a new closing journal and a new pack
+  version; the old pack stays immutable but labelled superseded.
 
 **Concurrency:** close and reopen take a transaction-scoped advisory lock keyed by
-`entity_id + fiscal_year_end` (the same pattern as the JE reference allocator at
-`transaction_service.py:377-407`), re-read the close row, post the closing journal
-with `commit=False`, write the close/lock and commit once. This stops a concurrent
-poster from slipping a journal in between the close calculation and the lock.
+`entity_id + fiscal_year_end` (the same `pg_advisory_xact_lock` pattern as the JE
+reference allocator at `transaction_service.py:377-407`), re-read the close row,
+post the closing journal with `commit=False`, write the close/lock and commit once.
+This stops a concurrent poster from slipping a journal in between the close
+calculation and the lock. Use a distinct key namespace from `JE_REFERENCE_LOCK_KEY`
+(`7_431_000_002`, `api/src/services/transaction_service.py:39`) and from the invoice
+allocator (`INVOICE_REFERENCE_LOCK_KEY = 7_431_100_000`,
+`api/src/services/invoice_service.py:70`): for example
+`YEAR_END_LOCK_KEY_BASE = 7_431_200_000` plus
+`int.from_bytes(sha256(f"{entity_id}:{fiscal_year_end.isoformat()}").digest()[:4], "big") % 1_000_000_000`,
+giving the disjoint range 7_431_200_000–8_431_199_999. As with the existing keys,
+the base must never change once deployed.
 
 ### 4.4 Period lock
 
@@ -196,9 +238,19 @@ it from:
   `transaction_service.py:1232`, so it does not pass through `post_transaction`);
 - any future direct `status="posted"` writer.
 
+**NULL `effective_date` rule:** call `assert_open` with
+`transaction.effective_date or date.today()`, matching `post_transaction`'s existing
+fallback (`effective = transaction.effective_date or date.today()`,
+`transaction_service.py:808`). `effective_date` is nullable and the fallback is
+evaluated, not persisted; the lock check must use the same effective date as the
+posting path.
+
 The closing journal passes `close_id`; the service verifies that the transaction id is
 the `closing_journal_id` on a `closing` close for the same entity and date. A caller
-cannot obtain the bypass by sending a boolean.
+cannot obtain the bypass by sending a boolean. `reverse_transaction` keeps its
+refusal for locked dates and permits only the close-authorised reversal path from
+§4.3 (a close transitioning `closed` → `reopened`, reversing exactly its
+`closing_journal_id`, authorised by the close row).
 
 The error is `409 {"type":"period_closed","message":...,"locked_through":...}`. The
 UI must say "This year is closed; reopen it to post a correction", not "invalid
@@ -209,8 +261,14 @@ service check is the primary, testable one.
 
 ### 4.5 Accounts pack
 
-Generated once, on close, and immutable thereafter. A re-generation after a code
-change needs a new pack version, never an overwrite.
+Generated once per close version, on close, and immutable thereafter. On reopen the
+existing pack remains immutable but is labelled **superseded** (`pack_superseded_at`
+on the close row, reflected in API, UI and manifest metadata); a re-close builds a
+new pack version. Never overwrite a pack.
+
+Primary handoff is **download**: the ZIP plus individual files via the API and UI.
+Optionally, if the owner chooses, the existing scheduler mailer can email the pack
+to the accountant — this is an email delivery option, explicitly not an XPM push.
 
 ```
 <entity>-<fy-end>/
@@ -242,14 +300,24 @@ change needs a new pack version, never an overwrite.
   account name, description, debit, credit and running balance.
 - The closing journal is included as a PDF and as a journal row; the accountant must
   see it.
-- `manifest.json` records the close id, entity, period, generated-at, file sizes,
-  SHA-256, source revision and a warning that the pack is not statutory accounts.
+- `manifest.json` records the close id, entity, period ("year ending YYYY-MM-DD"),
+  pack version, superseded flag, generated-at, file sizes, SHA-256, source revision
+  and a warning that the pack is not statutory accounts.
 - Include the prior-year comparative trial balance and balance sheet if a prior close
   exists. If it does not, say so; do not invent comparatives.
 - Do not include secrets, session tokens, internal IDs that are not useful to the
   accountant, or the LLM configuration.
 
-### 4.6 Xero Practice Manager integration
+### 4.6 Xero Practice Manager push — DEFERRED / PAUSED (not built)
+
+**Status: PAUSED / deferred.** Do not build XPM while Xero app-partner approval is
+pending. Xero app-partner approval may not be granted because Ledger.Chat is a
+potential Xero competitor. No XPM code, tables, routes, scopes, UI or tests are in the
+active build; migration `062` does not create XPM tables. The accounts pack download
+(§4.5) is the accountant handoff while approval is sought. App-partner registration
+may be pursued as an optional background step, but it is not a build dependency or a
+commitment. This section retains the verified XPM design and the deferred material
+moved out of the active sections so the work can be revived if approval ever arrives.
 
 **What XPM is:** practice management (clients, jobs, tasks, time, billing, documents).
 It is not the client's ledger and it is not a statutory accounts engine. A push means
@@ -285,6 +353,9 @@ It is not the client's ledger and it is not a statutory accounts engine. A push 
 3. Callback validates state, exchanges the code, discovers the XPM tenant, stores the
    encrypted tokens.
 4. UI shows the practice name and connection status.
+5. Disconnect/revoke: `DELETE /api/v1/integrations/xpm/connection` revokes at Xero
+   where supported, clears the encrypted tokens, marks the connection `revoked` and
+   writes an audit row.
 
 **Mapping flow:**
 
@@ -294,6 +365,8 @@ It is not the client's ledger and it is not a statutory accounts engine. A push 
 4. If no client exists, offer "Create client in XPM" as a separate, explicit action
    with the fields that will be sent.
 5. Store the client UUID on `entity_xpm_links`.
+6. Unlink: `DELETE /api/v1/entities/{id}/xpm-link` removes the mapping and writes an
+   audit row.
 
 **Push flow:**
 
@@ -312,9 +385,108 @@ It is not the client's ledger and it is not a statutory accounts engine. A push 
 
 **Fallback:** the existing scheduler mailer can email the pack to the accountant if
 XPM is unavailable. This is a fallback, not a substitute for the integration, and
-must not be described as an XPM push.
+must not be described as an XPM push. (The active pack's optional email delivery in
+§4.5 is independent and is not an XPM fallback.)
+
+**Deferred data model (not built; retained for revival):**
+
+**`integration_connections`**
+
+| Column | Purpose |
+|---|---|
+| `provider` | `xpm` |
+| `tenant_id` | XPM practice/tenant identifier from the OAuth connection |
+| `access_token_encrypted`, `refresh_token_encrypted` | Fernet-encrypted at rest |
+| `expires_at`, `scopes`, `connected_by` | Audit and refresh |
+| `status` | `connected`, `expired`, `revoked` |
+
+Unique constraint on `(provider, tenant_id)` so concurrent OAuth callbacks cannot
+create duplicate connections for the same practice tenant.
+
+Add `INTEGRATION_ENCRYPTION_KEY` as a deployment secret. Do not reuse the JWT key.
+
+**`entity_xpm_links`**
+
+| Column | Purpose |
+|---|---|
+| `entity_id` | Ledger.Chat company |
+| `xpm_client_uuid`, `xpm_client_name` | Mapped XPM client |
+| `linked_by`, `linked_at` | Audit |
+| `auto_create_allowed` | False by default; creating a client in the practice is a deliberate action |
+
+Future columns on `fiscal_year_closes` (not in `062`): `xpm_job_id`, `xpm_status`
+(remote handoff state).
+
+**Deferred API routes (not built):**
+
+```
+POST   /api/v1/year-end/periods/{id}/xpm/dry-run
+POST   /api/v1/year-end/periods/{id}/xpm/push
+GET    /api/v1/integrations/xpm/status
+POST   /api/v1/integrations/xpm/connect
+GET    /api/v1/integrations/xpm/callback
+DELETE /api/v1/integrations/xpm/connection
+POST   /api/v1/entities/{id}/xpm-link
+DELETE /api/v1/entities/{id}/xpm-link
+```
+
+Connect, push, disconnect/revoke and link/unlink are owner/admin only; status read is
+owner/admin. Add a unique constraint on `integration_connections(provider, tenant_id)`.
+
+**Deferred UI (not built):**
+
+- "Send to Xero Practice Manager" with dry-run summary, client match, job name and
+  file count;
+- push history;
+- reconnect, disconnect/revoke and unlink actions.
+
+**Deferred security and audit controls (not built):**
+
+- XPM tokens are encrypted at rest with a dedicated key; never logged.
+- OAuth state and PKCE verifier are single-use and short-lived.
+- The XPM client must be explicitly confirmed. A name match is not authorisation.
+- External calls are subject to the existing egress policy; XPM is an allowlisted
+  host, not an arbitrary URL.
+- A push is an external side effect: show a dry run and require confirmation.
+- Every XPM push writes an audit row: actor, timestamp, entity, period, pack hash,
+  remote job id. Disconnect/revoke and unlink write audit rows too.
+
+**Deferred tests (not built):**
+
+- XPM mocked server: OAuth callback, token refresh, client search, job add, document
+  upload, 401/429/5xx, retry does not duplicate the job or documents.
+- Dry run performs no writes.
+- Disconnect/revoke clears tokens; unlink clears the mapping; duplicate
+  `(provider, tenant_id)` connection is refused.
+- End-to-end: dry-run XPM, confirm, assert one job and N documents; retry and assert
+  no duplicates.
+
+**Deferred risks (moved from §9):**
+
+| Risk | Mitigation (if revived) |
+|---|---|
+| XPM app approval takes weeks or is refused | Paused; accounts pack is the handoff; registration optional, not a commitment |
+| XPM has no idempotency key | Reconcile by listing documents; store remote IDs; retry-safe |
+| XPM document size/request limit unknown | Per-file cap, split uploads, no truncation, verify with Xero |
+| XPM client mismatch | Explicit search/confirm; never auto-link a fuzzy name |
+| OAuth tokens leak | Encrypted at rest, dedicated key, no logging, revoke path |
+
+**Deferred decisions (moved from §10):**
+
+1. Does the accountant want the pack filed as **job documents** or **client
+   documents** in XPM? Recommendation: job documents, with the client as the owner.
+2. Is the practice already approved for XPM API access, and who is its XPM admin?
+3. Is the practice on XPM or the newer Xero Partner Hub, and which region?
+4. Should a failed XPM push fall back to email automatically, or wait for a person?
+
+**Deferred delivery:** XPM OAuth, encrypted token store, client mapping, job and
+document upload, dry run and retry reconciliation was previously estimated at 8–12
+dev days plus external approval lead time. It is removed from the active phases; no
+estimate commitment while paused.
 
 ### 4.7 API surface
+
+Active routes (accounts pack only):
 
 ```
 GET    /api/v1/year-end/periods?entity_id=
@@ -323,96 +495,113 @@ POST   /api/v1/year-end/periods/{id}/close
 POST   /api/v1/year-end/periods/{id}/reopen
 GET    /api/v1/year-end/periods/{id}/pack
 GET    /api/v1/year-end/periods/{id}/pack/{filename}
-POST   /api/v1/year-end/periods/{id}/xpm/dry-run
-POST   /api/v1/year-end/periods/{id}/xpm/push
-
-GET    /api/v1/integrations/xpm/status
-POST   /api/v1/integrations/xpm/connect
-GET    /api/v1/integrations/xpm/callback
-POST   /api/v1/entities/{id}/xpm-link
 ```
 
-All routes are behind the existing `_AUTH` dependency. Close/reopen/connect/push are
-owner/admin only. Read of the pack is owner/admin/accountant; a viewer may not read
-the full ledger pack.
+XPM routes are moved to the deferred section (§4.6). All active routes are behind the
+existing `_AUTH` dependency. Close/reopen are owner/admin only. Read of the pack is
+owner/admin/accountant; a viewer may not read the full ledger pack.
 
 ### 4.8 UI
 
 Add a **Year end** pane next to Reports:
 
-- fiscal year selector and period start/end;
+- fiscal year ("year ending YYYY-MM-DD") selector and period start/end;
 - review checklist with blocking vs warning items;
 - "Close year" with a preview of the closing journal and retained earnings;
 - status chip and lock date;
 - "Download pack" and per-file list;
-- "Send to Xero Practice Manager" with dry-run summary, client match, job name and
-  file count;
-- a history of pushes and a "reconnect" action.
+- pack version and superseded indicator;
+- reopen with a reason and a typed confirmation.
 
 The close confirmation must show the net profit, retained earnings before/after and
 the exact journal date. Reopen requires a reason and a typed confirmation.
+
+"Send to Xero Practice Manager", push history and reconnect are moved to the deferred
+section (§4.6).
 
 ## 5. Accounting rules and edge cases
 
 | Case | Rule |
 |---|---|
-| Net profit | Credit retained earnings; debit P&L accounts. Net loss is the reverse. |
+| Closing journal direction | Post the exact opposite of each P&L account's signed net balance for every account with `category in ("Revenue", "Expense")` (including `type="DirectCost"`), regardless of normal side, so contra balances are zeroed. Retained earnings posting equals `net_profit_minor` (credit profit, debit loss); one balanced journal. |
 | Zero activity | Close with no journal, net 0; still lock the year and build a pack. |
 | Prior year unclosed | Refuse; close in order. |
 | Multiple prior years | Closing one year zeroes cumulative P&L to date; the pack labels the period. |
 | Retained earnings account | Resolve by explicit setting or a unique Equity account whose name contains "retained"; ambiguous is a refusal, never a guess. |
+| Fiscal-year start change | Refuse while any `fiscal_year_closes` row exists; reports derive windows from the current entity field, so a change would reclassify history. |
 | Foreign currency | Closing journal is in base currency; P&L postings are already base. Do not revalue in the closing entry. |
 | VAT/MTD | Separate; closing does not file or amend a VAT return. |
 | Fixed assets / schedules | Carried as supplied; the close does not calculate depreciation. |
 | Inventory | No COGS engine; the closing entry does not fix stock. |
 | Dividends | Already in Equity; closing only moves the P&L result. |
-| Reopen | Reverse the closing journal at the original year end; never edit it. |
+| Reopen | Latest closed year only; refuse if a later year is closed. Reverse the closing journal at the original year end via the close-row-authorised path; never edit it. Mark the pack superseded; a re-close creates a new journal and pack version. |
 | Backdated correction | Refused while locked; reopen or post in the current year with disclosure. |
 | Migration batch | Cannot close while a batch is staging/committing. |
+| XPM push | Deferred — paused pending Xero app-partner approval; not part of the active close. |
 | Statutory accounts | Out of scope; the accountant prepares them. The pack is evidence. |
 
 ## 6. Security and audit
 
-- Close/reopen/push are owner/admin actions; pack read is owner/admin/accountant.
-- Every close, reopen, pack generation and XPM push writes an audit row: actor,
-  timestamp, entity, period, pack hash, remote job id.
-- XPM tokens are encrypted at rest with a dedicated key; never logged.
-- OAuth state and PKCE verifier are single-use and short-lived.
-- The XPM client must be explicitly confirmed. A name match is not authorisation.
-- The pack excludes secrets and LLM configuration.
-- External calls are subject to the existing egress policy; XPM is an allowlisted
-  host, not an arbitrary URL.
-- A push is an external side effect: show a dry run and require confirmation.
+- Close/reopen are owner/admin actions; pack read is owner/admin/accountant.
+- Every close, reopen and pack generation writes an audit row: actor, timestamp,
+  entity, period, pack version, pack hash (close/reopen reasons included).
+- The pack is immutable per close version; a reopen marks it superseded rather than
+  rewriting it.
+- The pack excludes secrets, session tokens and LLM configuration.
+- XPM token, OAuth, client-confirmation, egress and dry-run controls are moved to the
+  deferred section (§4.6).
 
 ## 7. Delivery phases
 
+Active phases (accounts pack only):
+
 | Phase | Scope | Estimate | Exit criteria |
 |---|---|---:|---|
-| 0 | Accountant discovery; XPM app-partner registration/security self-assessment; confirm UK region, client name, whether she wants job or client documents, XLSX vs CSV | 1–2 days internal + 2–6 weeks Xero | Written XPM go/no-go and scope approval |
-| 1 | Migration `062`: closes, locks, links, connections; fiscal-year derivation; close/reopen service; retained earnings resolution | 8–12 dev days | Close/reopen unit and integration tests pass |
-| 2 | Period-lock guard in `post_transaction` and `reverse_transaction`; door-by-door tests; 409 contract | 3–5 dev days | Every posting path refuses a locked date; closing journal passes |
-| 3 | Pack builder: P&L/BS/TB PDF+CSV, GL/journals CSV, manifest, ZIP, download API | 6–8 dev days | Pack totals tie; hashes match; no secrets |
-| 4 | XPM OAuth, encrypted token store, client mapping, job + document upload, dry run, retry reconciliation | 8–12 dev days | Mocked XPM tests pass; real sandbox/practice test only after approval |
-| 5 | Year-end UI, XPM settings, e2e and operator docs | 6–8 dev days | Playwright close → pack → dry run → push against a mock |
-| 6 | Pilot on one real year with the accountant; fix and sign off | 5–10 days | Accountant confirms the pack and the XPM job are usable |
+| 0 | Accountant discovery: first entity/year ending, confirm pack contents/format (XLSX vs CSV), comparatives, second-approval rule, email vs download-only. Job vs client docs is moot without XPM | 1–2 days internal | Decisions recorded; first entity/year chosen |
+| 1 | Migration `062`: `fiscal_year_closes` (incl. pack version/superseded), `period_locks`, `year_end_pack_files`; fiscal-year derivation; retained-earnings resolution; close/reopen service; `fiscal_year_start` mutation guard | 8–12 dev days | Close/reopen unit and integration tests pass |
+| 2 | Period-lock guard in `post_transaction` and `reverse_transaction` + close-authorised reversal + NULL `effective_date` fallback + door-by-door tests + 409 contract | 3–5 dev days | Every posting path refuses a locked date; only the close-authorised reversal passes |
+| 3 | Pack builder (PDF/CSV/ZIP/manifest/hash, superseded label) | 6–8 dev days | Pack totals tie; hashes match; no secrets |
+| 4 | Year-end UI, e2e, operator docs | 6–8 dev days | Playwright close → pack → reopen flow green; docs updated |
+| 5 | Pilot on one real year with the accountant; fix/sign off | 5–10 days | Accountant confirms the pack is usable |
 
-Engineering total: roughly **5–7 weeks**, plus the XPM app approval lead time. Phase 0
-runs in parallel with phases 1–3.
+Engineering total: **28–43 dev days** (phases 1–4: 23–33 dev days; phase 5 pilot:
+5–10 days), roughly **6–9 weeks** at five dev days per week. Phase 0 adds 1–2 internal
+days. The earlier 5–7 weeks estimate was under-scoped and included XPM phases; XPM
+phases are removed from the active plan (see §4.6; no estimate commitment).
 
 ## 8. Test plan
 
 **Unit**
 
-- Fiscal-year boundaries: UK 04-06, calendar, leap day, year-end 31 Dec.
+- Fiscal-year boundaries ("year ending" derivation): UK 04-06, calendar, leap day,
+  year-end 31 Dec; alignment refusal; `fiscal_year_start` mutation refused once a
+  close row exists.
 - Closing journal: revenue only, expense only, profit, loss, zero, multi-account,
-  foreign-currency postings, prior-year closing already present.
+  foreign-currency postings, prior-year closing already present; contra P&L balances
+  (revenue account with debit balance, expense account with credit balance,
+  `DirectCost` type) zeroed; retained earnings posting equals `net_profit_minor`.
 - Retained earnings resolution: explicit, unique name, missing, ambiguous.
 - Lock: `post_transaction` refuses a locked date; `reverse_transaction` refuses;
-  closing journal with the matching `close_id` passes; wrong close id fails.
+  closing journal with the matching `close_id` passes; wrong close id fails; NULL
+  `effective_date` uses `date.today()` matching `post_transaction` and the fallback
+  is not persisted.
+- Close-authorised reversal while locked: allowed only via the close row
+  transitioning `closed` → `reopened` for exactly its `closing_journal_id`; generic
+  reversal of a locked-date journal is still refused.
+- Reopen: refused when a later year is closed; latest-year-only; reverses at the
+  original year end; restores the previous lock (prior closed year or NULL).
+- Re-close after reopen: fresh idempotency key (`uuid5(CLOSE_NAMESPACE, str(close.id))`
+  on the new close row), new closing journal, new pack version; retrying the same
+  close is idempotent and does not duplicate the journal.
+- Advisory-lock namespace separation: year-end keys never collide with
+  `JE_REFERENCE_LOCK_KEY` (7_431_000_002) or `INVOICE_REFERENCE_LOCK_KEY`
+  (7_431_100_000) ranges.
 - Concurrency: two closes for the same entity/year cannot both post a closing
   journal; a poster racing the close either lands before the calculation or is
   refused after the lock, never between the two.
-- Pack: manifest SHA-256, file list, totals tie to the report payload, no secrets.
+- Pack: manifest SHA-256, file list, totals tie to the report payload, no secrets;
+  pack superseded labelling on reopen (old pack immutable, manifest version/new
+  version on re-close).
 - Balance sheet: pre-close synthetic retained earnings/current profit; post-close
   real Retained Earnings only; no double count; the sheet still balances.
 
@@ -423,15 +612,15 @@ runs in parallel with phases 1–3.
   migration commit, tool executor.
 - Reopen reverses at the original date and restores the previous lock.
 - Re-close after reopen creates a new journal and a new pack version.
-- XPM mocked server: OAuth callback, token refresh, client search, job add, document
-  upload, 401/429/5xx, retry does not duplicate the job or documents.
-- Dry run performs no writes.
+- XPM mocked-server tests are deferred with the paused push (§4.6) and are not part
+  of the active test plan.
 
 **End-to-end**
 
 - Playwright: close a seeded year, download the ZIP, assert P&L is zero and retained
-  earnings moved; dry-run XPM, confirm, assert one job and N documents; retry and
-  assert no duplicates.
+  earnings moved; reopen with reason + typed confirmation and assert the old pack is
+  labelled superseded; re-close and assert a new pack version.
+- XPM end-to-end tests are deferred (§4.6).
 
 **Regression**
 
@@ -443,55 +632,65 @@ runs in parallel with phases 1–3.
 
 | Risk | Mitigation |
 |---|---|
-| XPM app approval takes weeks | Start phase 0 now; build close/pack first; feature-flag XPM |
-| XPM has no idempotency key | Reconcile by listing documents; store remote IDs; retry-safe |
-| XPM document size/request limit unknown | Per-file cap, split uploads, no truncation, verify with Xero |
+| Accidental unlock of later closed years on reopen | Latest-year-only reopen; refuse if any later year is closed; restore previous `locked_through` (or NULL) and owning `close_id`; integration test |
+| Idempotency key collision on re-close | `uuid5(CLOSE_NAMESPACE, str(close.id))`; re-close inserts a new close row; table-wide unique index is the backstop; re-close test |
+| Contra-balance mis-close | Opposite-of-signed-balance across all Revenue/Expense accounts including DirectCost; assert all P&L zero and retained earnings equals `net_profit_minor`; contra unit tests |
+| `entities.fiscal_year_start` mutation reclassifying history | Refuse mutation while any `fiscal_year_closes` row exists; test; reports keep deriving from the current entity field |
 | Closing journal wrong for multi-year backlog | Close sequentially; refuse gaps; preview before posting |
 | Period lock bypass | Central guard + reversal guard + door tests; optional DB trigger |
 | Retained earnings account absent | Explicit setting or refusal; never guess by code |
 | Accountant wants statutory accounts | Scope says handoff pack; accountant prepares stat accounts |
-| XPM client mismatch | Explicit search/confirm; never auto-link a fuzzy name |
-| OAuth tokens leak | Encrypted at rest, dedicated key, no logging, revoke path |
-| Pack becomes stale after close | Immutable pack bound to close id; new version after reopen |
+| Pack becomes stale after close | Immutable pack bound to close id and pack version; reopen marks superseded; re-close creates new version |
+
+XPM risks are moved to the deferred section (§4.6).
 
 ## 10. Open decisions for the owner/accountant
 
-1. Which entity and fiscal year is the first close? UK `04-06` ending 2026-04-05?
-2. Does the accountant want the pack filed as **job documents** or **client
-   documents** in XPM? Recommendation: job documents, with the client as the owner.
-3. Does she want XLSX working papers or CSV + PDF? CSV + PDF is buildable now; XLSX
+1. Which entity and which year ending (`YYYY-MM-DD`) is the first close? For UK
+   `04-06`, year ending 2026-04-05 is 2025-04-06 to 2026-04-05, and year ending
+   2027-04-05 is 2026-04-06 to 2027-04-05.
+2. Does she want XLSX working papers or CSV + PDF? CSV + PDF is buildable now; XLSX
    needs a workbook template and `openpyxl`.
-4. Does she need prior-year comparatives in the first pack?
-5. Is the practice already approved for XPM API access, and who is its XPM admin?
-6. Is the practice on XPM or the newer Xero Partner Hub, and which region?
-7. Should a close require a second owner/admin approval, or is owner/admin enough?
-8. Should a failed XPM push fall back to email automatically, or wait for a person?
+3. Does she need prior-year comparatives in the first pack?
+4. Should a close require a second owner/admin approval, or is owner/admin enough?
+5. Pack delivery: download-only, or an optional email button using the existing
+   scheduler mailer?
 
-## 11. First implementation slice
+XPM decisions (job vs client documents, XPM API approval, XPM vs Partner Hub,
+failed-push email fallback) are moved to the deferred section (§4.6).
 
-The smallest useful slice, after phase 0 answers:
+## 11. Build sequence (ready for execution)
 
-1. Migration `062` with `fiscal_year_closes` and `period_locks`.
-2. `FiscalYearService` derivation + `PeriodLockService`.
-3. Close/reopen for one entity with a retained earnings account setting.
-4. `post_transaction` and `reverse_transaction` guards.
-5. A read-only pack endpoint with trial balance, P&L, balance sheet and closing
-   journal PDFs.
-6. Tests for close, lock and pack before any XPM code.
+Ordered atomic slices for the accounts-pack half only; no XPM. Do slices 1–3 first
+(accounting core), then guards, pack and UI.
 
-Once that is green, add GL/journals CSV, then the XPM connection. This order keeps the
-accounting core reviewable before an external API can fail it.
+| # | Slice | Pass gate |
+|---|---|---|
+| 1 | Migration `062` + models: `fiscal_year_closes` (incl. pack version/superseded fields), `period_locks`, `year_end_pack_files`; alembic upgrade/downgrade test | `alembic upgrade head` and downgrade pass; migration test green |
+| 2 | `FiscalYearService` ("year ending" derivation, leap day, alignment refusal) + `PeriodLockService` + retained-earnings resolution (explicit or unique Equity match, refuse ambiguity) + `fiscal_year_start` mutation guard | Unit tests for derivation, resolution and mutation refusal pass |
+| 3 | Close/reopen service (contra-safe closing journal, `uuid5(close.id)` idempotency, distinct advisory lock, latest-year-only reopen, close-authorised reversal, lock restore, superseded pack) + close/reopen tests | Close/reopen tests pass, including re-close versioning, fresh key and lock restore |
+| 4 | Period-lock guards in `post_transaction` and `reverse_transaction` with close-row authority, NULL `effective_date` fallback, 409 contract, door-by-door tests | Every posting path refuses a locked date; only authorised closing journal/reversal passes |
+| 5 | Pack builder + manifest + hashes + ZIP + download API + superseded labelling + no-secrets test | Pack totals tie; manifest hashes match; no secrets |
+| 6 | Year-end API routes + role checks + audit rows | Route tests pass for roles, 409 contract and audit rows |
+| 7 | Year-end UI pane (checklist, close preview, status/lock, pack download/list, reopen flow) + Playwright e2e + operator docs | Playwright close → download → reopen flow green; operator docs updated |
+| 8 | Full API + chat-ui suites green with zero NEW failures vs HEAD baseline; pilot readiness handback | Suite diff vs HEAD baseline shows no new failures; pilot checklist signed off |
 
 ## 12. What not to claim
 
 - Not statutory accounts, not Companies House filing, not a tax return.
-- Not a Xero ledger sync; XPM receives a job and documents.
+- Not a Xero ledger sync. XPM push is paused/deferred and not built; the accounts
+  pack is the handoff.
+- No XPM promise may be made to customers or accountants: Xero app-partner approval
+  is not guaranteed because Ledger.Chat is a potential Xero competitor.
 - Not a depreciation, amortisation or COGS engine.
 - Not a replacement for the accountant's review or sign-off.
-- Not a XPM integration until Xero has approved the scopes and a real practice
+- Not an XPM integration until Xero has approved the scopes and a real practice
   document upload has been verified.
 
-## 13. External references checked
+## 13. External references checked — deferred reference retained for a future XPM revival
+
+These references are retained for a future XPM revival only; they are not active
+dependencies while the XPM push is paused.
 
 - XPM 3.1 clients, including `POST client.api/document`:
   <https://developer.xero.com/documentation/api/practice-manager-3-1/clients#post-document>
