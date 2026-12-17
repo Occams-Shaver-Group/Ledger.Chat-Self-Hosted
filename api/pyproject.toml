@@ -53,6 +53,7 @@ dependencies = [
     # imported transaction. The stdlib engine has no timeout; ``regex`` does,
     # so one pathological pattern is a non-match instead of a stalled import.
     "regex>=2024.11.6",
+    "openpyxl>=3.1.0",
 ]
 
 [project.optional-dependencies]

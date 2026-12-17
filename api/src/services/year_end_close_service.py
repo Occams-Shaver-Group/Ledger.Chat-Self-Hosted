@@ -601,6 +601,15 @@ class YearEndCloseService:
             close.status = "closed"
             close.closed_at = datetime.now(timezone.utc)
             close.closed_by = actor.id
+            # The current year must already count as closed when the pack is
+            # built (filing-period provisional status and prior-close lookup),
+            # but the close and its pack still commit atomically below.
+            await db.flush()
+
+            from src.services.year_end_pack_service import YearEndPackService
+
+            await YearEndPackService.build_pack(db, close, entity)
+            await db.flush()
             await db.commit()
         except Exception:
             await db.rollback()
