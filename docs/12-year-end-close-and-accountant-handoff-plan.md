@@ -675,7 +675,7 @@ Active phases (accounts pack only):
 
 | Phase | Scope | Estimate | Exit criteria |
 |---|---|---:|---|
-| 0 | Accountant discovery: first pilot entity and its legal type (sole trader tax year vs limited-company CT accounting period/ARD and filing period). Pack format (XLSX working papers and CSV + PDF), download-only delivery, comparatives (yes if prior close exists) and approval rule (second owner if config/second exists, else single owner/admin) are decided (2026-12-17); job vs client docs is moot without XPM | 1–2 days internal | Decisions recorded; pilot entity, accounting year ending, ARD (if Ltd) and filing period chosen |
+| 0 | Accountant discovery: pilot is a UK limited company (owner decision 2026-12-17) — confirm its ARD, first CT accounting period/year ending and accountant pack requirements. Pack format (XLSX working papers and CSV + PDF), download-only delivery, comparatives (yes if prior close exists) and approval rule (second owner if config/second exists, else single owner/admin) are decided (2026-12-17); job vs client docs is moot without XPM | 1–2 days internal | Pilot entity ARD, first accounting year ending and `uk_ct` filing period recorded |
 | 1 | Migration `062`: `fiscal_year_closes` (incl. pack version/superseded and `approval_request_id`), `period_locks`, `year_end_pack_files`, `filing_periods`; `entities.accounting_reference_date`; fiscal-year and legal-type/filing-period derivation; retained-earnings resolution; close/reopen service with ApprovalService policy; `fiscal_year_start` mutation guard | 9–13 dev days | Close/reopen, period-default and filing-period unit and integration tests pass |
 | 2 | Period-lock guard in `post_transaction` and `reverse_transaction` + close-authorised reversal + NULL `effective_date` fallback + door-by-door tests + 409 contract | 3–5 dev days | Every posting path refuses a locked date; only the close-authorised reversal passes |
 | 3 | Pack builder (XLSX working papers + PDF/CSV/ZIP/manifest/hash, filing-period accounts set with CT 31-March apportionment, comparatives when prior close exists, superseded label) | 8–10 dev days | Pack totals tie across XLSX/CSV/PDF and filing-period accounts; hashes match; no secrets |
@@ -803,10 +803,10 @@ XPM risks are moved to the deferred section (§4.6).
 - **Pack format:** both XLSX working papers and CSV + PDF in the first pack.
 - **Delivery:** download-only (no email-pack button).
 
-**Still open:**
-
-1. Which entity is the first pilot close — its legal type, accounting year ending,
-   ARD (if a limited company) and filing period regime?
+**Pilot selection (owner decision 2026-12-17):** the pilot is a **UK limited
+company** — Corporation Tax accounting period (a 12-month window to its ARD, default
+1 Apr – 31 Mar), filing period regime `uk_ct`. The accounting year is the CT
+accounting period unless the owner overrides it.
 
 XPM decisions (job vs client documents, XPM API approval, XPM vs Partner Hub,
 failed-push email fallback) are moved to the deferred section (§4.6).
