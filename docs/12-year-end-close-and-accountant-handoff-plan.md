@@ -59,7 +59,7 @@ claim Companies House filing.
 
 ## 4. Design
 
-### 4.1 Data model (new alembic revision `062`)
+### 4.1 Data model (alembic revisions `062`–`063`)
 
 Active tables for the accounts pack:
 
@@ -127,6 +127,25 @@ its manifest rather than rewriting history. Add `entities.accounting_reference_d
 (nullable date, the company's ARD) so a UK limited company's CT accounting period
 can derive from it (the existing `entities.legal_type` is validated by the
 jurisdiction profile; default 1 Apr – 31 Mar when no ARD is stored).
+
+**`year_end_audit_events`** (revision `063`)
+
+| Column | Purpose |
+|---|---|
+| `id` | UUID |
+| `close_id` | FK to `fiscal_year_closes` (`SET NULL`), nullable; the close the action belongs to |
+| `entity_id` | FK to `entities` (`RESTRICT`), required |
+| `actor_id` | FK to `users` (`SET NULL`), nullable |
+| `action` | `close`, `reopen` or `pack_generated` (check constraint) |
+| `period_start` / `period_end` | Fiscal-year dates, nullable |
+| `pack_version` / `pack_hash` | Pack version and SHA-256 hex of the pack zip (or manifest), nullable |
+| `reason` | Reopen reason, nullable |
+| `details` | JSONB: closing/reversal journal id, net profit, manifest pack version |
+| `created_at` | Audit |
+
+Audit rows for `close` and `pack_generated` are written in the same transaction as
+the close; `reopen` is written in the same transaction as the reopen, so a failed
+action leaves no audit row.
 
 **Deferred (not built while XPM is paused):** `integration_connections`,
 `entity_xpm_links` and the `xpm_job_id` / `xpm_status` columns on
@@ -582,6 +601,7 @@ estimate commitment while paused.
 Active routes (accounts pack only):
 
 ```
+POST   /api/v1/year-end/periods                         (creates/opens a close period)
 GET    /api/v1/year-end/periods?entity_id=
 POST   /api/v1/year-end/periods/{id}/review
 POST   /api/v1/year-end/periods/{id}/close

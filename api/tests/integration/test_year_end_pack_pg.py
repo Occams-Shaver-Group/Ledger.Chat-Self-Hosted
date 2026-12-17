@@ -111,6 +111,10 @@ async def _cleanup_entity(db, entity_id: uuid.UUID) -> None:
         text("delete from period_locks where entity_id = :entity_id"), params
     )
     await db.execute(
+        text("delete from year_end_audit_events where entity_id = :entity_id"),
+        params,
+    )
+    await db.execute(
         text(
             "delete from year_end_pack_files where close_id in "
             "(select id from fiscal_year_closes where entity_id = :entity_id)"

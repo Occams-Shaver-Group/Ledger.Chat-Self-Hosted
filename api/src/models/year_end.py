@@ -27,6 +27,8 @@ from src.config.database import Base
 
 VALID_CLOSE_STATUSES = ("open", "review", "closing", "closed", "reopened")
 
+VALID_AUDIT_ACTIONS = ("close", "reopen", "pack_generated")
+
 
 class FilingPeriod(Base):
     """A statutory filing period for an entity (e.g. a UK accounting period)."""
@@ -373,4 +375,90 @@ class YearEndPackFile(Base):
         return (
             f"<YearEndPackFile(id={self.id}, close_id={self.close_id}, "
             f"filename={self.filename!r})>"
+        )
+
+
+class YearEndAuditEvent(Base):
+    """Durable audit row for a year-end close, reopen or pack build."""
+
+    __tablename__ = "year_end_audit_events"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        primary_key=True,
+        server_default=text("gen_random_uuid()"),
+    )
+    close_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("fiscal_year_closes.id", ondelete="SET NULL"),
+        nullable=True,
+        comment="Close this event belongs to (kept if the close is deleted)",
+    )
+    entity_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("entities.id", ondelete="RESTRICT"),
+        nullable=False,
+        comment="Owning accounting entity",
+    )
+    actor_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("users.id", ondelete="SET NULL"),
+        nullable=True,
+        comment="User who performed the action",
+    )
+    action: Mapped[str] = mapped_column(
+        String(32),
+        nullable=False,
+        comment="Audit action: close|reopen|pack_generated",
+    )
+    period_start: Mapped[Optional[date]] = mapped_column(
+        Date,
+        nullable=True,
+        comment="First day of the fiscal year",
+    )
+    period_end: Mapped[Optional[date]] = mapped_column(
+        Date,
+        nullable=True,
+        comment="Last day of the fiscal year",
+    )
+    pack_version: Mapped[Optional[int]] = mapped_column(
+        Integer,
+        nullable=True,
+        comment="Year-end pack version involved",
+    )
+    pack_hash: Mapped[Optional[str]] = mapped_column(
+        String(64),
+        nullable=True,
+        comment="SHA-256 hex digest of the pack zip or manifest",
+    )
+    reason: Mapped[Optional[str]] = mapped_column(
+        Text,
+        nullable=True,
+        comment="Reason supplied for a reopen",
+    )
+    details: Mapped[Optional[dict]] = mapped_column(
+        JSONB,
+        nullable=True,
+        comment="Structured action details (journal ids, net profit, ...)",
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=text("now()"),
+    )
+
+    __table_args__ = (
+        CheckConstraint(
+            f"action = ANY(ARRAY[{', '.join(repr(a) for a in VALID_AUDIT_ACTIONS)}])",
+            name="ck_year_end_audit_events_action",
+        ),
+        Index("ix_year_end_audit_events_entity_id", "entity_id"),
+        Index("ix_year_end_audit_events_close_id", "close_id"),
+        Index("ix_year_end_audit_events_created_at", "created_at"),
+    )
+
+    def __repr__(self) -> str:
+        return (
+            f"<YearEndAuditEvent(id={self.id}, entity_id={self.entity_id}, "
+            f"action={self.action!r})>"
         )

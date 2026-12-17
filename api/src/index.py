@@ -47,6 +47,8 @@ from src.routes.tax import router as tax_return_router
 from src.routes.tools import router as tools_router
 from src.routes.transactions import router as transactions_router
 from src.routes.vat import router as vat_router
+from src.routes.year_end import filings_router as year_end_filings_router
+from src.routes.year_end import router as year_end_router
 from src.services.ledger_outbox import LedgerOutboxService
 from src.services import llm_vault
 from src.services.egress_policy import validate_llm_endpoint
@@ -288,6 +290,8 @@ app.include_router(tax_return_router, dependencies=_AUTH)
 app.include_router(transactions_router, dependencies=_AUTH)
 app.include_router(tools_router, dependencies=_AUTH)
 app.include_router(vat_router, dependencies=_AUTH)
+app.include_router(year_end_router, dependencies=_AUTH)
+app.include_router(year_end_filings_router, dependencies=_AUTH)
 
 
 # ---- Health Check ----------------------------------------------------------

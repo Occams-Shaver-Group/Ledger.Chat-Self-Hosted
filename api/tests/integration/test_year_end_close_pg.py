@@ -10,6 +10,7 @@ those rows (and restores ``ApprovalSettings``) afterwards.
 
 from __future__ import annotations
 
+import hashlib
 import os
 import uuid
 from datetime import date, datetime, timezone
@@ -29,6 +30,7 @@ from src.models.year_end import (
     FilingPeriod,
     FiscalYearClose,
     PeriodLock,
+    YearEndAuditEvent,
     YearEndPackFile,
 )
 from src.services.year_end_close_service import (
@@ -103,6 +105,10 @@ async def _cleanup_entity(db, entity_id: uuid.UUID) -> None:
 
     await db.execute(
         text("delete from period_locks where entity_id = :entity_id"), params
+    )
+    await db.execute(
+        text("delete from year_end_audit_events where entity_id = :entity_id"),
+        params,
     )
     await db.execute(
         text(
@@ -531,6 +537,19 @@ async def _count_close_journals(db, entity_id: uuid.UUID) -> int:
     return int((await db.execute(stmt)).scalar_one())
 
 
+async def _audit_events(
+    db, entity_id: uuid.UUID, *, action: str | None = None
+) -> list[YearEndAuditEvent]:
+    stmt = (
+        select(YearEndAuditEvent)
+        .where(YearEndAuditEvent.entity_id == entity_id)
+        .execution_options(populate_existing=True)
+    )
+    if action is not None:
+        stmt = stmt.where(YearEndAuditEvent.action == action)
+    return list((await db.execute(stmt)).scalars().all())
+
+
 # ---------------------------------------------------------------------------
 # 1. Single-owner close + reopen + re-close
 # ---------------------------------------------------------------------------
@@ -624,6 +643,41 @@ async def test_single_owner_close_reopen_reclose(db) -> None:
     assert lock.locked_through == FY_END
     assert lock.close_id == closed.id
 
+    # ---- Audit rows: close + pack_generated ----
+    audit_events = await _audit_events(db, seed.entity.id)
+    audit_by_action = {event.action: event for event in audit_events}
+    assert set(audit_by_action) == {"close", "pack_generated"}
+    zip_row = (
+        await db.execute(
+            select(YearEndPackFile).where(
+                YearEndPackFile.close_id == closed.id,
+                YearEndPackFile.filename == "accounts-pack.zip",
+            )
+        )
+    ).scalar_one()
+    assert zip_row.content is not None
+    expected_pack_hash = hashlib.sha256(zip_row.content).hexdigest()
+    assert expected_pack_hash == zip_row.sha256
+    for event in audit_by_action.values():
+        assert event.close_id == closed.id
+        assert event.entity_id == seed.entity.id
+        assert event.actor_id == owner.id
+        assert event.period_start == FY_START
+        assert event.period_end == FY_END
+        assert event.pack_version == 1
+        assert event.pack_hash == expected_pack_hash
+        assert len(event.pack_hash) == 64
+        assert all(ch in "0123456789abcdef" for ch in event.pack_hash)
+    pack_event = audit_by_action["pack_generated"]
+    assert pack_event.reason is None
+    assert pack_event.details == {"manifest_pack_version": 1}
+    close_event = audit_by_action["close"]
+    assert close_event.reason is None
+    assert close_event.details == {
+        "closing_journal_id": str(closed.closing_journal_id),
+        "net_profit_minor": 60_000,
+    }
+
     approval = await _fresh_request(db, closed.approval_request_id)
     assert approval.status == "approved"
     assert approval.approval_mode == "single"
@@ -690,6 +744,22 @@ async def test_single_owner_close_reopen_reclose(db) -> None:
     assert reopen_approval.solo_approver is True
     assert "Correct expense classification" in (reopen_approval.reason or "")
 
+    # ---- Audit row: reopen ----
+    reopen_events = await _audit_events(db, seed.entity.id, action="reopen")
+    assert len(reopen_events) == 1
+    reopen_event = reopen_events[0]
+    assert reopen_event.close_id == closed.id
+    assert reopen_event.entity_id == seed.entity.id
+    assert reopen_event.actor_id == owner.id
+    assert reopen_event.period_start == FY_START
+    assert reopen_event.period_end == FY_END
+    assert reopen_event.pack_version == 1
+    assert reopen_event.pack_hash == expected_pack_hash
+    assert reopen_event.reason == "Correct expense classification"
+    assert reopen_event.details == {
+        "reversal_journal_id": str(reopened.reversal_journal_id)
+    }
+
     # ---- Re-open creates a new row with pack_version 2 ----
     new_close = await YearEndCloseService.open_period(
         db, seed.entity.id, FY_END
@@ -735,6 +805,22 @@ async def test_single_owner_close_reopen_reclose(db) -> None:
     assert new_approval.status == "approved"
     assert new_approval.approval_mode == "single"
     assert new_approval.solo_approver is True
+
+    reclose_events = [
+        event
+        for event in await _audit_events(db, seed.entity.id)
+        if event.close_id == reclosed.id
+    ]
+    assert {event.action for event in reclose_events} == {
+        "close",
+        "pack_generated",
+    }
+    assert all(event.pack_version == 2 for event in reclose_events)
+    assert all(event.actor_id == owner.id for event in reclose_events)
+    assert all(
+        event.pack_hash is not None and len(event.pack_hash) == 64
+        for event in reclose_events
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -975,6 +1061,25 @@ async def test_zero_activity_close_and_reopen(db) -> None:
     assert closed.reversal_journal_id is None
     assert closed.closed_by == owner.id
 
+    zero_events = {
+        event.action: event
+        for event in await _audit_events(db, seed.entity.id)
+    }
+    assert set(zero_events) == {"close", "pack_generated"}
+    assert zero_events["close"].details == {
+        "closing_journal_id": None,
+        "net_profit_minor": 0,
+    }
+    assert zero_events["pack_generated"].details == {
+        "manifest_pack_version": 1
+    }
+    assert zero_events["close"].pack_hash is not None
+    assert len(zero_events["close"].pack_hash) == 64
+    assert (
+        zero_events["close"].pack_hash
+        == zero_events["pack_generated"].pack_hash
+    )
+
     lock = await _fresh_lock(db, seed.entity.id)
     assert lock is not None
     assert lock.locked_through == FY_END
@@ -1022,6 +1127,11 @@ async def test_zero_activity_close_and_reopen(db) -> None:
     assert reopened.net_profit_minor == 0
     assert reopened.pack_superseded_at is not None
     assert reopened.reopened_by == owner.id
+    zero_reopen = await _audit_events(db, seed.entity.id, action="reopen")
+    assert len(zero_reopen) == 1
+    assert zero_reopen[0].reason == "No activity to adjust"
+    assert zero_reopen[0].details == {"reversal_journal_id": None}
+    assert zero_reopen[0].pack_hash == zero_events["close"].pack_hash
     lock = await _fresh_lock(db, seed.entity.id)
     assert lock.locked_through is None
     assert lock.close_id is None
