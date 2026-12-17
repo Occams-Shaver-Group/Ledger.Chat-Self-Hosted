@@ -9,14 +9,14 @@
 
 Build the **year-end close + accounts pack** now as the sole active scope. This is
 entirely inside Ledger.Chat: close the fiscal year, lock it, and produce an
-immutable accountant pack (PDF, CSV, ZIP and manifest). It has no external approval
-dependency.
+immutable accountant pack (XLSX working papers plus PDF, CSV, ZIP and manifest).
+It has no external approval dependency.
 
 The **Xero Practice Manager (XPM) push** is **PAUSED / deferred**: do not build it
 while approval is pending. Xero app-partner approval is uncertain because
 Ledger.Chat is a potential Xero competitor. The accounts pack download (ZIP plus
-individual files, plus optional email via the existing scheduler mailer) is a
-complete accountant handoff without XPM. Registering as an app partner may be
+individual files, XLSX and CSV + PDF, download-only) is a complete accountant
+handoff without XPM. Registering as an app partner may be
 pursued as an optional background step, but it is not a build dependency or a
 commitment.
 
@@ -266,9 +266,9 @@ existing pack remains immutable but is labelled **superseded** (`pack_superseded
 on the close row, reflected in API, UI and manifest metadata); a re-close builds a
 new pack version. Never overwrite a pack.
 
-Primary handoff is **download**: the ZIP plus individual files via the API and UI.
-Optionally, if the owner chooses, the existing scheduler mailer can email the pack
-to the accountant — this is an email delivery option, explicitly not an XPM push.
+Delivery is **download-only** (owner decision 2026-12-17): the ZIP plus individual
+files via the API and UI. No email-pack button and no email delivery in the active
+scope; XPM email fallback remains deferred (§4.6).
 
 ```
 <entity>-<fy-end>/
@@ -289,12 +289,19 @@ to the accountant — this is an email delivery option, explicitly not an XPM pu
   14-dimensions.csv            (if supplied)
   15-stock-valuation.csv       (if supplied)
   16-closing-journal.pdf
+  17-working-papers.xlsx
   manifest.json
   accounts-pack.zip
 ```
 
 - Use the existing `render_report_pdf` / `render_report_csv` for P&L, balance sheet
   and trial balance; they already work from one computed payload.
+- Build the XLSX working papers with `openpyxl` from the same computed payloads
+  (tabs: Trial Balance, P&L, Balance Sheet, General Ledger, Journals, Chart of
+  Accounts, Contacts, Aged Receivables, Aged Payables, Bank Reconciliation, Tax
+  Summary, Closing Journal). Both XLSX working papers and CSV + PDF are in the
+  first pack (owner decision 2026-12-17); the XLSX totals must tie to the CSV/PDF
+  payloads. Add `openpyxl` to the API dependencies.
 - Add a `GeneralLedgerExportService` for GL and journal CSVs. It must query posted
   transactions and their postings, ordered by date/reference, with the account code,
   account name, description, debit, credit and running balance.
@@ -385,8 +392,8 @@ It is not the client's ledger and it is not a statutory accounts engine. A push 
 
 **Fallback:** the existing scheduler mailer can email the pack to the accountant if
 XPM is unavailable. This is a fallback, not a substitute for the integration, and
-must not be described as an XPM push. (The active pack's optional email delivery in
-§4.5 is independent and is not an XPM fallback.)
+must not be described as an XPM push. (The active pack is download-only per the 2026-12-17
+decision.)
 
 **Deferred data model (not built; retained for revival):**
 
@@ -557,14 +564,14 @@ Active phases (accounts pack only):
 
 | Phase | Scope | Estimate | Exit criteria |
 |---|---|---:|---|
-| 0 | Accountant discovery: first entity/year ending, confirm pack contents/format (XLSX vs CSV), comparatives, second-approval rule, email vs download-only. Job vs client docs is moot without XPM | 1–2 days internal | Decisions recorded; first entity/year chosen |
+| 0 | Accountant discovery: first entity/year ending, confirm comparatives and second-approval rule. Pack format (XLSX working papers and CSV + PDF) and download-only delivery are decided (2026-12-17); job vs client docs is moot without XPM | 1–2 days internal | Decisions recorded; first entity/year chosen |
 | 1 | Migration `062`: `fiscal_year_closes` (incl. pack version/superseded), `period_locks`, `year_end_pack_files`; fiscal-year derivation; retained-earnings resolution; close/reopen service; `fiscal_year_start` mutation guard | 8–12 dev days | Close/reopen unit and integration tests pass |
 | 2 | Period-lock guard in `post_transaction` and `reverse_transaction` + close-authorised reversal + NULL `effective_date` fallback + door-by-door tests + 409 contract | 3–5 dev days | Every posting path refuses a locked date; only the close-authorised reversal passes |
-| 3 | Pack builder (PDF/CSV/ZIP/manifest/hash, superseded label) | 6–8 dev days | Pack totals tie; hashes match; no secrets |
+| 3 | Pack builder (XLSX working papers + PDF/CSV/ZIP/manifest/hash, superseded label) | 7–9 dev days | Pack totals tie across XLSX/CSV/PDF; hashes match; no secrets |
 | 4 | Year-end UI, e2e, operator docs | 6–8 dev days | Playwright close → pack → reopen flow green; docs updated |
 | 5 | Pilot on one real year with the accountant; fix/sign off | 5–10 days | Accountant confirms the pack is usable |
 
-Engineering total: **28–43 dev days** (phases 1–4: 23–33 dev days; phase 5 pilot:
+Engineering total: **29–44 dev days** (phases 1–4: 24–34 dev days; phase 5 pilot:
 5–10 days), roughly **6–9 weeks** at five dev days per week. Phase 0 adds 1–2 internal
 days. The earlier 5–7 weeks estimate was under-scoped and included XPM phases; XPM
 phases are removed from the active plan (see §4.6; no estimate commitment).
@@ -600,8 +607,9 @@ phases are removed from the active plan (see §4.6; no estimate commitment).
   journal; a poster racing the close either lands before the calculation or is
   refused after the lock, never between the two.
 - Pack: manifest SHA-256, file list, totals tie to the report payload, no secrets;
-  pack superseded labelling on reopen (old pack immutable, manifest version/new
-  version on re-close).
+  XLSX working papers open with `openpyxl`, contain the required tabs, and their
+  totals tie to the CSV/PDF payloads; pack superseded labelling on reopen (old pack
+  immutable, manifest version/new version on re-close).
 - Balance sheet: pre-close synthetic retained earnings/current profit; post-close
   real Retained Earnings only; no double count; the sheet still balances.
 
@@ -649,12 +657,11 @@ XPM risks are moved to the deferred section (§4.6).
 1. Which entity and which year ending (`YYYY-MM-DD`) is the first close? For UK
    `04-06`, year ending 2026-04-05 is 2025-04-06 to 2026-04-05, and year ending
    2027-04-05 is 2026-04-06 to 2027-04-05.
-2. Does she want XLSX working papers or CSV + PDF? CSV + PDF is buildable now; XLSX
-   needs a workbook template and `openpyxl`.
-3. Does she need prior-year comparatives in the first pack?
-4. Should a close require a second owner/admin approval, or is owner/admin enough?
-5. Pack delivery: download-only, or an optional email button using the existing
-   scheduler mailer?
+2. Does she need prior-year comparatives in the first pack?
+3. Should a close require a second owner/admin approval, or is owner/admin enough?
+
+Decided 2026-12-17: pack format is **both XLSX working papers and CSV + PDF** in
+the first pack; pack delivery is **download-only** (no email-pack button).
 
 XPM decisions (job vs client documents, XPM API approval, XPM vs Partner Hub,
 failed-push email fallback) are moved to the deferred section (§4.6).
@@ -670,7 +677,7 @@ Ordered atomic slices for the accounts-pack half only; no XPM. Do slices 1–3 f
 | 2 | `FiscalYearService` ("year ending" derivation, leap day, alignment refusal) + `PeriodLockService` + retained-earnings resolution (explicit or unique Equity match, refuse ambiguity) + `fiscal_year_start` mutation guard | Unit tests for derivation, resolution and mutation refusal pass |
 | 3 | Close/reopen service (contra-safe closing journal, `uuid5(close.id)` idempotency, distinct advisory lock, latest-year-only reopen, close-authorised reversal, lock restore, superseded pack) + close/reopen tests | Close/reopen tests pass, including re-close versioning, fresh key and lock restore |
 | 4 | Period-lock guards in `post_transaction` and `reverse_transaction` with close-row authority, NULL `effective_date` fallback, 409 contract, door-by-door tests | Every posting path refuses a locked date; only authorised closing journal/reversal passes |
-| 5 | Pack builder + manifest + hashes + ZIP + download API + superseded labelling + no-secrets test | Pack totals tie; manifest hashes match; no secrets |
+| 5 | Pack builder (XLSX working papers + PDF/CSV) + manifest + hashes + ZIP + download API + superseded labelling + no-secrets test | Pack totals tie across XLSX/CSV/PDF; manifest hashes match; no secrets |
 | 6 | Year-end API routes + role checks + audit rows | Route tests pass for roles, 409 contract and audit rows |
 | 7 | Year-end UI pane (checklist, close preview, status/lock, pack download/list, reopen flow) + Playwright e2e + operator docs | Playwright close → download → reopen flow green; operator docs updated |
 | 8 | Full API + chat-ui suites green with zero NEW failures vs HEAD baseline; pilot readiness handback | Suite diff vs HEAD baseline shows no new failures; pilot checklist signed off |
