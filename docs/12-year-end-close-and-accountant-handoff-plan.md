@@ -1,6 +1,6 @@
 # Year-end close and accountant handoff — build plan
 
-**Status:** proposed; amended 2026-12-17; no implementation started; XPM push paused.
+**Status:** proposed; amended 2026-12-17 (owner decisions recorded); no implementation started; XPM push paused.
 **Base:** self-hosted Ledger.Chat `main` `ee5a27a`, alembic `061`; amended on `9e6b8ea`.
 **Date:** 2026-12-10 (amended 2026-12-17).
 **Owner:** John Pellew.
@@ -29,13 +29,13 @@ claim Companies House filing.
 
 | Capability | Current state | Evidence |
 |---|---|---|
-| Fiscal year start | `entities.fiscal_year_start` as `MM-DD`, default UK `04-06` | `api/src/models/entity.py:76` |
+| Fiscal year start | `entities.fiscal_year_start` as `MM-DD`, default UK `04-06` for every legal type; no filing-period concept and no accounting reference date field | `api/src/models/entity.py:71` |
 | P&L, balance sheet, trial balance | Computed from posted journals; JSON, CSV, HTML and PDF | `api/src/services/report_service.py:449`, `api/src/services/report_render.py:46-60`, `api/src/routes/reports.py:152-246` |
 | Aged AR/AP | Detail reports with drill-down | `api/src/routes/formance_reports.py:385-560` |
 | Retained earnings | A synthetic "Retained earnings brought forward" line in the balance sheet; no closing entry | `api/src/services/report_service.py:327-333` |
 | Posting choke point | Every posting path funnels through `TransactionService.post_transaction` | 14 service call sites; `api/src/services/transaction_service.py:726-839` |
 | Journal listing | Paginated list with date/status/contact filters; no GL export | `api/src/routes/transactions.py:241-281` |
-| Period concept | VAT periods only (`open`/`closed`); no accounting period lock | `api/src/models/vat.py:30-128` |
+| Period concept | VAT periods only (`open`/`closed`); no accounting period lock and no filing-period record | `api/src/models/vat.py:30-128` |
 | Scheduled reports | Daily/weekly/monthly/quarterly, email + attachment | `api/src/models/report.py:105-207`, `api/src/scheduler/mailer.py` |
 | Document storage | Content-addressed bytes in Postgres; OCR-oriented | `api/src/services/document_service.py:255-330` |
 | Xero / XPM outbound | **None.** No Xero client, OAuth connection, XPM client or document upload. XPM push is paused/deferred (§4.6) | `rg` over `api/src`, `chat-ui`, `gateway` found no outbound Xero/XPM code |
@@ -48,10 +48,13 @@ claim Companies House filing.
 3. No retained-earnings account setting; the balance sheet line is synthetic.
 4. No general-ledger or journal CSV export for an accountant.
 5. No immutable "accounts pack" with a manifest and hashes.
-6. No UI for year end and pack download.
-7. Deferred with the paused XPM push (§4.6): no Xero OAuth connection, token
+6. Fiscal-year default is legal-type blind (`04-06` for every entity); no
+   accounting reference date, no filing-period record and no filing-period accounts
+   set (UK tax year 6 Apr–5 Apr or a company's CT accounting period).
+7. No UI for year end, period/filing-period setup and pack download.
+8. Deferred with the paused XPM push (§4.6): no Xero OAuth connection, token
    storage/refresh or XPM client mapping.
-8. Deferred with the paused XPM push (§4.6): no XPM job or document upload or
+9. Deferred with the paused XPM push (§4.6): no XPM job or document upload or
    retry-safe external side effects.
 
 ## 4. Design
@@ -76,7 +79,8 @@ Active tables for the accounts pack:
 | `pack_superseded_at` | Nullable timestamp; set on reopen when that pack is superseded (never rewritten) |
 | `closed_at`, `closed_by` | Audit |
 | `reopened_at`, `reopened_by`, `reopen_reason` | Audit |
-| `pack_manifest` | JSONB: pack version, file names, sizes, SHA-256, generator version |
+| `pack_manifest` | JSONB: pack version, file names, sizes, SHA-256, generator version, filing-period snapshot |
+| `approval_request_id` | FK to `approval_requests`, nullable; links the close/reopen approval decision (§4.3) |
 | `created_at`, `updated_at` | Audit |
 
 A partial unique index on `(entity_id, fiscal_year_end)` where `status <> 'reopened'`
@@ -104,24 +108,73 @@ The lock is a row read at posting time, not a cached Python global.
 | `filename`, `content_type`, `bytes`, `sha256` | Identity and integrity |
 | `content` or `object_key` | Bytes; keep the current Postgres pattern for small packs and move to MinIO when the pack grows |
 
+**`filing_periods`**
+
+| Column | Purpose |
+|---|---|
+| `id` | UUID |
+| `entity_id` | FK to `entities`, required |
+| `regime` | `uk_ct` (Corporation Tax accounting period), `uk_income_tax` (6 Apr–5 Apr tax year), or a jurisdiction/custom regime key |
+| `start_date` / `end_date` | Inclusive filing-period dates |
+| `label` | Human label, e.g. "Tax year 2026/27 (2026-04-06 to 2027-04-05)" or "CT accounting period 2025-04-01 to 2026-03-31" |
+| `statutory_reference` | Optional HMRC/Companies House/ARD reference |
+| `created_at`, `updated_at` | Audit |
+
+Validation and ownership: a `uk_ct` filing period cannot exceed 12 months; a
+`uk_income_tax` period is 6 Apr – 5 Apr; owner/admin may create or edit filing
+periods (subject to those checks), and a closed pack snapshots the filing period in
+its manifest rather than rewriting history. Add `entities.accounting_reference_date`
+(nullable date, the company's ARD) so a UK limited company's CT accounting period
+can derive from it (the existing `entities.legal_type` is validated by the
+jurisdiction profile; default 1 Apr – 31 Mar when no ARD is stored).
+
 **Deferred (not built while XPM is paused):** `integration_connections`,
 `entity_xpm_links` and the `xpm_job_id` / `xpm_status` columns on
 `fiscal_year_closes` are not part of revision `062`. Their retained design is in the
 deferred XPM section (§4.6).
 
-### 4.2 Fiscal-year derivation
+### 4.2 Period model — accounting years, legal-type rules and filing periods
 
-Given `fiscal_year_start = "MM-DD"` and a year-end date, name each period by its
-year ending throughout the product, API, UI and packs:
+Two distinct periods must be kept apart (owner direction, 2026-12-17):
 
-- For UK `04-06`, **year ending 2027-04-05** is **2026-04-06 to 2027-04-05**, and
-  **year ending 2026-04-05** is **2025-04-06 to 2026-04-05**.
-- For a calendar year `01-01`, **year ending 2026-12-31** is **2026-01-01 to
-  2026-12-31**.
-- A 29 February start is handled by using the last valid day in non-leap years.
-- The UI lets the owner choose the year ending; the API refuses a year not aligned to
-  the entity's configured start.
+1. **Accounting year** — `entities.fiscal_year_start` (`MM-DD`), any 12-month window
+   chosen by the owner (e.g. `01-01` → 1 Jan–31 Dec). This is the ledger close and
+   period-lock year; each close is named by its year ending.
+2. **Filing period** — the statutory/tax period for which a set of accounts must be
+   produced (`filing_periods`). A filing period is required even when the platform
+   accounting year is set to an alternate date (e.g. accounting year 1 Jan–31 Dec
+   with a UK tax-year or CT accounting filing period).
+
+**Legal-type defaults (never hardcode one default for every entity):**
+
+- **Sole trader / partnership** (UK): tax year 6 Apr – 5 Apr; the current 2026/27
+  tax year is 2026-04-06 to 2027-04-05. Default accounting-year start `04-06` and
+  default filing period = the tax year.
+- **Limited company** (UK): Corporation Tax accounting period — a 12-month window
+  ending on the company's accounting reference date (ARD); it cannot exceed 12
+  months for CT. Default the accounting year to the CT accounting period (commonly
+  1 Apr – 31 Mar when no ARD is stored); store `entities.accounting_reference_date`
+  so the period can derive from the ARD. Where an accounting period crosses
+  31 March, apportion profits across Corporation Tax financial years (1 Apr – 31
+  Mar) in the filing-period accounts.
+- **Any entity:** the owner can set the accounting year to any 12-month period
+  (e.g. 1 Jan–31 Dec) and define/choose the filing period; a UK CT accounting
+  period cannot exceed 12 months. Unknown or unsupported legal types require an
+  explicit choice — never guess.
+- UK period rules apply to UK-jurisdiction entities; other jurisdictions follow
+  their own profile where defined and otherwise require explicit period entry.
+
+**Naming and alignment:**
+
+- UK `04-06`: year ending 2027-04-05 = 2026-04-06 to 2027-04-05; year ending
+  2026-04-05 = 2025-04-06 to 2026-04-05.
+- Calendar `01-01`: year ending 2026-12-31 = 2026-01-01 to 2026-12-31.
+- A 29 February start uses the last valid day in non-leap years.
+- The UI lets the owner choose the accounting year; the API refuses a year not
+  aligned to the entity's configured start.
 - Do not use ambiguous "FY YYYY" labelling; use "year ending YYYY-MM-DD".
+- A filing period identical to the accounting year reuses the close statements;
+  when different, the pack must still include a filing-period accounts set (§4.5).
 
 **Fiscal-year start immutability:** refuse changing `entities.fiscal_year_start`
 while any `fiscal_year_closes` row exists for the entity. Reports derive their
@@ -148,8 +201,20 @@ re-close → new close row for the same year (next pack_version) → review → 
 - A migration batch in progress (blocking).
 - Prior fiscal year not closed (blocking; close in order).
 - Retained earnings account missing or ambiguous (blocking).
+- No valid filing period defined for the entity's legal type (blocking; define the
+  UK tax year or CT accounting period first; `uk_ct` period over 12 months is
+  refused).
 - FX revaluation not run where the entity has foreign balances (warning).
 - Bank accounts not reconciled to their statement at year end (warning).
+
+**Approval (owner decision 2026-12-17):** close and reopen use the existing
+`ApprovalSettings` / `ApprovalService` policy rather than a bespoke rule. When dual
+approval is enabled and a second independent active owner/admin exists, the
+close/reopen requires a second distinct owner/admin approval; when only one
+owner/admin exists (no independent approver), a single owner/admin decision is
+sufficient and is recorded honestly with `solo_approver` (the existing
+`ApprovalService` path — never a faked second signature). One user cannot satisfy two
+levels. Store the approval request on `fiscal_year_closes.approval_request_id`.
 
 **Closing journal:**
 
@@ -196,7 +261,9 @@ hide zero synthetic rows rather than changing the arithmetic.
 
 **Reopen:**
 
-- Owner/admin only, with a reason.
+- Owner/admin only, with a reason; subject to the same approval policy as close
+  (§4.3 Approval — second distinct owner/admin when dual approval is on and a
+  second exists, otherwise solo owner/admin recorded honestly).
 - Only the latest closed fiscal year may be reopened: refuse if any later fiscal
   year is closed for the entity. Otherwise restoring the lock would silently unlock
   later closed years.
@@ -290,6 +357,7 @@ scope; XPM email fallback remains deferred (§4.6).
   15-stock-valuation.csv       (if supplied)
   16-closing-journal.pdf
   17-working-papers.xlsx
+  18-filing-period-accounts.pdf  (when filing period differs from the accounting year)
   manifest.json
   accounts-pack.zip
 ```
@@ -299,19 +367,37 @@ scope; XPM email fallback remains deferred (§4.6).
 - Build the XLSX working papers with `openpyxl` from the same computed payloads
   (tabs: Trial Balance, P&L, Balance Sheet, General Ledger, Journals, Chart of
   Accounts, Contacts, Aged Receivables, Aged Payables, Bank Reconciliation, Tax
-  Summary, Closing Journal). Both XLSX working papers and CSV + PDF are in the
-  first pack (owner decision 2026-12-17); the XLSX totals must tie to the CSV/PDF
-  payloads. Add `openpyxl` to the API dependencies.
+  Summary, Closing Journal, Filing Period Accounts). Both XLSX working papers and
+  CSV + PDF are in the first pack (owner decision 2026-12-17); the XLSX totals must
+  tie to the CSV/PDF payloads. Add `openpyxl` to the API dependencies.
 - Add a `GeneralLedgerExportService` for GL and journal CSVs. It must query posted
   transactions and their postings, ordered by date/reference, with the account code,
   account name, description, debit, credit and running balance.
+- **Filing-period accounts set (owner rule 2026-12-17):** the pack must produce a
+  set of accounts for the filing period even when the accounting year differs from
+  it. If the filing period equals the accounting year, record that in README and
+  manifest and reuse the close statements. If different, add
+  `18-filing-period-accounts.pdf` and the `Filing Period Accounts` workbook tab
+  (trial balance, P&L, balance sheet for the filing window), with the filing-period
+  regime, label, start/end and status in the manifest.
+- Filing-period P&L excludes closing-journal and reopen-reversal postings (close
+  artifacts) so the result reflects activity for the filing window; it must tie to
+  the underlying posted ledger.
+- Where a UK CT accounting period crosses 31 March, show the profit split across
+  Corporation Tax financial years (1 Apr – 31 Mar). The pack does not compute tax
+  and is not a tax return.
+- If a filing window extends into an accounting year that is not closed (or beyond
+  available data), mark the filing-period accounts **provisional** and list the
+  unclosed/missing periods; never invent data.
 - The closing journal is included as a PDF and as a journal row; the accountant must
   see it.
 - `manifest.json` records the close id, entity, period ("year ending YYYY-MM-DD"),
-  pack version, superseded flag, generated-at, file sizes, SHA-256, source revision
-  and a warning that the pack is not statutory accounts.
-- Include the prior-year comparative trial balance and balance sheet if a prior close
-  exists. If it does not, say so; do not invent comparatives.
+  pack version, superseded flag, generated-at, file sizes, SHA-256, source revision,
+  the filing-period snapshot (regime, label, start/end, equal to accounting year,
+  final/provisional) and a warning that the pack is not statutory accounts.
+- Include the prior-year comparative trial balance and balance sheet whenever a
+  prior close exists (owner decision 2026-12-17: yes, include if a prior year
+  exists). If no prior close exists, say so; do not invent comparatives.
 - Do not include secrets, session tokens, internal IDs that are not useful to the
   accountant, or the LLM configuration.
 
@@ -502,23 +588,40 @@ POST   /api/v1/year-end/periods/{id}/close
 POST   /api/v1/year-end/periods/{id}/reopen
 GET    /api/v1/year-end/periods/{id}/pack
 GET    /api/v1/year-end/periods/{id}/pack/{filename}
+GET    /api/v1/entities/{id}/filing-periods
+POST   /api/v1/entities/{id}/filing-periods
+PATCH  /api/v1/entities/{id}/filing-periods/{filing_period_id}
 ```
 
-XPM routes are moved to the deferred section (§4.6). All active routes are behind the
-existing `_AUTH` dependency. Close/reopen are owner/admin only. Read of the pack is
-owner/admin/accountant; a viewer may not read the full ledger pack.
+Accounting-year start (`entities.fiscal_year_start`) and the company ARD
+(`entities.accounting_reference_date`) are set through entity settings (extend the
+existing entity update route if needed). XPM routes are moved to the deferred
+section (§4.6). All active routes are behind the existing `_AUTH` dependency.
+Close/reopen are owner/admin actions subject to the approval policy (§4.3). Filing
+period create/edit is owner/admin. Read of the pack is owner/admin/accountant; a
+viewer may not read the full ledger pack.
 
 ### 4.8 UI
 
 Add a **Year end** pane next to Reports:
 
-- fiscal year ("year ending YYYY-MM-DD") selector and period start/end;
+- fiscal year ("year ending YYYY-MM-DD") selector and period start/end, with the
+  legal-type default (UK tax year 6 Apr–5 Apr for sole trader/partnership; CT
+  accounting period for a limited company) and an explicit override to any 12-month
+  period;
+- company ARD (`accounting_reference_date`) field for limited companies;
+- filing period settings: regime (UK tax year / CT accounting period / custom),
+  start/end, label, validation (CT ≤ 12 months), and whether it equals the
+  accounting year;
 - review checklist with blocking vs warning items;
-- "Close year" with a preview of the closing journal and retained earnings;
+- "Close year" with a preview of the closing journal, retained earnings and the
+  approval requirement (second distinct owner/admin when dual approval is on and a
+  second exists, otherwise single owner/admin);
 - status chip and lock date;
-- "Download pack" and per-file list;
+- "Download pack" and per-file list, including the filing-period accounts file when
+  it differs;
 - pack version and superseded indicator;
-- reopen with a reason and a typed confirmation.
+- reopen with a reason and a typed confirmation (same approval policy).
 
 The close confirmation must show the net profit, retained earnings before/after and
 the exact journal date. Reopen requires a reason and a typed confirmation.
@@ -535,6 +638,11 @@ section (§4.6).
 | Prior year unclosed | Refuse; close in order. |
 | Multiple prior years | Closing one year zeroes cumulative P&L to date; the pack labels the period. |
 | Retained earnings account | Resolve by explicit setting or a unique Equity account whose name contains "retained"; ambiguous is a refusal, never a guess. |
+| Legal-type period defaults | Sole trader/partnership: UK tax year 6 Apr–5 Apr (2026/27 = 2026-04-06 to 2027-04-05). Limited company: CT accounting period — a 12-month window to the ARD, commonly 1 Apr–31 Mar, never over 12 months. Owner may set any 12-month accounting year; never guess for an unknown legal type. |
+| Filing period | Always define a filing period (regime + dates) even when the accounting year is an alternate period (e.g. 1 Jan–31 Dec). `uk_ct` > 12 months refused; `uk_income_tax` = 6 Apr–5 Apr. |
+| Filing-period accounts | Pack includes a filing-period accounts set when it differs from the accounting year; filing P&L excludes closing/reversal journals; CT profit split across CT financial years (1 Apr–31 Mar) when the period crosses 31 March; provisional if an underlying accounting year is open. |
+| Comparatives | Include prior-year comparative trial balance and balance sheet whenever a prior close exists (owner decision 2026-12-17: yes). |
+| Close/reopen approval | Reuse ApprovalSettings/ApprovalService: second distinct owner/admin when dual approval is on and a second exists; solo owner/admin when only one exists, recorded honestly with `solo_approver`. |
 | Fiscal-year start change | Refuse while any `fiscal_year_closes` row exists; reports derive windows from the current entity field, so a change would reclassify history. |
 | Foreign currency | Closing journal is in base currency; P&L postings are already base. Do not revalue in the closing entry. |
 | VAT/MTD | Separate; closing does not file or amend a VAT return. |
@@ -549,7 +657,10 @@ section (§4.6).
 
 ## 6. Security and audit
 
-- Close/reopen are owner/admin actions; pack read is owner/admin/accountant.
+- Close/reopen are owner/admin actions subject to the approval policy (second
+  distinct owner/admin when dual approval is on and a second exists; solo
+  owner/admin fallback recorded with `solo_approver`); filing-period create/edit is
+  owner/admin; pack read is owner/admin/accountant.
 - Every close, reopen and pack generation writes an audit row: actor, timestamp,
   entity, period, pack version, pack hash (close/reopen reasons included).
 - The pack is immutable per close version; a reopen marks it superseded rather than
@@ -564,15 +675,15 @@ Active phases (accounts pack only):
 
 | Phase | Scope | Estimate | Exit criteria |
 |---|---|---:|---|
-| 0 | Accountant discovery: first entity/year ending, confirm comparatives and second-approval rule. Pack format (XLSX working papers and CSV + PDF) and download-only delivery are decided (2026-12-17); job vs client docs is moot without XPM | 1–2 days internal | Decisions recorded; first entity/year chosen |
-| 1 | Migration `062`: `fiscal_year_closes` (incl. pack version/superseded), `period_locks`, `year_end_pack_files`; fiscal-year derivation; retained-earnings resolution; close/reopen service; `fiscal_year_start` mutation guard | 8–12 dev days | Close/reopen unit and integration tests pass |
+| 0 | Accountant discovery: first pilot entity and its legal type (sole trader tax year vs limited-company CT accounting period/ARD and filing period). Pack format (XLSX working papers and CSV + PDF), download-only delivery, comparatives (yes if prior close exists) and approval rule (second owner if config/second exists, else single owner/admin) are decided (2026-12-17); job vs client docs is moot without XPM | 1–2 days internal | Decisions recorded; pilot entity, accounting year ending, ARD (if Ltd) and filing period chosen |
+| 1 | Migration `062`: `fiscal_year_closes` (incl. pack version/superseded and `approval_request_id`), `period_locks`, `year_end_pack_files`, `filing_periods`; `entities.accounting_reference_date`; fiscal-year and legal-type/filing-period derivation; retained-earnings resolution; close/reopen service with ApprovalService policy; `fiscal_year_start` mutation guard | 9–13 dev days | Close/reopen, period-default and filing-period unit and integration tests pass |
 | 2 | Period-lock guard in `post_transaction` and `reverse_transaction` + close-authorised reversal + NULL `effective_date` fallback + door-by-door tests + 409 contract | 3–5 dev days | Every posting path refuses a locked date; only the close-authorised reversal passes |
-| 3 | Pack builder (XLSX working papers + PDF/CSV/ZIP/manifest/hash, superseded label) | 7–9 dev days | Pack totals tie across XLSX/CSV/PDF; hashes match; no secrets |
-| 4 | Year-end UI, e2e, operator docs | 6–8 dev days | Playwright close → pack → reopen flow green; docs updated |
+| 3 | Pack builder (XLSX working papers + PDF/CSV/ZIP/manifest/hash, filing-period accounts set with CT 31-March apportionment, comparatives when prior close exists, superseded label) | 8–10 dev days | Pack totals tie across XLSX/CSV/PDF and filing-period accounts; hashes match; no secrets |
+| 4 | Year-end UI + filing-period/accounting-year settings, approval state, e2e, operator docs | 6–8 dev days | Playwright close → pack → reopen flow green; docs updated |
 | 5 | Pilot on one real year with the accountant; fix/sign off | 5–10 days | Accountant confirms the pack is usable |
 
-Engineering total: **29–44 dev days** (phases 1–4: 24–34 dev days; phase 5 pilot:
-5–10 days), roughly **6–9 weeks** at five dev days per week. Phase 0 adds 1–2 internal
+Engineering total: **31–46 dev days** (phases 1–4: 26–36 dev days; phase 5 pilot:
+5–10 days), roughly **6–10 weeks** at five dev days per week. Phase 0 adds 1–2 internal
 days. The earlier 5–7 weeks estimate was under-scoped and included XPM phases; XPM
 phases are removed from the active plan (see §4.6; no estimate commitment).
 
@@ -583,6 +694,20 @@ phases are removed from the active plan (see §4.6; no estimate commitment).
 - Fiscal-year boundaries ("year ending" derivation): UK 04-06, calendar, leap day,
   year-end 31 Dec; alignment refusal; `fiscal_year_start` mutation refused once a
   close row exists.
+- Legal-type period defaults: sole trader/partnership default tax year 6 Apr–5 Apr
+  (2026/27 = 2026-04-06 to 2027-04-05); limited company CT accounting period default
+  1 Apr–31 Mar or ARD-derived, > 12 months refused; owner override accounting year
+  1 Jan–31 Dec with separate filing period; unknown legal type requires explicit
+  choice.
+- Filing period: `uk_ct` ≤ 12 months enforced; tax year exact dates; filing period
+  equals accounting year reuses statements; filing period differs produces the
+  filing-period accounts set; filing P&L excludes closing/reversal journals; CT
+  period crossing 31 March apportioned across 1 Apr–31 Mar years; provisional
+  labelling when an overlapping accounting year is open.
+- Approval: with dual approval enabled and a second independent owner/admin, close
+  and reopen require a second distinct approver; same user cannot satisfy two
+  levels; with only one owner/admin the action succeeds and records
+  `solo_approver`; approval request is linked on the close row.
 - Closing journal: revenue only, expense only, profit, loss, zero, multi-account,
   foreign-currency postings, prior-year closing already present; contra P&L balances
   (revenue account with debit balance, expense account with credit balance,
@@ -620,14 +745,18 @@ phases are removed from the active plan (see §4.6; no estimate commitment).
   migration commit, tool executor.
 - Reopen reverses at the original date and restores the previous lock.
 - Re-close after reopen creates a new journal and a new pack version.
+- Filing-period accounts file/tab produced when filing period differs; prior-year
+  comparatives included when a prior close exists.
 - XPM mocked-server tests are deferred with the paused push (§4.6) and are not part
   of the active test plan.
 
 **End-to-end**
 
-- Playwright: close a seeded year, download the ZIP, assert P&L is zero and retained
-  earnings moved; reopen with reason + typed confirmation and assert the old pack is
-  labelled superseded; re-close and assert a new pack version.
+- Playwright: set the accounting year and filing period, close a seeded year,
+  download the ZIP, assert P&L is zero, retained earnings moved and the
+  filing-period accounts are present when different; reopen with reason + typed
+  confirmation and assert the old pack is labelled superseded; re-close and assert
+  a new pack version.
 - XPM end-to-end tests are deferred (§4.6).
 
 **Regression**
@@ -644,6 +773,9 @@ phases are removed from the active plan (see §4.6; no estimate commitment).
 | Idempotency key collision on re-close | `uuid5(CLOSE_NAMESPACE, str(close.id))`; re-close inserts a new close row; table-wide unique index is the backstop; re-close test |
 | Contra-balance mis-close | Opposite-of-signed-balance across all Revenue/Expense accounts including DirectCost; assert all P&L zero and retained earnings equals `net_profit_minor`; contra unit tests |
 | `entities.fiscal_year_start` mutation reclassifying history | Refuse mutation while any `fiscal_year_closes` row exists; test; reports keep deriving from the current entity field |
+| Wrong period default by legal type | Legal-type defaults (sole trader tax year vs Ltd CT period/ARD), explicit owner override, refusal for unknown legal type; unit tests cover each default |
+| Filing-period accounts distorted or incomplete | Filing P&L excludes closing/reversal journals; CT 31-March apportionment; provisional labelling and missing-period list when an accounting year is open; tests |
+| Dual approval unavailable (single owner) | Reuse `ApprovalService` solo_approver path; record honestly; never fabricate a second signature |
 | Closing journal wrong for multi-year backlog | Close sequentially; refuse gaps; preview before posting |
 | Period lock bypass | Central guard + reversal guard + door tests; optional DB trigger |
 | Retained earnings account absent | Explicit setting or refusal; never guess by code |
@@ -654,14 +786,27 @@ XPM risks are moved to the deferred section (§4.6).
 
 ## 10. Open decisions for the owner/accountant
 
-1. Which entity and which year ending (`YYYY-MM-DD`) is the first close? For UK
-   `04-06`, year ending 2026-04-05 is 2025-04-06 to 2026-04-05, and year ending
-   2027-04-05 is 2026-04-06 to 2027-04-05.
-2. Does she need prior-year comparatives in the first pack?
-3. Should a close require a second owner/admin approval, or is owner/admin enough?
+**Decided 2026-12-17:**
 
-Decided 2026-12-17: pack format is **both XLSX working papers and CSV + PDF** in
-the first pack; pack delivery is **download-only** (no email-pack button).
+- **Period model is legal-type dependent:** UK sole traders/partnerships use the
+  tax year 6 Apr – 5 Apr (2026/27 = 2026-04-06 to 2027-04-05); UK limited companies
+  use their Corporation Tax accounting period (12-month window to the ARD, commonly
+  1 Apr – 31 Mar, never over 12 months; CT financial year 1 Apr – 31 Mar apportionment
+  when a period crosses 31 March). The owner can set the accounting year to any
+  12-month period (e.g. 1 Jan–31 Dec); a separate **filing period accounts set** must
+  still be produced for the statutory/tax filing period.
+- **Comparatives:** include prior-year comparative trial balance and balance sheet
+  whenever a prior close exists.
+- **Approval:** require a second distinct owner/admin when dual approval is enabled
+  and a second independent owner/admin exists; otherwise a single owner/admin
+  approval is sufficient (`solo_approver` recorded honestly).
+- **Pack format:** both XLSX working papers and CSV + PDF in the first pack.
+- **Delivery:** download-only (no email-pack button).
+
+**Still open:**
+
+1. Which entity is the first pilot close — its legal type, accounting year ending,
+   ARD (if a limited company) and filing period regime?
 
 XPM decisions (job vs client documents, XPM API approval, XPM vs Partner Hub,
 failed-push email fallback) are moved to the deferred section (§4.6).
@@ -673,18 +818,20 @@ Ordered atomic slices for the accounts-pack half only; no XPM. Do slices 1–3 f
 
 | # | Slice | Pass gate |
 |---|---|---|
-| 1 | Migration `062` + models: `fiscal_year_closes` (incl. pack version/superseded fields), `period_locks`, `year_end_pack_files`; alembic upgrade/downgrade test | `alembic upgrade head` and downgrade pass; migration test green |
-| 2 | `FiscalYearService` ("year ending" derivation, leap day, alignment refusal) + `PeriodLockService` + retained-earnings resolution (explicit or unique Equity match, refuse ambiguity) + `fiscal_year_start` mutation guard | Unit tests for derivation, resolution and mutation refusal pass |
-| 3 | Close/reopen service (contra-safe closing journal, `uuid5(close.id)` idempotency, distinct advisory lock, latest-year-only reopen, close-authorised reversal, lock restore, superseded pack) + close/reopen tests | Close/reopen tests pass, including re-close versioning, fresh key and lock restore |
+| 1 | Migration `062` + models: `fiscal_year_closes` (incl. pack version/superseded, `approval_request_id`), `period_locks`, `year_end_pack_files`, `filing_periods`; `entities.accounting_reference_date`; alembic upgrade/downgrade test | `alembic upgrade head` and downgrade pass; migration test green |
+| 2 | `FiscalYearService` (legal-type defaults: sole trader tax year, Ltd CT period/ARD, owner override, "year ending" derivation, leap day, alignment refusal) + filing-period derivation/validation (CT ≤ 12 months, tax year exact, 31-March split flag) + `PeriodLockService` + retained-earnings resolution + `fiscal_year_start` mutation guard | Unit tests for derivation, legal-type/filing-period rules, resolution and mutation refusal pass |
+| 3 | Close/reopen service (contra-safe closing journal, `uuid5(close.id)` idempotency, distinct advisory lock, latest-year-only reopen, close-authorised reversal, lock restore, superseded pack, `ApprovalService` dual-if-available/solo fallback) + close/reopen tests | Close/reopen tests pass, including approval policy, re-close versioning, fresh key and lock restore |
 | 4 | Period-lock guards in `post_transaction` and `reverse_transaction` with close-row authority, NULL `effective_date` fallback, 409 contract, door-by-door tests | Every posting path refuses a locked date; only authorised closing journal/reversal passes |
-| 5 | Pack builder (XLSX working papers + PDF/CSV) + manifest + hashes + ZIP + download API + superseded labelling + no-secrets test | Pack totals tie across XLSX/CSV/PDF; manifest hashes match; no secrets |
-| 6 | Year-end API routes + role checks + audit rows | Route tests pass for roles, 409 contract and audit rows |
-| 7 | Year-end UI pane (checklist, close preview, status/lock, pack download/list, reopen flow) + Playwright e2e + operator docs | Playwright close → download → reopen flow green; operator docs updated |
+| 5 | Pack builder (XLSX working papers + PDF/CSV, filing-period accounts set with CT apportionment and provisional labelling, comparatives when prior close exists) + manifest + hashes + ZIP + download API + superseded labelling + no-secrets test | Pack totals tie across XLSX/CSV/PDF and filing-period accounts; manifest hashes match; no secrets |
+| 6 | Year-end API routes + filing-period CRUD + approval-aware close/reopen + role checks + audit rows | Route tests pass for roles, approval policy, filing periods, 409 contract and audit rows |
+| 7 | Year-end UI pane (accounting-year/filing-period settings incl. ARD, checklist, close preview + approval state, status/lock, pack download/list, reopen flow) + Playwright e2e + operator docs | Playwright close → download → reopen flow green; operator docs updated |
 | 8 | Full API + chat-ui suites green with zero NEW failures vs HEAD baseline; pilot readiness handback | Suite diff vs HEAD baseline shows no new failures; pilot checklist signed off |
 
 ## 12. What not to claim
 
-- Not statutory accounts, not Companies House filing, not a tax return.
+- Not statutory accounts, not Companies House filing, not a tax return or tax
+  computation. Filing-period accounts are ledger statements with CT financial-year
+  apportionment where applicable, not an HMRC or Companies House filing.
 - Not a Xero ledger sync. XPM push is paused/deferred and not built; the accounts
   pack is the handoff.
 - No XPM promise may be made to customers or accountants: Xero app-partner approval
