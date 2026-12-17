@@ -29,6 +29,12 @@ from src.models.transaction import Posting, Transaction, VATLine
 from src.models.user import User
 from src.models.recurring import RecurringInvoice as RecurringInvoiceModel, RecurringTemplate, RecurringTransaction
 from src.models.vat import VatAdjustment, VatPeriod, VatReturn
+from src.models.year_end import (
+    FilingPeriod,
+    FiscalYearClose,
+    PeriodLock,
+    YearEndPackFile,
+)
 
 __all__ = [
     "Account",
@@ -44,6 +50,8 @@ __all__ = [
     "Document",
     "Entity",
     "EntityTaxRegistration",
+    "FilingPeriod",
+    "FiscalYearClose",
     "FxRevaluation",
     "Invoice",
     "InvoiceLine",
@@ -52,6 +60,7 @@ __all__ = [
     "MigrationBatch",
     "OpeningItem",
     "OpeningItemSettlement",
+    "PeriodLock",
     "Posting",
     "ReconciliationMatch",
     "ReconciliationSession",
@@ -68,4 +77,5 @@ __all__ = [
     "VATLine",
     "VatPeriod",
     "VatReturn",
+    "YearEndPackFile",
 ]
