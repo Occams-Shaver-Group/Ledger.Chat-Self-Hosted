@@ -21,6 +21,7 @@ from src.models.contact import Contact
 from src.models.transaction import Posting, Transaction, VATLine
 from src.services.entity_service import get_ledger_for_entity
 from src.services.formance_client import formance_client, FormanceClient
+from src.services.period_lock_service import PeriodLockService
 from src.validators.transaction import (
     PostingCreate,
     PostingResponse,
@@ -723,6 +724,53 @@ class TransactionService:
         return transaction
 
     @staticmethod
+    async def _assert_period_open(
+        db: AsyncSession,
+        *,
+        entity_id: Optional[uuid.UUID],
+        transaction_id: uuid.UUID,
+        effective_date: date,
+        close_id: Optional[uuid.UUID],
+        action: str,
+    ) -> None:
+        """Enforce the entity's period lock for a posting or reversal.
+
+        ``close_id`` names the close-row authority, not a general bypass:
+        only the closing journal of a ``closing`` close (``action="post"``)
+        or its reversal while the close is still ``closed``
+        (``action="reverse"``) may post through its own fiscal year end.
+        A NULL entity scope has no lock row and is skipped.
+        """
+        if entity_id is None:
+            return
+        if close_id is not None:
+            if action == "post":
+                authorised = (
+                    await PeriodLockService.is_close_posting_authorised(
+                        db,
+                        entity_id=entity_id,
+                        transaction_id=transaction_id,
+                        effective_date=effective_date,
+                        close_id=close_id,
+                    )
+                )
+            elif action == "reverse":
+                authorised = (
+                    await PeriodLockService.is_close_reversal_authorised(
+                        db,
+                        entity_id=entity_id,
+                        transaction_id=transaction_id,
+                        effective_date=effective_date,
+                        close_id=close_id,
+                    )
+                )
+            else:
+                raise ValueError(f"unknown period-lock action: {action!r}")
+            if authorised:
+                return
+        await PeriodLockService.assert_open(db, entity_id, effective_date)
+
+    @staticmethod
     async def post_transaction(
         db: AsyncSession,
         transaction_id: uuid.UUID,
@@ -732,6 +780,7 @@ class TransactionService:
         commit: bool = True,
         mirror: bool = True,
         allow_invoice_owned: bool = False,
+        close_id: Optional[uuid.UUID] = None,
     ) -> Transaction:
         """Post a Draft transaction — validates, assigns JE ref, sets status.
 
@@ -754,8 +803,15 @@ class TransactionService:
         ``draft`` with a posted journal). Only the invoice service itself
         may post its journal, by passing ``allow_invoice_owned=True``.
 
+        ``close_id`` names the :class:`FiscalYearClose` row claiming authority
+        to post through the period lock (the closing journal of the close
+        being posted). It is not a general bypass: the close row must be in
+        ``closing`` status, match the transaction's entity and fiscal year
+        end, and already reference this transaction as its closing journal.
+
         Raises TransactionNotFoundError, TransactionNotDraftError,
-        TransactionOwnedByInvoiceError or UnbalancedTransactionError.
+        TransactionOwnedByInvoiceError, UnbalancedTransactionError or
+        PeriodClosedError.
         """
         # ---- Load transaction with postings ----
         stmt = (
@@ -792,6 +848,17 @@ class TransactionService:
             if owner_id is not None:
                 raise TransactionOwnedByInvoiceError(transaction.id, owner_id)
 
+        # ---- Period lock (before any posting side effect) ----
+        effective = transaction.effective_date or date.today()
+        await TransactionService._assert_period_open(
+            db,
+            entity_id=transaction.entity_id,
+            transaction_id=transaction.id,
+            effective_date=effective,
+            close_id=close_id,
+            action="post",
+        )
+
         # ---- Validate postings ----
         total_debits = sum(p.debit_amount for p in transaction.postings)
         total_credits = sum(p.credit_amount for p in transaction.postings)
@@ -805,7 +872,6 @@ class TransactionService:
         # post_transaction loaded the row with FOR UPDATE, so a concurrent
         # poster blocks until this commit and then sees status != draft
         # (review finding 18).
-        effective = transaction.effective_date or date.today()
         reference = await TransactionService._generate_je_reference(db, effective)
 
         transaction.reference = reference
@@ -1145,6 +1211,7 @@ class TransactionService:
         allow_invoice_owned: bool = False,
         allow_batch_owned: bool = False,
         effective_date: Optional[date] = None,
+        close_id: Optional[uuid.UUID] = None,
     ) -> Transaction:
         """Create a reversing (compensating) entry for a Posted transaction.
 
@@ -1165,6 +1232,16 @@ class TransactionService:
         ``date.today()`` for an ordinary reversal; a cutover rollback passes
         the batch's cutover date so the reversal belongs to the period the
         batch posted in, not to the day the operator happened to click.
+
+        ``close_id`` names the :class:`FiscalYearClose` row claiming authority
+        to reverse its closing journal while the close is still ``closed``
+        (the reopen flow). It is not a general bypass: the close row must
+        match the original transaction's entity, fiscal year end and closing
+        journal id.
+
+        Raises TransactionNotFoundError, TransactionNotDraftError,
+        EntityScopeMismatchError, TransactionOwnedByInvoiceError,
+        TransactionOwnedByMigrationError or PeriodClosedError.
         """
         # ---- Load original ----
         stmt = (
@@ -1203,6 +1280,17 @@ class TransactionService:
         if not allow_batch_owned and isinstance(batch_id, uuid.UUID):
             raise TransactionOwnedByMigrationError(transaction_id, batch_id)
 
+        # ---- Period lock (reversal's effective date, before side effects) ----
+        effective = effective_date or date.today()
+        await TransactionService._assert_period_open(
+            db,
+            entity_id=original.entity_id,
+            transaction_id=original.id,
+            effective_date=effective,
+            close_id=close_id,
+            action="reverse",
+        )
+
         # ---- Build compensating postings ----
         reversed_postings: list[PostingCreate] = []
         for p in original.postings:
@@ -1230,7 +1318,7 @@ class TransactionService:
             exchange_rate_e8=getattr(original, "exchange_rate_e8", None),
             base_currency=getattr(original, "base_currency", None),
             status="posted",
-            effective_date=effective_date or date.today(),
+            effective_date=effective,
             total_amount=(
                 original.total_amount
                 if getattr(original, "exchange_rate_e8", None)
@@ -1242,7 +1330,6 @@ class TransactionService:
         await db.flush()
 
         # Generate JE reference for the reversing entry
-        effective = reversing_tx.effective_date or date.today()
         reference = await TransactionService._generate_je_reference(db, effective)
         reversing_tx.reference = reference
         reversing_tx.recorded_at = datetime.now(timezone.utc)

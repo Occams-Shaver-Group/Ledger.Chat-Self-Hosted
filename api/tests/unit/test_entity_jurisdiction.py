@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import importlib.util
 import uuid
+from datetime import date
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
@@ -165,9 +166,16 @@ async def test_update_passes_the_new_fields_through_and_obeys_country(
         created_by=owner_id,
         is_active=True,
     )
-    result = MagicMock()
-    result.scalar_one_or_none.return_value = entity
-    mock_db.execute = AsyncMock(return_value=result)
+    def _execute(stmt, *args, **kwargs):
+        result = MagicMock()
+        if "fiscal_year_closes" in str(stmt):
+            # Slice 2 guard: no close row exists, so the change is allowed.
+            result.scalar_one_or_none.return_value = None
+        else:
+            result.scalar_one_or_none.return_value = entity
+        return result
+
+    mock_db.execute = AsyncMock(side_effect=_execute)
 
     # F63-3: a jurisdiction move is only valid with the whole new profile —
     # the effective-value check (below) refuses a half-moved entity.
@@ -312,6 +320,86 @@ async def test_patch_of_a_valid_uk_legal_type_still_passes(
 def test_patch_with_an_impossible_fiscal_year_is_refused() -> None:
     with pytest.raises(ValidationError):
         EntityUpdate(fiscal_year_start="99-99")
+
+
+# ---------------------------------------------------------------------------
+# Slice 2 — legal-type-aware defaults and accounting_reference_date
+# ---------------------------------------------------------------------------
+
+
+def test_limited_company_defaults_to_ct_year_1_april() -> None:
+    data = EntityCreate(name="Acme Holdings Ltd")
+    assert data.legal_type == "limited_company"
+    assert data.fiscal_year_start == "04-01"
+
+
+def test_limited_company_with_ard_defaults_to_day_after_ard() -> None:
+    data = EntityCreate(
+        name="Acme Holdings Ltd",
+        accounting_reference_date=date(2026, 6, 30),
+    )
+    assert data.fiscal_year_start == "07-01"
+    assert data.accounting_reference_date == date(2026, 6, 30)
+
+
+@pytest.mark.parametrize("legal_type", ["sole_trader", "partnership"])
+def test_sole_trader_and_partnership_default_to_uk_tax_year(legal_type: str) -> None:
+    data = EntityCreate(name="Acme Trade", legal_type=legal_type)
+    assert data.fiscal_year_start == "04-06"
+
+
+def test_explicit_fiscal_year_start_is_preserved() -> None:
+    data = EntityCreate(
+        name="Acme Holdings Ltd",
+        legal_type="limited_company",
+        fiscal_year_start="01-01",
+    )
+    assert data.fiscal_year_start == "01-01"
+
+
+def test_accounting_reference_date_round_trips_through_response() -> None:
+    ard = date(2026, 6, 30)
+    entity = Entity(
+        id=uuid.uuid4(),
+        name="Acme Holdings Ltd",
+        legal_type="limited_company",
+        framework="uk-gaap",
+        fiscal_year_start="07-01",
+        accounting_reference_date=ard,
+        vat_registered=False,
+        currency="GBP",
+        jurisdiction="GB",
+        tax_system="vat",
+        accounting_basis="accrual",
+        ledger_name="entity-acme",
+        country="United Kingdom",
+        created_by=uuid.uuid4(),
+        is_active=True,
+        created_at=NOW,
+        updated_at=NOW,
+    )
+    response = EntityResponse.model_validate(entity)
+    assert response.accounting_reference_date == ard
+
+
+async def test_create_and_update_carry_accounting_reference_date(
+    mock_db: AsyncMock, owner_id: uuid.UUID
+) -> None:
+    ard = date(2026, 6, 30)
+    data = EntityCreate(name="Acme Holdings Ltd", accounting_reference_date=ard)
+    created = await EntityService.create_entity(
+        mock_db, data, created_by=owner_id
+    )
+    assert created.accounting_reference_date == ard
+
+    updated_ard = date(2027, 3, 31)
+    result = MagicMock()
+    result.scalar_one_or_none.return_value = created
+    mock_db.execute = AsyncMock(return_value=result)
+    updated = await EntityService.update_entity(
+        mock_db, created.id, EntityUpdate(accounting_reference_date=updated_ard)
+    )
+    assert updated.accounting_reference_date == updated_ard
 
 
 # ---------------------------------------------------------------------------

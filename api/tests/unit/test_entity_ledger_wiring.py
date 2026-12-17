@@ -179,6 +179,11 @@ async def test_approve_entry_resolves_entity_ledger_for_post_and_parity(
     draft.entity_id = ENTITY_ID
     entity = make_entity("entity-abc123")
     db = AsyncMock()
+    db.get = AsyncMock(
+        side_effect=lambda model, ident, **kw: (
+            draft if model is Transaction else None
+        )
+    )
     db.execute.side_effect = [
         _result(scalar=draft),  # post_transaction load
         _result(scalar=None),  # _generate_je_reference
@@ -287,6 +292,11 @@ async def test_approve_entry_never_consults_get_active_ledger(
     draft.entity_id = ENTITY_ID
     entity = make_entity("entity-abc123")
     db = AsyncMock()
+    db.get = AsyncMock(
+        side_effect=lambda model, ident, **kw: (
+            draft if model is Transaction else None
+        )
+    )
     db.execute.side_effect = [
         _result(scalar=draft),
         _result(scalar=None),

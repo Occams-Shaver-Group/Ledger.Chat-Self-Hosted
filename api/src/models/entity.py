@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import uuid
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from typing import Optional
 
 from sqlalchemy import (
     CHAR,
     Boolean,
     CheckConstraint,
+    Date,
     DateTime,
     ForeignKey,
     Index,
@@ -74,6 +75,14 @@ class Entity(Base):
         default="04-06",
         server_default=text("'04-06'"),
         comment="Fiscal year start as MM-DD",
+    )
+    accounting_reference_date: Mapped[Optional[date]] = mapped_column(
+        Date,
+        nullable=True,
+        comment=(
+            "Reference date anchoring year-end accounting periods "
+            "(e.g. incorporation or first period date)"
+        ),
     )
     vat_registered: Mapped[bool] = mapped_column(
         Boolean,

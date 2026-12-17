@@ -192,7 +192,7 @@ def test_the_model_declares_reversed_by_as_a_nullable_user_fk() -> None:
     assert {fk.target_fullname for fk in column.foreign_keys} == {"users.id"}
 
 
-def test_the_migration_head_is_061_and_follows_the_approver_migration() -> None:
+def test_the_migration_head_is_062_and_follows_the_approver_migration() -> None:
     from alembic.config import Config
     from alembic.script import ScriptDirectory
 
@@ -201,9 +201,12 @@ def test_the_migration_head_is_061_and_follows_the_approver_migration() -> None:
     config.set_main_option("script_location", str(api_root / "alembic"))
     scripts = ScriptDirectory.from_config(config)
 
-    assert scripts.get_heads() == ["061"]
-    head = scripts.get_revision("061")
-    assert head.down_revision == "060"
-    # The settlement migration remains this head's parent.
+    assert scripts.get_heads() == ["062"]
+    head = scripts.get_revision("062")
+    assert head.down_revision == "061"
+    # The approval-payload migration remains this head's parent.
+    revision = scripts.get_revision("061")
+    assert revision.down_revision == "060"
+    # The settlement migration remains in the chain.
     revision = scripts.get_revision("060")
     assert revision.down_revision == "059"

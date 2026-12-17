@@ -152,6 +152,7 @@ _SQLITE_SCHEMA = [
         legal_type VARCHAR(30) NOT NULL DEFAULT 'limited_company',
         framework VARCHAR(20) NOT NULL DEFAULT 'uk-gaap',
         fiscal_year_start VARCHAR(5) NOT NULL DEFAULT '04-06',
+        accounting_reference_date DATE,
         vat_registered BOOLEAN NOT NULL DEFAULT 0,
         vat_number VARCHAR(20),
         vat_scheme VARCHAR(10),

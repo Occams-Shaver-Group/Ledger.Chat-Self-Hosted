@@ -404,6 +404,11 @@ async def test_approve_entry_uses_tx_entity_ledger_and_scoped_parity(
     entity = make_entity(ledger_name="entity-acme123")
     draft = make_draft(entity_id=entity.id)
     db = AsyncMock()
+    db.get = AsyncMock(
+        side_effect=lambda model, ident, **kw: (
+            draft if model is Transaction else None
+        )
+    )
     db.execute.side_effect = [
         make_result(scalar=draft),  # post_transaction load
         make_result(scalar=None),  # _generate_je_reference
@@ -446,6 +451,11 @@ async def test_approve_entry_explicit_entity_id_overrides_parity_scope(
     # scope is now a 403 (review finding 5).
     draft = make_draft(entity_id=ENTITY_B)
     db = AsyncMock()
+    db.get = AsyncMock(
+        side_effect=lambda model, ident, **kw: (
+            draft if model is Transaction else None
+        )
+    )
     db.execute.side_effect = [
         make_result(scalar=draft),
         make_result(scalar=None),
@@ -1053,6 +1063,11 @@ async def test_approve_entry_unknown_entity_raises(monkeypatch) -> None:
     ghost_id = uuid.uuid4()
     draft = make_draft(entity_id=ghost_id)
     db = AsyncMock()
+    db.get = AsyncMock(
+        side_effect=lambda model, ident, **kw: (
+            draft if model is Transaction else None
+        )
+    )
     db.execute.side_effect = [
         make_result(scalar=draft),
         make_result(scalar=None),

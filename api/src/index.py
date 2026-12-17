@@ -51,6 +51,7 @@ from src.services.ledger_outbox import LedgerOutboxService
 from src.services import llm_vault
 from src.services.egress_policy import validate_llm_endpoint
 from src.services.llm_config import InvalidLLMConfig, get_api_url
+from src.services.period_lock_service import PeriodClosedError
 from src.services.tax_jurisdiction_seed import seed_tax_jurisdictions_safely
 from src.scheduler.service import (
     run_forever as run_scheduled_reports,
@@ -152,6 +153,26 @@ async def invalid_llm_config_handler(request, exc: InvalidLLMConfig) -> JSONResp
     names the rule, never the deployment's current provider or key.
     """
     return JSONResponse(status_code=422, content={"detail": str(exc)})
+
+
+@app.exception_handler(PeriodClosedError)
+async def period_closed_handler(request, exc: PeriodClosedError) -> JSONResponse:
+    """A posting refused by the year-end period lock is a 409 conflict.
+
+    Every route door that posts or reverses through ``TransactionService``
+    raises :class:`PeriodClosedError`; this handler preserves the typed
+    ``period_closed`` detail contract (including the ISO date locked through).
+    """
+    return JSONResponse(
+        status_code=409,
+        content={
+            "detail": {
+                "type": "period_closed",
+                "message": exc.message,
+                "locked_through": exc.locked_through.isoformat(),
+            }
+        },
+    )
 
 
 # ---- CORS ------------------------------------------------------------------
