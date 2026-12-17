@@ -22,7 +22,7 @@ import sys
 import time
 from collections import OrderedDict, deque
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 from contextvars import ContextVar
 
 import httpx
@@ -2456,6 +2456,218 @@ async def invoice_pdf(invoice_id: str):
         media_type=resp.headers.get("content-type", "application/pdf"),
         headers=content_headers,
     )
+
+
+# ---------------------------------------------------------------------------
+# Year end (Slice 7) — periods, close lifecycle, accounts pack and filing
+# periods.  Every route forwards with the CALLER's session token (never the
+# owner service account and never a token in the response): the API enforces
+# owner/admin/accountant roles and returns the typed errors the UI renders.
+# Status and JSON pass through untouched, including 409 approval_required,
+# 409 close_blocked, 404 pack_not_built and 422 validation errors.  The
+# sandbox is read-only here, exactly like the other administration writes:
+# writes are refused locally and never reach the API.  Pack file bytes are
+# streamed with the upstream Content-Type and Content-Disposition.
+# ---------------------------------------------------------------------------
+
+
+@app.get("/api/year-end/periods")
+async def list_year_end_periods(request: Request):
+    """GET → /api/v1/year-end/periods (query string forwarded, incl. entity_id)."""
+    url = f"{API_BASE_URL}/api/v1/year-end/periods"
+    headers = await _admin_auth_headers()
+    try:
+        client = _get_upstream_client()
+        resp = await client.get(
+            url, headers=headers, params=dict(request.query_params)
+        )
+    except httpx.HTTPError as exc:
+        return _admin_unreachable(exc)
+    return _admin_passthrough(resp)
+
+
+@app.post("/api/year-end/periods")
+async def open_year_end_period(data: dict, request: Request):
+    """POST → /api/v1/year-end/periods (body: entity_id, year_ending)."""
+    if _sandbox_mode():
+        return _sandbox_read_only()
+    url = f"{API_BASE_URL}/api/v1/year-end/periods"
+    headers = await _admin_auth_headers()
+    try:
+        client = _get_upstream_client()
+        resp = await client.post(
+            url,
+            headers=headers,
+            params=dict(request.query_params),
+            json=dict(data or {}),
+        )
+    except httpx.HTTPError as exc:
+        return _admin_unreachable(exc)
+    return _admin_passthrough(resp)
+
+
+@app.post("/api/year-end/periods/{close_id}/review")
+async def review_year_end_period(close_id: str, request: Request):
+    """POST → /api/v1/year-end/periods/{id}/review (checklist result)."""
+    if _sandbox_mode():
+        return _sandbox_read_only()
+    url = f"{API_BASE_URL}/api/v1/year-end/periods/{close_id}/review"
+    headers = await _admin_auth_headers()
+    try:
+        client = _get_upstream_client()
+        resp = await client.post(
+            url, headers=headers, params=dict(request.query_params)
+        )
+    except httpx.HTTPError as exc:
+        return _admin_unreachable(exc)
+    return _admin_passthrough(resp)
+
+
+@app.post("/api/year-end/periods/{close_id}/close")
+async def close_year_end_period(close_id: str, request: Request):
+    """POST → /api/v1/year-end/periods/{id}/close.
+
+    A dual-approval policy answers 409 ``detail.type == "approval_required"``
+    with the request id; the UI keeps the dialog open and a second owner or
+    admin calls this same route again to approve and close.
+    """
+    if _sandbox_mode():
+        return _sandbox_read_only()
+    url = f"{API_BASE_URL}/api/v1/year-end/periods/{close_id}/close"
+    headers = await _admin_auth_headers()
+    try:
+        client = _get_upstream_client()
+        resp = await client.post(
+            url, headers=headers, params=dict(request.query_params)
+        )
+    except httpx.HTTPError as exc:
+        return _admin_unreachable(exc)
+    return _admin_passthrough(resp)
+
+
+@app.post("/api/year-end/periods/{close_id}/reopen")
+async def reopen_year_end_period(close_id: str, data: dict, request: Request):
+    """POST → /api/v1/year-end/periods/{id}/reopen (body: reason)."""
+    if _sandbox_mode():
+        return _sandbox_read_only()
+    url = f"{API_BASE_URL}/api/v1/year-end/periods/{close_id}/reopen"
+    headers = await _admin_auth_headers()
+    try:
+        client = _get_upstream_client()
+        resp = await client.post(
+            url,
+            headers=headers,
+            params=dict(request.query_params),
+            json=dict(data or {}),
+        )
+    except httpx.HTTPError as exc:
+        return _admin_unreachable(exc)
+    return _admin_passthrough(resp)
+
+
+@app.get("/api/year-end/periods/{close_id}/pack")
+async def get_year_end_pack_metadata(close_id: str, request: Request):
+    """GET → /api/v1/year-end/periods/{id}/pack (metadata; 404 pack_not_built)."""
+    url = f"{API_BASE_URL}/api/v1/year-end/periods/{close_id}/pack"
+    headers = await _admin_auth_headers()
+    try:
+        client = _get_upstream_client()
+        resp = await client.get(
+            url, headers=headers, params=dict(request.query_params)
+        )
+    except httpx.HTTPError as exc:
+        return _admin_unreachable(exc)
+    return _admin_passthrough(resp)
+
+
+@app.get("/api/year-end/periods/{close_id}/pack/{filename}")
+async def download_year_end_pack_file(close_id: str, filename: str):
+    """GET → /api/v1/year-end/periods/{id}/pack/{filename} (bytes).
+
+    A 200 streams the stored file with the upstream Content-Type and
+    Content-Disposition; error statuses (404 pack_file_not_found, 403, 422)
+    stay JSON and pass through untouched.  No upstream headers beyond the
+    download framing are copied, so nothing sensitive can leak.
+    """
+    encoded = quote(filename, safe="")
+    url = f"{API_BASE_URL}/api/v1/year-end/periods/{close_id}/pack/{encoded}"
+    headers = await _admin_auth_headers()
+    try:
+        client = _get_upstream_client()
+        resp = await client.get(url, headers=headers)
+    except httpx.HTTPError as exc:
+        return _admin_unreachable(exc)
+    if resp.status_code != 200:
+        return _admin_passthrough(resp)
+    disposition = resp.headers.get("content-disposition")
+    if not disposition:
+        safe_name = filename.replace('"', "")
+        disposition = f'attachment; filename="{safe_name}"'
+    return Response(
+        content=resp.content,
+        media_type=resp.headers.get("content-type", "application/octet-stream"),
+        headers={"Content-Disposition": disposition},
+    )
+
+
+@app.get("/api/entities/{entity_id}/filing-periods")
+async def list_filing_periods(entity_id: str, request: Request):
+    """GET → /api/v1/entities/{entity_id}/filing-periods."""
+    url = f"{API_BASE_URL}/api/v1/entities/{entity_id}/filing-periods"
+    headers = await _admin_auth_headers()
+    try:
+        client = _get_upstream_client()
+        resp = await client.get(
+            url, headers=headers, params=dict(request.query_params)
+        )
+    except httpx.HTTPError as exc:
+        return _admin_unreachable(exc)
+    return _admin_passthrough(resp)
+
+
+@app.post("/api/entities/{entity_id}/filing-periods")
+async def create_filing_period(entity_id: str, data: dict, request: Request):
+    """POST → /api/v1/entities/{entity_id}/filing-periods."""
+    if _sandbox_mode():
+        return _sandbox_read_only()
+    url = f"{API_BASE_URL}/api/v1/entities/{entity_id}/filing-periods"
+    headers = await _admin_auth_headers()
+    try:
+        client = _get_upstream_client()
+        resp = await client.post(
+            url,
+            headers=headers,
+            params=dict(request.query_params),
+            json=dict(data or {}),
+        )
+    except httpx.HTTPError as exc:
+        return _admin_unreachable(exc)
+    return _admin_passthrough(resp)
+
+
+@app.patch("/api/entities/{entity_id}/filing-periods/{filing_period_id}")
+async def update_filing_period(
+    entity_id: str, filing_period_id: str, data: dict, request: Request
+):
+    """PATCH → /api/v1/entities/{entity_id}/filing-periods/{id}."""
+    if _sandbox_mode():
+        return _sandbox_read_only()
+    url = (
+        f"{API_BASE_URL}/api/v1/entities/{entity_id}/filing-periods/"
+        f"{filing_period_id}"
+    )
+    headers = await _admin_auth_headers()
+    try:
+        client = _get_upstream_client()
+        resp = await client.patch(
+            url,
+            headers=headers,
+            params=dict(request.query_params),
+            json=dict(data or {}),
+        )
+    except httpx.HTTPError as exc:
+        return _admin_unreachable(exc)
+    return _admin_passthrough(resp)
 
 
 # ---------------------------------------------------------------------------
