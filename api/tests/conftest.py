@@ -16,6 +16,30 @@ os.environ["DATABASE_URL"] = "postgresql+asyncpg://test:test@localhost:5432/test
 # remember a turn.
 os.environ.setdefault("MEMORY_BACKEND", "none")
 
+# These route/integration tests assert the orchestrator's own behaviour and
+# predate the F66 chat gate. The gate has its own tests (test_chat_gate_service,
+# test_egress_policy); here air-gap mode is the supported switch that sends every
+# message down the existing transaction path without a JEV call.
+_AIR_GAPPED_MODULES = frozenset(
+    {
+        "tests/test_orchestrator_routes.py",
+        "tests/test_orchestrator_duplicate_document.py",
+        "tests/test_orchestrator_document_link.py",
+        "tests/integration/test_f57_chat_sale_invoice.py",
+        "tests/integration/test_f58_invoice_draft_edit.py",
+        "tests/integration/test_orchestrator_e2e.py",
+        "tests/unit/test_multi_entity_scope.py",
+    }
+)
+
+
+@pytest.fixture(autouse=True)
+def _air_gapped_gate(request, monkeypatch):
+    relative = request.node.path.relative_to(request.config.rootpath).as_posix()
+    if relative in _AIR_GAPPED_MODULES:
+        monkeypatch.setenv("DISABLE_EXTERNAL_EGRESS", "true")
+
+
 from src.models.account import Account
 
 NOW = datetime(2026, 6, 27, 12, 0, 0, tzinfo=timezone.utc)

@@ -1167,7 +1167,8 @@
         description: Alias for scope; accepted when the caller says 'reason' instead
       payload_hash:
         type: string
-        description: SHA-256 of the exact opening TB, items, schedules and freeze proof the approver signed (64 lowercase hex)
+        description: SHA-256 of the exact opening TB, items, schedules and freeze proof the approver signed
+          (64 lowercase hex)
       entity_id:
         type: string
         format: uuid

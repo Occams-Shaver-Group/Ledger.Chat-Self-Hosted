@@ -26,4 +26,4 @@ env/
 Thumbs.db
 
 # Docker
-data/
+/data/

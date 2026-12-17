@@ -276,6 +276,7 @@ def test_the_agent_environment_excludes_every_host_secret(monkeypatch) -> None:
 
 def test_the_agent_home_is_the_per_attempt_state_directory(monkeypatch) -> None:
     monkeypatch.setenv("HOME", "/home/worker")
+    monkeypatch.setattr(worker, "bwrap_usable", lambda: True)
     captured: dict = {}
 
     def fake_run(cmd, *, cwd=None, timeout=None, env=None):
@@ -293,6 +294,7 @@ def test_the_agent_home_is_the_per_attempt_state_directory(monkeypatch) -> None:
 
 def test_run_agent_uses_the_scrubbed_env_and_least_privilege_flags(monkeypatch) -> None:
     monkeypatch.setenv("BUGFIX_PUSH_KEY", "deploy-key")
+    monkeypatch.setattr(worker, "bwrap_usable", lambda: True)
     captured: dict = {}
 
     def fake_run(cmd, *, cwd=None, timeout=None, env=None):
@@ -316,6 +318,7 @@ def test_run_agent_uses_the_scrubbed_env_and_least_privilege_flags(monkeypatch) 
 
 
 def test_the_agent_state_directory_is_disposable(monkeypatch) -> None:
+    monkeypatch.setattr(worker, "bwrap_usable", lambda: True)
     seen: dict = {}
 
     def fake_run(cmd, *, cwd=None, timeout=None, env=None):
