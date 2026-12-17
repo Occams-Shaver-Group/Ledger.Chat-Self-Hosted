@@ -991,17 +991,23 @@ async def test_zero_activity_close_and_reopen(db) -> None:
     )
     assert tx_count == 0
     assert await _count_close_journals(db, seed.entity.id) == 0
-    assert closed.pack_manifest is None
-    pack_file_count = int(
+    assert closed.pack_manifest is not None
+    assert closed.pack_manifest["prior_close"] is None
+    pack_filenames = set(
         (
             await db.execute(
-                select(func.count())
-                .select_from(YearEndPackFile)
-                .where(YearEndPackFile.close_id == closed.id)
+                select(YearEndPackFile.filename).where(
+                    YearEndPackFile.close_id == closed.id
+                )
             )
-        ).scalar_one()
+        )
+        .scalars()
+        .all()
     )
-    assert pack_file_count == 0
+    assert "00-README.txt" in pack_filenames
+    assert "01-trial-balance.csv" in pack_filenames
+    assert "manifest.json" in pack_filenames
+    assert "accounts-pack.zip" in pack_filenames
 
     approval = await _fresh_request(db, closed.approval_request_id)
     assert approval.status == "approved"
