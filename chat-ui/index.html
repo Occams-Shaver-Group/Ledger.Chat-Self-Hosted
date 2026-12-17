@@ -848,6 +848,167 @@
     .reports-pane { border-left:none; border-top:1px solid var(--border); max-height:40vh; }
     .topbar { padding:0 12px; gap:10px; }
   }
+
+  /* ── Slice 7: right-column tabs + Year end pane ──
+     The Reports/Year end panes share one column so the four-column layout
+     keeps its width; one tab bar switches them. Scoped styles only. */
+  .right-stack {
+    width:26%; flex:none; min-width:0; display:flex; flex-direction:column;
+    background:var(--topbar-bg); border-left:1px solid var(--border);
+  }
+  .right-stack .reports-pane {
+    width:100%; flex:1; min-height:0; border-left:none;
+  }
+  .right-tabs {
+    flex:none; display:flex; gap:4px; padding:8px 12px;
+    border-bottom:1px solid var(--border); background:var(--topbar-bg);
+  }
+  .right-tab {
+    flex:1; background:transparent; color:var(--text-dim3);
+    border:1px solid transparent; border-radius:7px; padding:6px 8px;
+    font-family:inherit; font-size:11.5px; font-weight:600; cursor:pointer;
+  }
+  .right-tab:hover { color:var(--text); border-color:var(--border4); }
+  .right-tab:focus-visible { outline:2px solid var(--accent); outline-offset:1px; }
+  .right-tab[aria-selected="true"] {
+    color:var(--accent); background:var(--accent-tint);
+    border-color:var(--accent-border);
+  }
+  .year-end-pane { display:none; }
+  .right-stack.year-end-active #reports-pane { display:none; }
+  .right-stack.year-end-active .year-end-pane { display:flex; }
+  .year-end-pane .pane-avatar {
+    background:var(--accent-tint2); border:1px solid var(--accent-border);
+    color:var(--accent); font-family:var(--mono); font-size:10px;
+    font-weight:700; letter-spacing:.02em;
+  }
+  .year-end-body {
+    flex:1; overflow-y:auto; padding:12px 14px 18px;
+    display:flex; flex-direction:column; gap:12px; min-height:0;
+  }
+  .ye-section {
+    border:1px solid var(--border2); border-radius:10px;
+    background:var(--surface2); padding:11px 12px;
+    display:flex; flex-direction:column; gap:8px;
+  }
+  .ye-section-title {
+    font-size:10.5px; text-transform:uppercase; letter-spacing:.07em;
+    color:var(--text-dim3); font-weight:700; margin:0;
+  }
+  .ye-help { font-size:11px; color:var(--text-dim3); line-height:1.45; }
+  .ye-label {
+    font-size:10.5px; color:var(--text-dim3); display:block;
+    margin-bottom:3px; text-transform:uppercase; letter-spacing:.05em;
+  }
+  .ye-row { display:flex; gap:8px; align-items:flex-end; flex-wrap:wrap; }
+  .ye-row > div { flex:1; min-width:0; }
+  .ye-actions { display:flex; gap:6px; flex-wrap:wrap; }
+  .ye-actions .modal-btn-primary,
+  .ye-actions .modal-btn-secondary,
+  .ye-actions .modal-btn-danger {
+    flex:0 1 auto; padding:7px 10px; font-size:11.5px; width:auto;
+  }
+  .ye-actions button:disabled,
+  .ye-actions a.disabled { opacity:.45; cursor:not-allowed; pointer-events:none; }
+  .year-end-pane button:focus-visible,
+  .year-end-pane a:focus-visible,
+  .year-end-pane input:focus-visible,
+  .year-end-pane select:focus-visible,
+  .year-end-pane textarea:focus-visible {
+    outline:2px solid var(--accent); outline-offset:1px;
+  }
+  .ye-chip {
+    display:inline-block; font-size:10px; font-weight:700;
+    text-transform:uppercase; letter-spacing:.05em; padding:2px 7px;
+    border-radius:999px; border:1px solid var(--border4); color:var(--text2);
+    white-space:nowrap;
+  }
+  .ye-chip.open { color:var(--blue); border-color:#27456f; }
+  .ye-chip.review { color:var(--amber); border-color:#5a4321; }
+  .ye-chip.closing { color:var(--amber); border-color:#5a4321; }
+  .ye-chip.closed { color:var(--green); border-color:#23583f; }
+  .ye-chip.reopened { color:var(--red); border-color:#5a2b2b; }
+  .ye-list { display:flex; flex-direction:column; gap:6px; }
+  .ye-item {
+    background:var(--surface); border:1px solid var(--border4);
+    border-radius:8px; padding:8px 9px;
+    display:flex; flex-direction:column; gap:4px;
+  }
+  .ye-item-head {
+    display:flex; justify-content:space-between; gap:8px;
+    align-items:center; flex-wrap:wrap;
+  }
+  .ye-item-title { font-size:12px; font-weight:600; color:var(--text); }
+  .ye-meta {
+    font-size:10.5px; color:var(--text-dim3); line-height:1.4;
+    font-family:var(--mono); overflow-wrap:anywhere;
+  }
+  .ye-hash {
+    font-family:var(--mono); font-size:10px; color:var(--text-dim4);
+    overflow-wrap:anywhere;
+  }
+  .ye-num { font-family:var(--mono); font-variant-numeric:tabular-nums; }
+  .ye-empty { font-size:11.5px; color:var(--text-dim4); line-height:1.45; }
+  .ye-error { color:var(--red); font-size:11.5px; line-height:1.45; }
+  .ye-ok { color:var(--green); font-size:11.5px; line-height:1.45; }
+  .ye-warn { color:var(--amber); font-size:11.5px; line-height:1.45; }
+  .ye-banner-superseded {
+    border:1px solid #5a2b2b; background:#2a1717; color:#f0b0b0;
+    border-radius:8px; padding:8px 10px; font-size:11.5px; line-height:1.45;
+  }
+  .ye-check {
+    font-size:11.5px; line-height:1.45; padding:5px 7px;
+    border-radius:6px; border:1px solid var(--border4);
+    background:var(--surface); overflow-wrap:anywhere;
+  }
+  .ye-check.blocking { border-color:#5a2b2b; color:#f0b0b0; }
+  .ye-check.warning { border-color:#5a4321; color:var(--amber); }
+  .ye-check.passed { color:var(--text-dim3); }
+  .ye-download {
+    display:inline-block; text-decoration:none; padding:5px 9px;
+    border-radius:7px; font-size:11px; font-weight:600;
+    background:var(--surface3); color:var(--text2);
+    border:1px solid var(--border4); font-family:inherit; cursor:pointer;
+  }
+  .ye-download:hover { border-color:var(--accent); color:var(--accent); }
+  .ye-modal-preview {
+    display:flex; flex-direction:column; gap:4px;
+    border:1px solid var(--border2); border-radius:9px;
+    background:var(--surface2); padding:10px 12px; margin-bottom:10px;
+  }
+  .ye-textarea {
+    width:100%; min-height:78px; resize:vertical;
+    background:var(--bg); border:1px solid var(--border4); color:var(--text);
+    border-radius:8px; padding:8px 10px; font-family:inherit; font-size:12.5px;
+  }
+  .ye-textarea:focus { outline:none; border-color:var(--accent); }
+  .ye-modal-note { font-size:11px; color:var(--text-dim3); line-height:1.45; margin:6px 0 10px; }
+  .ye-typed-confirm { font-family:var(--mono); }
+
+  @media (max-width:900px) {
+    .right-stack {
+      width:100%; flex:none; max-height:40vh;
+      border-left:none; border-top:1px solid var(--border);
+    }
+    .right-stack .reports-pane { max-height:none; border-top:none; flex:1; }
+  }
+  @media (max-width:600px) {
+    .ye-row { flex-direction:column; align-items:stretch; }
+    .ye-row > div { width:100%; }
+    .ye-actions .modal-btn-primary,
+    .ye-actions .modal-btn-secondary,
+    .ye-actions .modal-btn-danger { flex:1 1 auto; }
+    .right-tabs { padding:7px 10px; }
+  }
+  @media print {
+    .right-stack {
+      display:block !important; width:100% !important; max-height:none !important;
+      border:0 !important; background:#fff !important;
+    }
+    .right-tabs, .year-end-pane { display:none !important; }
+    .right-stack.year-end-active #reports-pane { display:block !important; }
+    .right-stack .reports-pane { border:0 !important; max-height:none !important; }
+  }
 </style>
 <script src="/vendor/html2canvas.min.js" defer></script>
 </head>
@@ -1162,8 +1323,19 @@
       </div>
     </div>
 
-    <!-- ── RIGHT: FORMANCING REPORTS (F10) ── -->
-    <div class="reports-pane" id="reports-pane">
+    <!-- ── RIGHT: REPORTS / YEAR END (Slice 7 shares one column) ── -->
+    <div class="right-stack" id="right-stack">
+      <div class="right-tabs" role="tablist" aria-label="Reports and year end">
+        <button class="right-tab" id="tab-reports" type="button" role="tab"
+                aria-selected="true" aria-controls="reports-pane"
+                onclick="showRightPane('reports')">Reports</button>
+        <button class="right-tab" id="tab-year-end" type="button" role="tab"
+                aria-selected="false" aria-controls="year-end-pane"
+                onclick="showRightPane('year-end')">Year end</button>
+      </div>
+
+    <!-- ── FORMANCING REPORTS (F10) ── -->
+    <div class="reports-pane" id="reports-pane" role="tabpanel" aria-labelledby="tab-reports">
       <div class="pane-header">
         <div class="pane-avatar">📊</div>
         <div>
@@ -1208,6 +1380,179 @@
         <div class="report-empty">Pick a report and fetch it — amounts come straight from the Formance ledger.</div>
       </div>
       <div class="report-crosscheck collapse-target" id="report-crosscheck"></div>
+    </div>
+
+    <!-- ═══════════ YEAR END PANE (Slice 7) ═══════════
+         Period review/close/reopen, ARD and filing periods, pack download.
+         Every server value is escaped before it reaches the DOM. -->
+    <div class="reports-pane year-end-pane" id="year-end-pane" role="tabpanel" aria-labelledby="tab-year-end">
+      <div class="pane-header">
+        <div class="pane-avatar" aria-hidden="true">YE</div>
+        <div>
+          <div class="pane-header-title">Year end</div>
+          <div class="pane-header-sub">Review, close, pack and filing periods</div>
+        </div>
+        <button class="pane-toggle-btn" aria-expanded="true" title="Hide year end" data-pane-noun="the year end pane"
+                onclick="togglePaneCollapse('year-end-pane')">▾</button>
+      </div>
+
+      <div class="year-end-body sb collapse-target" id="year-end-body">
+        <div class="ye-section" id="ye-entity-section">
+          <h3 class="ye-section-title">Company and accounting year</h3>
+          <div class="ye-empty" id="ye-entity-empty">Select a company to manage its year end.</div>
+          <div id="ye-entity-controls" style="display:none;flex-direction:column;gap:8px">
+            <div class="detail-row">
+              <span class="detail-key">Legal type</span>
+              <span class="detail-val" id="ye-legal-type">—</span>
+            </div>
+            <div class="ye-help" id="ye-entity-help"></div>
+            <div class="ye-help" id="ye-fiscal-start"></div>
+            <div id="ye-ard-row" style="display:none">
+              <label class="ye-label" for="ye-ard-input">Accounting reference date (ARD)</label>
+              <div class="ye-row">
+                <div><input class="admin-input" id="ye-ard-input" type="date" /></div>
+                <div style="flex:0 1 auto">
+                  <button class="modal-btn-primary" id="ye-ard-save" type="button" onclick="yeSaveArd()">Save ARD</button>
+                </div>
+              </div>
+              <div class="ye-help">The accounting year starts the day after the ARD. Changing it is refused once a fiscal-year close exists.</div>
+            </div>
+            <div class="ye-error" id="ye-entity-error" role="alert" aria-live="polite"></div>
+            <div class="ye-ok" id="ye-entity-status" role="status" aria-live="polite"></div>
+          </div>
+        </div>
+
+        <div class="ye-section" id="ye-period-section">
+          <h3 class="ye-section-title">Accounting year period</h3>
+          <div class="ye-row">
+            <div>
+              <label class="ye-label" for="ye-year-ending">Year ending</label>
+              <input class="admin-input" id="ye-year-ending" type="date"
+                     onchange="yeRenderAccountingHint()" oninput="yeRenderAccountingHint()" />
+            </div>
+            <div style="flex:0 1 auto">
+              <button class="modal-btn-primary" id="ye-open-period-btn" type="button" onclick="yeOpenPeriod()">Open period</button>
+            </div>
+          </div>
+          <div class="ye-help" id="ye-accounting-hint"></div>
+          <div class="ye-error" id="ye-period-error" role="alert" aria-live="polite"></div>
+          <div class="ye-ok" id="ye-period-status" role="status" aria-live="polite"></div>
+          <div>
+            <label class="ye-label" for="ye-period-select">Period</label>
+            <select class="admin-select" id="ye-period-select" onchange="yeOnPeriodSelect(this.value)"></select>
+          </div>
+          <div class="ye-empty" id="ye-period-empty">Loading periods…</div>
+          <div id="ye-period-details" style="display:none;flex-direction:column;gap:6px">
+            <div class="ye-item-head">
+              <span class="ye-item-title" id="ye-period-title">—</span>
+              <span class="ye-chip" id="ye-status-chip">—</span>
+            </div>
+            <div class="detail-row">
+              <span class="detail-key">Period</span>
+              <span class="detail-val ye-num" id="ye-period-dates">—</span>
+            </div>
+            <div class="detail-row" id="ye-closed-row" style="display:none">
+              <span class="detail-key">Closed</span>
+              <span class="detail-val ye-num" id="ye-closed-at">—</span>
+            </div>
+            <div class="detail-row" id="ye-reopened-row" style="display:none">
+              <span class="detail-key">Reopened</span>
+              <span class="detail-val" id="ye-reopened-info">—</span>
+            </div>
+            <div class="detail-row" id="ye-approval-row" style="display:none">
+              <span class="detail-key">Approval</span>
+              <span class="detail-val ye-num" id="ye-approval-state">—</span>
+            </div>
+            <div class="detail-row" id="ye-net-profit-row" style="display:none">
+              <span class="detail-key">Net profit</span>
+              <span class="detail-val ye-num" id="ye-net-profit">—</span>
+            </div>
+            <div class="ye-help" id="ye-period-lock"></div>
+            <div class="ye-actions">
+              <button class="modal-btn-secondary" id="ye-review-btn" type="button" onclick="yeReviewYear()">Review year</button>
+              <button class="modal-btn-primary" id="ye-close-btn" type="button" onclick="yeOpenCloseModal()">Close year</button>
+              <button class="modal-btn-danger" id="ye-reopen-btn" type="button" onclick="yeOpenReopenModal()">Reopen year</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="ye-section" id="ye-review-section">
+          <h3 class="ye-section-title">Review checklist</h3>
+          <div class="ye-error" id="ye-review-error" role="alert" aria-live="polite"></div>
+          <div class="ye-empty" id="ye-review-empty">Run "Review year" to check this period before closing.</div>
+          <div id="ye-review-result" style="display:none;flex-direction:column;gap:6px"></div>
+        </div>
+
+        <div class="ye-section" id="ye-pack-section">
+          <div class="ye-item-head">
+            <h3 class="ye-section-title">Accounts pack</h3>
+            <button class="modal-btn-secondary" id="ye-pack-btn" type="button" onclick="yeLoadPack()"
+                    style="flex:0 1 auto;padding:5px 9px;font-size:11px">Download pack</button>
+          </div>
+          <div class="ye-banner-superseded" id="ye-pack-superseded" style="display:none" role="status"></div>
+          <div class="ye-meta" id="ye-pack-version"></div>
+          <div class="ye-error" id="ye-pack-error" role="alert" aria-live="polite"></div>
+          <div class="ye-empty" id="ye-pack-status">Close the year to build the accounts pack.</div>
+          <div class="ye-actions" id="ye-pack-zip-row" style="display:none">
+            <a class="ye-download" id="ye-pack-zip" href="#" download>Download ZIP</a>
+          </div>
+          <div class="ye-list" id="ye-pack-files"></div>
+        </div>
+
+        <div class="ye-section" id="ye-filing-section">
+          <h3 class="ye-section-title">Filing periods</h3>
+          <div class="ye-help">Statutory filing periods for this company. uk_ct periods cannot exceed 12 months; uk_income_tax must run 6 April to 5 April.</div>
+          <div class="ye-error" id="ye-filing-error" role="alert" aria-live="polite"></div>
+          <div class="ye-ok" id="ye-filing-status" role="status" aria-live="polite"></div>
+          <div class="ye-list" id="ye-filing-list"></div>
+          <div class="ye-empty" id="ye-filing-empty">Loading filing periods…</div>
+          <div class="ye-actions">
+            <button class="modal-btn-secondary" id="ye-filing-add-btn" type="button" onclick="yeStartFilingAdd()">Add filing period</button>
+          </div>
+          <div class="ye-item" id="ye-filing-form" style="display:none">
+            <div class="ye-item-title" id="ye-filing-form-title">Add filing period</div>
+            <input type="hidden" id="ye-filing-id" value="" />
+            <div>
+              <label class="ye-label" for="ye-filing-regime">Regime</label>
+              <select class="admin-select" id="ye-filing-regime" onchange="yeRenderFilingRegimeField()">
+                <option value="uk_ct">uk_ct - UK corporation tax</option>
+                <option value="uk_income_tax">uk_income_tax - UK income tax</option>
+                <option value="custom">custom</option>
+              </select>
+            </div>
+            <div id="ye-filing-regime-custom-row" style="display:none">
+              <label class="ye-label" for="ye-filing-regime-custom">Custom regime code</label>
+              <input class="admin-input" id="ye-filing-regime-custom" type="text" maxlength="32" placeholder="e.g. us_1120" />
+            </div>
+            <div class="ye-row">
+              <div>
+                <label class="ye-label" for="ye-filing-start">Start date</label>
+                <input class="admin-input" id="ye-filing-start" type="date" />
+              </div>
+              <div>
+                <label class="ye-label" for="ye-filing-end">End date</label>
+                <input class="admin-input" id="ye-filing-end" type="date" />
+              </div>
+            </div>
+            <div>
+              <label class="ye-label" for="ye-filing-label">Label</label>
+              <input class="admin-input" id="ye-filing-label" type="text" maxlength="255"
+                     placeholder="e.g. CT accounting period 2026-04-06 to 2027-04-05" />
+            </div>
+            <div>
+              <label class="ye-label" for="ye-filing-reference">Statutory reference (optional)</label>
+              <input class="admin-input" id="ye-filing-reference" type="text" maxlength="128" placeholder="e.g. UTR or CT reference" />
+            </div>
+            <div class="ye-error" id="ye-filing-form-error" role="alert" aria-live="polite"></div>
+            <div class="ye-actions">
+              <button class="modal-btn-primary" id="ye-filing-save" type="button" onclick="yeSaveFilingPeriod()">Save filing period</button>
+              <button class="modal-btn-secondary" id="ye-filing-cancel" type="button" onclick="yeCancelFilingEdit()">Cancel</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+    <!-- /YEAR END PANE -->
     </div>
 
   </div>
@@ -1764,6 +2109,49 @@
   </div>
 </div>
 
+<!-- ═══════════ YEAR END MODALS (Slice 7) — in-page dialogs only ═══════════ -->
+<div class="modal-overlay" id="ye-close-overlay" role="dialog" aria-modal="true" aria-labelledby="ye-close-title" onclick="yeCloseCloseModal()">
+  <div class="modal-panel" style="width:92%;max-width:480px" onclick="event.stopPropagation()">
+    <div class="modal-header">
+      <h2 id="ye-close-title" style="font-size:18px;color:var(--accent);margin:0">Close year</h2>
+      <button class="modal-close" type="button" onclick="yeCloseCloseModal()" aria-label="Close dialog">&times;</button>
+    </div>
+    <div class="modal-body">
+      <div id="ye-close-preview" class="ye-modal-preview"></div>
+      <div class="ye-error" id="ye-close-error" role="alert" aria-live="assertive"></div>
+      <div class="modal-btn-row">
+        <button class="modal-btn-secondary" type="button" id="ye-close-cancel" onclick="yeCloseCloseModal()">Cancel</button>
+        <button class="modal-btn-primary" type="button" id="ye-close-confirm" onclick="yeConfirmClose()">Close year</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div class="modal-overlay" id="ye-reopen-overlay" role="dialog" aria-modal="true" aria-labelledby="ye-reopen-title" onclick="yeCloseReopenModal()">
+  <div class="modal-panel" style="width:92%;max-width:480px" onclick="event.stopPropagation()">
+    <div class="modal-header">
+      <h2 id="ye-reopen-title" style="font-size:18px;color:var(--accent);margin:0">Reopen year</h2>
+      <button class="modal-close" type="button" onclick="yeCloseReopenModal()" aria-label="Close dialog">&times;</button>
+    </div>
+    <div class="modal-body">
+      <div id="ye-reopen-preview" class="ye-modal-preview"></div>
+      <label class="ye-label" for="ye-reopen-reason">Reason (required)</label>
+      <textarea class="ye-textarea" id="ye-reopen-reason" maxlength="2000"
+                oninput="yeReopenInputChanged()" placeholder="Why is this year being reopened?"></textarea>
+      <label class="ye-label" for="ye-reopen-confirm-text" style="margin-top:10px">Type REOPEN to confirm</label>
+      <input class="admin-input ye-typed-confirm" id="ye-reopen-confirm-text" type="text"
+             autocomplete="off" maxlength="16" oninput="yeReopenInputChanged()" placeholder="REOPEN" />
+      <div class="ye-modal-note">Reopening reverses the closing journal, unlocks the period and marks the existing accounts pack superseded. Only the latest closed year can be reopened.</div>
+      <div class="ye-error" id="ye-reopen-error" role="alert" aria-live="assertive"></div>
+      <div class="modal-btn-row">
+        <button class="modal-btn-secondary" type="button" id="ye-reopen-cancel" onclick="yeCloseReopenModal()">Cancel</button>
+        <button class="modal-btn-primary" type="button" id="ye-reopen-confirm" onclick="yeConfirmReopen()" disabled>Reopen year</button>
+      </div>
+    </div>
+  </div>
+</div>
+<!-- /YEAR END MODALS -->
+
 <script>
 // ═══════════════════════════════════════════
 //  APP STATE (Contract F23 — one selector: the entity)
@@ -2239,6 +2627,10 @@ function switchEntity(entityId) {
   loadPendingDrafts();
   loadFormanceReport();
   loadBooks();
+  // Slice 7 — year end belongs to the selected company: drop the previous
+  // company's period/pack/review and reload under the new entity.
+  if (typeof yeResetScope === 'function') yeResetScope();
+  if (typeof loadYearEnd === 'function') loadYearEnd();
   // Issue #6 — Contacts belongs to the selected company.  Clear the previous
   // company's cards at once (the edit modal must never offer them) and
   // re-fetch this company's book. The invoice list waits for that fetch so
@@ -7058,6 +7450,1177 @@ document.getElementById('invoice-approve').addEventListener('click', approveInvo
 document.getElementById('invoice-reject').addEventListener('click', rejectInvoicePreview);
 
 // ═══════════════════════════════════════════
+//  YEAR END (Slice 7) — accounting year / ARD, filing periods, review
+//  checklist, close and reopen (two-call approval), accounts-pack files.
+//  Server values are escaped with esc() or assigned as textContent; every
+//  confirmation is an in-page modal, never a browser confirm/alert dialog.
+// ═══════════════════════════════════════════
+var YearEndState = {
+  entityId: null,
+  loadedEntityId: null,
+  periods: [],
+  periodId: null,
+  filingPeriods: [],
+  review: null,
+  pack: null
+};
+var yearEndGen = 0;
+var yearEndPackGen = 0;
+
+function showRightPane(view) {
+  var stack = document.getElementById('right-stack');
+  if (!stack) return;
+  var yearEnd = view === 'year-end';
+  stack.classList.toggle('year-end-active', yearEnd);
+  var tabReports = document.getElementById('tab-reports');
+  var tabYear = document.getElementById('tab-year-end');
+  if (tabReports) {
+    tabReports.setAttribute('aria-selected', yearEnd ? 'false' : 'true');
+    tabReports.classList.toggle('active', !yearEnd);
+  }
+  if (tabYear) {
+    tabYear.setAttribute('aria-selected', yearEnd ? 'true' : 'false');
+    tabYear.classList.toggle('active', yearEnd);
+  }
+  if (yearEnd && AppState.entityId && YearEndState.loadedEntityId !== String(AppState.entityId)) {
+    loadYearEnd();
+  }
+}
+
+function yeIsLimitedCompany(e) {
+  return !!(e && String(e.legal_type || '').toLowerCase() === 'limited_company');
+}
+
+function yeLegalHelp(e) {
+  var legal = String((e && e.legal_type) || '').toLowerCase();
+  if (legal === 'limited_company') {
+    return 'Limited company: the accounting reference date (ARD) sets the accounting year end; the accounting year starts the day after the previous ARD. Filing periods usually use uk_ct.';
+  }
+  if (legal === 'sole_trader' || legal === 'partnership') {
+    return 'Sole trader or partnership: the accounting year defaults to the UK tax year (6 April to 5 April). Filing periods usually use uk_income_tax.';
+  }
+  return 'Set the accounting year start and an explicit filing period. Supported regimes are uk_ct, uk_income_tax or a custom code.';
+}
+
+function yeParseIsoDate(value) {
+  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return null;
+  var p = value.split('-');
+  var d = new Date(Date.UTC(Number(p[0]), Number(p[1]) - 1, Number(p[2])));
+  if (isNaN(d.getTime())) return null;
+  if (d.getUTCFullYear() !== Number(p[0]) || d.getUTCMonth() !== Number(p[1]) - 1 || d.getUTCDate() !== Number(p[2])) return null;
+  return d;
+}
+
+function yeIsoDate(d) {
+  if (!d || isNaN(d.getTime())) return '';
+  var y = d.getUTCFullYear();
+  var m = d.getUTCMonth() + 1;
+  var day = d.getUTCDate();
+  return y + '-' + (m < 10 ? '0' : '') + m + '-' + (day < 10 ? '0' : '') + day;
+}
+
+function yeClampedDate(year, month, day) {
+  var last = new Date(Date.UTC(year, month, 0)).getUTCDate();
+  return new Date(Date.UTC(year, month - 1, Math.min(day, last)));
+}
+
+function yeCurrentAccountingPeriod(fyStart, todayIso) {
+  var m = /^(\d{2})-(\d{2})$/.exec(String(fyStart || ''));
+  var today = yeParseIsoDate(todayIso);
+  if (!m || !today) return null;
+  var month = Number(m[1]);
+  var day = Number(m[2]);
+  if (month < 1 || month > 12 || day < 1 || day > 31) return null;
+  var cand = yeClampedDate(today.getUTCFullYear(), month, day);
+  var startYear = cand.getTime() <= today.getTime() ? today.getUTCFullYear() : today.getUTCFullYear() - 1;
+  var start = yeClampedDate(startYear, month, day);
+  var nextStart = yeClampedDate(startYear + 1, month, day);
+  var end = new Date(nextStart.getTime() - 86400000);
+  return { start: yeIsoDate(start), end: yeIsoDate(end) };
+}
+
+function yePeriodForYearEnding(fyStart, yearEnding) {
+  var m = /^(\d{2})-(\d{2})$/.exec(String(fyStart || ''));
+  var end = yeParseIsoDate(yearEnding);
+  if (!m || !end) return null;
+  var month = Number(m[1]);
+  var day = Number(m[2]);
+  if (month < 1 || month > 12 || day < 1 || day > 31) return null;
+  var cand = yeClampedDate(end.getUTCFullYear(), month, day);
+  var startYear = cand.getTime() <= end.getTime() ? end.getUTCFullYear() : end.getUTCFullYear() - 1;
+  var start = yeClampedDate(startYear, month, day);
+  var nextStart = yeClampedDate(startYear + 1, month, day);
+  var endDate = new Date(nextStart.getTime() - 86400000);
+  return { start: yeIsoDate(start), end: yeIsoDate(endDate), aligned: yeIsoDate(endDate) === yearEnding };
+}
+
+function yeDefaultYearEnding(fyStart, todayIso) {
+  var period = yeCurrentAccountingPeriod(fyStart, todayIso);
+  return period ? period.end : '';
+}
+
+function yeFiscalStartForArd(ardIso) {
+  var d = yeParseIsoDate(ardIso);
+  if (!d) return '';
+  var next = new Date(d.getTime() + 86400000);
+  var m = next.getUTCMonth() + 1;
+  var day = next.getUTCDate();
+  return (m < 10 ? '0' : '') + m + '-' + (day < 10 ? '0' : '') + day;
+}
+
+function yeFormatBytes(bytes) {
+  var n = Number(bytes);
+  if (!isFinite(n) || n < 0) return '—';
+  if (n < 1024) return n + ' B';
+  if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' KB';
+  if (n < 1024 * 1024 * 1024) return (n / (1024 * 1024)).toFixed(1) + ' MB';
+  return (n / (1024 * 1024 * 1024)).toFixed(1) + ' GB';
+}
+
+function yeStatusLabel(status) {
+  var s = String(status || '').toLowerCase();
+  if (s === 'open') return 'Open';
+  if (s === 'review') return 'In review';
+  if (s === 'closing') return 'Closing';
+  if (s === 'closed') return 'Closed';
+  if (s === 'reopened') return 'Reopened';
+  return s ? s.charAt(0).toUpperCase() + s.slice(1) : '—';
+}
+
+function yeFilingRegimeLabel(regime) {
+  var r = String(regime || '');
+  if (r === 'uk_ct') return 'uk_ct';
+  if (r === 'uk_income_tax') return 'uk_income_tax';
+  return 'custom: ' + r;
+}
+
+function yeFilingMatchesPeriod(fp, period) {
+  if (!fp || !period) return false;
+  return String(fp.start_date || '') === String(period.fiscal_year_start || '') &&
+    String(fp.end_date || '') === String(period.fiscal_year_end || '');
+}
+
+function yeErrorInfo(data, status) {
+  var info = { type: '', message: '', requestId: null, blockers: [] };
+  if (data && typeof data === 'object') {
+    if (data.type) info.type = String(data.type);
+    if (data.approval_request_id) info.requestId = String(data.approval_request_id);
+    if (Array.isArray(data.blockers)) info.blockers = data.blockers.map(String);
+    var d = data.detail;
+    if (d === undefined && data.message !== undefined) d = data.message;
+    if (typeof d === 'string') {
+      info.message = d;
+    } else if (Array.isArray(d)) {
+      info.type = info.type || 'validation_error';
+      info.message = d.map(function(x) {
+        var loc = (x && x.loc) ? x.loc.filter(function(p) { return p !== 'body'; }).join('.') : '';
+        var msg = (x && x.msg) ? x.msg : JSON.stringify(x);
+        return loc ? loc + ': ' + msg : msg;
+      }).join('; ');
+    } else if (d && typeof d === 'object') {
+      if (d.type) info.type = String(d.type);
+      if (d.message) info.message = String(d.message);
+      if (d.approval_request_id) info.requestId = String(d.approval_request_id);
+      if (Array.isArray(d.blockers)) info.blockers = d.blockers.map(String);
+    }
+    if (!info.message && data.message) info.message = String(data.message);
+  }
+  if (!info.message && info.type === 'sandbox_read_only') info.message = 'This action is disabled in the live sandbox.';
+  if (!info.message) info.message = 'Request failed (HTTP ' + status + ')';
+  return info;
+}
+
+function yeApprovalMessage(info, actionLabel) {
+  var action = actionLabel || 'the action';
+  if (info && info.type === 'approval_required') {
+    var req = info.requestId ? ' Request ' + info.requestId + '.' : '';
+    return 'Awaiting second owner/admin approval.' + req +
+      ' A second distinct owner or admin must open this Year end pane and click ' +
+      action + ' again to approve.';
+  }
+  if (info && info.type === 'second_approver_required') {
+    return 'Awaiting a second distinct owner or admin. You cannot approve your own request; another owner or admin must click ' +
+      action + ' to approve.';
+  }
+  return (info && info.message) || 'Request failed.';
+}
+
+function yeErrorText(info, actionLabel) {
+  if (info && (info.type === 'approval_required' || info.type === 'second_approver_required')) {
+    return yeApprovalMessage(info, actionLabel);
+  }
+  if (info && info.type === 'sandbox_read_only') return 'This action is disabled in the live sandbox.';
+  if (info && (info.type === 'close_blocked' || (info.blockers && info.blockers.length))) {
+    var blockedMsg = (info.type === 'close_blocked' && !info.message)
+      ? 'Close is blocked by failed review checks.'
+      : (info.message || 'Close is blocked.');
+    if (info.blockers && info.blockers.length) {
+      return blockedMsg + ' Blockers: ' + info.blockers.join('; ');
+    }
+    return blockedMsg;
+  }
+  return (info && info.message) || 'Request failed.';
+}
+
+function yePackUrl(closeId, filename) {
+  return '/api/year-end/periods/' + encodeURIComponent(closeId) + '/pack/' + encodeURIComponent(filename);
+}
+
+function yeZipFilename(pack) {
+  var files = (pack && Array.isArray(pack.files)) ? pack.files : [];
+  var i;
+  for (i = 0; i < files.length; i++) {
+    if (files[i] && files[i].filename === 'accounts-pack.zip') return files[i].filename;
+  }
+  for (i = 0; i < files.length; i++) {
+    if (files[i] && /\.zip$/i.test(String(files[i].filename || ''))) return files[i].filename;
+  }
+  return '';
+}
+
+function yeValidateFilingForm(v) {
+  var values = v || {};
+  var regime = String(values.regime || '').trim();
+  var start = String(values.start_date || '').trim();
+  var end = String(values.end_date || '').trim();
+  var label = String(values.label || '').trim();
+  if (!regime) return 'Choose a filing-period regime.';
+  if (!start || !end) return 'Start date and end date are required.';
+  if (!yeParseIsoDate(start) || !yeParseIsoDate(end)) return 'Enter valid start and end dates.';
+  if (end < start) return 'Filing period end date must be on or after the start date.';
+  if (!label) return 'A label is required.';
+  if (regime === 'uk_income_tax') {
+    var expectedEnd = yeIsoDate(yeClampedDate(Number(start.slice(0, 4)) + 1, 4, 5));
+    if (start.slice(5) !== '04-06' || end !== expectedEnd) {
+      return 'uk_income_tax filing period must run from 6 April to 5 April of the following year.';
+    }
+  } else if (regime === 'uk_ct') {
+    var s = yeParseIsoDate(start);
+    var maxEndDate = new Date(yeClampedDate(s.getUTCFullYear() + 1, s.getUTCMonth() + 1, s.getUTCDate()).getTime() - 86400000);
+    if (end > yeIsoDate(maxEndDate)) {
+      return 'uk_ct filing period cannot exceed 12 months.';
+    }
+  }
+  return null;
+}
+
+function yeSelectedPeriod() {
+  if (!YearEndState.periodId) return null;
+  for (var i = 0; i < YearEndState.periods.length; i++) {
+    if (String(YearEndState.periods[i].id) === String(YearEndState.periodId)) return YearEndState.periods[i];
+  }
+  return null;
+}
+
+function yeAccountingYearForMatch() {
+  var p = yeSelectedPeriod();
+  if (p) return { fiscal_year_start: p.fiscal_year_start, fiscal_year_end: p.fiscal_year_end };
+  var e = currentEntity();
+  var input = document.getElementById('ye-year-ending');
+  var yEnd = input ? input.value : '';
+  if (!e || !yEnd) return null;
+  var period = yePeriodForYearEnding(e.fiscal_year_start, yEnd);
+  if (period && period.aligned) return { fiscal_year_start: period.start, fiscal_year_end: period.end };
+  return null;
+}
+
+function yeRenderEntityContext() {
+  var e = currentEntity();
+  var empty = document.getElementById('ye-entity-empty');
+  var controls = document.getElementById('ye-entity-controls');
+  if (!e) {
+    if (empty) { empty.style.display = ''; empty.textContent = 'Select a company to manage its year end.'; }
+    if (controls) controls.style.display = 'none';
+    return;
+  }
+  if (empty) empty.style.display = 'none';
+  if (controls) controls.style.display = 'flex';
+  var legalEl = document.getElementById('ye-legal-type');
+  if (legalEl) legalEl.textContent = e.legal_type || 'not set';
+  var helpEl = document.getElementById('ye-entity-help');
+  if (helpEl) helpEl.textContent = yeLegalHelp(e);
+  var startEl = document.getElementById('ye-fiscal-start');
+  if (startEl) startEl.textContent = 'Accounting year start: ' + (e.fiscal_year_start || 'not set') + ' (MM-DD)';
+  var isLtd = yeIsLimitedCompany(e);
+  var ardRow = document.getElementById('ye-ard-row');
+  if (ardRow) ardRow.style.display = isLtd ? '' : 'none';
+  var ardInput = document.getElementById('ye-ard-input');
+  if (ardInput && isLtd) ardInput.value = e.accounting_reference_date || '';
+  var yEnd = document.getElementById('ye-year-ending');
+  if (yEnd && !yEnd.value) yEnd.value = yeDefaultYearEnding(e.fiscal_year_start, defaultIsoDate());
+  yeRenderAccountingHint();
+}
+
+function yeRenderAccountingHint() {
+  var e = currentEntity();
+  var input = document.getElementById('ye-year-ending');
+  var hint = document.getElementById('ye-accounting-hint');
+  if (!hint) return;
+  if (!e) { hint.textContent = ''; return; }
+  var yEnd = input ? input.value : '';
+  if (!yEnd) { hint.textContent = 'Enter the accounting year ending date.'; return; }
+  var period = yePeriodForYearEnding(e.fiscal_year_start, yEnd);
+  if (!period) { hint.textContent = 'Accounting year start is not set to a valid MM-DD.'; return; }
+  if (!period.aligned) {
+    hint.textContent = 'Year ending ' + yEnd + ' does not align with the accounting year start ' +
+      e.fiscal_year_start + ' (MM-DD); the expected year ending is ' + period.end + '.';
+    return;
+  }
+  hint.textContent = 'Accounting period ' + period.start + ' to ' + period.end + '.';
+}
+
+function yeClearYearEndUi(periodMessage) {
+  var select = document.getElementById('ye-period-select');
+  if (select) select.innerHTML = '';
+  var details = document.getElementById('ye-period-details');
+  if (details) details.style.display = 'none';
+  var empty = document.getElementById('ye-period-empty');
+  if (empty) { empty.style.display = ''; empty.textContent = periodMessage || 'No periods yet.'; }
+  var reviewResult = document.getElementById('ye-review-result');
+  if (reviewResult) { reviewResult.style.display = 'none'; reviewResult.innerHTML = ''; }
+  var reviewEmpty = document.getElementById('ye-review-empty');
+  if (reviewEmpty) { reviewEmpty.style.display = ''; reviewEmpty.textContent = 'Run "Review year" to check this period before closing.'; }
+  var files = document.getElementById('ye-pack-files');
+  if (files) files.innerHTML = '';
+  var zipRow = document.getElementById('ye-pack-zip-row');
+  if (zipRow) zipRow.style.display = 'none';
+  var banner = document.getElementById('ye-pack-superseded');
+  if (banner) { banner.style.display = 'none'; banner.textContent = ''; }
+  var version = document.getElementById('ye-pack-version');
+  if (version) version.textContent = '';
+  var packStatus = document.getElementById('ye-pack-status');
+  if (packStatus) { packStatus.style.display = ''; packStatus.textContent = 'Close the year to build the accounts pack.'; }
+  var list = document.getElementById('ye-filing-list');
+  if (list) list.innerHTML = '';
+  var filingEmpty = document.getElementById('ye-filing-empty');
+  if (filingEmpty) { filingEmpty.style.display = ''; filingEmpty.textContent = periodMessage ? periodMessage.replace('periods', 'filing periods') : 'Select a company to manage its filing periods.'; }
+  var form = document.getElementById('ye-filing-form');
+  if (form) form.style.display = 'none';
+}
+
+function yeRenderPeriodSelect() {
+  var sel = document.getElementById('ye-period-select');
+  if (!sel) return;
+  if (!YearEndState.periods.length) {
+    sel.innerHTML = '<option value="">No periods</option>';
+    sel.value = '';
+    return;
+  }
+  sel.innerHTML = YearEndState.periods.map(function(p) {
+    var label = (p.fiscal_year_start || '?') + ' to ' + (p.fiscal_year_end || '?') +
+      ' - ' + yeStatusLabel(p.status);
+    return '<option value="' + esc(String(p.id)) + '">' + esc(label) + '</option>';
+  }).join('');
+  if (YearEndState.periodId) sel.value = String(YearEndState.periodId);
+}
+
+function yeRenderPeriodDetails() {
+  var p = yeSelectedPeriod();
+  var details = document.getElementById('ye-period-details');
+  var emptyEl = document.getElementById('ye-period-empty');
+  if (!p) {
+    if (details) details.style.display = 'none';
+    return;
+  }
+  if (details) details.style.display = 'flex';
+  if (emptyEl) emptyEl.style.display = 'none';
+  var title = document.getElementById('ye-period-title');
+  if (title) title.textContent = 'Year ending ' + (p.fiscal_year_end || '—');
+  var chip = document.getElementById('ye-status-chip');
+  if (chip) {
+    chip.className = 'ye-chip ' + String(p.status || '').toLowerCase();
+    chip.textContent = yeStatusLabel(p.status);
+  }
+  var dates = document.getElementById('ye-period-dates');
+  if (dates) dates.textContent = (p.fiscal_year_start || '—') + ' to ' + (p.fiscal_year_end || '—');
+  var closedRow = document.getElementById('ye-closed-row');
+  if (closedRow) closedRow.style.display = p.closed_at ? '' : 'none';
+  var closedAt = document.getElementById('ye-closed-at');
+  if (closedAt) closedAt.textContent = p.closed_at ? String(p.closed_at) : '';
+  var reopenedRow = document.getElementById('ye-reopened-row');
+  if (reopenedRow) reopenedRow.style.display = (p.reopened_at || p.reopen_reason) ? '' : 'none';
+  var reopenedInfo = document.getElementById('ye-reopened-info');
+  if (reopenedInfo) {
+    reopenedInfo.textContent = (p.reopened_at ? String(p.reopened_at) : '') +
+      (p.reopen_reason ? ' — ' + String(p.reopen_reason) : '');
+  }
+  var approvalRow = document.getElementById('ye-approval-row');
+  var showApproval = !!p.approval_request_id;
+  if (approvalRow) approvalRow.style.display = showApproval ? '' : 'none';
+  var approvalState = document.getElementById('ye-approval-state');
+  if (approvalState) approvalState.textContent = showApproval ? String(p.approval_request_id) : '';
+  var netRow = document.getElementById('ye-net-profit-row');
+  var hasNet = p.net_profit_minor !== null && p.net_profit_minor !== undefined;
+  if (netRow) netRow.style.display = hasNet ? '' : 'none';
+  var netEl = document.getElementById('ye-net-profit');
+  if (netEl) netEl.textContent = hasNet ? fmtMoney(p.net_profit_minor) : '';
+  var lockEl = document.getElementById('ye-period-lock');
+  if (lockEl) {
+    if (p.status === 'closed') {
+      lockEl.textContent = 'Locked: periods through ' + (p.fiscal_year_end || 'the year end') + ' are locked.';
+    } else if (p.status === 'reopened') {
+      lockEl.textContent = 'Reopened: the closing journal was reversed and the period is unlocked. The previous pack is superseded.';
+    } else if (p.status === 'closing') {
+      lockEl.textContent = 'Closing is in progress.';
+    } else {
+      lockEl.textContent = 'Lock date when closed: ' + (p.fiscal_year_end || '—') + '.';
+    }
+  }
+  var canClose = p.status === 'open' || p.status === 'review';
+  var reviewBtn = document.getElementById('ye-review-btn');
+  var closeBtn = document.getElementById('ye-close-btn');
+  var reopenBtn = document.getElementById('ye-reopen-btn');
+  if (reviewBtn) reviewBtn.disabled = !canClose;
+  if (closeBtn) closeBtn.disabled = !canClose;
+  if (reopenBtn) reopenBtn.disabled = p.status !== 'closed';
+}
+
+function yeResetPackUi() {
+  YearEndState.pack = null;
+  var files = document.getElementById('ye-pack-files');
+  if (files) files.innerHTML = '';
+  var zipRow = document.getElementById('ye-pack-zip-row');
+  if (zipRow) zipRow.style.display = 'none';
+  var banner = document.getElementById('ye-pack-superseded');
+  if (banner) { banner.style.display = 'none'; banner.textContent = ''; }
+  var version = document.getElementById('ye-pack-version');
+  if (version) version.textContent = '';
+  var status = document.getElementById('ye-pack-status');
+  if (status) {
+    status.style.display = '';
+    var p = yeSelectedPeriod();
+    status.textContent = (p && (p.status === 'closed' || p.status === 'reopened'))
+      ? 'Click Download pack to load the pack files.'
+      : 'Close the year to build the accounts pack.';
+  }
+}
+
+function yeAfterPeriodSelected(gen) {
+  if (gen !== yearEndGen) return;
+  var p = yeSelectedPeriod();
+  var reviewResult = document.getElementById('ye-review-result');
+  var reviewEmpty = document.getElementById('ye-review-empty');
+  if (YearEndState.review && p && String(YearEndState.review.close_id || '') === String(p.id)) {
+    yeRenderReview(YearEndState.review);
+  } else {
+    YearEndState.review = null;
+    if (reviewResult) { reviewResult.style.display = 'none'; reviewResult.innerHTML = ''; }
+    if (reviewEmpty) { reviewEmpty.style.display = ''; reviewEmpty.textContent = 'Run "Review year" to check this period before closing.'; }
+  }
+  if (p && (p.status === 'closed' || p.status === 'reopened')) {
+    yeLoadPack();
+  } else {
+    yeResetPackUi();
+  }
+}
+
+async function yeFetchPeriods(gen, selectId) {
+  var eid = AppState.entityId;
+  var emptyEl = document.getElementById('ye-period-empty');
+  if (emptyEl) { emptyEl.style.display = ''; emptyEl.textContent = 'Loading periods…'; }
+  try {
+    var resp = await fetch('/api/year-end/periods?entity_id=' + encodeURIComponent(eid));
+    var data = await resp.json().catch(function() { return null; });
+    if (gen !== yearEndGen) return;
+    if (!resp.ok) {
+      var info = yeErrorInfo(data, resp.status);
+      YearEndState.periods = [];
+      YearEndState.periodId = null;
+      yeRenderPeriodSelect();
+      var det = document.getElementById('ye-period-details');
+      if (det) det.style.display = 'none';
+      if (emptyEl) {
+        emptyEl.style.display = '';
+        emptyEl.textContent = 'Periods unavailable: ' + yeErrorText(info, 'Open period');
+      }
+      return;
+    }
+    YearEndState.periods = Array.isArray(data) ? data : [];
+    yeRenderPeriodSelect();
+    if (!YearEndState.periods.length) {
+      YearEndState.periodId = null;
+      yeRenderPeriodDetails();
+      if (emptyEl) {
+        emptyEl.style.display = '';
+        emptyEl.textContent = 'No periods opened yet. Choose a year ending above and click Open period.';
+      }
+      var detEmpty = document.getElementById('ye-period-details');
+      if (detEmpty) detEmpty.style.display = 'none';
+      yeResetPackUi();
+      return;
+    }
+    var wanted = selectId || YearEndState.periodId;
+    var exists = false;
+    if (wanted) {
+      exists = YearEndState.periods.some(function(p) { return String(p.id) === String(wanted); });
+    }
+    var pick = exists ? String(wanted) : String(YearEndState.periods[0].id);
+    YearEndState.periodId = pick;
+    var sel = document.getElementById('ye-period-select');
+    if (sel) sel.value = pick;
+    yeRenderPeriodDetails();
+    yeRenderFilingPeriods();
+    yeAfterPeriodSelected(gen);
+  } catch (err) {
+    if (gen !== yearEndGen) return;
+    YearEndState.periods = [];
+    YearEndState.periodId = null;
+    yeRenderPeriodSelect();
+    if (emptyEl) {
+      emptyEl.style.display = '';
+      emptyEl.textContent = 'Periods unavailable: ' + (err && err.message ? err.message : 'network error');
+    }
+  }
+}
+
+function yeRenderFilingPeriods() {
+  var list = document.getElementById('ye-filing-list');
+  var emptyEl = document.getElementById('ye-filing-empty');
+  if (!list) return;
+  var accounts = yeAccountingYearForMatch();
+  if (!YearEndState.filingPeriods.length) {
+    list.innerHTML = '';
+    if (emptyEl) {
+      emptyEl.style.display = '';
+      emptyEl.textContent = 'No filing periods yet. Add one so the accounts pack can select it.';
+    }
+    return;
+  }
+  if (emptyEl) emptyEl.style.display = 'none';
+  list.innerHTML = YearEndState.filingPeriods.map(function(fp) {
+    var matches = accounts ? yeFilingMatchesPeriod(fp, accounts) : false;
+    var matchText = accounts
+      ? (matches ? 'Matches accounting year' : 'Does not match accounting year')
+      : 'Accounting year unavailable to compare';
+    var refText = fp.statutory_reference ? ' · ref ' + esc(fp.statutory_reference) : '';
+    return '<div class="ye-item" data-filing-id="' + esc(String(fp.id || '')) + '">' +
+      '<div class="ye-item-head">' +
+      '<span class="ye-item-title">' + esc(fp.label || fp.regime || 'Filing period') + '</span>' +
+      '<span class="ye-chip">' + esc(yeFilingRegimeLabel(fp.regime)) + '</span>' +
+      '</div>' +
+      '<div class="ye-meta">' + esc(fp.start_date || '') + ' to ' + esc(fp.end_date || '') + refText + '</div>' +
+      '<div class="ye-meta">' + esc(matchText) + '</div>' +
+      '<div class="ye-actions">' +
+      '<button class="modal-btn-secondary" type="button" data-id="' + esc(String(fp.id || '')) + '" ' +
+      'onclick="yeStartFilingEdit(this.getAttribute(\'data-id\'))">Edit</button>' +
+      '</div>' +
+      '</div>';
+  }).join('');
+}
+
+async function yeFetchFilingPeriods(gen) {
+  var eid = AppState.entityId;
+  var emptyEl = document.getElementById('ye-filing-empty');
+  if (emptyEl) { emptyEl.style.display = ''; emptyEl.textContent = 'Loading filing periods…'; }
+  try {
+    var resp = await fetch('/api/entities/' + encodeURIComponent(eid) + '/filing-periods');
+    var data = await resp.json().catch(function() { return null; });
+    if (gen !== yearEndGen) return;
+    if (!resp.ok) {
+      var info = yeErrorInfo(data, resp.status);
+      YearEndState.filingPeriods = [];
+      yeRenderFilingPeriods();
+      if (emptyEl) {
+        emptyEl.style.display = '';
+        emptyEl.textContent = 'Filing periods unavailable: ' + yeErrorText(info, 'Save filing period');
+      }
+      return;
+    }
+    YearEndState.filingPeriods = Array.isArray(data) ? data : [];
+    yeRenderFilingPeriods();
+  } catch (err) {
+    if (gen !== yearEndGen) return;
+    YearEndState.filingPeriods = [];
+    yeRenderFilingPeriods();
+    if (emptyEl) {
+      emptyEl.style.display = '';
+      emptyEl.textContent = 'Filing periods unavailable: ' + (err && err.message ? err.message : 'network error');
+    }
+  }
+}
+
+function yeResetScope() {
+  yearEndGen++;
+  yearEndPackGen++;
+  YearEndState.entityId = null;
+  YearEndState.loadedEntityId = null;
+  YearEndState.periods = [];
+  YearEndState.periodId = null;
+  YearEndState.filingPeriods = [];
+  YearEndState.review = null;
+  YearEndState.pack = null;
+  var yEnd = document.getElementById('ye-year-ending');
+  if (yEnd) yEnd.value = '';
+  var clearIds = ['ye-entity-error', 'ye-entity-status', 'ye-period-error', 'ye-period-status',
+    'ye-review-error', 'ye-pack-error', 'ye-filing-error', 'ye-filing-status', 'ye-filing-form-error'];
+  clearIds.forEach(function(id) {
+    var el = document.getElementById(id);
+    if (el) el.textContent = '';
+  });
+  yeClearYearEndUi('Loading…');
+  yeRenderEntityContext();
+}
+
+async function loadYearEnd(selectId) {
+  var gen = ++yearEndGen;
+  if (!AppState.entityId) {
+    YearEndState.entityId = null;
+    YearEndState.loadedEntityId = null;
+    YearEndState.periods = [];
+    YearEndState.periodId = null;
+    YearEndState.filingPeriods = [];
+    YearEndState.review = null;
+    YearEndState.pack = null;
+    yeRenderEntityContext();
+    yeClearYearEndUi('Select a company to manage its year end.');
+    return;
+  }
+  YearEndState.entityId = String(AppState.entityId);
+  YearEndState.loadedEntityId = String(AppState.entityId);
+  yeRenderEntityContext();
+  var clearIds = ['ye-period-error', 'ye-period-status', 'ye-review-error', 'ye-pack-error', 'ye-filing-error', 'ye-filing-status'];
+  clearIds.forEach(function(id) {
+    var el = document.getElementById(id);
+    if (el) el.textContent = '';
+  });
+  await Promise.all([yeFetchPeriods(gen, selectId), yeFetchFilingPeriods(gen)]);
+}
+
+function yeOnPeriodSelect(id) {
+  YearEndState.periodId = id || null;
+  YearEndState.review = null;
+  yeRenderPeriodDetails();
+  yeRenderFilingPeriods();
+  yeAfterPeriodSelected(yearEndGen);
+}
+
+function yeStartFilingAdd() {
+  var err = document.getElementById('ye-filing-form-error');
+  if (err) err.textContent = '';
+  var status = document.getElementById('ye-filing-status');
+  if (status) status.textContent = '';
+  document.getElementById('ye-filing-id').value = '';
+  document.getElementById('ye-filing-form-title').textContent = 'Add filing period';
+  document.getElementById('ye-filing-regime').value = 'uk_ct';
+  document.getElementById('ye-filing-regime-custom').value = '';
+  var accounts = yeAccountingYearForMatch();
+  document.getElementById('ye-filing-start').value = accounts ? (accounts.fiscal_year_start || '') : '';
+  document.getElementById('ye-filing-end').value = accounts ? (accounts.fiscal_year_end || '') : '';
+  document.getElementById('ye-filing-label').value = '';
+  document.getElementById('ye-filing-reference').value = '';
+  yeRenderFilingRegimeField();
+  var form = document.getElementById('ye-filing-form');
+  if (form) form.style.display = 'flex';
+  var label = document.getElementById('ye-filing-label');
+  if (label) label.focus();
+}
+
+function yeStartFilingEdit(id) {
+  var fp = null;
+  for (var i = 0; i < YearEndState.filingPeriods.length; i++) {
+    if (String(YearEndState.filingPeriods[i].id) === String(id)) {
+      fp = YearEndState.filingPeriods[i];
+      break;
+    }
+  }
+  if (!fp) return;
+  var err = document.getElementById('ye-filing-form-error');
+  if (err) err.textContent = '';
+  document.getElementById('ye-filing-id').value = String(fp.id);
+  document.getElementById('ye-filing-form-title').textContent = 'Edit filing period';
+  var regime = String(fp.regime || '');
+  var known = regime === 'uk_ct' || regime === 'uk_income_tax';
+  document.getElementById('ye-filing-regime').value = known ? regime : 'custom';
+  document.getElementById('ye-filing-regime-custom').value = known ? '' : regime;
+  document.getElementById('ye-filing-start').value = fp.start_date || '';
+  document.getElementById('ye-filing-end').value = fp.end_date || '';
+  document.getElementById('ye-filing-label').value = fp.label || '';
+  document.getElementById('ye-filing-reference').value = fp.statutory_reference || '';
+  yeRenderFilingRegimeField();
+  var form = document.getElementById('ye-filing-form');
+  if (form) form.style.display = 'flex';
+}
+
+function yeCancelFilingEdit() {
+  var form = document.getElementById('ye-filing-form');
+  if (form) form.style.display = 'none';
+  var err = document.getElementById('ye-filing-form-error');
+  if (err) err.textContent = '';
+}
+
+function yeRenderFilingRegimeField() {
+  var sel = document.getElementById('ye-filing-regime');
+  var row = document.getElementById('ye-filing-regime-custom-row');
+  if (!sel || !row) return;
+  row.style.display = sel.value === 'custom' ? '' : 'none';
+}
+
+async function yeSaveFilingPeriod() {
+  var e = currentEntity();
+  if (!e) return;
+  var err = document.getElementById('ye-filing-form-error');
+  var status = document.getElementById('ye-filing-status');
+  var saveBtn = document.getElementById('ye-filing-save');
+  var regimeSel = document.getElementById('ye-filing-regime').value;
+  var regime = regimeSel === 'custom'
+    ? document.getElementById('ye-filing-regime-custom').value.trim()
+    : regimeSel;
+  var values = {
+    regime: regime,
+    start_date: document.getElementById('ye-filing-start').value,
+    end_date: document.getElementById('ye-filing-end').value,
+    label: document.getElementById('ye-filing-label').value.trim(),
+    statutory_reference: document.getElementById('ye-filing-reference').value.trim() || null
+  };
+  if (err) err.textContent = '';
+  if (status) status.textContent = '';
+  var problem = yeValidateFilingForm(values);
+  if (problem) { if (err) err.textContent = problem; return; }
+  if (saveBtn) saveBtn.disabled = true;
+  var editId = document.getElementById('ye-filing-id').value;
+  var url = '/api/entities/' + encodeURIComponent(e.id) + '/filing-periods' +
+    (editId ? '/' + encodeURIComponent(editId) : '');
+  try {
+    var resp = await fetch(url, {
+      method: editId ? 'PATCH' : 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(values)
+    });
+    var data = await resp.json().catch(function() { return null; });
+    if (!resp.ok) {
+      if (err) err.textContent = yeErrorText(yeErrorInfo(data, resp.status), 'Save filing period');
+      return;
+    }
+    var form = document.getElementById('ye-filing-form');
+    if (form) form.style.display = 'none';
+    if (status) status.textContent = editId ? 'Filing period updated.' : 'Filing period added.';
+    await yeFetchFilingPeriods(yearEndGen);
+  } catch (ex) {
+    if (err) err.textContent = 'Filing period unavailable: ' + (ex && ex.message ? ex.message : 'network error');
+  } finally {
+    if (saveBtn) saveBtn.disabled = false;
+  }
+}
+
+async function yeOpenPeriod() {
+  var e = currentEntity();
+  var err = document.getElementById('ye-period-error');
+  var status = document.getElementById('ye-period-status');
+  var btn = document.getElementById('ye-open-period-btn');
+  var input = document.getElementById('ye-year-ending');
+  var yearEnding = input ? input.value : '';
+  if (err) err.textContent = '';
+  if (status) status.textContent = '';
+  if (!e) { if (err) err.textContent = 'Select a company first.'; return; }
+  if (!yearEnding) { if (err) err.textContent = 'Choose the accounting year ending date.'; return; }
+  if (btn) btn.disabled = true;
+  try {
+    var resp = await fetch('/api/year-end/periods', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ entity_id: String(e.id), year_ending: yearEnding })
+    });
+    var data = await resp.json().catch(function() { return null; });
+    if (!resp.ok) {
+      if (err) err.textContent = yeErrorText(yeErrorInfo(data, resp.status), 'Open period');
+      return;
+    }
+    var openedId = (data && data.id) ? String(data.id) : null;
+    var openedStart = data && data.fiscal_year_start ? data.fiscal_year_start : '';
+    var openedEnd = data && data.fiscal_year_end ? data.fiscal_year_end : '';
+    var openedStatus = yeStatusLabel(data && data.status).toLowerCase();
+    await loadYearEnd(openedId);
+    if (status) {
+      status.textContent = 'Period ' + (openedStart ? openedStart + ' to ' + openedEnd : '') +
+        ' is ' + openedStatus + '.';
+    }
+  } catch (ex) {
+    if (err) err.textContent = 'Period unavailable: ' + (ex && ex.message ? ex.message : 'network error');
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function yeSaveArd() {
+  var e = currentEntity();
+  var err = document.getElementById('ye-entity-error');
+  var status = document.getElementById('ye-entity-status');
+  var btn = document.getElementById('ye-ard-save');
+  var input = document.getElementById('ye-ard-input');
+  if (err) err.textContent = '';
+  if (status) status.textContent = '';
+  if (!e) return;
+  var ard = input ? input.value : '';
+  if (!yeParseIsoDate(ard)) {
+    if (err) err.textContent = 'Choose a valid accounting reference date.';
+    return;
+  }
+  var body = {
+    accounting_reference_date: ard,
+    fiscal_year_start: yeFiscalStartForArd(ard)
+  };
+  if (btn) btn.disabled = true;
+  try {
+    var resp = await fetch('/api/entities/' + encodeURIComponent(e.id), {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body)
+    });
+    var data = await resp.json().catch(function() { return null; });
+    if (!resp.ok) {
+      if (err) err.textContent = yeErrorText(yeErrorInfo(data, resp.status), 'Save ARD');
+      return;
+    }
+    if (data && data.id && _apiEntitiesCache) {
+      for (var i = 0; i < _apiEntitiesCache.length; i++) {
+        if (String(_apiEntitiesCache[i].id) === String(data.id)) {
+          _apiEntitiesCache[i] = data;
+          break;
+        }
+      }
+    }
+    if (status) status.textContent = 'ARD saved; accounting year starts ' + body.fiscal_year_start + '.';
+    var yEnd = document.getElementById('ye-year-ending');
+    if (yEnd) yEnd.value = yeDefaultYearEnding(body.fiscal_year_start, defaultIsoDate());
+    yeRenderEntityContext();
+    await loadYearEnd(YearEndState.periodId);
+  } catch (ex) {
+    if (err) err.textContent = 'ARD unavailable: ' + (ex && ex.message ? ex.message : 'network error');
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function yeReviewYear() {
+  var p = yeSelectedPeriod();
+  var err = document.getElementById('ye-review-error');
+  var btn = document.getElementById('ye-review-btn');
+  if (err) err.textContent = '';
+  if (!p) return;
+  if (btn) btn.disabled = true;
+  try {
+    var resp = await fetch('/api/year-end/periods/' + encodeURIComponent(p.id) + '/review', { method: 'POST' });
+    var data = await resp.json().catch(function() { return null; });
+    if (!resp.ok) {
+      if (err) err.textContent = yeErrorText(yeErrorInfo(data, resp.status), 'Review year');
+      return;
+    }
+    YearEndState.review = data;
+    yeRenderReview(data);
+    await yeFetchPeriods(yearEndGen, p.id);
+  } catch (ex) {
+    if (err) err.textContent = 'Review unavailable: ' + (ex && ex.message ? ex.message : 'network error');
+  } finally {
+    var cur = yeSelectedPeriod();
+    if (btn) btn.disabled = !(cur && (cur.status === 'open' || cur.status === 'review'));
+  }
+}
+
+function yeRenderReview(data) {
+  var out = document.getElementById('ye-review-result');
+  var emptyEl = document.getElementById('ye-review-empty');
+  if (!out) return;
+  var checks = (data && Array.isArray(data.checks)) ? data.checks : [];
+  var blocking = checks.filter(function(c) { return c && !c.ok && c.severity !== 'warning'; });
+  var warnings = checks.filter(function(c) { return c && !c.ok && c.severity === 'warning'; });
+  var passed = checks.filter(function(c) { return c && c.ok; });
+  if (emptyEl) emptyEl.style.display = 'none';
+  var html = '';
+  html += '<div class="' + (blocking.length ? 'ye-error' : 'ye-ok') + '">' +
+    esc(blocking.length ? 'Cannot close yet: fix the blocking checks below.' : 'All blocking checks pass.') + '</div>';
+  if (blocking.length) {
+    html += '<div class="ye-section-title">Blocking (' + blocking.length + ')</div>' +
+      blocking.map(function(c) {
+        return '<div class="ye-check blocking"><strong>' + esc(c.key || 'check') + '</strong>: ' + esc(c.message || '') + '</div>';
+      }).join('');
+  }
+  if (warnings.length) {
+    html += '<div class="ye-section-title">Warnings (' + warnings.length + ')</div>' +
+      warnings.map(function(c) {
+        return '<div class="ye-check warning"><strong>' + esc(c.key || 'check') + '</strong>: ' + esc(c.message || '') + '</div>';
+      }).join('');
+  }
+  if (passed.length) {
+    html += '<div class="ye-section-title">Passed (' + passed.length + ')</div>' +
+      passed.map(function(c) {
+        return '<div class="ye-check passed"><strong>' + esc(c.key || 'check') + '</strong>: ' + esc(c.message || '') + '</div>';
+      }).join('');
+  }
+  if (!checks.length) html += '<div class="ye-empty">The review returned no checks.</div>';
+  out.innerHTML = html;
+  out.style.display = 'flex';
+}
+
+function yeOpenCloseModal() {
+  var p = yeSelectedPeriod();
+  if (!p) return;
+  var err = document.getElementById('ye-close-error');
+  if (err) { err.textContent = ''; err.removeAttribute('data-approval-request'); }
+  var preview = document.getElementById('ye-close-preview');
+  if (preview) {
+    var rows = [];
+    rows.push('<div class="detail-row"><span class="detail-key">Period</span><span class="detail-val ye-num">' +
+      esc((p.fiscal_year_start || '—') + ' to ' + (p.fiscal_year_end || '—')) + '</span></div>');
+    rows.push('<div class="detail-row"><span class="detail-key">Status</span><span class="detail-val">' +
+      esc(yeStatusLabel(p.status)) + '</span></div>');
+    if (p.net_profit_minor !== null && p.net_profit_minor !== undefined) {
+      rows.push('<div class="detail-row"><span class="detail-key">Net profit</span><span class="detail-val ye-num">' +
+        esc(fmtMoney(p.net_profit_minor)) + '</span></div>');
+    } else {
+      rows.push('<div class="detail-row"><span class="detail-key">Net profit</span><span class="detail-val">Calculated from the closing journal when it posts</span></div>');
+    }
+    if (p.retained_earnings_account_id) {
+      rows.push('<div class="detail-row"><span class="detail-key">Retained earnings</span><span class="detail-val ye-num">' +
+        esc(String(p.retained_earnings_account_id)) + '</span></div>');
+    }
+    rows.push('<div class="ye-help">Closing posts the year-end journal, zeroes revenue and expense accounts into retained earnings, locks periods through ' +
+      esc(p.fiscal_year_end || 'the year end') + ' and builds the accounts pack.</div>');
+    if (p.approval_request_id) {
+      rows.push('<div class="ye-help">Approval request already recorded: ' + esc(String(p.approval_request_id)) +
+        '. If it is pending, a second owner or admin must click Close year again.</div>');
+    }
+    preview.innerHTML = rows.join('');
+  }
+  var overlay = document.getElementById('ye-close-overlay');
+  if (overlay) overlay.classList.add('open');
+  var confirmBtn = document.getElementById('ye-close-confirm');
+  if (confirmBtn) { confirmBtn.disabled = false; confirmBtn.focus(); }
+}
+
+function yeCloseCloseModal() {
+  var overlay = document.getElementById('ye-close-overlay');
+  if (overlay) overlay.classList.remove('open');
+}
+
+async function yeConfirmClose() {
+  var p = yeSelectedPeriod();
+  var confirmBtn = document.getElementById('ye-close-confirm');
+  var err = document.getElementById('ye-close-error');
+  if (!p) return;
+  if (err) { err.textContent = ''; err.removeAttribute('data-approval-request'); }
+  if (confirmBtn) confirmBtn.disabled = true;
+  try {
+    var resp = await fetch('/api/year-end/periods/' + encodeURIComponent(p.id) + '/close', { method: 'POST' });
+    var data = await resp.json().catch(function() { return null; });
+    if (!resp.ok) {
+      var info = yeErrorInfo(data, resp.status);
+      if (err) {
+        err.textContent = yeErrorText(info, 'Close year');
+        if (info.type === 'approval_required' || info.type === 'second_approver_required') {
+          err.setAttribute('data-approval-request', info.requestId || '');
+        }
+      }
+      if (confirmBtn) confirmBtn.disabled = false;
+      return;
+    }
+    yeCloseCloseModal();
+    var newId = (data && data.id) ? String(data.id) : String(p.id);
+    await loadYearEnd(newId);
+    var statusEl = document.getElementById('ye-period-status');
+    if (statusEl) {
+      statusEl.textContent = 'Year closed and locked through ' +
+        (data && data.fiscal_year_end ? data.fiscal_year_end : (p.fiscal_year_end || 'the year end')) + '.';
+    }
+  } catch (ex) {
+    if (err) err.textContent = 'Close unavailable: ' + (ex && ex.message ? ex.message : 'network error');
+  } finally {
+    var overlay = document.getElementById('ye-close-overlay');
+    if (confirmBtn && overlay && overlay.classList.contains('open')) confirmBtn.disabled = false;
+  }
+}
+
+function yeOpenReopenModal() {
+  var p = yeSelectedPeriod();
+  if (!p) return;
+  var preview = document.getElementById('ye-reopen-preview');
+  if (preview) {
+    preview.innerHTML =
+      '<div class="detail-row"><span class="detail-key">Period</span><span class="detail-val ye-num">' +
+      esc((p.fiscal_year_start || '—') + ' to ' + (p.fiscal_year_end || '—')) + '</span></div>' +
+      '<div class="detail-row"><span class="detail-key">Status</span><span class="detail-val">' +
+      esc(yeStatusLabel(p.status)) + '</span></div>' +
+      '<div class="ye-help">Reopening reverses the closing journal and marks the pack superseded.</div>';
+  }
+  var reason = document.getElementById('ye-reopen-reason');
+  if (reason) reason.value = '';
+  var typed = document.getElementById('ye-reopen-confirm-text');
+  if (typed) typed.value = '';
+  var err = document.getElementById('ye-reopen-error');
+  if (err) { err.textContent = ''; err.removeAttribute('data-approval-request'); }
+  var overlay = document.getElementById('ye-reopen-overlay');
+  if (overlay) overlay.classList.add('open');
+  yeReopenInputChanged();
+  if (reason) reason.focus();
+}
+
+function yeCloseReopenModal() {
+  var overlay = document.getElementById('ye-reopen-overlay');
+  if (overlay) overlay.classList.remove('open');
+}
+
+function yeReopenInputChanged() {
+  var reason = document.getElementById('ye-reopen-reason');
+  var typed = document.getElementById('ye-reopen-confirm-text');
+  var btn = document.getElementById('ye-reopen-confirm');
+  if (!btn) return;
+  var ok = !!(reason && reason.value.trim().length > 0 &&
+    typed && typed.value.trim().toUpperCase() === 'REOPEN');
+  btn.disabled = !ok;
+}
+
+async function yeConfirmReopen() {
+  var p = yeSelectedPeriod();
+  var reasonEl = document.getElementById('ye-reopen-reason');
+  var typedEl = document.getElementById('ye-reopen-confirm-text');
+  var confirmBtn = document.getElementById('ye-reopen-confirm');
+  var err = document.getElementById('ye-reopen-error');
+  if (!p) return;
+  var reason = reasonEl ? reasonEl.value.trim() : '';
+  var typed = typedEl ? typedEl.value.trim().toUpperCase() : '';
+  if (err) { err.textContent = ''; err.removeAttribute('data-approval-request'); }
+  if (!reason) { if (err) err.textContent = 'A reason is required to reopen the year.'; return; }
+  if (typed !== 'REOPEN') { if (err) err.textContent = 'Type REOPEN to confirm.'; return; }
+  if (confirmBtn) confirmBtn.disabled = true;
+  try {
+    var resp = await fetch('/api/year-end/periods/' + encodeURIComponent(p.id) + '/reopen', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ reason: reason })
+    });
+    var data = await resp.json().catch(function() { return null; });
+    if (!resp.ok) {
+      var info = yeErrorInfo(data, resp.status);
+      if (err) {
+        err.textContent = yeErrorText(info, 'Reopen year');
+        if (info.type === 'approval_required' || info.type === 'second_approver_required') {
+          err.setAttribute('data-approval-request', info.requestId || '');
+        }
+      }
+      if (confirmBtn) confirmBtn.disabled = false;
+      return;
+    }
+    yeCloseReopenModal();
+    var newId = (data && data.id) ? String(data.id) : String(p.id);
+    await loadYearEnd(newId);
+    var statusEl = document.getElementById('ye-period-status');
+    if (statusEl) {
+      statusEl.textContent = 'Year reopened. The closing journal was reversed and the pack is superseded.';
+    }
+  } catch (ex) {
+    if (err) err.textContent = 'Reopen unavailable: ' + (ex && ex.message ? ex.message : 'network error');
+  } finally {
+    var overlay = document.getElementById('ye-reopen-overlay');
+    if (confirmBtn && overlay && overlay.classList.contains('open')) confirmBtn.disabled = false;
+  }
+}
+
+async function yeLoadPack() {
+  var p = yeSelectedPeriod();
+  var statusEl = document.getElementById('ye-pack-status');
+  var errorEl = document.getElementById('ye-pack-error');
+  var filesEl = document.getElementById('ye-pack-files');
+  var banner = document.getElementById('ye-pack-superseded');
+  var versionEl = document.getElementById('ye-pack-version');
+  var zipRow = document.getElementById('ye-pack-zip-row');
+  if (errorEl) errorEl.textContent = '';
+  if (!p) {
+    if (statusEl) { statusEl.style.display = ''; statusEl.textContent = 'Open or select a period first.'; }
+    return;
+  }
+  var myPackGen = ++yearEndPackGen;
+  if (statusEl) { statusEl.style.display = ''; statusEl.textContent = 'Loading pack metadata…'; }
+  if (filesEl) filesEl.innerHTML = '';
+  if (zipRow) zipRow.style.display = 'none';
+  if (banner) { banner.style.display = 'none'; banner.textContent = ''; }
+  if (versionEl) versionEl.textContent = '';
+  try {
+    var resp = await fetch('/api/year-end/periods/' + encodeURIComponent(p.id) + '/pack');
+    var data = await resp.json().catch(function() { return null; });
+    if (myPackGen !== yearEndPackGen) return;
+    if (!resp.ok) {
+      var info = yeErrorInfo(data, resp.status);
+      YearEndState.pack = null;
+      if (info.type === 'pack_not_built') {
+        if (statusEl) { statusEl.style.display = ''; statusEl.textContent = 'No accounts pack has been built for this period yet.'; }
+      } else {
+        if (statusEl) statusEl.style.display = 'none';
+        if (errorEl) errorEl.textContent = 'Pack unavailable: ' + yeErrorText(info, 'Download pack');
+      }
+      return;
+    }
+    YearEndState.pack = data;
+    yeRenderPack(data, p);
+  } catch (err) {
+    if (myPackGen !== yearEndPackGen) return;
+    YearEndState.pack = null;
+    if (statusEl) statusEl.style.display = 'none';
+    if (errorEl) errorEl.textContent = 'Pack unavailable: ' + (err && err.message ? err.message : 'network error');
+  }
+}
+
+function yeRenderPack(pack, period) {
+  var filesEl = document.getElementById('ye-pack-files');
+  var statusEl = document.getElementById('ye-pack-status');
+  var versionEl = document.getElementById('ye-pack-version');
+  var banner = document.getElementById('ye-pack-superseded');
+  var zipRow = document.getElementById('ye-pack-zip-row');
+  var zipLink = document.getElementById('ye-pack-zip');
+  var closeId = (pack && pack.close_id) || (period && period.id) || '';
+  var files = (pack && Array.isArray(pack.files)) ? pack.files : [];
+  var superseded = !!(pack && (pack.superseded || pack.superseded_at)) ||
+    !!(period && period.pack_superseded_at);
+  if (versionEl) {
+    versionEl.textContent = 'Pack version ' +
+      (pack && pack.pack_version !== null && pack.pack_version !== undefined ? String(pack.pack_version) : '—') +
+      (pack && pack.period ? ' · ' + String(pack.period) : '');
+  }
+  if (banner) {
+    if (superseded) {
+      var when = (pack && pack.superseded_at) || (period && period.pack_superseded_at) || '';
+      banner.style.display = '';
+      banner.textContent = 'Pack superseded' + (when ? ' on ' + String(when) : '') +
+        ' — this year was reopened. These files are for reference only; do not file them.';
+    } else {
+      banner.style.display = 'none';
+      banner.textContent = '';
+    }
+  }
+  var zipName = yeZipFilename(pack);
+  if (zipRow && zipLink) {
+    if (zipName) {
+      zipRow.style.display = '';
+      zipLink.href = yePackUrl(closeId, zipName);
+      zipLink.setAttribute('download', zipName);
+      zipLink.textContent = 'Download ZIP (' + zipName + ')';
+    } else {
+      zipRow.style.display = 'none';
+    }
+  }
+  if (!files.length) {
+    if (statusEl) { statusEl.style.display = ''; statusEl.textContent = 'No pack files are listed for this period.'; }
+    if (filesEl) filesEl.innerHTML = '';
+    return;
+  }
+  if (statusEl) statusEl.style.display = 'none';
+  if (filesEl) {
+    filesEl.innerHTML = files.map(function(f) {
+      var name = String(f.filename || '');
+      var href = yePackUrl(closeId, name);
+      return '<div class="ye-item">' +
+        '<div class="ye-item-head">' +
+        '<span class="ye-item-title">' + esc(name) + '</span>' +
+        '<a class="ye-download" href="' + esc(href) + '" download="' + esc(name) + '">Download</a>' +
+        '</div>' +
+        '<div class="ye-meta">' + esc(yeFormatBytes(f.bytes)) + ' · ' + esc(String(f.content_type || '')) + '</div>' +
+        '<div class="ye-hash" title="' + esc(String(f.sha256 || '')) + '">sha256 ' + esc(String(f.sha256 || '')) + '</div>' +
+        '</div>';
+    }).join('');
+  }
+}
+
+// /YEAR END
+
+// ═══════════════════════════════════════════
 //  INIT — entities first (they set the scope), then every pane fans out
 //  under that scope (contacts, invoices, pending, reports, books), then the
 //  backend status poll.
@@ -7075,6 +8638,7 @@ document.getElementById('invoice-reject').addEventListener('click', rejectInvoic
   loadPendingDrafts();
   loadFormanceReport();
   loadBooks();
+  loadYearEnd();
   // F57: the invoice line's revenue accounts belong to the entity's chart —
   // a cached list from the previous company must not be offered.
   _invoiceRevenueAccounts = null;
