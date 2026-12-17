@@ -541,13 +541,15 @@ class YearEndCloseService:
                     entity_id=close.entity_id,
                     commit=False,
                 )
+                close.closing_journal_id = tx.id
+                await db.flush()
                 await TransactionService.post_transaction(
                     db,
                     tx.id,
                     entity_id=close.entity_id,
                     commit=False,
+                    close_id=close.id,
                 )
-                close.closing_journal_id = tx.id
             else:
                 close.closing_journal_id = None
 
@@ -685,6 +687,7 @@ class YearEndCloseService:
                     entity_id=close.entity_id,
                     effective_date=close.fiscal_year_end,
                     commit=False,
+                    close_id=close.id,
                 )
                 close.reversal_journal_id = reversing.id
 

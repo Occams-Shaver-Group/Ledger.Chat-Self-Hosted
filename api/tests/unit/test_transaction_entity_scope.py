@@ -295,6 +295,9 @@ class _PostSession:
     async def scalars(self, statement):
         return _Result(scalar=self.owner_id)
 
+    async def get(self, model, ident, **kwargs):
+        return None  # no period lock row
+
     async def commit(self):
         self.committed = True
 

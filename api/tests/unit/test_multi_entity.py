@@ -22,6 +22,7 @@ from src.models.account import Account
 from src.models.bank_account import BankAccount
 from src.models.entity import Entity
 from src.models.transaction import Posting, Transaction
+from src.models.year_end import PeriodLock
 from src.services.bank_service import BankService
 from src.services.coa_service import CoaService
 from src.services.entity_service import (
@@ -53,6 +54,11 @@ def mock_db() -> AsyncMock:
     db.add = MagicMock()
     db.flush = AsyncMock()
     db.commit = AsyncMock()
+    db.get = AsyncMock(
+        side_effect=lambda model, ident, **kw: (
+            None if model is PeriodLock else MagicMock()
+        )
+    )
 
     async def _refresh(obj: object, attribute_names=None) -> None:
         if hasattr(obj, "id") and obj.id is None:

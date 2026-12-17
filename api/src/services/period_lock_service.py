@@ -14,7 +14,7 @@ from typing import Optional
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from src.models.year_end import PeriodLock
+from src.models.year_end import FiscalYearClose, PeriodLock
 
 
 class PeriodClosedError(Exception):
@@ -56,3 +56,55 @@ class PeriodLockService:
             and effective_date <= lock.locked_through
         ):
             raise PeriodClosedError(lock.locked_through)
+
+    @staticmethod
+    async def is_close_posting_authorised(
+        db: AsyncSession,
+        *,
+        entity_id: uuid.UUID,
+        transaction_id: uuid.UUID,
+        effective_date: date,
+        close_id: Optional[uuid.UUID],
+    ) -> bool:
+        """Whether ``close_id`` authorises posting its closing journal.
+
+        Read-only: a missing close row or any mismatch returns False.
+        """
+        if close_id is None:
+            return False
+        close = await db.get(FiscalYearClose, close_id)
+        if close is None:
+            return False
+        return (
+            close.entity_id == entity_id
+            and close.status == "closing"
+            and close.fiscal_year_end == effective_date
+            and close.closing_journal_id == transaction_id
+        )
+
+    @staticmethod
+    async def is_close_reversal_authorised(
+        db: AsyncSession,
+        *,
+        entity_id: uuid.UUID,
+        transaction_id: uuid.UUID,
+        effective_date: date,
+        close_id: Optional[uuid.UUID],
+    ) -> bool:
+        """Whether ``close_id`` authorises reversing its closing journal.
+
+        The reopen flow reverses while the close row is still ``closed``,
+        before it is marked ``reopened``. Read-only: a missing close row or
+        any mismatch returns False.
+        """
+        if close_id is None:
+            return False
+        close = await db.get(FiscalYearClose, close_id)
+        if close is None:
+            return False
+        return (
+            close.entity_id == entity_id
+            and close.status in ("closed",)
+            and close.fiscal_year_end == effective_date
+            and close.closing_journal_id == transaction_id
+        )
