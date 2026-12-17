@@ -295,6 +295,19 @@ _SQLITE_SCHEMA = [
         created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
     )
     """,
+    """
+    CREATE TABLE IF NOT EXISTS period_locks (
+        entity_id CHAR(36) PRIMARY KEY NOT NULL
+            REFERENCES entities(id) ON DELETE RESTRICT,
+        locked_through DATE,
+        close_id CHAR(36),
+        updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS ix_period_locks_close_id
+        ON period_locks(close_id)
+    """,
 ]
 
 
