@@ -14,6 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.models.entity import Entity
 from src.models.transaction import Transaction
+from src.services.fiscal_year_service import FiscalYearError, FiscalYearService
 from src.services.formance_client import formance_client
 from src.services.jurisdiction_profiles import (
     profile_for,
@@ -242,6 +243,7 @@ class EntityService:
                 legal_type=data.legal_type,
                 framework=data.framework,
                 fiscal_year_start=data.fiscal_year_start,
+                accounting_reference_date=data.accounting_reference_date,
                 vat_registered=data.vat_registered,
                 vat_number=data.vat_number,
                 vat_scheme=data.vat_scheme,
@@ -359,6 +361,27 @@ class EntityService:
                 status_code=422,
                 error_type="entity_validation_error",
             ) from exc
+
+        # Year-end close: once any close row exists, the fiscal year start is
+        # immutable (changing it would reinterpret closed periods). The guard
+        # only queries when the value actually changes.
+        if (
+            "fiscal_year_start" in update_data
+            and update_data["fiscal_year_start"] != entity.fiscal_year_start
+        ):
+            try:
+                await FiscalYearService.assert_fiscal_year_mutable(
+                    db,
+                    entity.id,
+                    entity.fiscal_year_start,
+                    update_data["fiscal_year_start"],
+                )
+            except FiscalYearError as exc:
+                raise EntityServiceError(
+                    exc.message,
+                    status_code=exc.status_code,
+                    error_type=exc.error_type,
+                ) from exc
 
         if "name" in update_data:
             new_name = (update_data["name"] or "").strip()

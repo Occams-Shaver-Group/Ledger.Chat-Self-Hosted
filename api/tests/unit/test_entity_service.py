@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import uuid
+from datetime import date
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -391,6 +392,83 @@ async def test_update_entity_empty_name_400(mock_db: AsyncMock) -> None:
 
     with pytest.raises(EntityServiceError, match="name is required"):
         await EntityService.update_entity(mock_db, entity.id, EntityUpdate(name=" "))
+
+
+@pytest.mark.asyncio
+async def test_create_entity_passes_accounting_reference_date(
+    mock_db: AsyncMock, owner_id
+) -> None:
+    _no_existing_entity(mock_db)
+    ard = date(2026, 6, 30)
+    entity = await EntityService.create_entity(
+        mock_db, make_create(accounting_reference_date=ard), created_by=owner_id
+    )
+    assert entity.accounting_reference_date == ard
+
+
+def _update_execute(entity: Entity, close_row=None):
+    """Route the entity lookup and the slice-2 close-guard query."""
+
+    def _execute(stmt, *args, **kwargs):
+        result = MagicMock()
+        if "fiscal_year_closes" in str(stmt):
+            result.scalar_one_or_none.return_value = close_row
+        else:
+            result.scalar_one_or_none.return_value = entity
+        return result
+
+    return _execute
+
+
+@pytest.mark.asyncio
+async def test_update_entity_fiscal_year_change_allowed_without_closes(
+    mock_db: AsyncMock,
+) -> None:
+    entity = make_entity(fiscal_year_start="04-06")
+    mock_db.execute.side_effect = _update_execute(entity, close_row=None)
+
+    updated = await EntityService.update_entity(
+        mock_db, entity.id, EntityUpdate(fiscal_year_start="01-01")
+    )
+    assert updated.fiscal_year_start == "01-01"
+    assert mock_db.commit.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_update_entity_fiscal_year_change_blocked_by_close(
+    mock_db: AsyncMock,
+) -> None:
+    entity = make_entity(fiscal_year_start="04-06")
+    mock_db.execute.side_effect = _update_execute(
+        entity, close_row=uuid.uuid4()
+    )
+
+    with pytest.raises(EntityServiceError) as excinfo:
+        await EntityService.update_entity(
+            mock_db, entity.id, EntityUpdate(fiscal_year_start="01-01")
+        )
+    assert excinfo.value.status_code == 409
+    assert excinfo.value.error_type == "fiscal_year_locked"
+    assert entity.fiscal_year_start == "04-06"
+    assert mock_db.commit.await_count == 0
+
+
+@pytest.mark.asyncio
+async def test_update_entity_same_fiscal_year_skips_guard_query(
+    mock_db: AsyncMock,
+) -> None:
+    entity = make_entity(fiscal_year_start="04-06")
+    # Any query other than the entity lookup would return the entity (truthy)
+    # for the guard and raise if the guard ran.
+    mock_db.execute.side_effect = _update_execute(
+        entity, close_row=uuid.uuid4()
+    )
+
+    updated = await EntityService.update_entity(
+        mock_db, entity.id, EntityUpdate(fiscal_year_start="04-06")
+    )
+    assert updated.fiscal_year_start == "04-06"
+    assert mock_db.commit.await_count == 1
 
 
 async def test_list_entities_excludes_inactive_by_default() -> None:

@@ -144,6 +144,10 @@ class EntityCreate(BaseModel):
     # F63-3 — None means "the jurisdiction's default", applied below. Before
     # this every entity got the UK tax year even when it was a US LLC.
     fiscal_year_start: Optional[str] = Field(default=None, max_length=5)
+    # Year-end close: the reference date anchoring periods (e.g. incorporation
+    # or first period date). On create it also drives the Ltd's default
+    # fiscal_year_start (day after the ARD).
+    accounting_reference_date: Optional[date] = None
     vat_registered: bool = False
     vat_number: Optional[str] = Field(default=None, max_length=20)
     vat_scheme: Optional[str] = Field(default=None, max_length=10)
@@ -218,7 +222,21 @@ class EntityCreate(BaseModel):
                 self.currency = profile.currency
             else:
                 self.currency = validate_currency(self.jurisdiction, self.currency)
-            self.fiscal_year_start = _fiscal_year(self.fiscal_year_start, profile)
+            if self.fiscal_year_start is None or not self.fiscal_year_start.strip():
+                # Imported here, not at module scope: ``src.services.__init__``
+                # pulls in services that import this validator, so a top-level
+                # import would be circular when this module loads first.
+                from src.services.fiscal_year_service import FiscalYearService
+
+                self.fiscal_year_start = (
+                    FiscalYearService.default_accounting_year_start(
+                        self.jurisdiction,
+                        self.legal_type,
+                        self.accounting_reference_date,
+                    )
+                )
+            else:
+                self.fiscal_year_start = _fiscal_year_format(self.fiscal_year_start)
         except JurisdictionProfileError as exc:
             raise ValueError(str(exc)) from exc
 
@@ -253,6 +271,7 @@ class EntityUpdate(BaseModel):
     legal_type: Optional[str] = None
     framework: Optional[str] = None
     fiscal_year_start: Optional[str] = Field(default=None, max_length=5)
+    accounting_reference_date: Optional[date] = None
     vat_registered: Optional[bool] = None
     vat_number: Optional[str] = Field(default=None, max_length=20)
     vat_scheme: Optional[str] = Field(default=None, max_length=10)
@@ -315,6 +334,7 @@ class EntityResponse(BaseModel):
     legal_type: str
     framework: str
     fiscal_year_start: str
+    accounting_reference_date: Optional[date] = None
     vat_registered: bool
     vat_number: Optional[str] = None
     vat_scheme: Optional[str] = None
