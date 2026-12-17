@@ -39,7 +39,13 @@ from src.models.reconciliation import ReconciliationSession
 from src.models.transaction import Posting, Transaction
 from src.models.user import User
 from src.models.vat import VatPeriod
-from src.models.year_end import FilingPeriod, FiscalYearClose, PeriodLock
+from src.models.year_end import (
+    FilingPeriod,
+    FiscalYearClose,
+    PeriodLock,
+    YearEndAuditEvent,
+    YearEndPackFile,
+)
 from src.services.approval_service import ApprovalService
 from src.services.fiscal_year_service import FiscalYearError, FiscalYearService
 from src.services.transaction_service import TransactionService
@@ -280,6 +286,65 @@ def year_end_lock_key(entity_id: uuid.UUID, fiscal_year_end: date) -> int:
     ).digest()
     offset = int.from_bytes(digest[:4], "big") % 1_000_000_000
     return YEAR_END_LOCK_KEY_BASE + offset
+
+
+def _pack_hash_from_build(pack_files, close) -> Optional[str]:
+    """SHA-256 of the built ``accounts-pack.zip``, else the manifest JSON.
+
+    Never raises: an unhashable pack must not block a close.
+    """
+    try:
+        from src.services.year_end_pack_service import (
+            PACK_ZIP_FILE,
+            manifest_bytes,
+        )
+
+        for row in pack_files or []:
+            if getattr(row, "filename", None) != PACK_ZIP_FILE:
+                continue
+            content = getattr(row, "content", None)
+            if content is not None:
+                return hashlib.sha256(content).hexdigest()
+        if getattr(close, "pack_manifest", None) is not None:
+            return hashlib.sha256(
+                manifest_bytes(close.pack_manifest)
+            ).hexdigest()
+    except Exception:
+        return None
+    return None
+
+
+async def _pack_hash_for_reopen(db: AsyncSession, close) -> Optional[str]:
+    """SHA-256 from the superseded zip/manifest, or None when absent."""
+    try:
+        from src.services.year_end_pack_service import (
+            PACK_ZIP_FILE,
+            manifest_bytes,
+        )
+
+        stmt = (
+            select(YearEndPackFile)
+            .where(
+                YearEndPackFile.close_id == close.id,
+                YearEndPackFile.filename == PACK_ZIP_FILE,
+            )
+            .limit(1)
+        )
+        row = (await db.execute(stmt)).scalar_one_or_none()
+        if row is not None:
+            content = getattr(row, "content", None)
+            if content is not None:
+                return hashlib.sha256(content).hexdigest()
+            sha = getattr(row, "sha256", None)
+            if isinstance(sha, str) and len(sha) == 64:
+                return sha
+        if getattr(close, "pack_manifest", None) is not None:
+            return hashlib.sha256(
+                manifest_bytes(close.pack_manifest)
+            ).hexdigest()
+    except Exception:
+        return None
+    return None
 
 
 @dataclass
@@ -608,7 +673,51 @@ class YearEndCloseService:
 
             from src.services.year_end_pack_service import YearEndPackService
 
-            await YearEndPackService.build_pack(db, close, entity)
+            pack_files = await YearEndPackService.build_pack(db, close, entity)
+            await db.flush()
+
+            pack_hash = _pack_hash_from_build(pack_files, close)
+            manifest_version = None
+            if getattr(close, "pack_manifest", None) is not None:
+                manifest_version = close.pack_manifest.get("pack_version")
+            if manifest_version is None:
+                manifest_version = close.pack_version
+
+            db.add(
+                YearEndAuditEvent(
+                    close_id=close.id,
+                    entity_id=close.entity_id,
+                    actor_id=actor.id,
+                    action="pack_generated",
+                    period_start=close.fiscal_year_start,
+                    period_end=close.fiscal_year_end,
+                    pack_version=close.pack_version,
+                    pack_hash=pack_hash,
+                    reason=None,
+                    details={"manifest_pack_version": manifest_version},
+                )
+            )
+            db.add(
+                YearEndAuditEvent(
+                    close_id=close.id,
+                    entity_id=close.entity_id,
+                    actor_id=actor.id,
+                    action="close",
+                    period_start=close.fiscal_year_start,
+                    period_end=close.fiscal_year_end,
+                    pack_version=close.pack_version,
+                    pack_hash=pack_hash,
+                    reason=None,
+                    details={
+                        "closing_journal_id": (
+                            str(close.closing_journal_id)
+                            if close.closing_journal_id is not None
+                            else None
+                        ),
+                        "net_profit_minor": int(close.net_profit_minor or 0),
+                    },
+                )
+            )
             await db.flush()
             await db.commit()
         except Exception:
@@ -725,6 +834,27 @@ class YearEndCloseService:
             close.reopened_at = now
             close.reopened_by = actor.id
             close.reopen_reason = stripped_reason
+            pack_hash = await _pack_hash_for_reopen(db, close)
+            db.add(
+                YearEndAuditEvent(
+                    close_id=close.id,
+                    entity_id=close.entity_id,
+                    actor_id=actor.id,
+                    action="reopen",
+                    period_start=close.fiscal_year_start,
+                    period_end=close.fiscal_year_end,
+                    pack_version=close.pack_version,
+                    pack_hash=pack_hash,
+                    reason=stripped_reason,
+                    details={
+                        "reversal_journal_id": (
+                            str(close.reversal_journal_id)
+                            if close.reversal_journal_id is not None
+                            else None
+                        )
+                    },
+                )
+            )
             await db.commit()
         except Exception:
             await db.rollback()

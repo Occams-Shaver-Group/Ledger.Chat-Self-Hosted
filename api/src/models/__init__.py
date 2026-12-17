@@ -33,6 +33,7 @@ from src.models.year_end import (
     FilingPeriod,
     FiscalYearClose,
     PeriodLock,
+    YearEndAuditEvent,
     YearEndPackFile,
 )
 
@@ -77,5 +78,6 @@ __all__ = [
     "VATLine",
     "VatPeriod",
     "VatReturn",
+    "YearEndAuditEvent",
     "YearEndPackFile",
 ]
