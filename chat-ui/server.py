@@ -104,7 +104,7 @@ app = FastAPI(title="Agentic Accounting Chat UI", version="0.2.0")
 # forward carries it. The API is the authority — chat-ui only refuses to
 # proxy a request that has no session at all.
 _session_token_var: ContextVar[str] = ContextVar("aa_session_token", default="")
-_PUBLIC_PATHS = {"/", "/api/login", "/api/logout", "/api/health", "/favicon.ico"}
+_PUBLIC_PATHS = {"/", "/api/login", "/api/signup", "/api/logout", "/api/health", "/favicon.ico"}
 
 #: A bug report is JSON with a bounded screenshot; the API caps the fields,
 #: but FastAPI would have parsed the whole body first. Refuse a declared
@@ -415,6 +415,72 @@ async def login(data: dict, request: Request, response: Response):
         secure=_cookie_secure(),
         # CSWSH defence in depth: the socket also checks Origin, but a
         # Strict cookie is never attached to a cross-site handshake at all.
+        samesite="strict",
+        path="/",
+    )
+    return {"status": "ok", "user": payload.get("user")}
+
+
+@app.post("/api/signup")
+async def signup(data: dict, request: Request, response: Response):
+    """Create an account through the API and set the session cookie."""
+    if _sandbox_mode():
+        return _sandbox_login_closed()
+    body = data or {}
+    email = str(body.get("email", "")).strip()
+    password = str(body.get("password", ""))
+    display_name = str(body.get("display_name", "")).strip()
+    setup_token = str(body.get("setup_token", "")).strip()
+    if not email or not password or not display_name:
+        return JSONResponse(
+            status_code=400,
+            content={"status": "error", "type": "missing_fields"},
+        )
+    headers: dict[str, str] = {}
+    visitor_ip = _sandbox_client_ip(request)
+    if _parse_ip(visitor_ip) is not None:
+        headers["X-Forwarded-For"] = visitor_ip
+    if setup_token:
+        headers["X-Setup-Token"] = setup_token
+    try:
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            resp = await client.post(
+                f"{API_BASE_URL}/api/v1/auth/signup",
+                json={
+                    "email": email,
+                    "password": password,
+                    "display_name": display_name,
+                },
+                headers=headers,
+            )
+    except httpx.HTTPError:
+        return JSONResponse(
+            status_code=502,
+            content={"status": "error", "type": "upstream_unreachable"},
+        )
+    payload = {}
+    try:
+        payload = resp.json()
+    except ValueError:
+        pass
+    if resp.status_code not in (200, 201):
+        detail = payload.get("detail") if isinstance(payload, dict) else None
+        return JSONResponse(
+            status_code=resp.status_code,
+            content={"status": "error", "type": "signup_failed", "detail": detail},
+        )
+    token = payload.get("access_token") if isinstance(payload, dict) else None
+    if not token:
+        return JSONResponse(
+            status_code=502,
+            content={"status": "error", "type": "upstream_unreachable"},
+        )
+    response.set_cookie(
+        "aa_session",
+        token,
+        max_age=_token_max_age(token),
+        httponly=True,
+        secure=_cookie_secure(),
         samesite="strict",
         path="/",
     )

@@ -50,7 +50,7 @@ _BLOCKED: tuple[tuple[frozenset[str], Pattern[str]], ...] = (
     (frozenset({"POST"}), re.compile(r"^/api/v1/entities/[^/]+/setup/?$")),
     # Auth: a visitor must not mint users. /login stays available (chat-ui
     # closes it itself in sandbox mode).
-    (frozenset(_WRITE_METHODS), re.compile(r"^/api/v1/auth/register/?$")),
+    (frozenset(_WRITE_METHODS), re.compile(r"^/api/v1/auth/(?:register|signup)/?$")),
     (frozenset(_WRITE_METHODS), re.compile(r"^/api/v1/auth/users(?:/.*)?$")),
     # Approval policy is admin-only and global.
     (frozenset({"PUT"}), re.compile(r"^/api/v1/approval-settings/?$")),

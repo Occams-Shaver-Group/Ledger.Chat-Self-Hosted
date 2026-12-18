@@ -453,6 +453,8 @@ def test_normal_mode_keeps_the_working_login_overlay() -> None:
     assert 'window.__AA_SANDBOX__ = "false" === "true";' in body
     assert 'id="login-overlay"' in body
     assert 'id="login-btn" onclick="doLogin()"' in body
+    assert 'id="signup-btn" onclick="doSignup()"' in body
+    assert 'id="auth-switch-btn" onclick="toggleAuthMode()"' in body
     html = CHATUI_INDEX.read_text(encoding="utf-8")
     show = html.split("function showLogin(expired) {", 1)[1].split("\n}", 1)[0]
     # The overlay lookup is guarded, and only the closed -> open transition

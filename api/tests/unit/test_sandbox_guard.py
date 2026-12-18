@@ -51,6 +51,7 @@ BLOCKED = [
     ("POST", f"/api/v1/entities/{ENTITY_ID}/setup"),
     # Auth writes.
     ("POST", "/api/v1/auth/register"),
+    ("POST", "/api/v1/auth/signup"),
     ("POST", "/api/v1/auth/users/"),
     ("POST", "/api/v1/auth/users"),
     ("PATCH", f"/api/v1/auth/users/{USER_ID}"),
@@ -261,6 +262,7 @@ def test_the_guard_is_registered_on_the_application() -> None:
         ("POST", f"/api/v1/entities/{ENTITY_ID}/setup"),
         ("PUT", "/api/v1/approval-settings/"),
         ("POST", "/api/v1/auth/register"),
+        ("POST", "/api/v1/auth/signup"),
         ("PATCH", f"/api/v1/auth/users/{USER_ID}"),
         ("POST", "/api/v1/mtd/submit/123"),
         ("POST", "/api/v1/bank/feeds/connect"),
