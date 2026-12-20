@@ -342,6 +342,13 @@ class EntityResponse(BaseModel):
     ledger_name: str
     created_by: uuid.UUID
     is_active: bool
+    migration_mode: bool = False
+
+    @field_validator("migration_mode", mode="before")
+    @classmethod
+    def _migration_mode_defaults_false(cls, value: Optional[bool]) -> bool:
+        """A freshly constructed ORM row has no value until flushed/defaulted."""
+        return False if value is None else value
     created_at: datetime
     updated_at: datetime
     # F63-5 — presentation only. Derived from ``currency`` by the validator

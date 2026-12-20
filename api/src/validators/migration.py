@@ -767,3 +767,61 @@ class MigrationCommitResult(BaseModel):
     status: str
     counts: dict[str, int] = Field(default_factory=dict)
     verify: MigrationVerifyReport
+
+
+# ---------------------------------------------------------------------------
+# Contract F1 — CMIF import staging and the migration_mode switch
+# ---------------------------------------------------------------------------
+
+
+class CMIFImportResponse(BaseModel):
+    """The staged CMIF import summary returned by the import routes."""
+
+    import_id: uuid.UUID
+    status: str
+    entity_id: uuid.UUID
+    source_platform: str
+    cutover_date: date
+    currency: str
+    bundle_sha256: str
+    manifest_hash: Optional[str] = None
+    freeze_proof_hash: Optional[str] = None
+    counts: dict = Field(default_factory=dict)
+    reused: bool = False
+
+
+class MigrationModeRequest(BaseModel):
+    """Enable or disable the entity's cutover ``migration_mode`` switch."""
+
+    enabled: bool = Field(
+        ...,
+        description="True to bypass posting gates during a cutover",
+    )
+    reason: Optional[str] = Field(
+        default=None,
+        max_length=1000,
+        description="Optional reason recorded in the change log",
+    )
+
+    @field_validator("reason")
+    @classmethod
+    def _strip_reason(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        return cleaned or None
+
+
+class MigrationModeResponse(BaseModel):
+    """The entity's migration_mode state after a toggle request."""
+
+    entity_id: uuid.UUID
+    migration_mode: bool
+    changed: bool
+
+
+class MigrationModeStatusResponse(BaseModel):
+    """The entity's current migration_mode state."""
+
+    entity_id: uuid.UUID
+    migration_mode: bool

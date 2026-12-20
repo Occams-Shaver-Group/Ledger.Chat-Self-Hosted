@@ -6,6 +6,7 @@ from src.models.bank_account import BankAccount, BankTransaction
 from src.models.bank_rule import BankRule
 from src.models.bug_report import BugReport
 from src.models.chat_memory import ChatMemoryTurn
+from src.models.cmif import CMIFImportBatch
 from src.models.document import Document
 from src.models.entity import Entity
 from src.models.invoice import (
@@ -47,6 +48,7 @@ __all__ = [
     "BugReport",
     "BankTransaction",
     "ChatMemoryTurn",
+    "CMIFImportBatch",
     "CreditNote",
     "Document",
     "Entity",

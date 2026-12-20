@@ -1980,6 +1980,32 @@ async def _enforce_approval(
     from src.services.approval_service import AUTO_APPROVE_THRESHOLD, ApprovalService
     from src.validators.approval import ApprovalCreate
 
+    # ---- migration_mode (Contract F1) — entity-scoped cutover bypass.
+    #      While a company is in migration_mode all three posting gates
+    #      (approval threshold, counterparty, duplicate document) are
+    #      skipped for that entity's transactions. Unscoped rows never
+    #      bypass, and any lookup failure falls through to the normal gates.
+    entity_id = getattr(transaction, "entity_id", None)
+    if entity_id is not None:
+        from src.models.entity import Entity as _Entity
+
+        try:
+            entity = await db.get(_Entity, entity_id)
+            migration_mode = (
+                getattr(entity, "migration_mode", False) is True
+                if entity is not None
+                else False
+            )
+        except Exception:  # noqa: BLE001 — a failed lookup never bypasses
+            migration_mode = False
+        if migration_mode:
+            logger.info(
+                "migration_mode bypass: transaction %s for entity %s",
+                getattr(transaction, "id", None),
+                entity_id,
+            )
+            return
+
     if user_id is None and not (system_reason or "").strip():
         # approve_entry (the public posting door) is fail-closed. ensure_approved
         # is also called by internal services whose callers predate the actor

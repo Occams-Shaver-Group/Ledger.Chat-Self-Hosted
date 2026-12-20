@@ -13,29 +13,52 @@ to carry only the router's authentication.
 
 from __future__ import annotations
 
+import re
 import uuid
+from datetime import date
 from typing import Optional
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import (
+    APIRouter,
+    Depends,
+    File,
+    Form,
+    HTTPException,
+    Response,
+    UploadFile,
+    status,
+)
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.config.database import get_db
 from src.middleware.auth import require_role
 from src.models.user import User
 from src.routes._entity_scope import entity_scope
+from src.services.cmif_import_service import (
+    CMIFImportError,
+    CMIFImportService,
+)
 from src.services.migration_batch_service import (
     MigrationBatchError,
     MigrationBatchService,
+)
+from src.services.migration_mode_service import (
+    MigrationModeError,
+    MigrationModeService,
 )
 from src.services.opening_item_service import (
     OpeningItemError,
     OpeningItemService,
 )
 from src.validators.migration import (
+    CMIFImportResponse,
     MigrationApprovalRequest,
     MigrationApprovalResult,
     MigrationCommitRequest,
     MigrationCommitResult,
+    MigrationModeRequest,
+    MigrationModeResponse,
+    MigrationModeStatusResponse,
     MigrationPayloadDigest,
     MigrationRollbackRequest,
     OpeningItemSettleRequest,
@@ -241,6 +264,203 @@ async def settle_opening_item(
         )
     except (OpeningItemError, MigrationBatchError) as exc:
         raise _http_error(exc)
+
+
+_HEX64 = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _check_optional_hash(
+    value: Optional[str], field_name: str
+) -> Optional[str]:
+    """Normalise an optional 64-hex hash form field."""
+    if value is None:
+        return None
+    cleaned = value.strip()
+    if not cleaned:
+        return None
+    if not _HEX64.fullmatch(cleaned):
+        raise _http_error(
+            CMIFImportError(
+                "cmif_validation_error",
+                f"{field_name} must be 64 lowercase hexadecimal characters",
+                status_code=422,
+                details={"field": field_name},
+            )
+        )
+    return cleaned
+
+
+def _cmif_response(batch, *, reused: bool = False) -> CMIFImportResponse:
+    return CMIFImportResponse(
+        import_id=batch.id,
+        status=batch.status,
+        entity_id=batch.entity_id,
+        source_platform=batch.source_platform,
+        cutover_date=batch.cutover_date,
+        currency=batch.currency,
+        bundle_sha256=batch.bundle_sha256,
+        manifest_hash=batch.manifest_hash,
+        freeze_proof_hash=batch.freeze_proof_hash,
+        counts=batch.counts or {},
+        reused=reused,
+    )
+
+
+@router.post(
+    "/cmif/import",
+    response_model=CMIFImportResponse,
+    summary="Stage a CMIF CSV bundle (ZIP) without touching the ledger",
+    status_code=status.HTTP_201_CREATED,
+    responses={
+        200: {"description": "Bundle already staged; the existing import returned"},
+        201: {"description": "Bundle validated and staged"},
+        401: {"description": "Unauthenticated"},
+        403: {"description": "Import is owner/admin only"},
+        404: {"description": "Unknown or inactive entity"},
+        422: {"description": "Archive, header or row validation refusal"},
+    },
+)
+async def import_cmif_bundle(
+    response: Response,
+    bundle: UploadFile = File(..., description="CMIF bundle ZIP archive"),
+    entity_id: uuid.UUID = Form(
+        ..., description="The single entity this import belongs to"
+    ),
+    source_platform: str = Form(
+        ..., description="Source accounting platform (e.g. sage, xero)"
+    ),
+    cutover_date: date = Form(
+        ..., description="Date the opening balances are struck (YYYY-MM-DD)"
+    ),
+    currency: str = Form(
+        ..., description="Entity base currency (three-letter ISO 4217)"
+    ),
+    manifest_hash: Optional[str] = Form(
+        None, description="Optional SHA-256 of manifest.json (64 lowercase hex)"
+    ),
+    freeze_proof_hash: Optional[str] = Form(
+        None,
+        description="Optional SHA-256 freeze proof (64 lowercase hex)",
+    ),
+    current_user: User = Depends(require_role("owner", "admin")),
+    db: AsyncSession = Depends(get_db),
+) -> CMIFImportResponse:
+    """Validate and stage a CMIF bundle; never writes to the live ledger."""
+    checked_manifest = _check_optional_hash(manifest_hash, "manifest_hash")
+    checked_freeze = _check_optional_hash(
+        freeze_proof_hash, "freeze_proof_hash"
+    )
+    content = await bundle.read()
+    try:
+        batch, reused = await CMIFImportService.import_bundle(
+            db,
+            bundle_bytes=content,
+            entity_id=entity_id,
+            source_platform=source_platform,
+            cutover_date=cutover_date,
+            currency=currency,
+            manifest_hash=checked_manifest,
+            freeze_proof_hash=checked_freeze,
+            actor_id=current_user.id,
+            commit=True,
+        )
+    except CMIFImportError as exc:
+        raise _http_error(exc)
+    response.status_code = (
+        status.HTTP_200_OK if reused else status.HTTP_201_CREATED
+    )
+    return _cmif_response(batch, reused=reused)
+
+
+@router.get(
+    "/cmif/imports/{import_id}",
+    response_model=CMIFImportResponse,
+    summary="Read one staged CMIF import",
+    status_code=status.HTTP_200_OK,
+    responses={
+        200: {"description": "The staged import"},
+        401: {"description": "Unauthenticated"},
+        403: {"description": "Read is owner/admin only"},
+        404: {"description": "Unknown import or out-of-scope entity"},
+    },
+)
+async def get_cmif_import(
+    import_id: uuid.UUID,
+    _current_user: User = Depends(require_role("owner", "admin")),
+    scope: Optional[uuid.UUID] = Depends(entity_scope),
+    db: AsyncSession = Depends(get_db),
+) -> CMIFImportResponse:
+    """Load one staged import, scoped to the request's entity when set."""
+    try:
+        batch = await CMIFImportService.get_import(
+            db, import_id, entity_id=scope
+        )
+    except CMIFImportError as exc:
+        raise _http_error(exc)
+    return _cmif_response(batch, reused=False)
+
+
+@router.post(
+    "/entities/{entity_id}/migration-mode",
+    response_model=MigrationModeResponse,
+    summary="Enable or disable an entity's migration_mode switch",
+    status_code=status.HTTP_200_OK,
+    responses={
+        200: {"description": "The entity's migration_mode state"},
+        401: {"description": "Unauthenticated"},
+        403: {"description": "Toggle is owner/admin only"},
+        404: {"description": "Unknown or inactive entity"},
+    },
+)
+async def set_migration_mode(
+    entity_id: uuid.UUID,
+    data: MigrationModeRequest,
+    current_user: User = Depends(require_role("owner", "admin")),
+    db: AsyncSession = Depends(get_db),
+) -> MigrationModeResponse:
+    """Set the entity-scoped cutover posting-gate bypass (idempotent)."""
+    try:
+        entity, changed = await MigrationModeService.set_mode(
+            db,
+            entity_id,
+            data.enabled,
+            actor_id=current_user.id,
+            reason=data.reason,
+        )
+    except MigrationModeError as exc:
+        raise _http_error(exc)
+    return MigrationModeResponse(
+        entity_id=entity.id,
+        migration_mode=bool(entity.migration_mode),
+        changed=changed,
+    )
+
+
+@router.get(
+    "/entities/{entity_id}/migration-mode",
+    response_model=MigrationModeStatusResponse,
+    summary="Read an entity's migration_mode state",
+    status_code=status.HTTP_200_OK,
+    responses={
+        200: {"description": "The entity's migration_mode state"},
+        401: {"description": "Unauthenticated"},
+        403: {"description": "Read is owner/admin only"},
+        404: {"description": "Unknown or inactive entity"},
+    },
+)
+async def get_migration_mode(
+    entity_id: uuid.UUID,
+    _current_user: User = Depends(require_role("owner", "admin")),
+    db: AsyncSession = Depends(get_db),
+) -> MigrationModeStatusResponse:
+    """Return the entity's current migration_mode flag."""
+    try:
+        entity, enabled = await MigrationModeService.get_mode(db, entity_id)
+    except MigrationModeError as exc:
+        raise _http_error(exc)
+    return MigrationModeStatusResponse(
+        entity_id=entity.id, migration_mode=enabled
+    )
 
 
 __all__ = ["router"]

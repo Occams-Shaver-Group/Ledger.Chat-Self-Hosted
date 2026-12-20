@@ -35,6 +35,7 @@ from sqlalchemy.orm import selectinload
 
 from src.models.account import Account
 from src.models.contact import Contact
+from src.models.entity import Entity
 from src.models.migration import (
     AP_CONTROL_CODE,
     AR_AP_KINDS,
@@ -766,6 +767,18 @@ class MigrationBatchService:
                     "missing",
                 )
             clearing.is_active = False
+
+            # Contract F1: a successful cutover commit ends migration_mode
+            # for the batch's entity in the same DB transaction. A failed
+            # commit/rollback leaves the flag untouched.
+            try:
+                entity = await db.get(Entity, batch.entity_id)
+                if entity is not None and (
+                    getattr(entity, "migration_mode", False) is True
+                ):
+                    entity.migration_mode = False
+            except Exception:  # noqa: BLE001 — never mask the cutover commit
+                pass
 
             # ---- The one and only commit on the success path ----
             await db.commit()

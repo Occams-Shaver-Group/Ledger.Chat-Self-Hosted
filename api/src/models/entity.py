@@ -22,6 +22,7 @@ from sqlalchemy.orm import Mapped, mapped_column
 
 from src.config.database import Base
 
+
 # Legal types are per jurisdiction now (F63-3): the profile table in
 # ``services/jurisdiction_profiles.py`` owns the lists, and the database CHECK
 # that used to pin the six UK values is gone (migration 037) so a US or EU
@@ -202,6 +203,13 @@ class Entity(Base):
         server_default=text("true"),
         comment="Soft-delete flag",
     )
+    migration_mode: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        default=False,
+        server_default=text("false"),
+        comment="Cutover mode: bypass posting gates during a Mode A migration",
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         nullable=False,
@@ -257,3 +265,4 @@ class Entity(Base):
 
     def __repr__(self) -> str:
         return f"<Entity(id={self.id}, name={self.name!r}, ledger={self.ledger_name!r})>"
+
