@@ -291,6 +291,23 @@ def test_post_login_is_closed_in_sandbox_mode(
     assert "aa_session" not in resp.cookies
 
 
+def test_post_signup_is_closed_in_sandbox_mode(
+    client: TestClient, sandbox_on: None
+) -> None:
+    resp = client.post(
+        "/api/signup",
+        json={
+            "display_name": "Visitor",
+            "email": "visitor@example.com",
+            "password": "Correct-Horse-Battery-9!",
+        },
+    )
+
+    assert resp.status_code == 404
+    assert resp.json() == {"status": "error", "type": "sandbox_link_required"}
+    assert "aa_session" not in resp.cookies
+
+
 def test_get_login_is_closed_in_sandbox_mode(
     client: TestClient, sandbox_on: None
 ) -> None:

@@ -3326,6 +3326,93 @@ def test_login_passes_a_throttle_refusal_through(monkeypatch) -> None:
     assert "aa_session" not in resp.cookies
 
 
+def test_signup_sets_cookie_and_forwards_setup_token(monkeypatch) -> None:
+    anon = TestClient(server.app)
+    saved = {}
+
+    class _FakeClient:
+        def __init__(self, *a, **k):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        async def post(self, url, json=None, headers=None, **k):
+            saved["url"] = url
+            saved["json"] = json
+            saved["headers"] = headers or {}
+            import httpx
+
+            return httpx.Response(
+                201,
+                json={
+                    "access_token": _jwt_with_exp(4102444800),
+                    "user": {"email": json["email"], "role": "viewer"},
+                },
+            )
+
+    monkeypatch.setattr(server.httpx, "AsyncClient", _FakeClient)
+    resp = anon.post(
+        "/api/signup",
+        json={
+            "display_name": "New User",
+            "email": "new@example.com",
+            "password": "Correct-Horse-Battery-9!",
+            "setup_token": "setup-secret",
+        },
+    )
+    assert resp.status_code == 200
+    assert resp.cookies.get("aa_session")
+    assert saved["url"].endswith("/api/v1/auth/signup")
+    assert saved["headers"]["X-Setup-Token"] == "setup-secret"
+    assert "setup_token" not in saved["json"]
+    assert saved["json"]["email"] == "new@example.com"
+
+
+def test_signup_passes_refusal_detail_through(monkeypatch) -> None:
+    anon = TestClient(server.app)
+
+    class _FakeClient:
+        def __init__(self, *a, **k):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        async def post(self, url, json=None, headers=None, **k):
+            import httpx
+
+            return httpx.Response(409, json={"detail": "Email is already registered"})
+
+    monkeypatch.setattr(server.httpx, "AsyncClient", _FakeClient)
+    resp = anon.post(
+        "/api/signup",
+        json={
+            "display_name": "New User",
+            "email": "new@example.com",
+            "password": "Correct-Horse-Battery-9!",
+        },
+    )
+    assert resp.status_code == 409
+    payload = resp.json()
+    assert payload["type"] == "signup_failed"
+    assert payload["detail"] == "Email is already registered"
+    assert "aa_session" not in resp.cookies
+
+
+def test_signup_requires_name_email_and_password() -> None:
+    anon = TestClient(server.app)
+    resp = anon.post("/api/signup", json={"email": "new@example.com"})
+    assert resp.status_code == 400
+    assert resp.json()["type"] == "missing_fields"
+
+
 def test_settings_rejects_a_non_http_url(client: TestClient, admin) -> None:
     resp = client.post("/api/settings", json={"api_base_url": "file:///etc/passwd"})
     assert resp.status_code == 400

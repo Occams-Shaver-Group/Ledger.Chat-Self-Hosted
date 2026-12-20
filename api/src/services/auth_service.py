@@ -13,7 +13,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.models.user import User
-from src.validators.auth import UserCreate, UserResponse, UserUpdate
+from src.validators.auth import SignupCreate, UserCreate, UserResponse, UserUpdate
 
 # ---------------------------------------------------------------------------
 # Password hashing
@@ -257,6 +257,22 @@ class AuthService:
         """
         AuthService.assert_may_grant(actor, data.role)
         return await AuthService._insert_user(db, data)
+
+    @staticmethod
+    async def self_signup(
+        db: AsyncSession,
+        data: SignupCreate,
+    ) -> UserResponse:
+        """Create a self-service account with the least-privileged active role."""
+        return await AuthService._insert_user(
+            db,
+            UserCreate(
+                email=data.email,
+                password=data.password,
+                display_name=data.display_name,
+                role="viewer",
+            ),
+        )
 
     @staticmethod
     async def bootstrap_first_user(

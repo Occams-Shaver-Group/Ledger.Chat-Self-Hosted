@@ -42,6 +42,33 @@ _COMMON_PASSWORDS = frozenset(
 )
 
 
+def _check_password_policy(password: str, email: str, display_name: str) -> None:
+    lowered = password.lower()
+    if lowered in _COMMON_PASSWORDS:
+        raise ValueError("password is too common")
+    if len(set(password)) < 4:
+        raise ValueError("password must use at least four distinct characters")
+    email_local = str(email).split("@", 1)[0].strip().lower()
+    if len(email_local) >= 3 and email_local in lowered:
+        raise ValueError("password must not contain the account email")
+    display = display_name.strip().lower()
+    if len(display) >= 3 and display in lowered:
+        raise ValueError("password must not contain the display name")
+    classes = sum(
+        (
+            any(character.islower() for character in password),
+            any(character.isupper() for character in password),
+            any(character.isdigit() for character in password),
+            any(not character.isalnum() for character in password),
+        )
+    )
+    if classes < 3:
+        raise ValueError(
+            "password must mix at least three of: lower case, upper case, "
+            "digits, symbols"
+        )
+
+
 class UserCreate(BaseModel):
     """Schema for creating a new user (register)."""
 
@@ -77,31 +104,33 @@ class UserCreate(BaseModel):
         made. It deliberately also rejects the account's own email local-part
         and display name, which are the first guesses against a leaked hash.
         """
-        password = self.password
-        lowered = password.lower()
-        if lowered in _COMMON_PASSWORDS:
-            raise ValueError("password is too common")
-        if len(set(password)) < 4:
-            raise ValueError("password must use at least four distinct characters")
-        email_local = str(self.email).split("@", 1)[0].strip().lower()
-        if len(email_local) >= 3 and email_local in lowered:
-            raise ValueError("password must not contain the account email")
-        display = self.display_name.strip().lower()
-        if len(display) >= 3 and display in lowered:
-            raise ValueError("password must not contain the display name")
-        classes = sum(
-            (
-                any(character.islower() for character in password),
-                any(character.isupper() for character in password),
-                any(character.isdigit() for character in password),
-                any(not character.isalnum() for character in password),
-            )
-        )
-        if classes < 3:
-            raise ValueError(
-                "password must mix at least three of: lower case, upper case, "
-                "digits, symbols"
-            )
+        _check_password_policy(self.password, str(self.email), self.display_name)
+        return self
+
+
+class SignupCreate(BaseModel):
+    """Public self-service sign-up; the role is assigned by the server."""
+
+    email: EmailStr = Field(..., description="User email address (login identifier)")
+    password: str = Field(
+        ...,
+        min_length=PASSWORD_MIN_LENGTH,
+        max_length=PASSWORD_MAX_LENGTH,
+        description=(
+            "Password (min 12 characters, subject to the same policy as "
+            "registration)"
+        ),
+    )
+    display_name: str = Field(
+        ...,
+        min_length=1,
+        max_length=255,
+        description="Human-readable display name",
+    )
+
+    @model_validator(mode="after")
+    def _password_is_strong(self) -> "SignupCreate":
+        _check_password_policy(self.password, str(self.email), self.display_name)
         return self
 
 

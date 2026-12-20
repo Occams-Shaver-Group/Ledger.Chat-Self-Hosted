@@ -29,6 +29,7 @@ from src.services.auth_service import create_access_token
 from src.services import login_throttle
 from src.services.login_throttle import LoginThrottled
 from src.validators.auth import (
+    SignupCreate,
     TokenResponse,
     UserCreate,
     UserListResponse,
@@ -143,6 +144,99 @@ async def register(
         return await AuthService.create_user(db, data, actor=current_user)
     except (DuplicateEmailError, RoleEscalationError) as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message)
+
+
+#: Self-service sign-up is braked per caller like bootstrap. An unauthenticated
+#: account-creation door needs a ceiling; the deployment can close it entirely
+#: with SELF_SIGNUP_ENABLED=0.
+_SIGNUP_WINDOW_SECONDS = 900
+_SIGNUP_MAX_ATTEMPTS = 20
+_signup_attempts: dict[str, deque[float]] = {}
+
+
+def _signup_rate_limit(request: Request) -> None:
+    client = getattr(request, "client", None)
+    key = getattr(client, "host", None) or "unknown"
+    now = time.monotonic()
+    recent = _signup_attempts.setdefault(key, deque())
+    while recent and now - recent[0] >= _SIGNUP_WINDOW_SECONDS:
+        recent.popleft()
+    if len(recent) >= _SIGNUP_MAX_ATTEMPTS:
+        raise HTTPException(
+            status_code=429,
+            detail="Too many sign-up attempts; try again later.",
+            headers={"Retry-After": str(_SIGNUP_WINDOW_SECONDS)},
+        )
+    recent.append(now)
+
+
+# ---------------------------------------------------------------------------
+# POST /signup — Create an account and sign in
+# ---------------------------------------------------------------------------
+
+@router.post(
+    "/signup",
+    response_model=TokenResponse,
+    summary="Create a new account and receive a session token",
+    status_code=status.HTTP_201_CREATED,
+    responses={
+        403: {"description": "Self-service sign-up is disabled"},
+        409: {"description": "Email already registered"},
+        503: {"description": "First-user setup token not configured"},
+    },
+)
+async def signup(
+    data: SignupCreate,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+) -> TokenResponse:
+    """Create a self-service account and return a JWT.
+
+    On an empty deployment the first sign-up is the owner bootstrap and must
+    carry the deployment's X-Setup-Token. On an existing deployment the account
+    is always created with the least-privileged ``viewer`` role; any role in a
+    caller's payload is ignored by ``SignupCreate``. Set SELF_SIGNUP_ENABLED=0
+    to close self-service sign-up for a deployment.
+    """
+    if os.getenv("SELF_SIGNUP_ENABLED", "1").strip().lower() in {
+        "0",
+        "false",
+        "no",
+        "off",
+    }:
+        raise HTTPException(
+            status_code=403,
+            detail="Self-service sign-up is disabled on this deployment",
+        )
+    _signup_rate_limit(request)
+
+    from sqlalchemy import func, select
+
+    from src.models.user import User as UserModel
+
+    total = await db.scalar(select(func.count()).select_from(UserModel))
+    if not total:
+        _require_bootstrap_token(request)
+        try:
+            user = await AuthService.bootstrap_first_user(
+                db,
+                UserCreate(
+                    email=data.email,
+                    password=data.password,
+                    display_name=data.display_name,
+                    role="owner",
+                ),
+            )
+        except (BootstrapClosedError, DuplicateEmailError) as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.message)
+    else:
+        try:
+            user = await AuthService.self_signup(db, data)
+        except DuplicateEmailError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.message)
+
+    token = create_access_token(user.id, user.role)
+    return TokenResponse(access_token=token, user=user)
 
 
 # ---------------------------------------------------------------------------

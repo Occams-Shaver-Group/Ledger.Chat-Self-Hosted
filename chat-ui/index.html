@@ -522,6 +522,18 @@
     outline:none; transition:border-color .15s;
   }
   .settings-form input:focus { border-color:var(--accent); }
+  .auth-switch {
+    margin-top:12px; text-align:center; font-size:12px; color:var(--text-dim3);
+  }
+  .auth-switch button {
+    background:none; border:none; color:var(--accent); cursor:pointer;
+    font:inherit; padding:0; margin-left:4px;
+  }
+  .auth-switch button:hover { text-decoration:underline; }
+  .auth-hint {
+    font-size:11px; color:var(--text-dim3); text-transform:none;
+    letter-spacing:0; margin:-10px 0 12px;
+  }
   .settings-account {
     background:var(--surface); border-radius:var(--radius);
     padding:10px 14px; margin-bottom:16px; font-size:13px;
@@ -1561,15 +1573,34 @@
 <!-- ═══════════ SETTINGS MODAL ═══════════ -->
 <div class="modal-overlay" id="login-overlay">
   <div class="modal" style="max-width:360px">
-    <div class="modal-header"><span>Sign in to ledger.chat</span></div>
+    <div class="modal-header"><span id="login-title">Sign in to ledger.chat</span></div>
     <div class="modal-body settings-form">
+      <div id="signup-name-row" style="display:none">
+        <label>Full name</label>
+        <input type="text" id="signup-name" autocomplete="name" placeholder="Your name" />
+      </div>
       <label>Email</label>
       <input type="email" id="login-email" autocomplete="username" placeholder="you@example.com" />
       <label>Password</label>
       <input type="password" id="login-password" autocomplete="current-password"
-             onkeydown="if(event.key==='Enter'){doLogin();}" />
+             onkeydown="if(event.key==='Enter'){authSubmit();}" />
+      <div id="signup-confirm-row" style="display:none">
+        <label>Confirm password</label>
+        <input type="password" id="signup-password-confirm" autocomplete="new-password" />
+      </div>
+      <div id="signup-setup-row" style="display:none">
+        <label>Setup token</label>
+        <input type="password" id="signup-setup-token" autocomplete="off"
+               placeholder="Only needed for the first account" />
+        <div class="auth-hint">Only needed when creating the first account on a new deployment.</div>
+      </div>
       <div id="login-error" style="color:var(--red);font-size:12px;display:none"></div>
       <button class="modal-btn-primary" id="login-btn" onclick="doLogin()">Sign in</button>
+      <button class="modal-btn-primary" id="signup-btn" onclick="doSignup()" style="display:none">Create account</button>
+      <div class="auth-switch">
+        <span id="auth-switch-label">New to ledger.chat?</span>
+        <button type="button" id="auth-switch-btn" onclick="toggleAuthMode()">Create account</button>
+      </div>
     </div>
   </div>
 </div>
@@ -2857,6 +2888,55 @@ function showLogin(expired) {
   }, 50);
 }
 
+var authMode = 'signin';
+
+function authErrorMessage(data, fallback) {
+  if (data && data.detail) {
+    if (typeof data.detail === 'string') return data.detail;
+    if (Array.isArray(data.detail)) {
+      return data.detail.map(function(d) {
+        return (d && d.msg) ? d.msg.replace(/^Value error, /, '') : '';
+      }).filter(Boolean).join(' ') || fallback;
+    }
+  }
+  if (data && data.message) return data.message;
+  return fallback;
+}
+
+function authSetMode(mode) {
+  authMode = mode === 'signup' ? 'signup' : 'signin';
+  var signup = authMode === 'signup';
+  function show(id, visible) {
+    var el = document.getElementById(id);
+    if (el) el.style.display = visible ? '' : 'none';
+  }
+  show('signup-name-row', signup);
+  show('signup-confirm-row', signup);
+  show('signup-setup-row', signup);
+  show('login-btn', !signup);
+  show('signup-btn', signup);
+  var title = document.getElementById('login-title');
+  if (title) title.textContent = signup ? 'Create your ledger.chat account' : 'Sign in to ledger.chat';
+  var label = document.getElementById('auth-switch-label');
+  if (label) label.textContent = signup ? 'Already have an account?' : 'New to ledger.chat?';
+  var toggle = document.getElementById('auth-switch-btn');
+  if (toggle) toggle.textContent = signup ? 'Sign in' : 'Create account';
+  var password = document.getElementById('login-password');
+  if (password) password.setAttribute('autocomplete', signup ? 'new-password' : 'current-password');
+  var err = document.getElementById('login-error');
+  if (err) err.style.display = 'none';
+  var target = document.getElementById(signup ? 'signup-name' : 'login-email');
+  if (target) setTimeout(function(){ target.focus(); }, 50);
+}
+
+window.toggleAuthMode = function() {
+  authSetMode(authMode === 'signin' ? 'signup' : 'signin');
+};
+
+window.authSubmit = function() {
+  if (authMode === 'signup') doSignup(); else doLogin();
+};
+
 window.doLogin = async function() {
   var btn = document.getElementById('login-btn');
   var err = document.getElementById('login-error');
@@ -2880,6 +2960,55 @@ window.doLogin = async function() {
   }
   btn.disabled = false;
   btn.textContent = 'Sign in';
+};
+
+window.doSignup = async function() {
+  var btn = document.getElementById('signup-btn');
+  var err = document.getElementById('login-error');
+  var name = (document.getElementById('signup-name').value || '').trim();
+  var email = document.getElementById('login-email').value.trim();
+  var password = document.getElementById('login-password').value;
+  var confirm = document.getElementById('signup-password-confirm').value;
+  var setupToken = (document.getElementById('signup-setup-token').value || '').trim();
+  err.style.display = 'none';
+  if (!name || !email || !password) {
+    err.textContent = 'Please enter your name, email and password.';
+    err.style.display = 'block';
+    return;
+  }
+  if (password !== confirm) {
+    err.textContent = 'Passwords do not match.';
+    err.style.display = 'block';
+    return;
+  }
+  btn.disabled = true;
+  btn.textContent = 'Creating account…';
+  try {
+    var resp = await fetch('/api/signup', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        display_name: name,
+        email: email,
+        password: password,
+        setup_token: setupToken,
+      }),
+    });
+    if (resp.ok) { location.reload(); return; }
+    var data = null;
+    try { data = await resp.json(); } catch (e2) {}
+    var fallback = 'Could not create account.';
+    if (resp.status === 409) fallback = 'That email is already registered. Try signing in instead.';
+    else if (resp.status === 429) fallback = 'Too many sign-up attempts. Try again later.';
+    else if (resp.status === 403) fallback = 'Account creation is disabled on this deployment.';
+    err.textContent = authErrorMessage(data, fallback);
+    err.style.display = 'block';
+  } catch (e) {
+    err.textContent = 'Server unreachable.';
+    err.style.display = 'block';
+  }
+  btn.disabled = false;
+  btn.textContent = 'Create account';
 };
 
 async function ensureSession() {

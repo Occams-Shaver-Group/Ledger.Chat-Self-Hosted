@@ -206,6 +206,141 @@ async def test_register_duplicate_email(client: TestClient) -> None:
 
 
 # ---------------------------------------------------------------------------
+# POST /api/v1/auth/signup
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_signup_existing_deployment_creates_viewer_and_returns_token(
+    client: TestClient, monkeypatch
+) -> None:
+    """Self-service signup is always a least-privileged viewer."""
+    from src.config.database import get_db
+    from src.routes import auth as auth_routes
+
+    auth_routes._signup_attempts.clear()
+    monkeypatch.delenv("SELF_SIGNUP_ENABLED", raising=False)
+    mock_user = make_user_response(email="new@example.com", role="viewer")
+    mock_db = AsyncMock()
+    mock_db.scalar = AsyncMock(return_value=3)
+    app.dependency_overrides[get_db] = lambda: mock_db
+
+    with patch(
+        "src.routes.auth.AuthService.self_signup", new_callable=AsyncMock
+    ) as mock_signup, patch(
+        "src.routes.auth.create_access_token", return_value=SAMPLE_TOKEN
+    ):
+        mock_signup.return_value = mock_user
+        response = client.post(
+            "/api/v1/auth/signup",
+            json={
+                "email": "new@example.com",
+                "password": "Correct-Horse-Battery-9!",
+                "display_name": "New User",
+                "role": "owner",
+            },
+        )
+
+    app.dependency_overrides.clear()
+    assert response.status_code == 201
+    body = response.json()
+    assert body["access_token"] == SAMPLE_TOKEN
+    assert body["user"]["role"] == "viewer"
+    passed = mock_signup.await_args.args[1]
+    assert not hasattr(passed, "role")
+
+
+@pytest.mark.asyncio
+async def test_signup_first_user_requires_setup_token_and_becomes_owner(
+    client: TestClient, monkeypatch
+) -> None:
+    from src.config.database import get_db
+    from src.routes import auth as auth_routes
+
+    auth_routes._signup_attempts.clear()
+    monkeypatch.setenv("SETUP_TOKEN", "test-setup-token")
+    mock_user = make_user_response(email="first@example.com", role="owner")
+    mock_db = AsyncMock()
+    mock_db.scalar = AsyncMock(return_value=0)
+    app.dependency_overrides[get_db] = lambda: mock_db
+
+    with patch(
+        "src.routes.auth.AuthService.bootstrap_first_user", new_callable=AsyncMock
+    ) as mock_bootstrap, patch(
+        "src.routes.auth.create_access_token", return_value=SAMPLE_TOKEN
+    ):
+        mock_bootstrap.return_value = mock_user
+        denied = client.post(
+            "/api/v1/auth/signup",
+            json={
+                "email": "first@example.com",
+                "password": "Correct-Horse-Battery-9!",
+                "display_name": "First Owner",
+            },
+        )
+        allowed = client.post(
+            "/api/v1/auth/signup",
+            headers={"X-Setup-Token": "test-setup-token"},
+            json={
+                "email": "first@example.com",
+                "password": "Correct-Horse-Battery-9!",
+                "display_name": "First Owner",
+            },
+        )
+
+    app.dependency_overrides.clear()
+    assert denied.status_code == 403
+    assert allowed.status_code == 201
+    assert allowed.json()["user"]["role"] == "owner"
+
+
+@pytest.mark.asyncio
+async def test_signup_can_be_disabled(client: TestClient, monkeypatch) -> None:
+    from src.config.database import get_db
+    from src.routes import auth as auth_routes
+
+    auth_routes._signup_attempts.clear()
+    monkeypatch.setenv("SELF_SIGNUP_ENABLED", "0")
+    app.dependency_overrides[get_db] = lambda: AsyncMock()
+    response = client.post(
+        "/api/v1/auth/signup",
+        json={
+            "email": "new@example.com",
+            "password": "Correct-Horse-Battery-9!",
+            "display_name": "New User",
+        },
+    )
+    app.dependency_overrides.clear()
+    assert response.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_signup_duplicate_email_is_409(client: TestClient, monkeypatch) -> None:
+    from src.config.database import get_db
+    from src.routes import auth as auth_routes
+
+    auth_routes._signup_attempts.clear()
+    monkeypatch.delenv("SELF_SIGNUP_ENABLED", raising=False)
+    mock_db = AsyncMock()
+    mock_db.scalar = AsyncMock(return_value=1)
+    app.dependency_overrides[get_db] = lambda: mock_db
+    with patch(
+        "src.routes.auth.AuthService.self_signup", new_callable=AsyncMock
+    ) as mock_signup:
+        mock_signup.side_effect = DuplicateEmailError("new@example.com")
+        response = client.post(
+            "/api/v1/auth/signup",
+            json={
+                "email": "new@example.com",
+                "password": "Correct-Horse-Battery-9!",
+                "display_name": "New User",
+            },
+        )
+    app.dependency_overrides.clear()
+    assert response.status_code == 409
+
+
+# ---------------------------------------------------------------------------
 # POST /api/v1/auth/login
 # ---------------------------------------------------------------------------
 
