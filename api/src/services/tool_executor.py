@@ -2238,6 +2238,11 @@ def _format_pl(report) -> dict:
     basis gate, no framework labels — so a cash entity's chat user got accrual
     figures pooled across the whole database. It now formats the report the
     service returned, so a chat P&L and a REST P&L cannot disagree.
+
+    D8: ``report.caveats`` are surfaced on both output surfaces — as warning
+    rows at the foot of the table and as a structured ``caveats`` list beside
+    ``formatted`` — so an inventory-unmanaged company's chat/MCP P&L carries
+    the same visible qualification as ``POST /api/v1/reports/run``.
     """
     from src.services.formatting import render_table
 
@@ -2285,7 +2290,27 @@ def _format_pl(report) -> dict:
                     "amount": "",
                 }
             )
-    return render_table(rows, [("account", "Account"), ("amount", f"Amount ({_symbol()})")])
+    caveats = list(getattr(report, "caveats", None) or [])
+    if caveats:
+        rows.append({"account": "", "amount": ""})
+        for caveat in caveats:
+            severity = str(getattr(caveat, "severity", "warning") or "warning").upper()
+            rows.append(
+                {
+                    "account": f"**{severity}**: {getattr(caveat, 'message', '')}",
+                    "amount": "",
+                }
+            )
+    rendered = render_table(rows, [("account", "Account"), ("amount", f"Amount ({_symbol()})")])
+    rendered["caveats"] = [
+        {
+            "code": getattr(caveat, "code", ""),
+            "message": getattr(caveat, "message", ""),
+            "severity": getattr(caveat, "severity", "warning"),
+        }
+        for caveat in caveats
+    ]
+    return rendered
 
 
 def _format_tb(report) -> dict:

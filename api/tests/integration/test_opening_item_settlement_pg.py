@@ -1411,11 +1411,11 @@ def _run_alembic(*args: str) -> None:
 
 
 @pytest.mark.asyncio
-async def test_migration_head_is_065_and_downgrade_upgrade_round_trips(db) -> None:
+async def test_migration_head_is_066_and_downgrade_upgrade_round_trips(db) -> None:
     version = (
         await db.execute(text("select version_num from alembic_version"))
     ).scalar_one()
-    assert version == "065"
+    assert version == "066"
 
     # Release the session's snapshot so the DDL can take its lock.
     await db.rollback()
@@ -1437,7 +1437,7 @@ async def test_migration_head_is_065_and_downgrade_upgrade_round_trips(db) -> No
     version = (
         await db.execute(text("select version_num from alembic_version"))
     ).scalar_one()
-    assert version == "065"
+    assert version == "066"
     back = (
         await db.execute(
             text(

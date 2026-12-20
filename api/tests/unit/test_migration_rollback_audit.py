@@ -192,7 +192,7 @@ def test_the_model_declares_reversed_by_as_a_nullable_user_fk() -> None:
     assert {fk.target_fullname for fk in column.foreign_keys} == {"users.id"}
 
 
-def test_the_migration_head_is_065_and_follows_the_audit_migration() -> None:
+def test_the_migration_head_is_066_and_follows_the_caveat_migration() -> None:
     from alembic.config import Config
     from alembic.script import ScriptDirectory
 
@@ -201,9 +201,11 @@ def test_the_migration_head_is_065_and_follows_the_audit_migration() -> None:
     config.set_main_option("script_location", str(api_root / "alembic"))
     scripts = ScriptDirectory.from_config(config)
 
-    assert scripts.get_heads() == ["065"]
-    head = scripts.get_revision("065")
-    assert head.down_revision == "064"
+    assert scripts.get_heads() == ["066"]
+    head = scripts.get_revision("066")
+    assert head.down_revision == "065"
+    revision = scripts.get_revision("065")
+    assert revision.down_revision == "064"
     revision = scripts.get_revision("064")
     assert revision.down_revision == "063"
     revision = scripts.get_revision("063")

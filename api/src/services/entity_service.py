@@ -13,6 +13,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.models.entity import Entity
+from src.models.inventory import InventoryItem
 from src.models.transaction import Transaction
 from src.services.fiscal_year_service import FiscalYearError, FiscalYearService
 from src.services.formance_client import formance_client
@@ -382,6 +383,34 @@ class EntityService:
                     status_code=exc.status_code,
                     error_type=exc.error_type,
                 ) from exc
+
+        # D8 caveat — setting the flag true is always allowed; clearing it is
+        # allowed ONLY once the entity has at least one managed inventory item
+        # (otherwise the P&L would silently lose its caveat with no engine
+        # calculating COGS). Checked only on an actual true -> false change.
+        if "inventory_unmanaged" in update_data:
+            if update_data["inventory_unmanaged"] is None:
+                # NOT NULL column: an explicit null leaves the stored flag alone.
+                update_data.pop("inventory_unmanaged")
+            else:
+                new_unmanaged = bool(update_data["inventory_unmanaged"])
+                if (
+                    bool(getattr(entity, "inventory_unmanaged", False))
+                    and not new_unmanaged
+                ):
+                    inventory = await db.execute(
+                        select(InventoryItem.id)
+                        .where(InventoryItem.entity_id == entity.id)
+                        .limit(1)
+                    )
+                    if inventory.scalar_one_or_none() is None:
+                        raise EntityServiceError(
+                            "inventory_unmanaged can be cleared only when the entity "
+                            "has managed inventory items",
+                            status_code=422,
+                            error_type="inventory_support_required",
+                        )
+                update_data["inventory_unmanaged"] = new_unmanaged
 
         if "name" in update_data:
             new_name = (update_data["name"] or "").strip()

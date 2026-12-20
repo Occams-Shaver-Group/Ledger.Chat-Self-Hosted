@@ -545,13 +545,13 @@ def _run_alembic(*args: str) -> None:
 
 
 @pytest.mark.asyncio
-async def test_migration_head_is_065_and_downgrade_upgrade_round_trips(
+async def test_migration_head_is_066_and_downgrade_upgrade_round_trips(
     db,
 ) -> None:
     version = (
         await db.execute(text("select version_num from alembic_version"))
     ).scalar_one()
-    assert version == "065"
+    assert version == "066"
 
     constraints = {
         row[0]
@@ -595,7 +595,7 @@ async def test_migration_head_is_065_and_downgrade_upgrade_round_trips(
     version = (
         await db.execute(text("select version_num from alembic_version"))
     ).scalar_one()
-    assert version == "065"
+    assert version == "066"
     for table in ("inventory_items", "inventory_movements"):
         back = (
             await db.execute(

@@ -292,6 +292,9 @@ class EntityUpdate(BaseModel):
     # Same header-safe address rule as CREATE (CWE-113).
     email: Optional[EmailStr] = Field(default=None, max_length=EMAIL_MAX)
     phone: Optional[str] = Field(default=None, max_length=50)
+    # D8 caveat — set true for a migrated stock-holding entity whose COGS is
+    # not calculated; cleared only when the entity has managed inventory items.
+    inventory_unmanaged: Optional[bool] = None
 
     @field_validator("framework", "tax_system", "accounting_basis", mode="after")
     @classmethod
@@ -343,8 +346,9 @@ class EntityResponse(BaseModel):
     created_by: uuid.UUID
     is_active: bool
     migration_mode: bool = False
+    inventory_unmanaged: bool = False
 
-    @field_validator("migration_mode", mode="before")
+    @field_validator("migration_mode", "inventory_unmanaged", mode="before")
     @classmethod
     def _migration_mode_defaults_false(cls, value: Optional[bool]) -> bool:
         """A freshly constructed ORM row has no value until flushed/defaulted."""

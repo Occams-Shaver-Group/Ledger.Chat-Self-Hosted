@@ -266,6 +266,19 @@ class CashBasisDisclosure(BaseModel):
     limits: list[str] = Field(default_factory=list)
 
 
+class ReportCaveat(BaseModel):
+    """A visible qualification on a report's figures (D8 P&L caveat).
+
+    The canonical P&L from ``ReportService.run_pl`` / ``report.run`` (MCP) and
+    ``POST /api/v1/reports/run`` carries these; the legacy Formance report
+    engine is out of scope and does not.
+    """
+
+    code: str
+    message: str
+    severity: str = "warning"
+
+
 class ProfitAndLossReport(BaseModel):
     """Full Profit & Loss (Income Statement) report."""
 
@@ -302,6 +315,13 @@ class ProfitAndLossReport(BaseModel):
     framework: str = Field(
         "uk-gaap",
         description="Reporting framework whose wording this report uses (F63-6)",
+    )
+    caveats: list[ReportCaveat] = Field(
+        default_factory=list,
+        description=(
+            "Visible qualifications on the figures (D8: inventory_unmanaged "
+            "when migrated stock is not yet managed by the inventory engine)"
+        ),
     )
     generated_at: datetime
 

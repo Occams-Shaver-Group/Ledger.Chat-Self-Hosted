@@ -48,6 +48,7 @@ from src.validators.report import (
     PnLAccountLine,
     PnLSection,
     ProfitAndLossReport,
+    ReportCaveat,
     ReportRunRequest,
     ReportRunResponse,
     ReportTemplateListResponse,
@@ -331,6 +332,32 @@ _CURRENT_PROFIT_ACCOUNT_ID = uuid.UUID("00000000-0000-0000-0000-0000000000f4")
 _CURRENT_PROFIT_ACCOUNT_CODE = "profit_for_period"
 _CURRENT_PROFIT_ACCOUNT_NAME = "Profit for the period"
 _RETAINED_EARNINGS_ACCOUNT_NAME = "Retained earnings brought forward"
+
+
+INVENTORY_UNMANAGED_CAVEAT_MESSAGE = (
+    "Inventory is unmanaged for this company: COGS is not calculated, so "
+    "gross profit and gross margin may be overstated."
+)
+
+
+def _attach_pl_caveats(
+    report: ProfitAndLossReport,
+    entity: Optional[Entity],
+) -> ProfitAndLossReport:
+    """Attach the D8 caveat when the resolved entity is inventory-unmanaged.
+
+    Shared by the accrual and cash-basis return paths of :meth:`run_pl` so
+    the canonical P&L (``POST /api/v1/reports/run`` and ``report.run``) always
+    states the same qualification. Figures are never altered.
+    """
+    if entity is not None and getattr(entity, "inventory_unmanaged", False):
+        report.caveats.append(
+            ReportCaveat(
+                code="inventory_unmanaged",
+                message=INVENTORY_UNMANAGED_CAVEAT_MESSAGE,
+            )
+        )
+    return report
 
 
 def _assemble_pl(
@@ -795,6 +822,12 @@ class ReportService:
         settlement view computed by :class:`CashBasisService`, which carries an
         auditable accrual-to-cash bridge in ``cash_basis``. An ``accrual``
         entity's report is unchanged, byte for byte.
+
+        D8 caveat: when the resolved entity is ``inventory_unmanaged``, the
+        report carries an ``inventory_unmanaged`` caveat on BOTH the accrual
+        and cash-basis paths. This canonical P&L (``report.run`` / MCP and
+        ``POST /api/v1/reports/run``) carries it; the legacy Formance report
+        engine is out of scope.
         """
         # Stage 1: validate
         ReportService._validate_params(data)
@@ -810,9 +843,10 @@ class ReportService:
             )
 
             try:
-                return await CashBasisService.build_pl(
+                report = await CashBasisService.build_pl(
                     db, data, entity, framework, labels
                 )
+                return _attach_pl_caveats(report, entity)
             except ControlAccountMismatchError as exc:
                 error = ReportServiceError(exc.message, status_code=exc.status_code)
                 error.code = exc.code  # type: ignore[attr-defined]
@@ -836,13 +870,16 @@ class ReportService:
             )
 
         # Stages 3-5: group, apply the P&L rules, format
-        return _assemble_pl(
-            ReportService._pl_totals(transactions),
-            previous,
-            data=data,
-            labels=labels,
-            basis=basis,
-            framework=framework,
+        return _attach_pl_caveats(
+            _assemble_pl(
+                ReportService._pl_totals(transactions),
+                previous,
+                data=data,
+                labels=labels,
+                basis=basis,
+                framework=framework,
+            ),
+            entity,
         )
 
     # ------------------------------------------------------------------

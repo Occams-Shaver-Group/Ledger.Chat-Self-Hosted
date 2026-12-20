@@ -210,6 +210,16 @@ class Entity(Base):
         server_default=text("false"),
         comment="Cutover mode: bypass posting gates during a Mode A migration",
     )
+    inventory_unmanaged: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        default=False,
+        server_default=text("false"),
+        comment=(
+            "D8: migrated stock entity whose COGS is not calculated; "
+            "P&L carries a visible caveat"
+        ),
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         nullable=False,

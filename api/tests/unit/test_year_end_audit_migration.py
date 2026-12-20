@@ -58,7 +58,7 @@ def test_063_sits_on_062() -> None:
     assert migration.down_revision == "062"
 
 
-def test_alembic_head_is_065() -> None:
+def test_alembic_head_is_066() -> None:
     from alembic.config import Config
     from alembic.script import ScriptDirectory
 
@@ -67,9 +67,11 @@ def test_alembic_head_is_065() -> None:
     config.set_main_option("script_location", str(api_root / "alembic"))
     scripts = ScriptDirectory.from_config(config)
 
-    assert scripts.get_heads() == ["065"]
-    head = scripts.get_revision("065")
-    assert head.down_revision == "064"
+    assert scripts.get_heads() == ["066"]
+    head = scripts.get_revision("066")
+    assert head.down_revision == "065"
+    previous = scripts.get_revision("065")
+    assert previous.down_revision == "064"
     previous = scripts.get_revision("064")
     assert previous.down_revision == "063"
     previous = scripts.get_revision("063")
