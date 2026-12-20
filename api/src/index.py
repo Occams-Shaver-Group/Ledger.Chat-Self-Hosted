@@ -34,6 +34,7 @@ from src.routes.entities import router as entities_router
 from src.routes.formance_reports import router as formance_reports_router
 from src.routes.fx import router as fx_router
 from src.routes.invoices import router as invoices_router
+from src.routes.inventory import router as inventory_router
 from src.routes.ledger_outbox import router as ledger_outbox_router
 from src.routes.migration import router as migration_router
 from src.routes.open_banking import router as open_banking_router
@@ -265,6 +266,7 @@ app.include_router(entities_router, dependencies=_AUTH)
 app.include_router(formance_reports_router, dependencies=_AUTH)
 app.include_router(fx_router, dependencies=_AUTH)
 app.include_router(invoices_router, dependencies=_AUTH)
+app.include_router(inventory_router, dependencies=_AUTH)
 app.include_router(ledger_outbox_router, dependencies=_AUTH)
 # F-MA-03 — a cutover moves a company's opening book; nothing here is public.
 # Kept out of the generated OpenAPI surface: the pinned operation/path counts

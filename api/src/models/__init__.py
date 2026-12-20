@@ -16,6 +16,7 @@ from src.models.invoice import (
     InvoiceSettlement,
 )
 from src.models.fx_revaluation import FxRevaluation
+from src.models.inventory import InventoryItem, InventoryMovement
 from src.models.login_attempt import LoginAttempt
 from src.models.migration import (
     MigrationBatch,
@@ -59,6 +60,8 @@ __all__ = [
     "Invoice",
     "InvoiceLine",
     "InvoiceSettlement",
+    "InventoryItem",
+    "InventoryMovement",
     "LoginAttempt",
     "MigrationBatch",
     "OpeningItem",
