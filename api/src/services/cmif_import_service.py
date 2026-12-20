@@ -826,7 +826,10 @@ def _validate_rows(
     tb_debits = 0
     tb_credits = 0
     tb_amounts_valid = True
-    seen_tb_keys: set[tuple[str, str]] = set()
+    # Opening TB lines are postings: the shipped extractors legitimately emit
+    # more than one line for the same account and currency (for example the
+    # clearing account's AR counter-leg, AP counter-leg and bank offsets).
+    # Duplicate keys are therefore allowed here; only each row is validated.
     for row_num, row in parsed.get("opening_tb_lines.csv", []):
         code = _text(row, "account_code")
         if not code:
@@ -848,16 +851,6 @@ def _validate_rows(
                 row_num,
                 "currency must be a three-letter code",
             )
-        key = (code, currency_norm or _text(row, "currency"))
-        if key in seen_tb_keys:
-            collector.add(
-                "cmif_duplicate_key",
-                "opening_tb_lines.csv",
-                row_num,
-                f"duplicate opening TB line for {key!r}",
-            )
-        seen_tb_keys.add(key)
-
         debit = _parse_int(_text(row, "debit"))
         credit = _parse_int(_text(row, "credit"))
         line_valid = True

@@ -779,7 +779,7 @@ async def test_duplicate_keys_within_files_are_refused() -> None:
         TB_HEADER,
         [
             ("1200", "GBP", "1000", "0"),
-            ("1200", "GBP", "0", "1000"),
+            ("3200", "GBP", "0", "1000"),
         ],
     )
     with pytest.raises(CMIFImportError) as exc:
@@ -788,8 +788,28 @@ async def test_duplicate_keys_within_files_are_refused() -> None:
     assert {(e["file"], e["row"]) for e in dups} == {
         ("coa_accounts.csv", 6),
         ("contacts.csv", 2),
-        ("opening_tb_lines.csv", 2),
     }
+
+
+@pytest.mark.asyncio
+async def test_repeated_opening_tb_lines_for_one_account_are_accepted() -> None:
+    """The extractor emits several clearing lines (AR/AP counter-legs,
+    bank offsets); repeated account_code/currency rows are postings, not
+    duplicate keys, and still count toward the TB balance."""
+    files = _minimal_files()
+    files["opening_tb_lines.csv"] = _csv(
+        TB_HEADER,
+        [
+            ("1200", "GBP", "1000", "0"),
+            ("3200", "GBP", "0", "600"),
+            ("3200", "GBP", "0", "400"),
+        ],
+    )
+    db = _FakeSession()
+    _, (batch, reused) = await _run(files, session=db)
+    assert reused is False
+    assert batch.counts["tb_lines"] == 3
+    assert len(db.added) == 1
 
 
 @pytest.mark.asyncio
